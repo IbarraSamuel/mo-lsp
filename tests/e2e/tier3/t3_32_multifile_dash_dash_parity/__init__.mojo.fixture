@@ -1,0 +1,7 @@
+from std.sys.defines import get_defined_int
+from t3_32_multifile_dash_dash_parity.helper import add_flag
+
+
+def main():
+    comptime flag = get_defined_int["FLAG", 0]()
+    _ = add_flag[flag](10)

@@ -1,0 +1,22 @@
+@fieldwise_init
+struct C1(ImplicitlyCopyable, Deinitable):
+    var tag: Int
+    comptime shared = Self(10)
+
+
+@fieldwise_init
+struct C2(ImplicitlyCopyable, Deinitable):
+    var tag: Int
+    comptime shared = Self(20)
+
+
+def ov_same(c: C1) -> Int:
+    return c.tag
+
+
+def ov_same(c: C2) -> Int:
+    return c.tag
+
+
+def main():
+    _ = ov_same(.shared)

@@ -1,0 +1,5 @@
+from pkg import EXPORTED
+
+
+def main():
+    comptime assert EXPORTED == 77

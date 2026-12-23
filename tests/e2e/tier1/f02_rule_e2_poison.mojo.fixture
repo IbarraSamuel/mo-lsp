@@ -1,0 +1,8 @@
+comptime BAD = unknown_sym_xyz
+
+
+def main():
+    var a = BAD
+    var b = BAD
+    _ = a
+    _ = b

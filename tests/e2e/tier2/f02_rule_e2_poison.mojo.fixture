@@ -1,0 +1,9 @@
+comptime BadAlias = NonExistentType
+
+
+def use_poison(a: BadAlias, b: BadAlias, c: BadAlias):
+    pass
+
+
+def main():
+    pass

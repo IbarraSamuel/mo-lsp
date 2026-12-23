@@ -1,0 +1,6 @@
+def three_params[a: Int, b: Int, c: Int]() -> Int:
+    return a + b + c
+
+
+def main():
+    _ = three_params[1, ..., 3]()

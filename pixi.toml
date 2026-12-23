@@ -1,0 +1,19 @@
+[workspace]
+authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
+channels = ['https://prefix.dev/max', 'https://prefix.dev/conda-forge']
+channel-priority = "disabled"
+name = "mo-lsp"
+platforms = ['osx-arm64', 'linux-64']
+version = "0.1.0"
+
+[tasks]
+build = "bash tools/build.sh"
+build-dev = "bash tools/build.sh --dev"
+build-lsp = "bash tools/build.sh --lsp --dev"
+format = "mojo format src cmd tests/unit tests/differential/fixtures/positive"
+format-check = "PYTHONDONTWRITEBYTECODE=1 python3 tests/invariants/check_format.py"
+lint = "PYTHONDONTWRITEBYTECODE=1 python3 tests/invariants/lint_invariants.py"
+test = "PYTHONDONTWRITEBYTECODE=1 python3 tools/run_tests.py"
+
+[dependencies]
+mojo = "==1.3.0"

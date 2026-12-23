@@ -1,0 +1,13 @@
+@fieldwise_init
+struct Empty(Copyable, Deinitable):
+    pass
+
+
+def fail_comptime() -> Empty:
+    comptime assert False, "boom"
+    return Empty()
+
+
+def main():
+    comptime E = fail_comptime()
+    _ = E

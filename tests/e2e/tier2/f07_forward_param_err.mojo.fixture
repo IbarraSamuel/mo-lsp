@@ -1,0 +1,10 @@
+struct Box[N: Int]:
+    pass
+
+
+def bad_order[p0: Box[p1], p1: Int]() -> Int:
+    return p1
+
+
+def main():
+    _ = bad_order[Box[1](), 1]()

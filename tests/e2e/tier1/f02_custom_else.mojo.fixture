@@ -1,0 +1,12 @@
+struct Lin(not Deinitable else "must call consume() explicitly", Movable):
+    var v: Int
+
+    def __init__(out self, v: Int):
+        self.v = v
+
+    def consume(deinit self):
+        pass
+
+
+def main():
+    var x = Lin(1)

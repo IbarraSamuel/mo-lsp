@@ -1,0 +1,17 @@
+from std.sys.defines import get_defined_bool
+
+
+comptime PRUNE_HAZARD = get_defined_bool["PRUNE_HAZARD", False]()
+
+
+struct LinDead(Movable, not Deinitable else "must consume"):
+    var x: Int
+
+    def __init__(out self, x: Int):
+        self.x = x
+
+
+def main():
+    comptime if not PRUNE_HAZARD:
+        var abandoned = LinDead(1)
+        _ = abandoned.x

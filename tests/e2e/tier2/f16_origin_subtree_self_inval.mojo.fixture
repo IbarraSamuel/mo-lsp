@@ -1,0 +1,11 @@
+def get_sub[
+    o: MutOrigin
+](ref[o._subtree] x: Int) -> ref[o._subtree] Int:
+    return x
+
+
+def main():
+    var xs = [10, 20]
+    ref r = get_sub[origin_of(xs)](xs[0])
+    r += 1
+    r += 2

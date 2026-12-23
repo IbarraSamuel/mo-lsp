@@ -1,0 +1,12 @@
+from std.memory import Pointer
+
+
+struct BadField(Movable):
+    var p: Pointer[Int, MutAnyOrigin]
+
+    def __init__(out self, p: Pointer[Int, MutAnyOrigin]):
+        self.p = p
+
+
+def main():
+    pass

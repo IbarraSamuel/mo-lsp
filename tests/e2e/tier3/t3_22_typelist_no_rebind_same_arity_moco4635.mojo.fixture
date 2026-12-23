@@ -1,0 +1,42 @@
+from std.builtin.variadics import TypeList
+
+
+@fieldwise_init
+struct Boxed[T: Copyable & Deinitable](Copyable, Deinitable):
+    var val: Self.T
+
+
+comptime WrapBox[T: Copyable & Deinitable] = Boxed[T]
+
+
+@fieldwise_init
+struct C1(ImplicitlyCopyable, Deinitable):
+    var tag: Int
+    comptime only_c1 = Self(1)
+
+
+@fieldwise_init
+struct C2(ImplicitlyCopyable, Deinitable):
+    var tag: Int
+    comptime only_c2 = Self(2)
+
+
+def ov_same_arity(c: C1) -> Int:
+    return c.tag
+
+
+def ov_same_arity(c: C2) -> Int:
+    return c.tag
+
+
+def build_mapped[
+    *Args: Copyable & Deinitable
+](first: Boxed[Args[0]]) -> TypeList[Args.values].map[ToTrait=AnyType, WrapBox]()[
+    0
+]:
+    return first
+
+
+def main():
+    var b = build_mapped[Int, String](Boxed[Int](7))
+    _ = b.val + ov_same_arity(.only_c2)

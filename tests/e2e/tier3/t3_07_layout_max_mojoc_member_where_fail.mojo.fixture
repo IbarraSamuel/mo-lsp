@@ -1,0 +1,13 @@
+from layout import row_major, stack_allocation
+from max.gpu import AddressSpace
+
+
+def require_generic[
+    dtype: DType, addr: AddressSpace
+]() where addr == AddressSpace.GENERIC:
+    var _buf = stack_allocation[dtype, address_space=addr](row_major[2, 2]())
+    _ = _buf
+
+
+def main():
+    require_generic[.float32, .SHARED]()

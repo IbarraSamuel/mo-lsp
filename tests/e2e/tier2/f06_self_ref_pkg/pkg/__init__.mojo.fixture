@@ -1,0 +1,3 @@
+from . import sub
+
+comptime EXPORTED: Int = sub.SUB_VAL

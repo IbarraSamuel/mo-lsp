@@ -1,0 +1,7 @@
+def mut_pack[*Ts: Movable](mut *args: *Ts):
+    _ = args
+
+
+def main():
+    var x = 10
+    mut_pack(x, x)

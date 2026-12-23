@@ -1,0 +1,8 @@
+@fieldwise_init
+struct NoKeyStruct(Copyable, Movable):
+    var x: Int
+
+
+def main():
+    var d = Dict[NoKeyStruct, Int]()
+    _ = d

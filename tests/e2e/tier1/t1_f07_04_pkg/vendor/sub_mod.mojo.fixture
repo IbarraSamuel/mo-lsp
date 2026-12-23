@@ -1,0 +1,5 @@
+struct Item(Copyable, Deinitable):
+    var tag: String
+
+    def __init__(out self, tag: String):
+        self.tag = tag

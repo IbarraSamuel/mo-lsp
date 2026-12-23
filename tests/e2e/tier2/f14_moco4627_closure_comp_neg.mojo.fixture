@@ -1,0 +1,9 @@
+comptime Bad = (def(Int) -> Int) & (def(String) -> String)
+
+
+def take_bad[F: Bad](f: F):
+    _ = f
+
+
+def main():
+    pass

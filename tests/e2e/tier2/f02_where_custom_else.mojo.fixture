@@ -1,0 +1,8 @@
+def need_pow2[
+    n: Int
+]() -> Int where (n > 0) and ((n & (n - 1)) == 0) else "must be power of two":
+    return n
+
+
+def main():
+    _ = need_pow2[3]()

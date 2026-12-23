@@ -1,0 +1,27 @@
+struct LinItem(Movable, not Deinitable else "must consume item"):
+    var val: Int
+
+    def __init__(out self, val: Int):
+        self.val = val
+
+    def consume(deinit self) -> Int:
+        return self.val
+
+
+__union LinRes(Movable, not Deinitable else "must consume union"):
+    case Empty()
+    case Hold(LinItem)
+
+
+def drain(var u: LinRes) -> Int:
+    match u^:
+        case .Hold(var item):
+            return item^.consume()
+        case .Empty():
+            return 0
+
+
+def main():
+    var u1 = LinRes.Hold(LinItem(42))
+    var u2 = LinRes.Empty()
+    _ = drain(u1^) + drain(u2^)

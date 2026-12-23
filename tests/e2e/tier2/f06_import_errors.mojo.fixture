@@ -1,0 +1,6 @@
+from . import foo
+from std.gpu import thread_idx
+
+
+def main():
+    pass

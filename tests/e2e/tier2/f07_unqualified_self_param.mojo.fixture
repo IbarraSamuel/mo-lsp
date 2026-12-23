@@ -1,0 +1,10 @@
+struct BadBox[T: Copyable & Deinitable]:
+    var data: T
+
+    def __init__(out self, var data: T):
+        self.data = data^
+
+
+def main():
+    var b = BadBox[Int](1)
+    _ = b.data

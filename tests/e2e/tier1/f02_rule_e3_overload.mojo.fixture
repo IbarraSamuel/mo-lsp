@@ -1,0 +1,11 @@
+def take(a: Int):
+    pass
+
+
+def take(a: String):
+    pass
+
+
+def main():
+    var x = undefined_fn_xyz()
+    take(x)

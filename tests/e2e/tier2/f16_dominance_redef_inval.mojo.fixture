@@ -1,0 +1,7 @@
+def main():
+    var xs: List[Int] = [1, 2, 3]
+    ref r1 = xs[0]
+    xs.append(4)
+    ref r2 = xs[1]
+    _ = r2
+    _ = r1

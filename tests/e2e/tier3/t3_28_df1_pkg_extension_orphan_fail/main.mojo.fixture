@@ -1,0 +1,18 @@
+from t3_28_df1_pkg_extension_orphan_fail.mod_traits import OrphanTrait
+from t3_28_df1_pkg_extension_orphan_fail.mod_types import D1NestedRev
+
+
+__extension D1NestedRev(OrphanTrait):
+    def mark(self) -> Int:
+        return self.v
+
+
+def require_orphan[T: OrphanTrait](v: T) -> Int:
+    return v.mark()
+
+
+def main():
+    var x = D1NestedRev[
+        String, Float64, String, Float64, String, Float64, Int, Int, Int, Int
+    ](9)
+    _ = require_orphan(x)

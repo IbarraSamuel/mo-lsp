@@ -1,0 +1,7 @@
+def rec(n: Int) -> Int:
+    return rec(n + 1)
+
+
+def main():
+    comptime X = rec(0)
+    _ = X

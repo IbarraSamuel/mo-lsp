@@ -1,0 +1,6 @@
+from std.collections import Dict
+
+
+def main():
+    var d = Dict[Float64, Int]()
+    d["bad_key"] = 1

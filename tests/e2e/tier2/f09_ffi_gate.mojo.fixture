@@ -1,0 +1,11 @@
+from std.ffi import external_call
+
+
+def call_c_strlen() -> Int:
+    var p = StaticString("abc").unsafe_ptr()
+    return Int(external_call["strlen", Int](p))
+
+
+def main():
+    comptime N = call_c_strlen()
+    _ = N

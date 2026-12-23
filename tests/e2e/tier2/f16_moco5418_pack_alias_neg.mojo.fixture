@@ -1,0 +1,8 @@
+def pack_mut(mut *args: Int):
+    for i in range(len(args)):
+        args[i] += 1
+
+
+def main():
+    var x = 1
+    pack_mut(x, x)

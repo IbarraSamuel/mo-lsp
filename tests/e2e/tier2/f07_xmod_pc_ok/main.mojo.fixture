@@ -1,0 +1,13 @@
+import xmod
+
+
+@fieldwise_init
+struct PC(Copyable, Movable):
+    var label: String
+
+
+def main():
+    var a: xmod.PC = xmod.PC(1)
+    var b: PC = PC("ok")
+    _ = a.code
+    _ = b.label

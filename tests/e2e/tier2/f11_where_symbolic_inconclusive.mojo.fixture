@@ -1,0 +1,14 @@
+def user_fn(n: Int) -> Bool:
+    return n % 2 == 0
+
+
+def g[N: Int]() where user_fn(N):
+    pass
+
+
+def h[K: Int]():
+    g[K]()
+
+
+def main():
+    h[4]()

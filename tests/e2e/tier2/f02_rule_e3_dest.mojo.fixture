@@ -1,0 +1,9 @@
+def helper(v: Int) -> Int:
+    return v
+
+
+def main():
+    var x = missing_fn(1)
+    var y = helper(x)
+    _ = x.missing_attr()
+    _ = y

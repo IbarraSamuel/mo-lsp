@@ -1,0 +1,15 @@
+from s_mod import S
+from t_mod import MyTrait
+
+
+__extension S(MyTrait):
+    def m(self) -> Int:
+        return self.x + 1
+
+
+def needs_trait[T: MyTrait](x: T) -> Int:
+    return x.m()
+
+
+def check_orphan():
+    _ = needs_trait(S(1))

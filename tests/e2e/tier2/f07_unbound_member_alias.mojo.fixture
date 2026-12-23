@@ -1,0 +1,7 @@
+struct Outer[T: AnyType, U: AnyType]:
+    pass
+
+
+def main():
+    comptime Bad = Outer[Int].U
+    _ = Bad

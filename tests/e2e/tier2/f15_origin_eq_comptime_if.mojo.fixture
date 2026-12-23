@@ -1,0 +1,9 @@
+def bad[o1: ImmOrigin, o2: ImmOrigin]():
+    comptime if o1.equals[o2]:
+        pass
+
+
+def main():
+    var a = 1
+    var b = 2
+    bad[origin_of(a), origin_of(b)]()

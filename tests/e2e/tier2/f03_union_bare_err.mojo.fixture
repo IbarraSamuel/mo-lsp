@@ -1,0 +1,6 @@
+__union BadUnion:
+    case Empty
+
+
+def main():
+    pass

@@ -1,0 +1,16 @@
+struct D1NestedRev[
+    A: AnyType,
+    B: AnyType,
+    C: AnyType,
+    D: AnyType,
+    E: AnyType,
+    F: AnyType,
+    G: AnyType,
+    H: AnyType,
+    I: AnyType,
+    J: AnyType,
+](Movable):
+    var v: Int
+
+    def __init__(out self, v: Int):
+        self.v = v

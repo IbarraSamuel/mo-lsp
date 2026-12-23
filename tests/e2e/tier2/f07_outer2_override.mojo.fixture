@@ -1,0 +1,20 @@
+@fieldwise_init
+struct PairBox[A: Copyable & Deinitable, B: Copyable & Deinitable](
+    Copyable, Movable
+):
+    var a: Self.A
+    var b: Self.B
+
+
+@fieldwise_init
+struct BoxWrap[T: Copyable & Deinitable](Copyable, Movable):
+    var inner: Self.T
+
+
+struct Outer2[T: Copyable & Deinitable]:
+    comptime M[U: Copyable & Deinitable = String] = BoxWrap[PairBox[Self.T, U]]
+
+
+def main():
+    var b4: Outer2[Int].M = BoxWrap(PairBox[String, Float64]("bad", 2.0))
+    _ = b4

@@ -1,0 +1,6 @@
+def two_stars[*Ts: Movable, *vals: Int]() -> Int:
+    return Ts.length + vals.length
+
+
+def main():
+    _ = two_stars[Int, 1]()

@@ -1,0 +1,21 @@
+struct LinPayload(Movable, not Deinitable else "must consume payload"):
+    var v: Int
+
+    def __init__(out self, v: Int):
+        self.v = v
+
+    def consume(deinit self) -> Int:
+        return self.v
+
+
+def check_opt(var opt: Optional[LinPayload]) -> Int:
+    match opt^:
+        case .Some(var item):
+            return item^.consume()
+        case .None:
+            return -1
+
+
+def main():
+    var o = Optional(LinPayload(11))
+    _ = check_opt(o^)

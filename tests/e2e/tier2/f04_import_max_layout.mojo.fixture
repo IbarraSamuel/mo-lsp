@@ -1,0 +1,7 @@
+from max.gpu import WARP_SIZE
+from layout import row_major
+
+
+def main():
+    _ = WARP_SIZE
+    _ = row_major[4, 4]()

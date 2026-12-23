@@ -1,0 +1,3 @@
+def broken():
+    var s = """unterminated triple quote
+        var bad_indent = 1

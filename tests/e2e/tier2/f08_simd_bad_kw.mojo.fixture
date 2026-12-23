@@ -1,0 +1,3 @@
+def main():
+    var v = SIMD[dtype=DType.int64, size=1](0)
+    _ = v

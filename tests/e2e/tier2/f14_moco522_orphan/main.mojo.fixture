@@ -1,0 +1,5 @@
+from c_mod import check_orphan
+
+
+def main():
+    check_orphan()

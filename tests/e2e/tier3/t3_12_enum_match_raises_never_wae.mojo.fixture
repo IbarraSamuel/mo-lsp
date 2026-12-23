@@ -1,0 +1,26 @@
+__enum Stage(Equatable, ImplicitlyCopyable):
+    case Init
+    case Run
+    case Done
+
+
+def safe_cb() raises Never:
+    pass
+
+
+def run_cb(cb: def() thin -> None):
+    cb()
+
+
+def step_stage(s: Stage, ok: Bool) -> Int:
+    run_cb(safe_cb)
+    match s:
+        case .Init:
+            return 1
+        case .Run if ok:
+            return 2
+    return 0
+
+
+def main():
+    _ = step_stage(Stage.Init, True)

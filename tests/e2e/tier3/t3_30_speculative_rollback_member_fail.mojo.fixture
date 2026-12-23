@@ -1,0 +1,22 @@
+@fieldwise_init
+struct C1(ImplicitlyCopyable, Deinitable):
+    var tag: Int
+    comptime valid_c1 = Self(1)
+
+
+@fieldwise_init
+struct C2(ImplicitlyCopyable, Deinitable):
+    var tag: Int
+    comptime valid_c2 = Self(2)
+
+
+def pick(k: Int, c: C1) -> Int:
+    return k + c.tag
+
+
+def pick(k: String, c: C2) -> Int:
+    return k.byte_length() + c.tag
+
+
+def main():
+    _ = pick(1, .missing_member)

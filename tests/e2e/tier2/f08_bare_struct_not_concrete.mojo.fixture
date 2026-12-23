@@ -1,0 +1,12 @@
+@fieldwise_init
+struct DefaultedStruct[n: Int = 4](Copyable, Movable):
+    var val: Int
+
+
+struct Holder:
+    var x: DefaultedStruct
+
+
+def main():
+    var ok = DefaultedStruct[](1)
+    _ = ok.val

@@ -1,0 +1,8 @@
+def f[N: Int]() -> Int:
+    comptime assert N > 0, "N must be positive"
+    comptime X = 10 // N
+    return X
+
+
+def main():
+    _ = f[0]()

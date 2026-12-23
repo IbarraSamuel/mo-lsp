@@ -1,0 +1,13 @@
+def bad_opt(c: Bool):
+    var z = 1 if c else None
+    _ = z
+
+
+def bad_ints(c: Bool, i8: Int8, i16: Int16):
+    var x = i8 if c else i16
+    _ = x
+
+
+def main():
+    bad_opt(True)
+    bad_ints(False, Int8(1), Int16(2))

@@ -1,0 +1,6 @@
+comptime CycA = CycB
+comptime CycB = CycA
+
+
+def main():
+    pass

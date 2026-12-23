@@ -1,0 +1,13 @@
+struct Pinned(Deinitable, not Movable):
+    var x: Int
+
+    def __init__(out self, x: Int):
+        self.x = x
+
+
+__union UBad:
+    case X(Pinned)
+
+
+def main():
+    pass

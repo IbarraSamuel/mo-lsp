@@ -1,0 +1,16 @@
+trait ReadTrait:
+    def read_val(self) -> Int:
+        ...
+
+
+@fieldwise_init
+struct NoRead(Copyable, Deinitable):
+    var v: Int
+
+
+def use_rd(x: Some[ReadTrait]) -> Int:
+    return x.read_val()
+
+
+def main():
+    _ = use_rd(NoRead(1))

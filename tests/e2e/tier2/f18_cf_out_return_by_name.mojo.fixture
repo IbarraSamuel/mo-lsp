@@ -1,0 +1,7 @@
+def bad_ret(out res: Int):
+    res = 1
+    return res
+
+
+def main():
+    _ = bad_ret()

@@ -1,0 +1,13 @@
+struct Holder26b[T: Copyable & Deinitable](Defaultable):
+    comptime Elem: AnyType = Int
+
+    def __init__(out self):
+        pass
+
+    def check_elem(self) -> Int where Self.T == Self.Elem:
+        return 1
+
+
+def main():
+    var r = Holder26b[String]().check_elem()
+    _ = r

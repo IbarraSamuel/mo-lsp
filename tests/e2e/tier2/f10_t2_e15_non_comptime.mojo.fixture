@@ -1,0 +1,7 @@
+def f(rt: Int) -> Int:
+    var x = comptime(rt + 1)
+    return x
+
+
+def main():
+    _ = f(3)

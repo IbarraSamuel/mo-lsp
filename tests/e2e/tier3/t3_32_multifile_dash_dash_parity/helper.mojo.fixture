@@ -1,0 +1,2 @@
+def add_flag[F: Int](x: Int) -> Int:
+    return x + F

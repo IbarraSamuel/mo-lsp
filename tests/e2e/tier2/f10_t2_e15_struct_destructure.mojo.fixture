@@ -1,0 +1,6 @@
+struct BadDestructure:
+    comptime a, b = (1, 2)
+
+
+def main():
+    _ = BadDestructure.a

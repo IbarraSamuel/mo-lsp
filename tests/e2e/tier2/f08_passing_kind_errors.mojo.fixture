@@ -1,0 +1,14 @@
+def infer_and_pos[a: Int, //, b: Int, /](x: Int) -> Int:
+    return a + b + x
+
+
+def auto_hole(p: Pointer[Int, _]) -> Int:
+    return p[]
+
+
+def main():
+    var v = 5
+    var p = Pointer(to=v)
+    _ = infer_and_pos[1, 2](v)
+    _ = infer_and_pos[a=1, b=2](v)
+    _ = auto_hole[origin_of(v)](p)

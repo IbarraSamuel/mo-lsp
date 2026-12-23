@@ -1,0 +1,10 @@
+def inf_loop() -> Int:
+    while True:
+        pass
+    return 0
+
+
+def main():
+    comptime if True:
+        comptime X = inf_loop()
+        comptime assert X == 0

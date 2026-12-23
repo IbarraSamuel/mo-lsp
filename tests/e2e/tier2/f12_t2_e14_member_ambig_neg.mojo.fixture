@@ -1,0 +1,18 @@
+__enum C1:
+    case red
+
+
+__enum C2:
+    case red
+
+
+def take(c: C1):
+    _ = c
+
+
+def take(c: C2):
+    _ = c
+
+
+def main():
+    take(.red)

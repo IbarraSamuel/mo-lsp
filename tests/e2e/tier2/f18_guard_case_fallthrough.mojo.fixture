@@ -1,0 +1,9 @@
+def bad_guard(opt: Optional[Int]) -> Int:
+    __guard case .Some(x) = opt else:
+        var y = 1
+        _ = y
+    return x
+
+
+def main():
+    _ = bad_guard(Optional(1))

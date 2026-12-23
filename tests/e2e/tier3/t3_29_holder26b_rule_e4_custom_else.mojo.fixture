@@ -1,0 +1,12 @@
+struct Holder26b[T: AnyType](Movable):
+    comptime Elem = Int
+
+    def __init__(out self):
+        pass
+
+    def check_elem(self) where Self.T == Self.Elem else "elem must match":
+        pass
+
+
+def main():
+    Holder26b[String]().check_elem()

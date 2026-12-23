@@ -1,0 +1,6 @@
+struct BadTRP[T: AnyType](TrivialRegisterPassable where T == Int):
+    var x: Int
+
+
+def main():
+    pass

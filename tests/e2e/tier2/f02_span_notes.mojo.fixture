@@ -1,0 +1,13 @@
+# Multi-line Unicode prefix: Café αβγ 🚀
+# Second line Unicode: Ω≈ç√∫
+
+
+def accept_int(expected: Int) -> Int:
+    return expected
+
+
+def main():
+    var v = accept_int(
+        "bad_str"
+    )
+    _ = v

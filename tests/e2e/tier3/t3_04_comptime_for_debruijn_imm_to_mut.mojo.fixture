@@ -1,0 +1,20 @@
+from std.memory import Pointer
+
+
+struct OuterWrap[T: Copyable & Deinitable]:
+    comptime MutView[o: MutOrigin] = Pointer[Self.T, o]
+
+
+def write_slot[o: MutOrigin](p: OuterWrap[Int].MutView[o], val: Int):
+    p[] = val
+
+
+def run(imm_a: Int):
+    var b = 2
+    comptime for _i in range(2):
+        var p_imm = Pointer(to=imm_a)
+        write_slot(p_imm, b)
+
+
+def main():
+    run(1)

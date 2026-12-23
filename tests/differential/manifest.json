@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "id": "pos_valid_hello",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/valid_hello.mojo",
+      "min_milestone": "M0",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_valid_struct_basic",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/valid_struct_basic.mojo",
+      "min_milestone": "M0",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_valid_comptime_const",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/valid_comptime_const.mojo",
+      "min_milestone": "M0",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_valid_lib_only",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/valid_lib_only.mojo",
+      "min_milestone": "M0",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "neg_syntax_unclosed_paren",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/syntax_unclosed_paren.mojo",
+      "min_milestone": "M1",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_removed_fn_keyword",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/removed_fn_keyword.mojo",
+      "min_milestone": "M1",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_type_mismatch_var",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/type_mismatch_var.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "pos_m4_contextual_member_and_init",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m4_pos_contextual_member_and_init.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_m4_generics_traits_where",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m4_pos_generics_traits_where.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_m4_origins_pointer_span",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m4_pos_origins_pointer_span.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "neg_m4_contextual_member_no_ctx",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m4_neg_contextual_member_no_ctx.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m4_mutate_immutable_param",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m4_neg_mutate_immutable_param.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m4_tuple_unpack_mismatch",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m4_neg_tuple_unpack_mismatch.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m4_unsatisfied_where",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m4_neg_unsatisfied_where.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m4_non_implicitly_copyable_comptime",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m4_neg_non_implicitly_copyable_comptime.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m4_nested_def_capture",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m4_neg_nested_def_capture.mojo",
+      "min_milestone": "M4",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "pos_m5_linear_explicit_consume",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m5_pos_linear_explicit_consume.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_m5_enum_union_exhaustive_match",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m5_pos_enum_union_exhaustive_match.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_m5_origins_exclusivity_disjoint",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m5_pos_origins_exclusivity_disjoint.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "pos_m5_out_self_partial_init",
+      "kind": "positive",
+      "path": "tests/differential/fixtures/positive/m5_pos_out_self_partial_init.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 0,
+      "expect_mo_check_exit": 0
+    },
+    {
+      "id": "neg_m5_linear_abandoned",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m5_neg_linear_abandoned.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m5_uninit_use_after_move",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m5_neg_uninit_use_after_move.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m5_partial_move_dtor",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m5_neg_partial_move_dtor.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m5_exclusivity_alias",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m5_neg_exclusivity_alias.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m5_enum_payload_and_union_bare",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m5_neg_enum_payload_and_union_bare.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    },
+    {
+      "id": "neg_m5_cf_parity_break_missing_return_raises",
+      "kind": "negative",
+      "path": "tests/differential/fixtures/negative/m5_neg_cf_parity_break_missing_return_raises.mojo",
+      "min_milestone": "M5",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 1
+    }
+  ],
+  "cli_io": [
+    {
+      "id": "cli_missing_file",
+      "args": [
+        "tests/differential/fixtures/does_not_exist.mojo"
+      ],
+      "mojo_path": "tests/differential/fixtures/does_not_exist.mojo",
+      "min_milestone": "M0",
+      "expect_mojo_exit": 1,
+      "expect_mo_check_exit": 2
+    },
+    {
+      "id": "cli_invalid_flag",
+      "args": [
+        "--nonexistent-flag",
+        "tests/differential/fixtures/positive/valid_hello.mojo"
+      ],
+      "mojo_path": null,
+      "min_milestone": "M0",
+      "expect_mojo_exit": null,
+      "expect_mo_check_exit": 2
+    },
+    {
+      "id": "cli_invalid_output_format",
+      "args": [
+        "--output-format",
+        "xml",
+        "tests/differential/fixtures/positive/valid_hello.mojo"
+      ],
+      "mojo_path": null,
+      "min_milestone": "M0",
+      "expect_mojo_exit": null,
+      "expect_mo_check_exit": 2
+    },
+    {
+      "id": "cli_missing_include_value",
+      "args": [
+        "-I"
+      ],
+      "mojo_path": null,
+      "min_milestone": "M0",
+      "expect_mojo_exit": null,
+      "expect_mo_check_exit": 2
+    }
+  ]
+}

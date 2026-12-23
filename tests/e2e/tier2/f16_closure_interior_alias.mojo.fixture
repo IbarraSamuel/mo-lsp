@@ -1,0 +1,27 @@
+from std.memory import Pointer
+
+
+struct MyPtr[origin: ImmOrigin](Movable):
+    var p: Pointer[Int, Self.origin]
+
+    def __init__(out self, *, ref[Self.origin] to: Int):
+        self.p = Pointer(to=to)
+
+    def get(self) -> Int:
+        return self.p[]
+
+
+def test_derive_and_capture_interior(mut xs: List[Int]):
+    var p = MyPtr(to=xs[0])
+
+    @always_inline
+    def inner() {imm}:
+        _ = xs[0]
+        _ = p.get()
+
+    inner()
+
+
+def main():
+    var xs: List[Int] = [1, 2]
+    test_derive_and_capture_interior(xs)

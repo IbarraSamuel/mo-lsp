@@ -1,0 +1,16 @@
+trait DummyTrait:
+    pass
+
+
+@fieldwise_init
+struct Holder(Copyable, Deinitable):
+    var val: Int
+
+
+__extension Holder(DummyTrait):
+    def val(self) -> Int:
+        return self.val
+
+
+def main():
+    _ = Holder(1)

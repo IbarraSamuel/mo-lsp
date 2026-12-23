@@ -1,0 +1,13 @@
+from std.memory import Pointer
+
+
+def bad_escape():
+    try:
+        var local_val = 42
+        raise Pointer(to=local_val)
+    except e:
+        _ = e
+
+
+def main():
+    bad_escape()

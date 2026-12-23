@@ -1,0 +1,23 @@
+from std.memory import Pointer
+from std.sys.defines import get_defined_bool
+
+
+comptime COERCE_PATH = get_defined_bool["COERCE_PATH", False]()
+comptime CO = Origin[
+    _mlir_origin=__mlir_attr.`#lit.comptime.origin : !lit.origin<false>`
+]()
+
+
+def coerce_comptime(ref[CO] x: Int) -> ref[ImmStaticOrigin] Int:
+    return x
+
+
+def run_coerce(p: Pointer[Int, CO]):
+    comptime if COERCE_PATH:
+        ref r = coerce_comptime(p[])
+        _ = r
+
+
+def main():
+    var dummy = 1
+    _ = dummy

@@ -1,0 +1,10 @@
+@fieldwise_init
+struct PairStr(Movable, Deinitable):
+    var a: String
+    var b: String
+
+
+def main():
+    var p = PairStr("x", "y")
+    var s = p.a^
+    _ = s

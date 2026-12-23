@@ -1,0 +1,9 @@
+from std.memory import Pointer
+
+
+def bad_ret(a: Int) -> Pointer[Int, origin_of(a)]:
+    return Pointer(to=a)
+
+
+def main():
+    _ = bad_ret(1)

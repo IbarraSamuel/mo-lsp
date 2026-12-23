@@ -1,0 +1,6 @@
+from t3_31_multifile_cycle_json_span.a import CycA
+
+
+def main():
+    var _x: CycA = 1
+    _ = _x

@@ -1,0 +1,3 @@
+@fieldwise_init
+struct PC(Copyable, Movable):
+    var code: Int

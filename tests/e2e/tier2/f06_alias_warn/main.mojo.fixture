@@ -1,0 +1,6 @@
+import sub.leaf
+import leaf
+
+
+def main():
+    _ = sub.leaf.LEAF_VAL + leaf.LEAF_VAL

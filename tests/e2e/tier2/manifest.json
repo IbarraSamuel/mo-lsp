@@ -1,0 +1,5752 @@
+{
+  "schema_version": 1,
+  "tier": 2,
+  "name": "tier2_boundary_and_corner_cases",
+  "cases": [
+    {
+      "id": "T2-F01-01",
+      "feature": "F01",
+      "features": [
+        "F01"
+      ],
+      "project_features": [
+        1,
+        2
+      ],
+      "description": "Unknown CLI flag returns exit 2 with empty stdout",
+      "spec_ref": "PROJECT.md §1",
+      "kind": "cli",
+      "fixture": null,
+      "args": [
+        "--nonexistent-tier2-flag",
+        "{REPO_ROOT}/tests/e2e/run_e2e.py"
+      ],
+      "expect_exit": 2,
+      "check_human": true,
+      "check_json": false,
+      "expect_errors_min": 0,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F01-02",
+      "feature": "F01",
+      "features": [
+        "F01"
+      ],
+      "project_features": [
+        1,
+        2
+      ],
+      "description": "Missing value argument to --expected-mlir-checksum returns exit 2 with empty stdout",
+      "spec_ref": "PROJECT.md §1",
+      "kind": "cli",
+      "fixture": null,
+      "args": [
+        "--expected-mlir-checksum"
+      ],
+      "expect_exit": 2,
+      "check_human": true,
+      "check_json": false,
+      "expect_errors_min": 0,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F01-03",
+      "feature": "F01",
+      "features": [
+        "F01"
+      ],
+      "project_features": [
+        1,
+        2
+      ],
+      "description": "Invalid --output-format xml returns exit 2 with empty stdout",
+      "spec_ref": "PROJECT.md §1",
+      "kind": "cli",
+      "fixture": null,
+      "args": [
+        "--output-format",
+        "xml",
+        "{REPO_ROOT}/tests/e2e/run_e2e.py"
+      ],
+      "expect_exit": 2,
+      "check_human": true,
+      "check_json": false,
+      "expect_errors_min": 0,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F01-04",
+      "feature": "F01",
+      "features": [
+        "F01"
+      ],
+      "project_features": [
+        1,
+        2
+      ],
+      "description": "Nonexistent input path returns exit 2 with empty stdout",
+      "spec_ref": "PROJECT.md §1",
+      "kind": "cli",
+      "fixture": null,
+      "args": [
+        "{TEMP_DIR}/does_not_exist_tier2.mojo"
+      ],
+      "expect_exit": 2,
+      "check_human": true,
+      "check_json": false,
+      "expect_errors_min": 0,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F01-05",
+      "feature": "F01",
+      "features": [
+        "F01",
+        "F18"
+      ],
+      "project_features": [
+        1,
+        2,
+        21
+      ],
+      "description": "--warnings-as-errors exits 1 while retaining severity=warning on W-NON-EXHAUSTIVE-MATCH",
+      "spec_ref": "TEST_INFRA.md §Runner CLI rule 6, 08 §4.3",
+      "kind": "file",
+      "fixture": "tier2/f01_warn_only.mojo",
+      "args": [
+        "--warnings-as-errors",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 1,
+      "expect_codes": [
+        "W-NON-EXHAUSTIVE-MATCH"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F01-06",
+      "feature": "F01",
+      "features": [
+        "F01",
+        "F15"
+      ],
+      "project_features": [
+        1,
+        2,
+        20
+      ],
+      "description": "--strict-origins elevates W-UNSAFE-ORIGIN-ERASURE to severity=error (exit 1)",
+      "spec_ref": "TEST_INFRA.md §Runner CLI rule 6, 07 §2.4",
+      "kind": "file",
+      "fixture": "tier2/f01_strict_origin.mojo",
+      "args": [
+        "--strict-origins",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "W-UNSAFE-ORIGIN-ERASURE"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F01-07",
+      "feature": "F01",
+      "features": [
+        "F01",
+        "F10"
+      ],
+      "project_features": [
+        1,
+        2,
+        15
+      ],
+      "description": "Repeated -D flags with last-wins override and -- separator before file path",
+      "spec_ref": "03 §3.3, PROJECT.md §1",
+      "kind": "file",
+      "fixture": "tier2/f01_defines_override.mojo",
+      "args": [
+        "-D",
+        "FLAG",
+        "-D",
+        "VAL=1",
+        "-D",
+        "VAL=2",
+        "--",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F02-01",
+      "feature": "F02",
+      "features": [
+        "F02",
+        "F13"
+      ],
+      "project_features": [
+        3,
+        8,
+        18,
+        22
+      ],
+      "description": "T2-E16 / Corner Case 7 Holder26b[String]().check_elem() Rule E4 single-diagnostic guarantee",
+      "spec_ref": "01 §8.2 Rule E4, 05 §8, 10 §6 #7",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f02_holder26b.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "unsatisfied-where"
+      ],
+      "forbid_codes": [
+        "undefined-member",
+        "no-matching-overload"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F02-02",
+      "feature": "F02",
+      "features": [
+        "F02"
+      ],
+      "project_features": [
+        3,
+        8,
+        22
+      ],
+      "description": "Rule E2 declaration poisoning emits single primary error across 3 downstream uses",
+      "spec_ref": "01 §8.2 Rule E2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f02_rule_e2_poison.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [
+        "undefined-member",
+        "no-matching-overload"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F02-03",
+      "feature": "F02",
+      "features": [
+        "F02",
+        "F12"
+      ],
+      "project_features": [
+        3,
+        8,
+        17,
+        22
+      ],
+      "description": "Rule E3 OverloadSet and ExprDest suppression suppresses downstream member/overload cascades",
+      "spec_ref": "01 §8.2 Rule E3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f02_rule_e3_dest.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [
+        "undefined-member",
+        "no-matching-overload"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F02-04",
+      "feature": "F02",
+      "features": [
+        "F02",
+        "F11"
+      ],
+      "project_features": [
+        3,
+        8,
+        16,
+        22
+      ],
+      "description": "Custom where ... else message propagated to JSON custom_else_message and human output",
+      "spec_ref": "01 §8.2, 04 §5",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f02_where_custom_else.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "where-violated"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "must be power of two"
+      ],
+      "expect_custom_else": "must be power of two",
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F02-05",
+      "feature": "F02",
+      "features": [
+        "F02",
+        "F13"
+      ],
+      "project_features": [
+        3,
+        8,
+        18,
+        22
+      ],
+      "description": "Speculative OverloadFitness rollback emits zero uncommitted diagnostics when second overload wins",
+      "spec_ref": "01 §8.2, 05 §6.2",
+      "kind": "file",
+      "fixture": "tier2/f02_speculative_rollback.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [
+        "type-mismatch",
+        "no-matching-overload"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F02-06",
+      "feature": "F02",
+      "features": [
+        "F02"
+      ],
+      "project_features": [
+        3,
+        8,
+        22
+      ],
+      "description": "Multi-line Unicode FileSpan byte/line/col accuracy and notes[] on nested call mismatch",
+      "spec_ref": "01 §8.2, PROJECT.md §1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f02_span_notes.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-01",
+      "feature": "F03",
+      "features": [
+        "F03",
+        "F14"
+      ],
+      "project_features": [
+        7,
+        19
+      ],
+      "description": "T2-E9 ParenExpr span preservation on (TrA & TrB) & TrC vs bitwise 0xFF & 0x0F",
+      "spec_ref": "06 §2.1, 09 §5 T2-E9",
+      "kind": "file",
+      "fixture": "tier2/f03_t2_e9_parens_amp.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-02",
+      "feature": "F03",
+      "features": [
+        "F03",
+        "F18"
+      ],
+      "project_features": [
+        7,
+        21
+      ],
+      "description": "T2-E15 semicolon multi-clause if/elif pattern conditionals with left-to-right scoping",
+      "spec_ref": "09 §3.7, 09 §5 T2-E15",
+      "kind": "file",
+      "fixture": "tier2/f03_semicolon_clauses.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-03",
+      "feature": "F03",
+      "features": [
+        "F03",
+        "F17"
+      ],
+      "project_features": [
+        7,
+        21
+      ],
+      "description": "T2-E17 __enum case with payload emits E-ENUM-CASE-PAYLOAD",
+      "spec_ref": "08 §4.1, 09 §5 T2-E17",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f03_enum_payload_err.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-ENUM-CASE-PAYLOAD"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-04",
+      "feature": "F03",
+      "features": [
+        "F03",
+        "F17"
+      ],
+      "project_features": [
+        7,
+        21
+      ],
+      "description": "T2-E17 __union bare case without parentheses emits E-UNION-CASE-PARENS",
+      "spec_ref": "08 §4.1, 09 §5 T2-E17",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f03_union_bare_err.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-UNION-CASE-PARENS"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-05",
+      "feature": "F03",
+      "features": [
+        "F03"
+      ],
+      "project_features": [
+        7
+      ],
+      "description": "Mojo 1.3 keywords and syntax: not Deinitable else, where else, comptime __guard, ref, out, deinit, mut, imm, var, __async def, thin, closures",
+      "spec_ref": "01 §7, 03 §4.1",
+      "kind": "file",
+      "fixture": "tier2/f03_mojo13_keywords.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-06",
+      "feature": "F03",
+      "features": [
+        "F03"
+      ],
+      "project_features": [
+        7
+      ],
+      "description": "Malformed syntax with unterminated triple-quoted string and mismatched indentation emits parse error",
+      "spec_ref": "01 §7",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f03_bad_syntax.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F03-07",
+      "feature": "F03",
+      "features": [
+        "F03"
+      ],
+      "project_features": [
+        7
+      ],
+      "description": "thin modifier placed on def declaration instead of function type is rejected cleanly",
+      "spec_ref": "01 §7",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f03_thin_on_def_err.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F04-01",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc bad_magic (MKPG instead of MPKG) emits mpkg-invalid-magic",
+      "spec_ref": "02 §1.2, 09 §3.5",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mpkg-invalid-magic"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "invalid magic bytes"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "bad_magic",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-02",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc truncated (< 8 byte MPKG header) aborts cleanly",
+      "spec_ref": "02 §1.2",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "invalid Mojo precompiled file"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "truncated",
+        "truncate_bytes": 7,
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-03",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc invalid_header_size (unterminated version/checksum strings) aborts cleanly",
+      "spec_ref": "02 §1.2",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "invalid Mojo precompiled file"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "invalid_header_size",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-04",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc invalid_version (99.0.0.dev0) rejects precompiled file cleanly",
+      "spec_ref": "02 §1.2",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "Mojo precompiled file"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "invalid_version",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-05",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc invalid_checksum (0x00*64 mismatch) rejects precompiled file cleanly",
+      "spec_ref": "02 §1.2",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "Mojo precompiled file"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "invalid_checksum",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-06",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc bad_checksum_format (Z*64 malformed checksum) rejects precompiled file cleanly",
+      "spec_ref": "02 §1.2",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "Mojo precompiled file"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "bad_checksum_format",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-07",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "corrupt_mojoc corrupt_zstd emits mpkg-zstd-error on invalid zstd payload",
+      "spec_ref": "02 §1.2",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mpkg-zstd-error"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "failed to decompress Mojo precompiled file"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "corrupt_zstd",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-08",
+      "feature": "F04",
+      "features": [
+        "F04",
+        "F06"
+      ],
+      "project_features": [
+        9,
+        11
+      ],
+      "description": "corrupt_mojoc invalid_mount inside source_package rejects invalid mount cleanly",
+      "spec_ref": "02 §4.3",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "invalid_mount",
+        "mojoc_relpath": "badpkg/sub.mojoc",
+        "extra_files": {
+          "badpkg/__init__.mojo": "comptime X: Int = 1\n",
+          "main.mojo": "from badpkg import sub\n\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "main.mojo"
+      }
+    },
+    {
+      "id": "T2-F04-09",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "Runtime skewed strata.mojoc strict version/checksum skew triggers mpkg-incompatible-version",
+      "spec_ref": "10 §1, 10 §3.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f04_import_strata.mojo.fixture",
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "--expected-mlir-checksum",
+        "{ACTIVE_ENV_CHECKSUM}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mpkg-incompatible-version"
+      ],
+      "forbid_codes": [
+        "import-not-found"
+      ],
+      "expect_substrings": [
+        "Mojo precompiled file is incompatible with the current version of the Mojo compiler"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": {
+        "mode": "skewed_strata",
+        "mojoc_relpath": "strata.mojoc"
+      }
+    },
+    {
+      "id": "T2-F04-10",
+      "feature": "F04",
+      "features": [
+        "F04",
+        "F01"
+      ],
+      "project_features": [
+        2,
+        9
+      ],
+      "description": "Runtime skewed strata.mojoc with --ignore-incompatible-precompiled-file-errors bypasses MPKG gate and aborts cleanly on MLIR24 mismatch",
+      "spec_ref": "02 §1.2, 10 §3.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f04_import_strata.mojo.fixture",
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "--expected-mlir-checksum",
+        "{ACTIVE_ENV_CHECKSUM}",
+        "--ignore-incompatible-precompiled-file-errors",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mlir-decode-error"
+      ],
+      "forbid_codes": [
+        "mpkg-incompatible-version",
+        "import-not-found"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": {
+        "mode": "skewed_strata",
+        "mojoc_relpath": "strata.mojoc"
+      }
+    },
+    {
+      "id": "T2-F04-11",
+      "feature": "F04",
+      "features": [
+        "F04"
+      ],
+      "project_features": [
+        9
+      ],
+      "description": "max.mojoc and layout.mojoc (Mojo 1.3.0) checksum-first short-circuit load cleanly",
+      "spec_ref": "02 §1.1-1.2, 10 §1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f04_import_max_layout.mojo.fixture",
+      "args": [
+        "-I",
+        "/Users/samuel/coding/mojo/mnist_mojo/.pixi/envs/default/lib/mojo",
+        "--expected-mlir-checksum",
+        "{ACTIVE_ENV_CHECKSUM}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F05-01",
+      "feature": "F05",
+      "features": [
+        "F05"
+      ],
+      "project_features": [
+        10
+      ],
+      "description": "corrupt_mojoc invalid_mlir_magic emits mlir-invalid-magic",
+      "spec_ref": "02 §2.3",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mlir-invalid-magic"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "invalid_mlir_magic",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F05-02",
+      "feature": "F05",
+      "features": [
+        "F05"
+      ],
+      "project_features": [
+        10
+      ],
+      "description": "corrupt_mojoc invalid_mlir_version emits mlir-unsupported-version",
+      "spec_ref": "02 §2.3",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mlir-unsupported-version"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "invalid_mlir_version",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F05-03",
+      "feature": "F05",
+      "features": [
+        "F05"
+      ],
+      "project_features": [
+        10
+      ],
+      "description": "corrupt_mojoc mlir_decode_error emits mlir-decode-error",
+      "spec_ref": "02 §2.3",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "mlir-decode-error"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "corrupt_mojoc",
+      "corrupt_mojoc_spec": {
+        "mode": "mlir_decode_error",
+        "mojoc_relpath": "corrupt.mojoc",
+        "extra_files": {
+          "caller.mojo": "from corrupt import x\n\ndef main():\n    pass\n"
+        },
+        "caller_file": "caller.mojo"
+      }
+    },
+    {
+      "id": "T2-F05-04",
+      "feature": "F05",
+      "features": [
+        "F05",
+        "F14"
+      ],
+      "project_features": [
+        1,
+        10,
+        19
+      ],
+      "description": "T2-E17 std.mojoc zero-stub conformance parity: Dict[Float64, Int]() passes",
+      "spec_ref": "02 §3.5, 09 §5 T2-E17",
+      "kind": "file",
+      "fixture": "tier2/f05_float64_keyelement.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F05-05",
+      "feature": "F05",
+      "features": [
+        "F05",
+        "F14"
+      ],
+      "project_features": [
+        1,
+        10,
+        19
+      ],
+      "description": "std.mojoc negative conformance: Dict[NoKeyStruct, Int]() rejected cleanly",
+      "spec_ref": "02 §3.5",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f05_no_keyelement.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F05-06",
+      "feature": "F05",
+      "features": [
+        "F05"
+      ],
+      "project_features": [
+        1,
+        10
+      ],
+      "description": "motoml.mojoc lazy ASM-string fallback and v4+ block-arg VarIntWithFlag decoding",
+      "spec_ref": "02 §2.2, 02 §2.4, 10 §1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f05_motoml_mojoc_lazy.mojo.fixture",
+      "args": [
+        "-I",
+        "{PRECOMPILED_MOTOML_DIR}",
+        "--expected-mlir-checksum",
+        "{ACTIVE_ENV_CHECKSUM}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F05-07",
+      "feature": "F05",
+      "features": [
+        "F05"
+      ],
+      "project_features": [
+        1,
+        10
+      ],
+      "description": "ActiveDeclStack tolerant .mojoc recursive type/trait resolution (Optional[Variant], SIMD, Span)",
+      "spec_ref": "02 §3.4",
+      "kind": "file",
+      "fixture": "tier2/f05_mojoc_recursive_ok.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [
+        "recursive-decl-cycle"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F06-01",
+      "feature": "F06",
+      "features": [
+        "F06"
+      ],
+      "project_features": [
+        3,
+        4,
+        11
+      ],
+      "description": "ModuleLoader precedence SourcePackage > Precompiled > SourceModule skips corrupt pkg.mojoc",
+      "spec_ref": "02 §4.1",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": {
+        "mode": "bad_magic",
+        "mojoc_relpath": "pkg.mojoc",
+        "extra_files": {
+          "pkg/__init__.mojo": "comptime VAL: Int = 7\n",
+          "pkg.mojo": "comptime VAL: Int = 999\n",
+          "main.mojo": "from pkg import VAL\n\n\ndef main():\n    comptime assert VAL == 7\n"
+        },
+        "caller_file": "main.mojo"
+      }
+    },
+    {
+      "id": "T2-F06-02",
+      "feature": "F06",
+      "features": [
+        "F06",
+        "F01"
+      ],
+      "project_features": [
+        2,
+        3,
+        4,
+        11
+      ],
+      "description": "--disable-prebuilt-packages skips corrupt foo.mojoc and resolves SourceModule foo.mojo",
+      "spec_ref": "02 §4.1",
+      "kind": "corrupt_mojoc",
+      "fixture": null,
+      "args": [
+        "--disable-prebuilt-packages",
+        "-I",
+        "{TEMP_DIR}",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": {
+        "mode": "bad_magic",
+        "mojoc_relpath": "foo.mojoc",
+        "extra_files": {
+          "foo.mojo": "comptime OK: Int = 42\n",
+          "main.mojo": "from foo import OK\n\n\ndef main():\n    _ = OK\n"
+        },
+        "caller_file": "main.mojo"
+      }
+    },
+    {
+      "id": "T2-F06-03",
+      "feature": "F06",
+      "features": [
+        "F06"
+      ],
+      "project_features": [
+        3,
+        4,
+        11
+      ],
+      "description": "Multi-root SourceDir namespace merging detects duplicate ns/sub across -I roots (import-ambiguous)",
+      "spec_ref": "02 §4.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f06_ambiguous_ns",
+      "args": [
+        "-I",
+        "{FIXTURE}/r1",
+        "-I",
+        "{FIXTURE}/r2",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "import-ambiguous"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "ambiguous import 'sub'"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F06-04",
+      "feature": "F06",
+      "features": [
+        "F06"
+      ],
+      "project_features": [
+        3,
+        4,
+        11
+      ],
+      "description": "Canonical path alias warning when leaf.mojo is imported via two distinct -I mounts (import-alias-warning)",
+      "spec_ref": "02 §4.4 C",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f06_alias_warn",
+      "args": [
+        "-I",
+        "{FIXTURE}",
+        "-I",
+        "{FIXTURE}/sub",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 1,
+      "expect_codes": [
+        "import-alias-warning"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "name the same"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F06-05",
+      "feature": "F06",
+      "features": [
+        "F06"
+      ],
+      "project_features": [
+        3,
+        4,
+        11
+      ],
+      "description": "Source recursive declaration cycle A = B; B = A emits recursive-decl-cycle",
+      "spec_ref": "01 §7.3, 02 §3.4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f06_source_cycle.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "recursive-decl-cycle"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "attempt to resolve a recursive reference"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F06-06",
+      "feature": "F06",
+      "features": [
+        "F06"
+      ],
+      "project_features": [
+        3,
+        4,
+        11
+      ],
+      "description": "Relative import from top-level and std.gpu migration hint note",
+      "spec_ref": "02 §4.4 C",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f06_import_errors.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 2,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "import-relative-top-level",
+        "import-not-found"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "from max.gpu"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F06-07",
+      "feature": "F06",
+      "features": [
+        "F06"
+      ],
+      "project_features": [
+        3,
+        4,
+        11
+      ],
+      "description": "selfReferential __init__.mojo guard allows from . import sub inside source package",
+      "spec_ref": "02 §4.1, 02 §4.4 B",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f06_self_ref_pkg",
+      "args": [
+        "-I",
+        "{FIXTURE}",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [
+        "recursive-decl-cycle"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-01",
+      "feature": "F07",
+      "features": [
+        "F07",
+        "F02"
+      ],
+      "project_features": [
+        4,
+        12,
+        22
+      ],
+      "description": "T2-E2 / Corner Case 4A Outer2[Int].M rejects Mojo 1.3 silent type-override quirk with note",
+      "spec_ref": "04 §1.2, 09 §3.4, 10 §6 #4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f07_outer2_override.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "compiler-limitation-partial-member-alias"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-02",
+      "feature": "F07",
+      "features": [
+        "F07"
+      ],
+      "project_features": [
+        4,
+        12
+      ],
+      "description": "Outer2[Int].M valid bound-subset usage passes",
+      "spec_ref": "04 §1.2",
+      "kind": "file",
+      "fixture": "tier2/f07_outer2_ok.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-03",
+      "feature": "F07",
+      "features": [
+        "F07"
+      ],
+      "project_features": [
+        4,
+        12
+      ],
+      "description": "Outer[Int].U accessing unbound struct parameter emits param-unbound-member-alias",
+      "spec_ref": "04 §1.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f07_unbound_member_alias.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "param-unbound-member-alias"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "unbound parameter"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-04",
+      "feature": "F07",
+      "features": [
+        "F07",
+        "F06"
+      ],
+      "project_features": [
+        4,
+        11,
+        12
+      ],
+      "description": "T2-E2 / Corner Case 4B xmod.PC vs local PC ModuleId collision isolation rejects cross-module assignment",
+      "spec_ref": "09 §5 T2-E2, 10 §6 #4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f07_xmod_pc_bad",
+      "args": [
+        "-I",
+        "{FIXTURE}",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-05",
+      "feature": "F07",
+      "features": [
+        "F07",
+        "F06"
+      ],
+      "project_features": [
+        4,
+        11,
+        12
+      ],
+      "description": "T2-E2 / Corner Case 4B xmod.PC vs local PC ModuleId collision isolation accepts distinct qualified types",
+      "spec_ref": "09 §5 T2-E2, 10 §6 #4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f07_xmod_pc_ok",
+      "args": [
+        "-I",
+        "{FIXTURE}",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-06",
+      "feature": "F07",
+      "features": [
+        "F07"
+      ],
+      "project_features": [
+        4,
+        12
+      ],
+      "description": "Forward reference in parameter list [p0: Box[p1], p1: Int] emits undeclared-param",
+      "spec_ref": "04 §1.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f07_forward_param_err.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "undeclared-param"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-07",
+      "feature": "F07",
+      "features": [
+        "F07"
+      ],
+      "project_features": [
+        4,
+        12
+      ],
+      "description": "Bare struct parameter T instead of Self.T inside struct body emits param-unqualified-struct",
+      "spec_ref": "04 §1.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f07_unqualified_self_param.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "param-unqualified-struct"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F07-08",
+      "feature": "F07",
+      "features": [
+        "F07"
+      ],
+      "project_features": [
+        4,
+        12
+      ],
+      "description": "De Bruijn depth-shifting across nested generic method inside generic struct and block shadowing",
+      "spec_ref": "01 §6, 04 §1.1",
+      "kind": "file",
+      "fixture": "tier2/f07_debruijn_and_shadow.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-01",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "T2-E8 A: two * markers (*Ts, *vals) in parameter list emits param-two-star-markers",
+      "spec_ref": "04 §2.1, 09 §5 T2-E8",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f08_two_star_markers.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "param-two-star-markers"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-02",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "T2-E8 B: **kwargs rejected in [...] compile-time parameter list",
+      "spec_ref": "04 §2.1, 09 §5 T2-E8",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f08_kwargs_in_params.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "variadic keyword parameters are not supported"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-03",
+      "feature": "F08",
+      "features": [
+        "F08",
+        "F14"
+      ],
+      "project_features": [
+        13,
+        19
+      ],
+      "description": "T2-E8 C + T2-E12: *Ts: Combo (TrA & TrB) and *vals: Int valid usage",
+      "spec_ref": "04 §2.1, 04 §3.2, 09 §5 T2-E8/T2-E12",
+      "kind": "file",
+      "fixture": "tier2/f08_ts_combo_and_vals.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-04",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "// (infer_only), / (pos_only), and implicit_auto (_) passing boundary violations",
+      "spec_ref": "04 §2.1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f08_passing_kind_errors.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 2,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-05",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "Bare DefaultedStruct in concrete type position emits param-not-concrete",
+      "spec_ref": "04 §2.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f08_bare_struct_not_concrete.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "param-not-concrete"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "use '[]'"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-06",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "Positional parameter passed after ... emits param-pos-after-ellipsis",
+      "spec_ref": "04 §2.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f08_pos_after_ellipsis.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "param-pos-after-ellipsis"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-07",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "Multi-stage GeneratorType specialization (NestedDeps, Nested3, Gen3) and nested _ origin hole",
+      "spec_ref": "04 §2.3",
+      "kind": "file",
+      "fixture": "tier2/f08_staged_gen_and_holes.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F08-08",
+      "feature": "F08",
+      "features": [
+        "F08"
+      ],
+      "project_features": [
+        13
+      ],
+      "description": "T2-E16 B: SIMD[dtype=DType.int64, size=1](0) rejects unknown keyword 'size'",
+      "spec_ref": "04 §2.1, 09 §5 T2-E16, 10 §6 #7",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f08_simd_bad_kw.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "size"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-01",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "T2-E18 EvalBudget comptime-step-limit halts infinite comptime loop cleanly",
+      "spec_ref": "03 §2.3, 09 §3.6, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_step_limit.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-step-limit"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": 3500,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-02",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "EvalBudget comptime-recursion-limit halts unbounded comptime recursion cleanly",
+      "spec_ref": "03 §2.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_recursion_limit.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-recursion-limit"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": 3500,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-03",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "Stage-3 FFI gate rejects external_call in comptime context with comptime-external-call",
+      "spec_ref": "03 §2.3 C",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_ffi_gate.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-external-call"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-04",
+      "feature": "F09",
+      "features": [
+        "F09",
+        "F18"
+      ],
+      "project_features": [
+        5,
+        14,
+        21
+      ],
+      "description": "Comptime eligibility gate rejects raises and __async def calls in comptime context",
+      "spec_ref": "03 §1.1, 03 §2.3 C",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_raising_async_gate.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 2,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-raising-call",
+        "comptime-async-call"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-05",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "MOCO-2839: @always_inline(\"builtin\") comptime assert evaluated in Stage-1 folding",
+      "spec_ref": "03 §2.1, 09 §2.2 MOCO-2839",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_moco2839.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-assert-failed"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "bad width"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-06",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "MOCO-4110 Pos: 1 if flag else (1 // 0) drops dead-arm error for pick[True]()",
+      "spec_ref": "03 §2.1, 09 §2.2 MOCO-4110",
+      "kind": "file",
+      "fixture": "tier2/f09_moco4110_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-07",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "MOCO-4110 Neg: 1 if flag else (1 // 0) diagnoses live-arm div-by-zero for pick[False]()",
+      "spec_ref": "03 §2.1, 09 §2.2 MOCO-4110",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_moco4110_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-08",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "Stage-1 SOP algebraic canonicalization (a + b) * 2 == 2 * b + 2 * a",
+      "spec_ref": "03 §2.1 B",
+      "kind": "file",
+      "fixture": "tier2/f09_sop_canon.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F09-09",
+      "feature": "F09",
+      "features": [
+        "F09"
+      ],
+      "project_features": [
+        5,
+        14
+      ],
+      "description": "MOCO-5023: empty zero-field struct returned by comptime fn still executes comptime assert",
+      "spec_ref": "03 §3.3, 09 §2.2 MOCO-5023",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f09_moco5023.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-assert-failed"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "boom"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-01",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "MOCO-5221 negative: comptime assert N > 0 fails before 10 // N when N=0 without crash",
+      "spec_ref": "09 §2.2 MOCO-5221",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_moco5221_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-assert-failed"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-02",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "MOCO-5221 positive: comptime assert N > 0 passes and 10 // N evaluates to 5 for N=2",
+      "spec_ref": "09 §2.2 MOCO-5221",
+      "kind": "file",
+      "fixture": "tier2/f10_moco5221_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-03",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "MOCO-5088 positive: loop-local comptime T = Ts[i] captured inside nested closure in comptime for",
+      "spec_ref": "09 §2.2 MOCO-5088",
+      "kind": "file",
+      "fixture": "tier2/f10_moco5088_loop_comptime.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-04",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15,
+        14
+      ],
+      "description": "MOCO-5023 negative: empty zero-field struct returned by comptime fn still triggers comptime assert False",
+      "spec_ref": "09 §2.2 MOCO-5023",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_moco5023_empty_struct.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-assert-failed"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "boom"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-05",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "T2-E15 negative: comptime(rt + 1) rejects runtime variable inside comptime expression",
+      "spec_ref": "03 §3, 09 §5 T2-E15",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_t2_e15_non_comptime.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "non-comptime-value-in-comptime"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-06",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "T2-E15 negative: mutating comptime for induction variable is rejected",
+      "spec_ref": "03 §4.2, 09 §5 T2-E15",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_t2_e15_comptime_for_mut.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "cannot-mutate-immutable"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-07",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "T2-E15 negative: comptime tuple destructuring inside struct body is rejected",
+      "spec_ref": "03 §3, 09 §5 T2-E15",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_t2_e15_struct_destructure.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-struct-destructure"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-08",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15
+      ],
+      "description": "09 §3.6 positive: reflect[__mlir_type.index].base_name() does not return '<unknown>'",
+      "spec_ref": "03 §5.1, 09 §3.6",
+      "kind": "file",
+      "fixture": "tier2/f10_reflect_mlir_index.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-09",
+      "feature": "F10",
+      "features": [
+        "F10",
+        "F01"
+      ],
+      "project_features": [
+        15,
+        2
+      ],
+      "description": "03 §3.3 negative: -D BAD_INT=abc rejected by get_defined_int['BAD_INT', 0]()",
+      "spec_ref": "03 §3.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_invalid_define.mojo.fixture",
+      "args": [
+        "-D",
+        "BAD_INT=abc",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-invalid-define"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F10-10",
+      "feature": "F10",
+      "features": [
+        "F10"
+      ],
+      "project_features": [
+        15,
+        14
+      ],
+      "description": "03 §5.2 negative: materialize[S]() rejects Span pointing to freed heap allocation",
+      "spec_ref": "03 §5.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f10_materialize_dangling.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "comptime-dangling-memref"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-01",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "10 §6 #3 positive: concrete where n % 2 == 0 satisfied by needs_even_size[4]()",
+      "spec_ref": "04 §3.3, 09 §3.3, 10 §6 #3",
+      "kind": "file",
+      "fixture": "tier2/f11_where_mod_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-02",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "10 §6 #3 negative: concrete where n % 2 == 0 violated by needs_even_size[3]()",
+      "spec_ref": "04 §3.3, 09 §3.3, 10 §6 #3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f11_where_mod_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "where-violated"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-03",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "04 §3.3 positive: algebraic (2*k)%2==0 and interval (N>0 and N!=1 -> N>1) proving",
+      "spec_ref": "04 §3.3, 09 §3.3",
+      "kind": "file",
+      "fixture": "tier2/f11_where_algebraic_interval.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-04",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "09 §1 negative: symbolic where user_fn(N) cannot be proved from h[K]()",
+      "spec_ref": "04 §3.3, 09 §1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f11_where_symbolic_inconclusive.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "where-inconclusive"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "lacking evidence"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-05",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16,
+        14
+      ],
+      "description": "MOCO-4635 positive: Args.map[ToPtr]()[i] matches Pointer[Args[i], ...] without rebind",
+      "spec_ref": "09 §2.2 MOCO-4635",
+      "kind": "file",
+      "fixture": "tier2/f11_moco4635_map_toptr.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-06",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16,
+        18
+      ],
+      "description": "MOCO-5418 positive: def(mut Int, mut Int) converts cleanly to def(mut *Int)",
+      "spec_ref": "09 §2.3 MOCO-5418",
+      "kind": "file",
+      "fixture": "tier2/f11_moco5418_variadic_fn.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-07",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "MOCO-2742 positive: ParameterList[type=Int, _] accepts homogeneous ParameterList.of[1, 2, 3]()",
+      "spec_ref": "04 §4.1, 09 §2.3 MOCO-2742",
+      "kind": "file",
+      "fixture": "tier2/f11_moco2742_paramlist_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-08",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "MOCO-2742 negative: ParameterList[type=Int, _] rejects ParameterList.of['a']()",
+      "spec_ref": "04 §4.1, 09 §2.3 MOCO-2742",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f11_moco2742_paramlist_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-09",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "04 §4.2 negative: runtime Int index into VariadicPack emits variadic-pack-runtime-index",
+      "spec_ref": "04 §4.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f11_variadic_pack_runtime_idx.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "variadic-pack-runtime-index"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-10",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe FN_INT_REV + FN_INT_FWD: >8-elem fn_type Int defaults preserve used_bind",
+      "spec_ref": "Deferred Finding 1 (FN_INT_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_fn_int.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-11",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe FN_TV_REV + FN_TV_FWD: >8-elem fn_type type_val defaults preserve used_bind",
+      "spec_ref": "Deferred Finding 1 (FN_TV_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_fn_tv.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-12",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe FGB_INT_REV + FGB_INT_FWD: >8-elem func_gen_type_builder Int preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (FGB_INT_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_fgb_int.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-13",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe STRUCT_INT_REV + STRUCT_INT_FWD: >8-elem struct_type IntBox preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (STRUCT_INT_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_struct_int.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-14",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe NESTED_BOX_REV + NESTED_BOX_FWD: >8-elem depth-2 OuterBox[TypeBox] preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (NESTED_BOX_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_nested_box.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-15",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe GEN_DEF_REV + GEN_DEF_FWD: >8-elem generator_type GenInt preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (GEN_DEF_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_gen_def.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-16",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe TYPESIG_DEF_REV + TYPESIG_DEF_FWD: >8-elem type_signature GenType preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (TYPESIG_DEF_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_typesig_def.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-17",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe D1_FNTV_REV + D1_FNTV_FWD: constrained where fn_type preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (D1_FNTV_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_d1_fntv.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-18",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 probe D1_NESTED_REV + D1_NESTED_FWD: constrained where depth-2 OuterBox[TypeBox] preserves used_bind",
+      "spec_ref": "Deferred Finding 1 (D1_NESTED_REV)",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_d1_nested.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-19",
+      "feature": "F11",
+      "features": [
+        "F11",
+        "F10"
+      ],
+      "project_features": [
+        16,
+        15
+      ],
+      "description": "DF1 MOCO-4355 runtime unification variant on D1_FNTV_REV and D1_NESTED_REV",
+      "spec_ref": "Deferred Finding 1 + MOCO-4355",
+      "kind": "file",
+      "fixture": "tier2/f11_df1_moco4355_runtime.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-20",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "DF1 negative parity: REV ordering must not purge valid evidence or mask where-violated",
+      "spec_ref": "Deferred Finding 1 negative parity",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f11_df1_neg_parity.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "where-violated"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F11-21",
+      "feature": "F11",
+      "features": [
+        "F11"
+      ],
+      "project_features": [
+        16
+      ],
+      "description": "04 §4.1 positive: TypeList edge combinators (empty .all/.any, .slice, .filter_idx, .reverse)",
+      "spec_ref": "04 §4.1",
+      "kind": "file",
+      "fixture": "tier2/f11_typelist_edge_combinators.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-01",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        5,
+        17
+      ],
+      "description": "T2-E1 positive: Pair[U_511, U_511] 512-node hash-consed DAG checks fast (<3s) with 0 errors",
+      "spec_ref": "09 §3.4, §5 T2-E1, 10 §6 #1",
+      "kind": "file",
+      "fixture": "tier2/f12_pair_u511_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [
+        "type-mismatch"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": 3000,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-02",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        5,
+        17,
+        8
+      ],
+      "description": "T2-E1 negative: Pair[U_511, U_511] mismatch emits single concrete type-mismatch (<3s), never unknown-type",
+      "spec_ref": "09 §3.4, §5 T2-E1, 10 §6 #1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_pair_u511_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [
+        "unknown-type"
+      ],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": 3000,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-03",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E3 negative: [(1, 2)] does not implicitly widen Tuple[Int, Int] to Tuple[Int, Optional[Int]]",
+      "spec_ref": "05 §4.2, 09 §5 T2-E3, 10 §6 #5",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e3_container_tuple_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-04",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E3 positive: explicit [(1, Optional(2))] matches List[Tuple[Int, Optional[Int]]]",
+      "spec_ref": "05 §4.2, 09 §5 T2-E3, 10 §6 #5",
+      "kind": "file",
+      "fixture": "tier2/f12_t2_e3_container_tuple_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-05",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E3 positive: guided [(1, 1 if c else None)] inside container literal",
+      "spec_ref": "05 §4.2, 09 §5 T2-E3, 10 §6 #5",
+      "kind": "file",
+      "fixture": "tier2/f12_t2_e3_container_if_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-06",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17,
+        8
+      ],
+      "description": "T2-E4 negative: (a[0], b[0]) = (1, 'ok', 3) emits single tuple-unpack-mismatch citing 3 vs 2",
+      "spec_ref": "05 §4.3, 09 §5 T2-E4, 10 §6 #8",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e4_tuple_unpack_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "tuple-unpack-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "3",
+        "2"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-07",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E4 negative: unpacking parametric Tuple[*Ts] emits tuple-unpack-mismatch",
+      "spec_ref": "05 §4.3, 09 §5 T2-E4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e4_parametric_unpack_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "tuple-unpack-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "parametric tuple"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-08",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E5 positive: guided Optional[Int] = 1 if c else None and MValue ref r = a if c else b on Movable",
+      "spec_ref": "05 §4.1, 09 §5 T2-E5",
+      "kind": "file",
+      "fixture": "tier2/f12_t2_e5_if_expr_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-09",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E5 negative: unguided 1 if c else None and i8 if c else i16 emit incompatible-conditional-branches",
+      "spec_ref": "05 §4.1, 09 §5 T2-E5",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e5_if_expr_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 2,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "incompatible-conditional-branches"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-10",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17,
+        18
+      ],
+      "description": "T2-E10 negative: rigid ParamIndexType List[T] if c else List[Int] emits single incompatible-conditional-branches",
+      "spec_ref": "05 §4.1, 09 §5 T2-E10",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e10_rigid_param_if.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": 1,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "incompatible-conditional-branches"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-11",
+      "feature": "F12",
+      "features": [
+        "F12",
+        "F13"
+      ],
+      "project_features": [
+        17,
+        18
+      ],
+      "description": "T2-E14 positive: contextual .member in takes_color(.red if c else .blue) and unique overload ov_take(.only_c2)",
+      "spec_ref": "05 §3.1, 09 §5 T2-E14",
+      "kind": "file",
+      "fixture": "tier2/f12_t2_e14_member_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-12",
+      "feature": "F12",
+      "features": [
+        "F12"
+      ],
+      "project_features": [
+        17
+      ],
+      "description": "T2-E14 negative: _ = .red without contextual expected type emits inferred-member-no-context",
+      "spec_ref": "05 §3.1, 09 §5 T2-E14",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e14_member_nocontext_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "inferred-member-no-context"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F12-13",
+      "feature": "F12",
+      "features": [
+        "F12",
+        "F13"
+      ],
+      "project_features": [
+        17,
+        18
+      ],
+      "description": "T2-E14 negative: overloaded take(.red) matching C1.red and C2.red emits ambiguous-contextual-member",
+      "spec_ref": "05 §3.1, 09 §5 T2-E14",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f12_t2_e14_member_ambig_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "ambiguous-contextual-member"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-01",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        18
+      ],
+      "description": "05 §6 positive: symmetric reflected operator __radd__ resolves 10 + Box(5)",
+      "spec_ref": "05 §6",
+      "kind": "file",
+      "fixture": "tier2/f13_symmetric_radd.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-02",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        18
+      ],
+      "description": "MOCO-3300 positive: fixpoint param inference resolves dt, w before defaulted val=SIMD[dt, w](0)",
+      "spec_ref": "09 §2.3 MOCO-3300",
+      "kind": "file",
+      "fixture": "tier2/f13_moco3300_fixpoint_defaults.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-03",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        18
+      ],
+      "description": "MOCO-5244 positive: speculative DeferredTypingContext rollback resolves f(.only_c1) overload",
+      "spec_ref": "05 §6.2, 09 §2.3 MOCO-5244",
+      "kind": "file",
+      "fixture": "tier2/f13_moco5244_overload_rollback.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-04",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        18
+      ],
+      "description": "MOCO-4470 positive: raises Never matches non-raising fn type and non-raising matches raises Error",
+      "spec_ref": "05 §5.4, 09 §2.3 MOCO-4470",
+      "kind": "file",
+      "fixture": "tier2/f13_moco4470_raises_never.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-05",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        5,
+        18
+      ],
+      "description": "MOCO-4022 positive: fn metadata arg_attrs_span distinguishes def(mut Int) vs def(imm Int)",
+      "spec_ref": "01 §3.2, 09 §2.3 MOCO-4022",
+      "kind": "file",
+      "fixture": "tier2/f13_moco4022_fn_metadata_eq.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-06",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        18,
+        17
+      ],
+      "description": "05 §5.2 negative: nested def capturing outer var without capture list emits cannot-infer-capture-convention",
+      "spec_ref": "05 §5.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f13_nested_def_no_capture.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "cannot-infer-capture-convention"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F13-07",
+      "feature": "F13",
+      "features": [
+        "F13"
+      ],
+      "project_features": [
+        18,
+        17
+      ],
+      "description": "05 §5.3 negative: @implicit constructors do not chain across A -> B -> C",
+      "spec_ref": "05 §5.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f13_nonchaining_implicit_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "cannot implicitly convert"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-01",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-4308 positive: declared bound T: A unions with where conforms_to(T, B) for T: A & B",
+      "spec_ref": "06 §4.2, 09 §2.1 MOCO-4308",
+      "kind": "file",
+      "fixture": "tier2/f14_moco4308_bound_union.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-02",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-4525 positive: conforms_to(T, Movable) and downcast[T, Movable].__move_ctor_is_trivial short-circuits on NonMov",
+      "spec_ref": "06 §4.2, 09 §2.1 MOCO-4525",
+      "kind": "file",
+      "fixture": "tier2/f14_moco4525_downcast_shortcircuit.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-03",
+      "feature": "F14",
+      "features": [
+        "F14",
+        "F10"
+      ],
+      "project_features": [
+        19,
+        15
+      ],
+      "description": "MOCO-3531 + MOCO-4355 positive: where conforms_to(T, Equatable) PValue equality and comptime if T == Int refinement",
+      "spec_ref": "06 §4.2, 09 §2.1 MOCO-3531/4355",
+      "kind": "file",
+      "fixture": "tier2/f14_moco3531_4355_refinement.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-04",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-4250 negative: conditional Child where T == Int propagates constraint to Parent; S[String] fails",
+      "spec_ref": "06 §4.2, 09 §2.1 MOCO-4250",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_moco4250_cond_inherit_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "trait-not-implemented"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-05",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-4250 positive: conditional Child where T == Int satisfies Parent when T == Int",
+      "spec_ref": "06 §4.2, 09 §2.1 MOCO-4250",
+      "kind": "file",
+      "fixture": "tier2/f14_moco4250_cond_inherit_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-06",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-2068 + MOCO-4153 positive: struct param satisfies assoc comptime Elem and T.N projection without mirror trait",
+      "spec_ref": "06 §2.2, §4.2, 09 §2.1 MOCO-2068/4153",
+      "kind": "file",
+      "fixture": "tier2/f14_moco2068_4153_assoc_proj.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-07",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-4627 negative: composing >= 2 closure traits with & emits closure-trait-composition",
+      "spec_ref": "06 §2.1, 09 §2.1 MOCO-4627",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_moco4627_closure_comp_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "closure-trait-composition"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-08",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "MOCO-4627 positive: Movable & (def(Int) -> Int) single closure trait composition succeeds",
+      "spec_ref": "06 §2.1, 09 §2.1 MOCO-4627",
+      "kind": "file",
+      "fixture": "tier2/f14_moco4627_closure_comp_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-09",
+      "feature": "F14",
+      "features": [
+        "F14",
+        "F06"
+      ],
+      "project_features": [
+        19,
+        11
+      ],
+      "description": "MOCO-522 positive: trait-module extension conformance and third-party extension method visibility",
+      "spec_ref": "06 §5.2, 09 §2.1 MOCO-522",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_moco522_pos",
+      "args": [
+        "-I",
+        "{FIXTURE}",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-10",
+      "feature": "F14",
+      "features": [
+        "F14",
+        "F06"
+      ],
+      "project_features": [
+        19,
+        11
+      ],
+      "description": "MOCO-522 negative: third-party orphan __extension S(MyTrait) in c_mod does not grant MyTrait conformance",
+      "spec_ref": "06 §5.2, 09 §2.1 MOCO-522",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_moco522_orphan",
+      "args": [
+        "-I",
+        "{FIXTURE}",
+        "{FIXTURE}/main.mojo"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "trait-not-implemented"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-11",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "06 §5.1 negative: __extension method colliding with struct field emits extension-member-conflict",
+      "spec_ref": "06 §5.1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_extension_member_conflict.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "extension-member-conflict"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-12",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "T2-E11 positive: Some[ReadTrait] parameter resolves x.read_val() on conforming OnlyAB",
+      "spec_ref": "06 §3.1, 09 §5 T2-E11",
+      "kind": "file",
+      "fixture": "tier2/f14_t2_e11_some_trait_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-13",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "T2-E11 negative: passing non-conforming NoRead to Some[ReadTrait] emits trait-not-implemented",
+      "spec_ref": "06 §3.1, 09 §5 T2-E11",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_t2_e11_some_trait_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "trait-not-implemented"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-14",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "T2-E11 negative: Some[ReadTrait] used in runtime var annotation emits existential-not-supported",
+      "spec_ref": "06 §3.1, 09 §5 T2-E11",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_t2_e11_existential_var_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "existential-not-supported"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-15",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "06 §2.2 negative: inheriting conflicting default methods T1.foo and T2.foo emits diamond-default-conflict",
+      "spec_ref": "06 §2.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_diamond_default_conflict.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "diamond-default-conflict"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-16",
+      "feature": "F14",
+      "features": [
+        "F14"
+      ],
+      "project_features": [
+        19
+      ],
+      "description": "06 §4.1 negative: struct BadNegated(not Movable, Copyable) emits negated-trait-contradiction",
+      "spec_ref": "06 §4.1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_negated_trait_contradiction.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "negated-trait-contradiction"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F14-17",
+      "feature": "F14",
+      "features": [
+        "F14",
+        "F11"
+      ],
+      "project_features": [
+        19,
+        16
+      ],
+      "description": "T2-E13 negative: DType.float64 value passed to type parameter [T: AnyType] emits type-mismatch",
+      "spec_ref": "09 §5 T2-E13, 10 §6 #2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f14_t2_e13_dtype_vs_int.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "type-mismatch"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-01",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20,
+        6
+      ],
+      "description": "T2-E6 positive: ref[self.origin] resolves to param_decl Self.origin rather than origin_field",
+      "spec_ref": "07 §4.4, 09 §5 T2-E6",
+      "kind": "file",
+      "fixture": "tier2/f15_t2_e6_self_origin.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-02",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20,
+        6
+      ],
+      "description": "T2-E7 positive: SingletonOriginNormalizer unifies origin_of(o) with singleton ImmOrigin param o",
+      "spec_ref": "07 §1.5, 09 §5 T2-E7",
+      "kind": "file",
+      "fixture": "tier2/f15_t2_e7_singleton_origin.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-03",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §2.2 negative: Origin.equals in elaboration comptime if emits E-ORIGIN-EQ-COMPTIME-IF",
+      "spec_ref": "07 §2.2, 09 §1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f15_origin_eq_comptime_if.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-ORIGIN-EQ-COMPTIME-IF"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-04",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §2.3 negative: AnyOrigin in struct field without legacy opt-in emits E-ANY-ORIGIN-FIELD",
+      "spec_ref": "07 §2.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f15_any_origin_field.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-ANY-ORIGIN-FIELD"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-05",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20,
+        2
+      ],
+      "description": "09 §3.2 warning: !lit.ref AnyOrigin -> ImmStaticOrigin emits W-UNSAFE-ORIGIN-ERASURE by default (exit 0)",
+      "spec_ref": "07 §2.4, 09 §3.2",
+      "kind": "file",
+      "fixture": "tier2/f15_unsafe_origin_erasure.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 1,
+      "expect_codes": [
+        "W-UNSAFE-ORIGIN-ERASURE"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-06",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20,
+        2
+      ],
+      "description": "09 §3.2 warning: !lit.ref ComptimeOrigin -> ImmStaticOrigin emits W-COMPTIME-STATIC-COERCION by default (exit 0)",
+      "spec_ref": "07 §2.4, 09 §3.2",
+      "kind": "file",
+      "fixture": "tier2/f15_comptime_static_coercion.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 1,
+      "expect_codes": [
+        "W-COMPTIME-STATIC-COERCION"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-07",
+      "feature": "F15",
+      "features": [
+        "F15",
+        "F01"
+      ],
+      "project_features": [
+        20,
+        2
+      ],
+      "description": "09 §3.2 --strict-origins: elevates W-COMPTIME-STATIC-COERCION to error (exit 1)",
+      "spec_ref": "07 §2.4, 09 §3.2, TEST_INFRA.md",
+      "kind": "file",
+      "fixture": "tier2/f15_comptime_static_coercion.mojo",
+      "args": [
+        "--strict-origins",
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "W-COMPTIME-STATIC-COERCION"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "cli_only",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F15-08",
+      "feature": "F15",
+      "features": [
+        "F15"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §4.4 negative: returning origin_of(arg) for RegisterPassable Int emits E-REG-PASSABLE-ORIGIN-RET",
+      "spec_ref": "07 §4.4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f15_reg_passable_origin_ret.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-REG-PASSABLE-ORIGIN-RET"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-01",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "MOCO-3241 positive: closure capture {imm rx} is disjoint from mut a.y in foo(a.y, cls)",
+      "spec_ref": "07 §3.3, 09 §2.4 MOCO-3241",
+      "kind": "file",
+      "fixture": "tier2/f16_moco3241_closure_disjoint.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-02",
+      "feature": "F16",
+      "features": [
+        "F16",
+        "F11"
+      ],
+      "project_features": [
+        20,
+        16
+      ],
+      "description": "MOCO-5418 negative: passing aliased x, x to mut *Int pack emits E-EXCLUSIVITY-ALIAS",
+      "spec_ref": "07 §3.3, 09 §2.3 MOCO-5418",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f16_moco5418_pack_alias_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-EXCLUSIVITY-ALIAS"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-03",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §3.1 positive: ImmReg Int element in f_int(xs, xs[0]) passes exclusivity via RefLoadOp",
+      "spec_ref": "07 §3.1",
+      "kind": "file",
+      "fixture": "tier2/f16_immreg_list_int_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-04",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §3.1 negative: ImmMem String element in f_str(ss, ss[0]) emits E-EXCLUSIVITY-ALIAS",
+      "spec_ref": "07 §3.1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f16_immmem_list_str_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-EXCLUSIVITY-ALIAS"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-05",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20,
+        6
+      ],
+      "description": "07 §3.3 positive: disjoint OriginSubtree g[origin_of(c.a)](c.a, c.b) passes exclusivity",
+      "spec_ref": "07 §3.3",
+      "kind": "file",
+      "fixture": "tier2/f16_origin_subtree_disjoint.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-06",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20,
+        6
+      ],
+      "description": "07 §3.3 negative: overlapping OriginSubtree g[origin_of(c)](c, c.b) emits E-EXCLUSIVITY-ALIAS",
+      "spec_ref": "07 §3.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f16_origin_subtree_conflict.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-EXCLUSIVITY-ALIAS"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-07",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §4.3 negative: OriginSubtree self-invalidation on r += 1; r += 2 emits E-INTERIOR-INVALIDATED",
+      "spec_ref": "07 §4.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f16_origin_subtree_self_inval.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-INTERIOR-INVALIDATED"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "invalidated"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-08",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §4.2 negative: dominance re-definition after xs.append(4) invalidates earlier r1",
+      "spec_ref": "07 §4.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f16_dominance_redef_inval.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-INTERIOR-INVALIDATED"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F16-09",
+      "feature": "F16",
+      "features": [
+        "F16"
+      ],
+      "project_features": [
+        20
+      ],
+      "description": "07 §4.4 negative: closure deriving interior origin from container while interior ref captured emits E-CLOSURE-INTERIOR-ALIAS",
+      "spec_ref": "07 §4.4",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f16_closure_interior_alias.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-CLOSURE-INTERIOR-ALIAS"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-01",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "10 §6 #6 positive: Optional[Linear] consumed in .Some and aborted in .None",
+      "spec_ref": "08 §4.2, 09 §3.1, 10 §6 #6",
+      "kind": "file",
+      "fixture": "tier2/f17_optional_linear_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-02",
+      "feature": "F17",
+      "features": [
+        "F17",
+        "F02"
+      ],
+      "project_features": [
+        21,
+        22
+      ],
+      "description": "10 §6 #6 negative: Optional[Linear] non-consuming .None emits E-LINEAR-ABANDONED citing Optional and custom else",
+      "spec_ref": "08 §4.2, 09 §3.1, 10 §6 #6",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f17_optional_linear_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-LINEAR-ABANDONED"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "Optional",
+        "must consume"
+      ],
+      "expect_custom_else": "must consume",
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-03",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "10 §6 #6 positive: Optional[Deinitable] move-out without pre-arm double-destroy",
+      "spec_ref": "08 §4.2, 09 §3.1, 10 §6 #6",
+      "kind": "file",
+      "fixture": "tier2/f17_optional_deinitable_pos.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-04",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "10 §6 #6 negative: reusing Optional[Deinitable] after match opt^ move-out emits E-UNINIT-READ",
+      "spec_ref": "08 §4.2, 10 §6 #6",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f17_optional_deinitable_uaf_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-UNINIT-READ"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-05",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "MOCO-5454 positive: __union match u^: case .Case(var x): return x^ on Movable non-ImplicitlyCopyable payload",
+      "spec_ref": "08 §4.2, 09 §2.4 MOCO-5454",
+      "kind": "file",
+      "fixture": "tier2/f17_moco5454_union_move_out.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "skip_mojo13_divergence",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-06",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "T2-E17 negative: __union with not-Movable Pinned payload emits E-UNION-NON-MOVABLE",
+      "spec_ref": "08 §4.1, 09 §5 T2-E17",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f17_union_non_movable_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-UNION-NON-MOVABLE"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-07",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "08 §3.1 negative: partial move p.a^ out of Deinitable struct emits E-PARTIAL-MOVE-DTOR",
+      "spec_ref": "08 §3.1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f17_partial_move_dtor_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-PARTIAL-MOVE-DTOR"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F17-08",
+      "feature": "F17",
+      "features": [
+        "F17"
+      ],
+      "project_features": [
+        21
+      ],
+      "description": "08 §1.1 negative: conditional TrivialRegisterPassable where T == Int emits E-CONDITIONAL-TRP",
+      "spec_ref": "08 §1.1",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f17_conditional_trp_neg.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-CONDITIONAL-TRP"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-01",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #1 negative: break inside nested def closure within loop emits E-BREAK-OUTSIDE-LOOP",
+      "spec_ref": "08 §4.4, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_cf_break_outside_loop.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-BREAK-OUTSIDE-LOOP"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-02",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #2 negative: returning named out argument by name emits E-OUT-RETURN-BY-NAME",
+      "spec_ref": "08 §4.4, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_cf_out_return_by_name.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-OUT-RETURN-BY-NAME"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-03",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #2 negative: leaving self.b uninitialized at return in __init__ emits E-UNINIT-OUT-RETURN",
+      "spec_ref": "08 §4.4, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_cf_uninit_out_return.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-UNINIT-OUT-RETURN"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-04",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #3 negative: fallthrough missing return in Int-returning fn emits E-MISSING-RETURN",
+      "spec_ref": "08 §4.4, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_cf_missing_return.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-MISSING-RETURN"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-05",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #4 negative: mutating immutable parameter emits E-MUTATE-IMMUTABLE",
+      "spec_ref": "08 §4.4, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_cf_mutate_immutable.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-MUTATE-IMMUTABLE"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-06",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #5 warning: guarded case _ if cond does not close match; emits W-NON-EXHAUSTIVE-MATCH (exit 0)",
+      "spec_ref": "08 §4.2, §4.4, 09 §5 T2-E18",
+      "kind": "file",
+      "fixture": "tier2/f18_cf_non_exhaustive_match.mojo",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 0,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 0,
+      "expect_errors_exact": 0,
+      "expect_warnings_min": 1,
+      "expect_codes": [
+        "W-NON-EXHAUSTIVE-MATCH"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_pass",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-07",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "T2-E18 CF #6 negative: unhandled raises call inside try...finally without except emits E-UNHANDLED-RAISES",
+      "spec_ref": "08 §4.4, 09 §5 T2-E18",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_cf_unhandled_raises_finally.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-UNHANDLED-RAISES"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-08",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "08 §4.3 negative: raising Pointer capturing try-local origin emits E-TRY-ERROR-ORIGIN-ESCAPE",
+      "spec_ref": "08 §4.3",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_try_error_origin_escape.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [
+        "E-TRY-ERROR-ORIGIN-ESCAPE"
+      ],
+      "forbid_codes": [],
+      "expect_substrings": [],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    },
+    {
+      "id": "T2-F18-09",
+      "feature": "F18",
+      "features": [
+        "F18"
+      ],
+      "project_features": [
+        20,
+        21
+      ],
+      "description": "08 §4.2 negative: __guard case else block falling through without diverging is rejected",
+      "spec_ref": "08 §4.2",
+      "kind": "fixture_copy",
+      "fixture": "tier2/f18_guard_case_fallthrough.mojo.fixture",
+      "args": [
+        "{FIXTURE}"
+      ],
+      "expect_exit": 1,
+      "check_human": true,
+      "check_json": true,
+      "expect_errors_min": 1,
+      "expect_errors_exact": null,
+      "expect_warnings_min": 0,
+      "expect_codes": [],
+      "forbid_codes": [],
+      "expect_substrings": [
+        "fall through"
+      ],
+      "expect_custom_else": null,
+      "max_duration_ms": null,
+      "mojo_oracle": "compile_fail",
+      "corrupt_mojoc_spec": null
+    }
+  ]
+}

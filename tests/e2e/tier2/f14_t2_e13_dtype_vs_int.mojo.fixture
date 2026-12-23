@@ -1,0 +1,6 @@
+def f[T: AnyType]() where T == Int:
+    pass
+
+
+def main():
+    f[DType.float64]()

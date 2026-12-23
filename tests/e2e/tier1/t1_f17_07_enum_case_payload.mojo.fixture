@@ -1,0 +1,6 @@
+__enum BadEnum:
+    case A(Int)
+
+
+def main():
+    pass

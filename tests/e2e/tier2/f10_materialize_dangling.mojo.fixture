@@ -1,0 +1,15 @@
+from std.memory import Layout, Pointer, alloc, dealloc
+
+
+def mk_dangling() -> Span[Int, MutUntrackedOrigin]:
+    var allocation = alloc(Layout[Int](length=1))
+    var ptr = allocation.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+    ptr.unsafe_write(42)
+    dealloc(allocation^)
+    return Span[Int, MutUntrackedOrigin](unsafe_ptr=ptr, length=1)
+
+
+def main():
+    comptime S = mk_dangling()
+    var s = materialize[S]()
+    _ = s[0]

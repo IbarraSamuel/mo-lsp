@@ -1,0 +1,7 @@
+def f_str(mut ss: List[String], s: String):
+    ss.append(s)
+
+
+def main():
+    var ss: List[String] = ["a", "b"]
+    f_str(ss, ss[0])

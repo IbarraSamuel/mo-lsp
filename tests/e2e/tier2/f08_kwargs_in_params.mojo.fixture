@@ -1,0 +1,6 @@
+def bad_kw[**kwargs: Int]() -> Int:
+    return 0
+
+
+def main():
+    _ = bad_kw[a=1]()

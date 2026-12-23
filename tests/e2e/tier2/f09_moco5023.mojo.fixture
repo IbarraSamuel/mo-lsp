@@ -1,0 +1,13 @@
+struct EmptyTag(Movable, TrivialRegisterPassable):
+    def __init__(out self):
+        pass
+
+
+def make_tag() -> EmptyTag:
+    comptime assert False, "boom"
+    return EmptyTag()
+
+
+def main():
+    comptime TAG = make_tag()
+    _ = TAG

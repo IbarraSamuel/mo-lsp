@@ -1,0 +1,6 @@
+from std.sys import get_defined_int
+
+
+def main():
+    comptime val = get_defined_int["BAD_INT", 0]()
+    comptime assert val >= 0

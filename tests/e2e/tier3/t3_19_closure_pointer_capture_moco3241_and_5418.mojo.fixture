@@ -1,0 +1,39 @@
+from std.builtin.variadics import TypeList
+from std.memory import Pointer
+
+
+struct PairInt(Movable):
+    var x: Int
+    var y: Int
+
+    def __init__(out self, x: Int, y: Int):
+        self.x = x
+        self.y = y
+
+
+comptime IntPair = TypeList.of[Trait=Movable, Int, Int]().values
+
+
+def two_mut(mut a: Int, mut b: Int):
+    a += 1
+    b += 2
+
+
+def with_reader[F: def() -> Int](mut slot: Int, reader: F) -> Int:
+    slot += 1
+    return slot + reader()
+
+
+def main():
+    var a = PairInt(10, 20)
+    var px = Pointer(to=a.x)
+
+    def reader() {imm px} -> Int:
+        return px[]
+
+    var res = with_reader(a.y, reader)
+    var fp: def(mut *args: *IntPair) thin -> None = two_mut
+    var u = 1
+    var v = 2
+    fp(u, v)
+    _ = res + u + v

@@ -1,0 +1,20 @@
+# Pixi / Python tooling
+.pixi/*
+!.pixi/config.toml
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Build & compiled Mojo artifacts
+build/
+bin/
+*.mojoc
+*.mojopkg
+.mojo_cache/
+*.ll
+*.o
+
+# Teamwork / OS / editor artifacts
+.agents/
+.DS_Store
+*.swp

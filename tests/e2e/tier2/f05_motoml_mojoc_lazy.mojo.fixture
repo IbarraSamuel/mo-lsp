@@ -1,0 +1,6 @@
+from motoml import Date, Kind, Mode, Time, try_parse_toml
+
+
+def main():
+    comptime RES = try_parse_toml[Mode.Eager]("k = 1\n")
+    _ = RES

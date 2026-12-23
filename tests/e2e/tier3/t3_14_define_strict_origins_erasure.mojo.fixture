@@ -1,0 +1,24 @@
+from std.memory import Pointer
+from std.sys.defines import get_defined_bool
+
+
+comptime STRICT_PATH = get_defined_bool["STRICT_PATH", False]()
+
+
+def erase_origin[
+    o: MutOrigin
+](p: Pointer[Int, MutAnyOrigin], ref[o] anchor: Int) -> ref[o] Int:
+    _ = anchor
+    return p[]
+
+
+def run_erase(p: Pointer[Int, MutAnyOrigin]):
+    comptime if STRICT_PATH:
+        var x = 5
+        ref r = erase_origin(p, x)
+        _ = r
+
+
+def main():
+    var dummy = 1
+    _ = dummy

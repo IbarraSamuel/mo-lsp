@@ -1,0 +1,5 @@
+struct Pair[A: AnyType, B: AnyType]:
+    pass
+
+
+comptime Bad = Pair[..., Int]

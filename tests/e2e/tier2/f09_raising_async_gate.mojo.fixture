@@ -1,0 +1,15 @@
+def may_raise(x: Int) raises -> Int:
+    if x < 0:
+        raise Error("neg")
+    return x
+
+
+__async def async_step(x: Int) -> Int:
+    return x + 1
+
+
+def main():
+    comptime A = may_raise(1)
+    comptime B = async_step(1)
+    _ = A
+    _ = B

@@ -1,0 +1,6 @@
+def bad[*A: AnyType, *B: AnyType]():
+    pass
+
+
+def main():
+    bad()

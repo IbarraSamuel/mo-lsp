@@ -1,0 +1,9 @@
+def f[T: Copyable & Movable](c: Bool, xs: List[T], ys: List[Int]):
+    var z = xs if c else ys
+    _ = z^
+
+
+def main():
+    var xs: List[Int] = [1]
+    var ys: List[Int] = [2]
+    f(True, xs, ys)

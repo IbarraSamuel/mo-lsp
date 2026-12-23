@@ -1,0 +1,16 @@
+trait ReadTrait:
+    def read_val(self) -> Int:
+        ...
+
+
+@fieldwise_init
+struct OnlyAB(ReadTrait, Copyable, Deinitable):
+    var v: Int
+
+    def read_val(self) -> Int:
+        return self.v
+
+
+def main():
+    var bad: Some[ReadTrait] = OnlyAB(42)
+    _ = bad

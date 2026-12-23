@@ -1,0 +1,13 @@
+def may_fail() raises:
+    raise Error("e")
+
+
+def bad():
+    try:
+        may_fail()
+    finally:
+        pass
+
+
+def main():
+    bad()

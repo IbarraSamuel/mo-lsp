@@ -1,0 +1,11 @@
+def bad_break():
+    for _ in range(3):
+
+        def inner():
+            break
+
+        inner()
+
+
+def main():
+    bad_break()

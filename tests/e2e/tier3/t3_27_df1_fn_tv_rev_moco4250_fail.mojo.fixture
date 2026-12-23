@@ -1,0 +1,58 @@
+trait ParentTag:
+    def tag_id(self) -> Int:
+        ...
+
+
+trait ChildTag(ParentTag):
+    pass
+
+
+struct CondBox10[
+    A: AnyType,
+    B: AnyType,
+    C: AnyType,
+    D: AnyType,
+    E: AnyType,
+    F: AnyType,
+    G: AnyType,
+    H: AnyType,
+    I: AnyType,
+    J: AnyType,
+](ChildTag where J == Int, Movable):
+    var x: Int
+
+    def __init__(out self, x: Int):
+        self.x = x
+
+    def tag_id(self) -> Int:
+        return self.x
+
+
+def need_parent[T: ParentTag](v: T) -> Int:
+    return v.tag_id()
+
+
+def fn_tv_rev[
+    A: AnyType,
+    B: AnyType,
+    C: AnyType,
+    D: AnyType,
+    E: AnyType,
+    F: AnyType,
+    G: AnyType,
+    H: AnyType,
+    I: AnyType,
+    f: def(Int) thin -> Int,
+](x: Int) -> Int:
+    var b = CondBox10[A, B, C, D, E, F, G, H, I, String](f(x))
+    return need_parent(b)
+
+
+def inc(x: Int) -> Int:
+    return x + 1
+
+
+def main():
+    _ = fn_tv_rev[
+        String, Float64, String, Float64, String, Float64, Int, Int, Int, inc
+    ](5)

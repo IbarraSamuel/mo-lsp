@@ -1,0 +1,20 @@
+from std.builtin.variadics import VariadicPack
+
+
+def bad[
+    *Ts: AnyType
+](
+    pack: VariadicPack[
+        elt_is_mutable=False,
+        origin=ImmutAnyOrigin,
+        element_trait=AnyType,
+        False,
+        *Ts,
+    ],
+    idx: Int,
+):
+    _ = pack[idx]
+
+
+def main():
+    pass
