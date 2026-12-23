@@ -275,7 +275,7 @@ def posix_mkdir(path: String, mode: c_int = _MODE_0755) -> c_int:
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var p = path
         var cstr = p.as_c_string_span()
-        var rc = external_call["mkdir", c_int](cstr, mode)
+        var rc = external_call["mkdir", c_int](cstr, Int(mode))
         _keep_alive_imm(
             ImmOpaquePointer[ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(p.as_bytes().unsafe_ptr())

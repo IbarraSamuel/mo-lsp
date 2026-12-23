@@ -1,0 +1,1797 @@
+"""Demand-driven lazy name resolver wired through `mo_v4.query_db`.
+
+Layer: `mo_v4.resolve` (depends on `base`, `syntax`, `vfs`, `query_db`,
+`core_ir`, `mojoc_base`).
+
+# upstream: Mojo/lib/MojoParser/DeclResolver.cpp
+# upstream: Mojo/lib/MojoParser/DeclResolution.cpp
+# upstream: Mojo/lib/MojoParser/ModuleLoader.cpp
+"""
+
+from std.collections import Dict, List, Optional
+from std.os.path import basename, dirname, join
+
+from mo_v4.base import (
+    AnalysisResult,
+    CancelToken,
+    DeclId,
+    DeclKey,
+    DiagId,
+    DiagNote,
+    Diagnostic,
+    FNV1A_64_OFFSET_BASIS,
+    FileId,
+    INVALID_RAW_ID,
+    IndeterminateReason,
+    Severity,
+    ShardedDeclInterner,
+    ShardedSymInterner,
+    StringInterner,
+    SymId,
+    TextSpan,
+    fnv1a_64_str,
+    fnv1a_64_u32,
+)
+from mo_v4.core_ir import (
+    CoreDeclKind,
+    CoreTypeKind,
+    VIS_INTERNAL,
+    VIS_PRIVATE,
+    VIS_PUBLIC,
+)
+from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.query_db import (
+    Durability as QueryDurability,
+    QUERY_KIND_INPUT,
+    QUERY_KIND_ITEM_TREE,
+    QUERY_KIND_USER_BASE,
+    PayloadHandle,
+    QueryDb,
+    QueryEvaluator,
+    QueryKey,
+    QueryPayload,
+    ValueHash,
+)
+from mo_v4.syntax import (
+    GreenTree,
+    ItemEntry,
+    ItemKind,
+    ItemTree,
+    PARSE_LAZY_DECL,
+    Visibility,
+    extract_item_tree_from_tree,
+    parse_source,
+)
+from mo_v4.vfs import Durability as VfsDurability, VfsStore
+
+from .module_loader import (
+    ModuleSpec,
+    ParsedImport,
+    base_module_synthetic_file_id,
+    list_module_files_impl,
+    list_package_children,
+    parse_imports_from_cst,
+    resolve_module_spec,
+    resolve_relative_module_name,
+    std_prelude_manifest,
+)
+from .scope import (
+    ModuleScope,
+    ResolvedSymbol,
+    SYMBOL_ORIGIN_BASE,
+    SYMBOL_ORIGIN_MODULE,
+    SYMBOL_ORIGIN_SOURCE,
+    ScopeKind,
+    classify_symbol_visibility,
+    collect_overload_group,
+    is_internal_name,
+)
+
+
+# Query kinds assigned above `QUERY_KIND_USER_BASE` (100).
+comptime QUERY_KIND_MODULE_SCOPE: UInt16 = QUERY_KIND_USER_BASE + UInt16(1)
+comptime QUERY_KIND_RESOLVE_PATH: UInt16 = QUERY_KIND_USER_BASE + UInt16(2)
+comptime QUERY_KIND_LOOKUP_MEMBER: UInt16 = QUERY_KIND_USER_BASE + UInt16(3)
+
+# Reserved input key representing the immutable `FrozenBaseImage` at HIGH durability.
+comptime _BASE_IMAGE_INPUT_RAW_ID: UInt64 = UInt64(0xFFFF_FFFF_FFFF_0001)
+
+# Canonical module name for the implicit Mojo prelude.
+comptime PRELUDE_MODULE_NAME: StaticString = "std.prelude"
+
+
+def _vfs_to_query_durability(d: VfsDurability) -> QueryDurability:
+    if d == VfsDurability.LOW:
+        return QueryDurability.LOW
+    if d == VfsDurability.HIGH:
+        return QueryDurability.HIGH
+    return QueryDurability.MEDIUM
+
+
+def _item_kind_to_decl_kind(k: ItemKind) -> UInt8:
+    if k == ItemKind.FUNC:
+        return CoreDeclKind.FN.code
+    if k == ItemKind.STRUCT:
+        return CoreDeclKind.STRUCT.code
+    if k == ItemKind.TRAIT:
+        return CoreDeclKind.TRAIT.code
+    if k == ItemKind.ENUM:
+        return CoreDeclKind.ENUM.code
+    if k == ItemKind.UNION:
+        return CoreDeclKind.UNION.code
+    if k == ItemKind.EXTENSION:
+        return CoreDeclKind.EXTENSION.code
+    if k == ItemKind.ALIAS:
+        return CoreDeclKind.ALIAS.code
+    if k == ItemKind.COMPTIME:
+        return CoreDeclKind.ALIAS.code
+    if k == ItemKind.VAR:
+        return CoreDeclKind.GLOBAL.code
+    if k == ItemKind.VARIANT:
+        return CoreDeclKind.GLOBAL.code
+    return CoreDeclKind.GLOBAL.code
+
+
+def _syntax_vis_to_core_vis(v: Visibility) -> UInt8:
+    if v == Visibility.PRIVATE:
+        return VIS_PRIVATE
+    if v == Visibility.DUNDER:
+        return VIS_PUBLIC
+    return VIS_PUBLIC
+
+
+def _base_image_input_key() -> QueryKey:
+    return QueryKey.make(QUERY_KIND_INPUT, _BASE_IMAGE_INPUT_RAW_ID, UInt64(0))
+
+
+def _file_input_key(file_id: FileId) -> QueryKey:
+    return QueryKey.make(QUERY_KIND_INPUT, UInt64(file_id.raw), UInt64(0))
+
+
+def _item_tree_key(file_id: FileId) -> QueryKey:
+    return QueryKey.make(QUERY_KIND_ITEM_TREE, UInt64(file_id.raw), UInt64(0))
+
+
+def _module_scope_key(mod_name_id: UInt32) -> QueryKey:
+    return QueryKey.make(
+        QUERY_KIND_MODULE_SCOPE, UInt64(mod_name_id), UInt64(0)
+    )
+
+
+def _resolve_path_key(mod_name_id: UInt32, name_sym: SymId) -> QueryKey:
+    return QueryKey.make(
+        QUERY_KIND_RESOLVE_PATH, UInt64(mod_name_id), UInt64(name_sym.raw)
+    )
+
+
+def _lookup_member_key(owner_decl_id: DeclId, member_sym: SymId) -> QueryKey:
+    return QueryKey.make(
+        QUERY_KIND_LOOKUP_MEMBER,
+        UInt64(owner_decl_id.raw),
+        UInt64(member_sym.raw),
+    )
+
+
+def _hash_symbol_list(syms: List[ResolvedSymbol]) -> UInt64:
+    var h = fnv1a_64_u32(FNV1A_64_OFFSET_BASIS, UInt32(len(syms)))
+    for i in range(len(syms)):
+        h = fnv1a_64_u32(h, syms[i].name.raw)
+        h = fnv1a_64_u32(h, syms[i].decl_id.raw)
+        h = fnv1a_64_u32(h, UInt32(syms[i].decl_kind))
+        h = fnv1a_64_u32(h, UInt32(syms[i].visibility))
+        h = fnv1a_64_u32(h, syms[i].base_decl_idx)
+        h = fnv1a_64_u32(h, syms[i].file_id.raw)
+        h = fnv1a_64_u32(h, UInt32(len(syms[i].overload_group)))
+        if syms[i].target_module.byte_length() > 0:
+            h ^= fnv1a_64_str(syms[i].target_module)
+    return h
+
+
+def _canonicalize_item_tree_hash(tree: ItemTree) -> UInt64:
+    var h = FNV1A_64_OFFSET_BASIS
+    for i in range(len(tree.items)):
+        ref it = tree.items[i]
+        h = fnv1a_64_u32(h, UInt32(it.kind.value))
+        h = fnv1a_64_u32(h, UInt32(it.visibility.value))
+        h = fnv1a_64_u32(h, UInt32(it.parent_idx))
+        h = fnv1a_64_u32(h, it.name.raw)
+        h = fnv1a_64_u32(h, it.key.disambiguator)
+        h = fnv1a_64_u32(h, it.anchor_rel_offset)
+        var lo = UInt32(it.header_hash & UInt64(0xFFFF_FFFF))
+        var hi = UInt32((it.header_hash >> UInt64(32)) & UInt64(0xFFFF_FFFF))
+        h = fnv1a_64_u32(h, lo)
+        h = fnv1a_64_u32(h, hi)
+    return h
+
+
+def _strip_ext_name(name: String) -> String:
+    if name.endswith(".mojoc"):
+        return String(name[byte = 0 : name.byte_length() - 6])
+    if name.endswith(".mojo"):
+        return String(name[byte = 0 : name.byte_length() - 5])
+    if name.endswith(".🔥"):
+        return String(name[byte = 0 : name.byte_length() - 4])
+    return name.copy()
+
+
+def _split_segments(raw: String) -> List[String]:
+    var out = List[String]()
+    var bs = raw.as_bytes()
+    var start = 0
+    for i in range(len(bs)):
+        if bs[i] == UInt8(ord(".")):
+            if i > start:
+                out.append(String(raw[byte=start:i]))
+            start = i + 1
+    if start < len(bs):
+        out.append(String(raw[byte = start : len(bs)]))
+    return out^
+
+
+struct _DeclBinding(Copyable, Movable):
+    """Unified internal descriptor mapping canonical `DeclId` to its backing store."""
+
+    var decl_id: DeclId
+    var source_kind: UInt8
+    var decl_kind: UInt8
+    var visibility: UInt8
+    var name_sym: SymId
+    var file_id: FileId
+    var item_idx: Int32
+    var base_decl_idx: UInt32
+    var base_module_id: UInt32
+    var owner_decl_id: DeclId
+    var module_name: String
+
+    def __init__(
+        out self,
+        decl_id: DeclId,
+        source_kind: UInt8,
+        decl_kind: UInt8,
+        visibility: UInt8,
+        name_sym: SymId,
+        file_id: FileId = FileId.INVALID,
+        item_idx: Int32 = -1,
+        base_decl_idx: UInt32 = INVALID_RAW_ID,
+        base_module_id: UInt32 = INVALID_RAW_ID,
+        owner_decl_id: DeclId = DeclId.INVALID,
+        module_name: String = "",
+    ):
+        self.decl_id = decl_id
+        self.source_kind = source_kind
+        self.decl_kind = decl_kind
+        self.visibility = visibility
+        self.name_sym = name_sym
+        self.file_id = file_id
+        self.item_idx = item_idx
+        self.base_decl_idx = base_decl_idx
+        self.base_module_id = base_module_id
+        self.owner_decl_id = owner_decl_id
+        self.module_name = module_name
+
+    def to_resolved_symbol(
+        self,
+        is_reexport: Bool = False,
+        is_wildcard_import: Bool = False,
+    ) -> ResolvedSymbol:
+        var target_mod = self.module_name if (
+            self.decl_kind == CoreDeclKind.MODULE.code
+            or self.decl_kind == CoreDeclKind.PACKAGE.code
+        ) else String("")
+        return ResolvedSymbol(
+            name=self.name_sym,
+            decl_id=self.decl_id,
+            source_kind=self.source_kind,
+            file_id=self.file_id,
+            base_decl_idx=self.base_decl_idx,
+            decl_kind=self.decl_kind,
+            visibility=self.visibility,
+            item_index=self.item_idx,
+            target_module=target_mod,
+            is_reexport=is_reexport,
+            is_wildcard_import=is_wildcard_import,
+        )
+
+
+struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
+    """Mutable resolver storage implementing `QueryEvaluator` independently of `QueryDb`."""
+
+    var vfs: VfsStore
+    var base_image: Optional[FrozenBaseImage]
+    var sym_interner: ShardedSymInterner
+    var decl_interner: ShardedDeclInterner
+    var include_roots: List[String]
+    var working_dir: String
+    var disable_prebuilt: Bool
+
+    # Tracked source files for automatic VFS -> QueryDb input synchronization.
+    var _tracked_files: List[FileId]
+    var _synced_versions: Dict[FileId, UInt64]
+    var _synced_durabilities: Dict[FileId, UInt8]
+
+    # Collision-free module name table for `QueryKey` encoding.
+    var _mod_name_to_id: Dict[String, UInt32]
+    var _mod_id_to_name: List[String]
+    var _file_to_mod_name: Dict[FileId, String]
+
+    # Lazy index over `FrozenBaseImage` module hierarchy (355 modules in std.mojoc).
+    var _base_indexed: Bool
+    var _base_mod_name_to_id: Dict[String, UInt32]
+    var _base_mod_children: Dict[UInt32, List[UInt32]]
+
+    # Derived value caches kept aligned with `QueryDb` memos.
+    var _green_trees: Dict[FileId, GreenTree]
+    var _item_trees: Dict[FileId, ItemTree]
+    var _module_scopes: Dict[UInt32, ModuleScope]
+    var _resolve_cache: Dict[QueryKey, List[ResolvedSymbol]]
+    var _member_cache: Dict[QueryKey, List[ResolvedSymbol]]
+
+    # Unified declaration table keyed by `DeclId`.
+    var _decl_bindings: Dict[DeclId, _DeclBinding]
+    var _base_decl_to_id: Dict[UInt32, DeclId]
+    var _next_diag_id: UInt32
+
+    def __init__(
+        out self,
+        var vfs: VfsStore,
+        base_image: Optional[FrozenBaseImage],
+        var include_roots: List[String],
+        working_dir: String,
+        disable_prebuilt: Bool,
+    ):
+        self.vfs = vfs^
+        self.base_image = base_image
+        self.sym_interner = ShardedSymInterner()
+        self.decl_interner = ShardedDeclInterner()
+        self.include_roots = include_roots^
+        self.working_dir = working_dir
+        self.disable_prebuilt = disable_prebuilt
+        self._tracked_files = List[FileId]()
+        self._synced_versions = Dict[FileId, UInt64]()
+        self._synced_durabilities = Dict[FileId, UInt8]()
+        self._mod_name_to_id = Dict[String, UInt32]()
+        self._mod_id_to_name = List[String]()
+        self._file_to_mod_name = Dict[FileId, String]()
+        self._base_indexed = False
+        self._base_mod_name_to_id = Dict[String, UInt32]()
+        self._base_mod_children = Dict[UInt32, List[UInt32]]()
+        self._green_trees = Dict[FileId, GreenTree]()
+        self._item_trees = Dict[FileId, ItemTree]()
+        self._module_scopes = Dict[UInt32, ModuleScope]()
+        self._resolve_cache = Dict[QueryKey, List[ResolvedSymbol]]()
+        self._member_cache = Dict[QueryKey, List[ResolvedSymbol]]()
+        self._decl_bindings = Dict[DeclId, _DeclBinding]()
+        self._base_decl_to_id = Dict[UInt32, DeclId]()
+        self._next_diag_id = UInt32(100_000)
+
+    def _emit_diag(
+        mut self,
+        mut db: QueryDb,
+        severity: Severity,
+        code: String,
+        message: String,
+        file_path: String = "<resolve>",
+        byte_off: UInt32 = UInt32(0),
+    ) -> DiagId:
+        var id = DiagId(self._next_diag_id)
+        self._next_diag_id += UInt32(1)
+        var span = TextSpan(file_path, byte_off, byte_off, UInt32(1), UInt32(1))
+        var d = Diagnostic(
+            id=id,
+            severity=severity,
+            code=code,
+            message=message,
+            span=span,
+            notes=List[DiagNote](),
+            depends_on_indeterminate=False,
+        )
+        return db.diagnostics.emit(d^)
+
+    def _intern_mod_name(mut self, mod_name: String) -> UInt32:
+        if case .some(existing) = self._mod_name_to_id.find(mod_name):
+            return existing
+        var id = UInt32(len(self._mod_id_to_name))
+        self._mod_id_to_name.append(mod_name.copy())
+        self._mod_name_to_id[mod_name] = id
+        return id
+
+    def _mod_name_for_id(self, id: UInt32) -> Optional[String]:
+        var idx = Int(id)
+        if idx < 0 or idx >= len(self._mod_id_to_name):
+            return None
+        return Optional(self._mod_id_to_name[idx].copy())
+
+    def _ensure_base_index(mut self):
+        if self._base_indexed:
+            return
+        self._base_indexed = True
+        if not self.base_image:
+            return
+        var base = self.base_image.value()
+        var mods = base.modules()
+        for i in range(len(mods)):
+            var m = mods[i]
+            var fq = String(base.get_str(m.qualified_name_sym))
+            if fq.byte_length() > 0:
+                self._base_mod_name_to_id[fq] = m.module_id
+            if m.parent_module != INVALID_RAW_ID:
+                if case .some(existing) = self._base_mod_children.find(
+                    m.parent_module
+                ):
+                    var lst = existing.copy()
+                    lst.append(m.module_id)
+                    self._base_mod_children[m.parent_module] = lst^
+                else:
+                    var fresh = List[UInt32]()
+                    fresh.append(m.module_id)
+                    self._base_mod_children[m.parent_module] = fresh^
+
+    def _has_base_module(mut self, mod_name: String) -> Bool:
+        if not self.base_image:
+            return False
+        self._ensure_base_index()
+        return mod_name in self._base_mod_name_to_id
+
+    def _base_module_decl_id(self, base_mod_id: UInt32) -> UInt32:
+        if not self.base_image:
+            return INVALID_RAW_ID
+        var base = self.base_image.value()
+        var m_opt = base.module_record(base_mod_id)
+        if not m_opt:
+            return INVALID_RAW_ID
+        var fq = base.get_str(m_opt.value().qualified_name_sym)
+        var leaf = base.get_str(m_opt.value().name_sym)
+        var cands = base.lookup_decls_by_name(base_mod_id, leaf)
+        for i in range(len(cands)):
+            var did = cands[i].raw
+            if case .some(drec) = base.decl_record(did):
+                if (
+                    drec.kind == CoreDeclKind.MODULE.code
+                    or drec.kind == CoreDeclKind.PACKAGE.code
+                ) and base.get_str(drec.qualified_name_sym) == fq:
+                    return did
+        return INVALID_RAW_ID
+
+    def _register_base_decl(
+        mut self, base_decl_idx: UInt32
+    ) -> Optional[ResolvedSymbol]:
+        if not self.base_image:
+            return None
+        var base = self.base_image.value()
+        var d_opt = base.decl_record(base_decl_idx)
+        if not d_opt:
+            return None
+        var d = d_opt.value()
+        var name_str = String(base.get_str(d.name_sym))
+        var name_sym = self.sym_interner.intern(name_str)
+        var eff_vis = classify_symbol_visibility(name_str, d.visibility)
+        var mod_fq = String("")
+        if case .some(mrec) = base.module_record(d.module_id):
+            mod_fq = String(base.get_str(mrec.qualified_name_sym))
+
+        if case .some(existing_id) = self._base_decl_to_id.find(base_decl_idx):
+            if case .some(bind) = self._decl_bindings.find(existing_id):
+                return Optional(bind.to_resolved_symbol())
+
+        var syn_fid = base_module_synthetic_file_id(d.module_id)
+        var path = List[SymId]()
+        var fq_str = String(base.get_str(d.qualified_name_sym))
+        if fq_str.byte_length() > 0:
+            var segs = _split_segments(fq_str)
+            for i in range(len(segs)):
+                path.append(self.sym_interner.intern(segs[i]))
+        else:
+            path.append(name_sym)
+        var key = DeclKey(syn_fid, path, base_decl_idx)
+        var decl_id = self.decl_interner.intern(key)
+        var src_kind = (
+            SYMBOL_ORIGIN_MODULE
+            if (
+                d.kind == CoreDeclKind.MODULE.code
+                or d.kind == CoreDeclKind.PACKAGE.code
+            )
+            else SYMBOL_ORIGIN_BASE
+        )
+        var binding = _DeclBinding(
+            decl_id=decl_id,
+            source_kind=src_kind,
+            decl_kind=d.kind,
+            visibility=eff_vis,
+            name_sym=name_sym,
+            file_id=syn_fid,
+            item_idx=-1,
+            base_decl_idx=base_decl_idx,
+            base_module_id=d.module_id,
+            owner_decl_id=DeclId.INVALID,
+            module_name=mod_fq,
+        )
+        var sym = binding.to_resolved_symbol()
+        self._base_decl_to_id[base_decl_idx] = decl_id
+        self._decl_bindings[decl_id] = binding^
+        return Optional(sym^)
+
+    def _register_base_field(
+        mut self,
+        owner_decl_id: DeclId,
+        owner_base_decl_idx: UInt32,
+        owner_mod_id: UInt32,
+        field_idx: UInt32,
+        field_name: String,
+    ) -> ResolvedSymbol:
+        var name_sym = self.sym_interner.intern(field_name)
+        var syn_fid = base_module_synthetic_file_id(owner_mod_id)
+        var path = List[SymId]()
+        path.append(SymId(owner_base_decl_idx))
+        path.append(name_sym)
+        # Disambiguate fields with high bit set so they cannot collide with decl indices.
+        var disamb = UInt32(0x8000_0000) | field_idx
+        var key = DeclKey(syn_fid, path, disamb)
+        var decl_id = self.decl_interner.intern(key)
+        var eff_vis = classify_symbol_visibility(field_name, VIS_PUBLIC)
+        var binding = _DeclBinding(
+            decl_id=decl_id,
+            source_kind=SYMBOL_ORIGIN_BASE,
+            decl_kind=CoreDeclKind.FIELD.code,
+            visibility=eff_vis,
+            name_sym=name_sym,
+            file_id=syn_fid,
+            item_idx=-1,
+            base_decl_idx=INVALID_RAW_ID,
+            base_module_id=owner_mod_id,
+            owner_decl_id=owner_decl_id,
+            module_name="",
+        )
+        var sym = binding.to_resolved_symbol()
+        self._decl_bindings[decl_id] = binding^
+        return sym^
+
+    def _register_module_stub(
+        mut self, qualified_name: String, leaf_name: String
+    ) -> ResolvedSymbol:
+        var name_sym = self.sym_interner.intern(leaf_name)
+        var mod_id_u32 = self._intern_mod_name(qualified_name)
+        var syn_fid = base_module_synthetic_file_id(
+            UInt32(0x4000_0000) | mod_id_u32
+        )
+        var segs = _split_segments(qualified_name)
+        var path = List[SymId](capacity=len(segs))
+        for i in range(len(segs)):
+            path.append(self.sym_interner.intern(segs[i]))
+        var key = DeclKey(syn_fid, path, UInt32(0))
+        var decl_id = self.decl_interner.intern(key)
+        var binding = _DeclBinding(
+            decl_id=decl_id,
+            source_kind=SYMBOL_ORIGIN_MODULE,
+            decl_kind=CoreDeclKind.MODULE.code,
+            visibility=VIS_PUBLIC,
+            name_sym=name_sym,
+            file_id=FileId.INVALID,
+            item_idx=-1,
+            base_decl_idx=INVALID_RAW_ID,
+            base_module_id=INVALID_RAW_ID,
+            owner_decl_id=DeclId.INVALID,
+            module_name=qualified_name,
+        )
+        var sym = binding.to_resolved_symbol()
+        self._decl_bindings[decl_id] = binding^
+        return sym^
+
+    def _register_source_item(
+        mut self,
+        file_id: FileId,
+        item_idx: Int32,
+        entry: ItemEntry,
+        owner_decl_id: DeclId,
+        mod_name: String,
+    ) -> ResolvedSymbol:
+        var decl_id = self.decl_interner.intern(entry.key)
+        var dkind = _item_kind_to_decl_kind(entry.kind)
+        var vis = _syntax_vis_to_core_vis(entry.visibility)
+        var binding = _DeclBinding(
+            decl_id=decl_id,
+            source_kind=SYMBOL_ORIGIN_SOURCE,
+            decl_kind=dkind,
+            visibility=vis,
+            name_sym=entry.name,
+            file_id=file_id,
+            item_idx=item_idx,
+            base_decl_idx=INVALID_RAW_ID,
+            base_module_id=INVALID_RAW_ID,
+            owner_decl_id=owner_decl_id,
+            module_name=mod_name,
+        )
+        var sym = binding.to_resolved_symbol()
+        self._decl_bindings[decl_id] = binding^
+        return sym^
+
+    def _sync_single_file_input(mut self, mut db: QueryDb, file_id: FileId):
+        if not file_id.is_valid():
+            return
+        var ver = self.vfs.version(file_id)
+        var vdur = self.vfs.durability(file_id)
+        var qdur = _vfs_to_query_durability(vdur)
+        var already_tracked = file_id in self._synced_versions
+        if already_tracked:
+            var prev_v = self._synced_versions.find(file_id).value()
+            var prev_d = self._synced_durabilities.find(file_id).value()
+            if prev_v == ver and prev_d == qdur.value:
+                return
+        else:
+            self._tracked_files.append(file_id)
+
+        var text_opt = self.vfs.read(file_id)
+        var next_ver = self.vfs.version(file_id)
+        if text_opt:
+            ref ft = text_opt.value().get()
+            var vh = ValueHash.from_pair(ft.hash_lo(), ft.hash_hi())
+            var payload = QueryPayload.from_u64(next_ver)
+            _ = db.set_input(_file_input_key(file_id), vh, qdur, payload^)
+        else:
+            var vh = ValueHash.from_u64(UInt64(0))
+            _ = db.set_input(
+                _file_input_key(file_id), vh, qdur, QueryPayload.empty()
+            )
+        self._synced_versions[file_id] = next_ver
+        self._synced_durabilities[file_id] = qdur.value
+
+    def _sync_all_tracked_files(mut self, mut db: QueryDb):
+        if len(db.active_stack) > 0:
+            return
+        if self.base_image:
+            var bkey = _base_image_input_key()
+            if not db.peek_input_untracked(bkey):
+                var base = self.base_image.value()
+                var bh = ValueHash.from_pair(
+                    base.header().payload_checksum,
+                    base.header().source_checksum,
+                )
+                _ = db.set_input(
+                    bkey, bh, QueryDurability.HIGH, QueryPayload.empty()
+                )
+        for i in range(len(self._tracked_files)):
+            var fid = self._tracked_files[i]
+            self._sync_single_file_input(db, fid)
+
+    def _derive_module_name_for_file(self, file_id: FileId) -> String:
+        if case .some(existing) = self._file_to_mod_name.find(file_id):
+            return existing.copy()
+        var p_opt = self.vfs.path_for_file_id(file_id)
+        if not p_opt:
+            return String(t"__file_{file_id.raw}")
+        var p = p_opt.value()
+        # Try matching against include roots / working dir for clean dotted name.
+        var best_mod = String("")
+        for i in range(len(self.include_roots) + 1):
+            var root = (
+                self.include_roots[i]
+                if i < len(self.include_roots)
+                else self.working_dir
+            )
+            if root.byte_length() == 0:
+                continue
+            var norm_root = self.vfs.normalize_path(root)
+            var prefix = String("/") if norm_root == "/" else String(
+                norm_root, "/"
+            )
+            if not p.startswith(prefix):
+                continue
+            var rel = String(p[byte = prefix.byte_length() :])
+            var clean = _strip_ext_name(rel)
+            if clean.endswith("/__init__"):
+                var trimmed = String(clean[byte = 0 : clean.byte_length() - 9])
+                clean = trimmed^
+            elif clean == "__init__":
+                clean = basename(norm_root)
+            var dotted = String("")
+            var bs = clean.as_bytes()
+            for k in range(len(bs)):
+                if bs[k] == UInt8(ord("/")):
+                    dotted.write(".")
+                else:
+                    dotted.write(StringSpan(unsafe_from_utf8=Span(bs[k : k + 1])))
+            if dotted.byte_length() > 0:
+                best_mod = dotted^
+                break
+        if best_mod.byte_length() > 0:
+            return best_mod^
+        var leaf = _strip_ext_name(basename(p))
+        if leaf == "__init__":
+            return basename(dirname(p))
+        return leaf^
+
+    def _is_base_module_level_decl(
+        self, base: FrozenBaseImage, parent_decl_raw: UInt32
+    ) -> Bool:
+        if parent_decl_raw == INVALID_RAW_ID:
+            return True
+        if case .some(prec) = base.decl_record(parent_decl_raw):
+            return (
+                prec.kind == CoreDeclKind.MODULE.code
+                or prec.kind == CoreDeclKind.PACKAGE.code
+            )
+        return False
+
+    def _collect_base_module_decls(
+        mut self,
+        base_mod_id: UInt32,
+        mut scope: ModuleScope,
+        as_reexport: Bool,
+        public_only: Bool,
+    ):
+        if not self.base_image:
+            return
+        var base = self.base_image.value()
+        var decls = base.decls()
+        for i in range(len(decls)):
+            var d = decls[i]
+            if d.module_id != base_mod_id:
+                continue
+            if (
+                d.kind == CoreDeclKind.MODULE.code
+                or d.kind == CoreDeclKind.PACKAGE.code
+            ):
+                continue
+            if not self._is_base_module_level_decl(base, d.parent_decl):
+                continue
+            var nm = String(base.get_str(d.name_sym))
+            if nm.byte_length() == 0:
+                continue
+            if public_only and is_internal_name(nm):
+                continue
+            if case .some(sym) = self._register_base_decl(d.decl_id):
+                if sym.decl_kind == CoreDeclKind.EXTENSION.code:
+                    scope.add_extension_decl(sym.decl_id)
+                elif as_reexport:
+                    scope.insert_reexport(sym.copy())
+                else:
+                    scope.insert_binding(sym.copy())
+
+    def _lookup_base_prelude_symbol(
+        mut self,
+        source_mod: String,
+        source_name: String,
+        export_name: String,
+        mut scope: ModuleScope,
+    ):
+        if not self.base_image:
+            return
+        self._ensure_base_index()
+        var base = self.base_image.value()
+        var mod_opt = self._base_mod_name_to_id.find(source_mod)
+        if not mod_opt:
+            return
+        var root_mod_id = mod_opt.value()
+        var export_sym = self.sym_interner.intern(export_name)
+        var queue = List[UInt32]()
+        queue.append(root_mod_id)
+        var qhead = 0
+        var matched_any = False
+        while qhead < len(queue):
+            var mid = queue[qhead]
+            qhead += 1
+            var cands = base.lookup_decls_by_name(mid, source_name)
+            for i in range(len(cands)):
+                var did = cands[i].raw
+                if case .some(drec) = base.decl_record(did):
+                    if (
+                        drec.kind == CoreDeclKind.MODULE.code
+                        or drec.kind == CoreDeclKind.PACKAGE.code
+                    ):
+                        continue
+                    if not self._is_base_module_level_decl(
+                        base, drec.parent_decl
+                    ):
+                        continue
+                    if case .some(sym) = self._register_base_decl(did):
+                        var s = sym.copy()
+                        s.name = export_sym
+                        scope.insert_reexport(s^)
+                        matched_any = True
+            if matched_any and mid == root_mod_id:
+                break
+            if case .some(children) = self._base_mod_children.find(mid):
+                for c in range(len(children)):
+                    queue.append(children[c])
+
+    # upstream: Mojo/lib/MojoParser/SharedState.cpp:1184 (importBuiltinModules)
+    def _eval_prelude_scope(
+        mut self, mut db: QueryDb
+    ) -> AnalysisResult[QueryPayload]:
+        if not self.base_image:
+            var empty_scope = ModuleScope(
+                ScopeKind.PRELUDE,
+                String(PRELUDE_MODULE_NAME),
+                has_prelude_fallback=False,
+            )
+            empty_scope.finalize_hash()
+            var mid = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
+            self._module_scopes[mid] = empty_scope^
+            return AnalysisResult[QueryPayload].known(
+                QueryPayload.from_u64(FNV1A_64_OFFSET_BASIS)
+            )
+
+        var b_res = db.read_input(_base_image_input_key())
+        if not b_res.is_known():
+            return AnalysisResult[QueryPayload].indeterminate(b_res.reason)
+
+        self._ensure_base_index()
+        var scope = ModuleScope(
+            ScopeKind.PRELUDE,
+            String(PRELUDE_MODULE_NAME),
+            is_package=True,
+            has_prelude_fallback=False,
+        )
+
+        # 1. Include any direct decls placed in `std.prelude`, `std.prelude.__init__`,
+        #    `std.builtin`, or `std.builtin.__init__`.
+        var direct_roots = List[String]()
+        direct_roots.append(String("std.prelude"))
+        direct_roots.append(String("std.prelude.__init__"))
+        direct_roots.append(String("std.builtin"))
+        direct_roots.append(String("std.builtin.__init__"))
+        for r in range(len(direct_roots)):
+            if case .some(m_id) = self._base_mod_name_to_id.find(
+                direct_roots[r]
+            ):
+                if r == 0:
+                    scope.base_module_id = m_id
+                self._collect_base_module_decls(m_id, scope, True, True)
+
+        # 2. Populate the Mojo 1.3.0 `std/prelude/__init__.mojo` re-export manifest
+        #    directly from `FrozenBaseImage` (preserves overloads and alias refs).
+        var manifest = std_prelude_manifest()
+        for i in range(len(manifest)):
+            var ent = manifest[i]
+            self._lookup_base_prelude_symbol(
+                String(ent.source_module),
+                String(ent.source_name),
+                String(ent.export_name),
+                scope,
+            )
+
+        scope.finalize_hash()
+        var h = scope.scope_hash
+        var mod_name_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
+        self._module_scopes[mod_name_id] = scope^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    def _eval_item_tree(
+        mut self, mut db: QueryDb, file_id: FileId
+    ) -> AnalysisResult[QueryPayload]:
+        var inp_res = db.read_input(_file_input_key(file_id))
+        if not inp_res.is_known():
+            return AnalysisResult[QueryPayload].indeterminate(inp_res.reason)
+
+        var text_opt = self.vfs.read(file_id)
+        if not text_opt:
+            var empty_tree = ItemTree(file_id)
+            self._item_trees[file_id] = empty_tree^
+            return AnalysisResult[QueryPayload].known(
+                QueryPayload.from_u64(FNV1A_64_OFFSET_BASIS)
+            )
+
+        var text_arc = text_opt.value()
+        ref src = text_arc.get().text()
+        var gtree = parse_source(src, PARSE_LAZY_DECL)
+        var local_interner = StringInterner()
+        var tree = extract_item_tree_from_tree(file_id, gtree, local_interner)
+
+        # Canonicalize every SymId from the file-local interner into `ShardedSymInterner`
+        # so symbols and `DeclKey`s remain consistent across files and revisions.
+        for i in range(len(tree.items)):
+            var name_str = local_interner.resolve(tree.items[i].name)
+            var global_name = self.sym_interner.intern(name_str)
+            tree.items[i].name = global_name
+            var new_path = List[SymId](capacity=len(tree.items[i].key.path))
+            for p in range(len(tree.items[i].key.path)):
+                var seg_str = local_interner.resolve(tree.items[i].key.path[p])
+                new_path.append(self.sym_interner.intern(seg_str))
+            tree.items[i].key = DeclKey(
+                file_id, new_path, tree.items[i].key.disambiguator
+            )
+        tree.tree_hash = _canonicalize_item_tree_hash(tree)
+        var h = tree.tree_hash
+        self._green_trees[file_id] = gtree^
+        self._item_trees[file_id] = tree^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1357 (importDeclFromModule)
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1506 (importWildcardDeclsFromModule)
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1949 (importModuleExtensions)
+    def _apply_imports_to_scope(
+        mut self,
+        mut db: QueryDb,
+        file_id: FileId,
+        current_mod_name: String,
+        current_is_package: Bool,
+        mut scope: ModuleScope,
+    ) -> IndeterminateReason:
+        var file_path = self.vfs.path_for_file_id(file_id).or_else(
+            String("<unknown>")
+        )
+        var imports: List[ParsedImport]
+        if case .some(gt) = self._green_trees.find(file_id):
+            imports = parse_imports_from_cst(gt.arena[], gt.root)
+        else:
+            return IndeterminateReason.NONE
+
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            var target_mod: String
+            try:
+                target_mod = resolve_relative_module_name(
+                    current_mod_name, current_is_package, imp.module_path
+                )
+            except err:
+                _ = self._emit_diag(
+                    db,
+                    Severity.ERROR,
+                    String("E_INVALID_IMPORT"),
+                    String(err),
+                    file_path,
+                    imp.byte_offset,
+                )
+                continue
+
+            if not imp.is_from:
+                # `import a.b` or `import a.b as c`
+                scope.add_import_edge(target_mod)
+                var target_id = self._intern_mod_name(target_mod)
+                var t_res = db.fetch(_module_scope_key(target_id), self)
+                if t_res.is_indeterminate():
+                    if t_res.reason == IndeterminateReason.CYCLE:
+                        _ = self._emit_diag(
+                            db,
+                            Severity.ERROR,
+                            String("E_IMPORT_CYCLE"),
+                            String(
+                                t"cyclic import detected while importing '{target_mod}' from '{current_mod_name}'"
+                            ),
+                            file_path,
+                            imp.byte_offset,
+                        )
+                        return IndeterminateReason.CYCLE
+                    if (
+                        t_res.reason == IndeterminateReason.CANCELLED
+                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return t_res.reason
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        String(t"unable to resolve module '{target_mod}'"),
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
+                if len(imp.items) > 0:
+                    var item = imp.items[0].copy()
+                    var stub_target = (
+                        target_mod if item.has_alias else item.source_name
+                    )
+                    var stub = self._register_module_stub(
+                        stub_target, item.alias_name
+                    )
+                    scope.insert_binding(stub^)
+                continue
+
+            # `from <target_mod> import ...`
+            if imp.is_wildcard:
+                if target_mod == current_mod_name:
+                    continue
+                scope.add_import_edge(target_mod)
+                var target_id = self._intern_mod_name(target_mod)
+                var t_res = db.fetch(_module_scope_key(target_id), self)
+                if t_res.is_indeterminate():
+                    if t_res.reason == IndeterminateReason.CYCLE:
+                        _ = self._emit_diag(
+                            db,
+                            Severity.ERROR,
+                            String("E_IMPORT_CYCLE"),
+                            String(
+                                t"cyclic import detected while importing '{target_mod}' from '{current_mod_name}'"
+                            ),
+                            file_path,
+                            imp.byte_offset,
+                        )
+                        return IndeterminateReason.CYCLE
+                    if (
+                        t_res.reason == IndeterminateReason.CANCELLED
+                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return t_res.reason
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        String(t"unable to resolve module '{target_mod}'"),
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
+                if case .some(tscope) = self._module_scopes.find(target_id):
+                    var tnames = tscope.all_names()
+                    for ni in range(len(tnames)):
+                        var sym_id = tnames[ni]
+                        var nm_text = self.sym_interner.resolve(sym_id)
+                        if is_internal_name(nm_text):
+                            continue
+                        if case .some(exps) = tscope.lookup_exported(
+                            sym_id, True, nm_text
+                        ):
+                            for ei in range(len(exps)):
+                                var s = exps[ei].copy()
+                                s.is_wildcard_import = True
+                                if current_is_package:
+                                    scope.insert_reexport(s^)
+                                else:
+                                    scope.insert_binding(s^)
+                    for ex in range(len(tscope.extension_decls)):
+                        scope.add_extension_decl(tscope.extension_decls[ex])
+                continue
+
+            # Explicit `from <target_mod> import a, b as c`
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1367
+                # Avoid spurious self-recursion for `from . import sub` inside a
+                # package `__init__.mojo` or sibling module by checking direct
+                # submodule `<target_mod>.<source_name>` first.
+                var child_mod = String(target_mod, ".", item.source_name)
+                if (
+                    target_mod == current_mod_name
+                    or (
+                        current_mod_name.startswith(String(target_mod, "."))
+                        and imp.module_path.relative_level > 0
+                        and len(imp.module_path.components) == 0
+                    )
+                ):
+                    if self._module_exists_anywhere(child_mod):
+                        scope.add_import_edge(child_mod)
+                        var stub = self._register_module_stub(
+                            child_mod, item.alias_name
+                        )
+                        if current_is_package:
+                            scope.insert_reexport(stub.copy())
+                        scope.insert_binding(stub^)
+                        continue
+                    if target_mod == current_mod_name:
+                        continue
+
+                scope.add_import_edge(target_mod)
+                var target_id = self._intern_mod_name(target_mod)
+                var t_res = db.fetch(_module_scope_key(target_id), self)
+                if t_res.is_indeterminate():
+                    if t_res.reason == IndeterminateReason.CYCLE:
+                        _ = self._emit_diag(
+                            db,
+                            Severity.ERROR,
+                            String("E_IMPORT_CYCLE"),
+                            String(
+                                t"cyclic import detected while importing '{target_mod}' from '{current_mod_name}'"
+                            ),
+                            file_path,
+                            imp.byte_offset,
+                        )
+                        return IndeterminateReason.CYCLE
+                    if (
+                        t_res.reason == IndeterminateReason.CANCELLED
+                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return t_res.reason
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        String(t"unable to resolve module '{target_mod}'"),
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
+
+                var src_sym = self.sym_interner.intern(item.source_name)
+                var dst_sym = self.sym_interner.intern(item.alias_name)
+                var found_any = False
+                if case .some(tscope) = self._module_scopes.find(target_id):
+                    if case .some(exps) = tscope.lookup_exported(
+                        src_sym, False, item.source_name
+                    ):
+                        found_any = True
+                        for ei in range(len(exps)):
+                            var s = exps[ei].copy()
+                            s.name = dst_sym
+                            s.is_wildcard_import = False
+                            if current_is_package:
+                                scope.insert_reexport(s.copy())
+                            scope.insert_binding(s^)
+                    for ex in range(len(tscope.extension_decls)):
+                        scope.add_extension_decl(tscope.extension_decls[ex])
+
+                if not found_any and self._module_exists_anywhere(child_mod):
+                    # Submodule fallback matching `tryImportSubModule`.
+                    var stub = self._register_module_stub(
+                        child_mod, item.alias_name
+                    )
+                    if current_is_package:
+                        scope.insert_reexport(stub.copy())
+                    scope.insert_binding(stub^)
+                    found_any = True
+
+                if not found_any:
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNKNOWN_IMPORT_MEMBER"),
+                        String(
+                            t"module '{target_mod}' does not contain '{item.source_name}'"
+                        ),
+                        file_path,
+                        imp.byte_offset,
+                    )
+
+        return IndeterminateReason.NONE
+
+    def _module_exists_anywhere(mut self, mod_name: String) -> Bool:
+        if mod_name == PRELUDE_MODULE_NAME:
+            return True
+        if not self.disable_prebuilt and self._has_base_module(mod_name):
+            return True
+        var spec = resolve_module_spec(
+            self.vfs,
+            mod_name,
+            self.include_roots,
+            self.working_dir,
+            self.disable_prebuilt,
+        )
+        return spec.__bool__()
+
+    def _populate_source_file_scope(
+        mut self,
+        mut db: QueryDb,
+        file_id: FileId,
+        mod_name: String,
+        is_package: Bool,
+        mut scope: ModuleScope,
+    ) -> IndeterminateReason:
+        self._file_to_mod_name[file_id] = mod_name
+        self._sync_single_file_input(db, file_id)
+        var it_res = db.fetch(_item_tree_key(file_id), self)
+        if it_res.is_indeterminate():
+            return it_res.reason
+        if it_res.is_failed():
+            return IndeterminateReason.UPSTREAM_ERROR
+
+        # Register top-level local declarations from `ItemTree`.
+        if case .some(tree) = self._item_trees.find(file_id):
+            var entries = tree.items.copy()
+            for i in range(len(entries)):
+                ref ent = entries[i]
+                if ent.parent_idx >= 0 or ent.kind == ItemKind.IMPORT:
+                    continue
+                var sym = self._register_source_item(
+                    file_id, Int32(i), ent, DeclId.INVALID, mod_name
+                )
+                if sym.decl_kind == CoreDeclKind.EXTENSION.code:
+                    scope.add_extension_decl(sym.decl_id)
+                else:
+                    if is_package:
+                        scope.insert_reexport(sym.copy())
+                    scope.insert_binding(sym^)
+
+        # Process imports (with relative resolution, re-exports, cycles).
+        return self._apply_imports_to_scope(
+            db, file_id, mod_name, is_package, scope
+        )
+
+    def _eval_module_scope(
+        mut self, mut db: QueryDb, mod_name_id: UInt32
+    ) -> AnalysisResult[QueryPayload]:
+        var mod_opt = self._mod_name_for_id(mod_name_id)
+        if not mod_opt:
+            return AnalysisResult[QueryPayload].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
+        var mod_name = mod_opt.value()
+
+        # 1. Special handling for `std.prelude`.
+        if mod_name == PRELUDE_MODULE_NAME:
+            return self._eval_prelude_scope(db)
+
+        # 2. Check `FrozenBaseImage` (PRECOMPILED takes precedence over source).
+        if not self.disable_prebuilt and self._has_base_module(mod_name):
+            var b_res = db.read_input(_base_image_input_key())
+            if not b_res.is_known():
+                return AnalysisResult[QueryPayload].indeterminate(b_res.reason)
+            self._ensure_base_index()
+            var base_mod_id = self._base_mod_name_to_id.find(mod_name).value()
+            var base = self.base_image.value()
+            var mod_decl_raw = self._base_module_decl_id(base_mod_id)
+            var is_pkg = False
+            if case .some(drec) = base.decl_record(mod_decl_raw):
+                is_pkg = drec.kind == CoreDeclKind.PACKAGE.code
+            var scope = ModuleScope(
+                ScopeKind.BASE_MODULE,
+                mod_name,
+                file_id=base_module_synthetic_file_id(base_mod_id),
+                base_module_id=base_mod_id,
+                is_package=is_pkg,
+                has_prelude_fallback=False,
+            )
+            self._collect_base_module_decls(base_mod_id, scope, False, False)
+            # Expose direct child modules/packages and package `__init__` re-exports.
+            if case .some(children) = self._base_mod_children.find(base_mod_id):
+                for c in range(len(children)):
+                    var cmid = children[c]
+                    if case .some(cm) = base.module_record(cmid):
+                        var cname = String(base.get_str(cm.name_sym))
+                        var cfq = String(base.get_str(cm.qualified_name_sym))
+                        if cname == "__init__":
+                            self._collect_base_module_decls(
+                                cmid, scope, True, True
+                            )
+                        else:
+                            var stub = self._register_module_stub(cfq, cname)
+                            scope.insert_binding(stub^)
+            scope.finalize_hash()
+            var h = scope.scope_hash
+            self._module_scopes[mod_name_id] = scope^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+        # 3. Resolve source module / source package / namespace dir via `VfsStore`.
+        var spec_opt = resolve_module_spec(
+            self.vfs,
+            mod_name,
+            self.include_roots,
+            self.working_dir,
+            self.disable_prebuilt,
+        )
+        if not spec_opt:
+            return AnalysisResult[QueryPayload].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
+        var spec = spec_opt.value().copy()
+        var segs = _split_segments(mod_name)
+        var pkg_name = String("")
+        if spec.is_source_package() or spec.is_namespace():
+            pkg_name = mod_name.copy()
+        elif len(segs) > 1:
+            for s in range(len(segs) - 1):
+                if s > 0:
+                    pkg_name.write(".")
+                pkg_name.write(segs[s])
+
+        if spec.is_source_module():
+            var fid = self.vfs.file_id_for_path(spec.path)
+            var scope = ModuleScope(
+                ScopeKind.SOURCE_MODULE,
+                mod_name,
+                file_id=fid,
+                package_name=pkg_name,
+                is_package=False,
+                has_prelude_fallback=True,
+            )
+            var err_r = self._populate_source_file_scope(
+                db, fid, mod_name, False, scope
+            )
+            if err_r != IndeterminateReason.NONE:
+                return AnalysisResult[QueryPayload].indeterminate(err_r)
+            scope.finalize_hash()
+            var h = scope.scope_hash
+            self._module_scopes[mod_name_id] = scope^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+        if spec.is_package_like():
+            var init_fid = FileId.INVALID
+            if spec.is_source_package():
+                init_fid = self.vfs.file_id_for_path(
+                    spec.init_file_path(self.vfs)
+                )
+            var scope = ModuleScope(
+                ScopeKind.SOURCE_MODULE,
+                mod_name,
+                file_id=init_fid,
+                package_name=pkg_name,
+                is_package=True,
+                has_prelude_fallback=True,
+            )
+            if spec.is_source_package():
+                var err_r = self._populate_source_file_scope(
+                    db, init_fid, mod_name, True, scope
+                )
+                if err_r != IndeterminateReason.NONE:
+                    return AnalysisResult[QueryPayload].indeterminate(err_r)
+            # Register direct child modules/subpackages (excluding `__init__`).
+            var children = list_package_children(
+                self.vfs,
+                spec,
+                self.include_roots,
+                self.working_dir,
+                self.disable_prebuilt,
+            )
+            for c in range(len(children)):
+                var child_fq = String(mod_name, ".", children[c].name)
+                var stub = self._register_module_stub(
+                    child_fq, children[c].name
+                )
+                scope.insert_binding(stub^)
+            scope.finalize_hash()
+            var h = scope.scope_hash
+            self._module_scopes[mod_name_id] = scope^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+        return AnalysisResult[QueryPayload].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+
+    def _eval_resolve_path(
+        mut self, mut db: QueryDb, mod_name_id: UInt32, name_sym: SymId
+    ) -> AnalysisResult[QueryPayload]:
+        var qk = _resolve_path_key(mod_name_id, name_sym)
+        var ms_res = db.fetch(_module_scope_key(mod_name_id), self)
+        if ms_res.is_indeterminate():
+            return AnalysisResult[QueryPayload].indeterminate(ms_res.reason)
+        if ms_res.is_failed():
+            return AnalysisResult[QueryPayload].failed(ms_res.diag_id)
+
+        var out = List[ResolvedSymbol]()
+        var need_prelude = False
+        if case .some(scope) = self._module_scopes.find(mod_name_id):
+            if case .some(local_hits) = scope.lookup_local(name_sym):
+                out = local_hits.copy()
+            elif (
+                scope.has_prelude_fallback
+                and scope.kind != ScopeKind.PRELUDE
+                and scope.name != PRELUDE_MODULE_NAME
+            ):
+                need_prelude = True
+
+        if need_prelude:
+            var prel_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
+            var p_res = db.fetch(_module_scope_key(prel_id), self)
+            if p_res.is_indeterminate():
+                return AnalysisResult[QueryPayload].indeterminate(p_res.reason)
+            if case .some(pscope) = self._module_scopes.find(prel_id):
+                var nm_text = self.sym_interner.resolve(name_sym)
+                if case .some(phits) = pscope.lookup_exported(
+                    name_sym, True, nm_text
+                ):
+                    out = phits.copy()
+
+        collect_overload_group(out)
+        var h = _hash_symbol_list(out)
+        self._resolve_cache[qk] = out^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:331 (attachDeclToParentNameTable)
+    def _eval_lookup_member(
+        mut self, mut db: QueryDb, owner_decl_id: DeclId, member_sym: SymId
+    ) -> AnalysisResult[QueryPayload]:
+        var qk = _lookup_member_key(owner_decl_id, member_sym)
+        var bind_opt = self._decl_bindings.find(owner_decl_id)
+        if not bind_opt:
+            var empty = List[ResolvedSymbol]()
+            var h = _hash_symbol_list(empty)
+            self._member_cache[qk] = empty^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+        var bind = bind_opt.value().copy()
+        var member_name = self.sym_interner.resolve(member_sym)
+        var out = List[ResolvedSymbol]()
+
+        if bind.base_decl_idx != INVALID_RAW_ID and self.base_image:
+            var b_res = db.read_input(_base_image_input_key())
+            if not b_res.is_known():
+                return AnalysisResult[QueryPayload].indeterminate(b_res.reason)
+            var base = self.base_image.value()
+            var target_decl_idx = bind.base_decl_idx
+            var hops = 0
+            # Follow alias chains (e.g. `Int -> SIMD[DType.int64, 1]`) with cycle cap.
+            while hops < 8:
+                var d_opt = base.decl_record(target_decl_idx)
+                if not d_opt:
+                    break
+                var drec = d_opt.value()
+                if drec.kind != CoreDeclKind.ALIAS.code:
+                    break
+                var ty_opt = base.type_record(drec.type_id)
+                if not ty_opt:
+                    break
+                var trec = ty_opt.value()
+                var tk = CoreTypeKind(trec.kind)
+                if (
+                    tk == CoreTypeKind.STRUCT
+                    or tk == CoreTypeKind.TRAIT
+                    or tk == CoreTypeKind.ENUM
+                    or tk == CoreTypeKind.UNION
+                    or tk == CoreTypeKind.ALIAS_REF
+                ) and trec.decl_id != INVALID_RAW_ID:
+                    if trec.decl_id == target_decl_idx:
+                        break
+                    target_decl_idx = trec.decl_id
+                    hops += 1
+                    continue
+                if tk == CoreTypeKind.SIMD and trec.decl_id != INVALID_RAW_ID:
+                    target_decl_idx = trec.decl_id
+                    hops += 1
+                    continue
+                break
+
+            if case .some(owner_rec) = base.decl_record(target_decl_idx):
+                if (
+                    owner_rec.kind == CoreDeclKind.MODULE.code
+                    or owner_rec.kind == CoreDeclKind.PACKAGE.code
+                ):
+                    self._ensure_base_index()
+                    var cands = base.lookup_decls_by_name(
+                        owner_rec.module_id, member_name
+                    )
+                    for i in range(len(cands)):
+                        var did = cands[i].raw
+                        if case .some(cd) = base.decl_record(did):
+                            if self._is_base_module_level_decl(
+                                base, cd.parent_decl
+                            ) and (
+                                cd.kind != CoreDeclKind.MODULE.code
+                                and cd.kind != CoreDeclKind.PACKAGE.code
+                            ):
+                                if case .some(sym) = self._register_base_decl(
+                                    did
+                                ):
+                                    out.append(sym.copy())
+                    if case .some(children) = self._base_mod_children.find(
+                        owner_rec.module_id
+                    ):
+                        for c in range(len(children)):
+                            if case .some(cm) = base.module_record(children[c]):
+                                if base.get_str(cm.name_sym) == member_name:
+                                    var cfq = String(
+                                        base.get_str(cm.qualified_name_sym)
+                                    )
+                                    out.append(
+                                        self._register_module_stub(
+                                            cfq, member_name
+                                        )
+                                    )
+                else:
+                    # Methods, nested aliases/types, and enum/union members.
+                    var cands = base.lookup_decls_by_name(
+                        owner_rec.module_id, member_name
+                    )
+                    for i in range(len(cands)):
+                        var did = cands[i].raw
+                        if case .some(cd) = base.decl_record(did):
+                            if cd.parent_decl == target_decl_idx:
+                                if case .some(sym) = self._register_base_decl(
+                                    did
+                                ):
+                                    out.append(sym.copy())
+                    # Fields stored in `owner_rec`'s field slice.
+                    var flds = base.decl_fields(target_decl_idx)
+                    for fi in range(len(flds)):
+                        var fname = base.get_str(flds[fi].name_sym)
+                        if fname == member_name:
+                            out.append(
+                                self._register_base_field(
+                                    owner_decl_id,
+                                    target_decl_idx,
+                                    owner_rec.module_id,
+                                    UInt32(fi),
+                                    String(fname),
+                                )
+                            )
+        elif (
+            bind.decl_kind == CoreDeclKind.MODULE.code
+            or bind.decl_kind == CoreDeclKind.PACKAGE.code
+        ) and bind.module_name.byte_length() > 0:
+            var mid = self._intern_mod_name(bind.module_name)
+            var ms_res = db.fetch(_module_scope_key(mid), self)
+            if ms_res.is_indeterminate():
+                return AnalysisResult[QueryPayload].indeterminate(ms_res.reason)
+            if case .some(mscope) = self._module_scopes.find(mid):
+                if case .some(hits) = mscope.lookup_exported(
+                    member_sym, False, member_name
+                ):
+                    out = hits.copy()
+        elif bind.file_id.is_valid() and bind.item_idx >= 0:
+            var it_res = db.fetch(_item_tree_key(bind.file_id), self)
+            if it_res.is_indeterminate():
+                return AnalysisResult[QueryPayload].indeterminate(it_res.reason)
+            if case .some(tree) = self._item_trees.find(bind.file_id):
+                var child_idxs = tree.find_by_name(
+                    member_sym, Int(bind.item_idx)
+                )
+                for ci in range(len(child_idxs)):
+                    var cidx = child_idxs[ci]
+                    var sym = self._register_source_item(
+                        bind.file_id,
+                        Int32(cidx),
+                        tree.items[cidx],
+                        owner_decl_id,
+                        bind.module_name,
+                    )
+                    out.append(sym^)
+                # Also gather methods from same-file `extension <OwnerName>:`.
+                var owner_name_sym = bind.name_sym
+                var ext_indices = List[Int]()
+                for i in range(len(tree.items)):
+                    if (
+                        tree.items[i].parent_idx < 0
+                        and tree.items[i].kind == ItemKind.EXTENSION
+                        and tree.items[i].name == owner_name_sym
+                    ):
+                        ext_indices.append(i)
+                for ei in range(len(ext_indices)):
+                    var e_children = tree.find_by_name(
+                        member_sym, ext_indices[ei]
+                    )
+                    for ci in range(len(e_children)):
+                        var cidx = e_children[ci]
+                        var sym = self._register_source_item(
+                            bind.file_id,
+                            Int32(cidx),
+                            tree.items[cidx],
+                            owner_decl_id,
+                            bind.module_name,
+                        )
+                        out.append(sym^)
+
+        collect_overload_group(out)
+        var h = _hash_symbol_list(out)
+        self._member_cache[qk] = out^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    def eval_query(
+        mut self, mut db: QueryDb, key: QueryKey
+    ) -> AnalysisResult[QueryPayload]:
+        """Dispatch demand-driven resolution queries executed by `QueryDb.fetch`."""
+        if key.kind == QUERY_KIND_ITEM_TREE:
+            return self._eval_item_tree(db, FileId(UInt32(key.raw_id)))
+        if key.kind == QUERY_KIND_MODULE_SCOPE:
+            return self._eval_module_scope(db, UInt32(key.raw_id))
+        if key.kind == QUERY_KIND_RESOLVE_PATH:
+            return self._eval_resolve_path(
+                db, UInt32(key.raw_id), SymId(UInt32(key.sub_id))
+            )
+        if key.kind == QUERY_KIND_LOOKUP_MEMBER:
+            return self._eval_lookup_member(
+                db, DeclId(UInt32(key.raw_id)), SymId(UInt32(key.sub_id))
+            )
+        return AnalysisResult[QueryPayload].indeterminate(
+            IndeterminateReason.UNSUPPORTED_OP
+        )
+
+
+struct ResolverContext(Deinitable, not Movable):
+    """Owns resolution state (`VfsStore`, `FrozenBaseImage`, interners, `QueryDb`)."""
+
+    var state: _ResolverState
+    var db: QueryDb
+
+    def __init__(
+        out self,
+        var vfs: VfsStore,
+        base_image: Optional[FrozenBaseImage] = None,
+        var include_roots: List[String] = List[String](),
+        working_dir: String = "",
+        disable_prebuilt: Bool = False,
+        cancel_token: CancelToken = CancelToken.none(),
+    ):
+        self.state = _ResolverState(
+            vfs^, base_image, include_roots^, working_dir, disable_prebuilt
+        )
+        self.db = QueryDb(cancel_token=cancel_token)
+
+    def add_include_root(mut self, root: String):
+        if root.byte_length() > 0:
+            self.state.include_roots.append(root)
+
+    def set_working_dir(mut self, dir_path: String):
+        self.state.working_dir = dir_path
+
+    def set_base_image(mut self, image: FrozenBaseImage):
+        self.state.base_image = Optional(image)
+        self.state._base_indexed = False
+        self.state._base_mod_name_to_id.clear()
+        self.state._base_mod_children.clear()
+        var bkey = _base_image_input_key()
+        var bh = ValueHash.from_pair(
+            image.header().payload_checksum, image.header().source_checksum
+        )
+        _ = self.db.set_input(
+            bkey, bh, QueryDurability.HIGH, QueryPayload.empty()
+        )
+
+    def set_cancel_token(mut self, token: CancelToken):
+        self.db.set_cancel_token(token)
+
+    def sym_name(self, id: SymId) -> String:
+        return self.state.sym_interner.resolve(id)
+
+    def intern_sym(self, text: StringSpan[_]) -> SymId:
+        return self.state.sym_interner.intern(text)
+
+    def open_overlay(mut self, path: String, text: String) -> FileId:
+        var fid = self.state.vfs.open_overlay(path, text)
+        self.state._sync_single_file_input(self.db, fid)
+        return fid
+
+    def update_overlay(mut self, file_id: FileId, text: String) -> Bool:
+        var changed = self.state.vfs.update_overlay(file_id, text)
+        self.state._sync_single_file_input(self.db, file_id)
+        return changed
+
+    def green_tree_for_file(self, file_id: FileId) -> Optional[GreenTree]:
+        if case .some(gt) = self.state._green_trees.find(file_id):
+            return Optional(gt.copy())
+        return None
+
+
+# ===-----------------------------------------------------------------------===#
+# Public Demand-Driven Query API
+# ===-----------------------------------------------------------------------===#
+
+
+def list_module_files(ctx: ResolverContext, path_or_dir: String) -> List[String]:
+    """Deterministically discover and sort `.mojo`/`.🔥` files under `path_or_dir`."""
+    return list_module_files_impl(ctx.state.vfs, path_or_dir)
+
+
+# upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:1100 (createModuleState)
+def load_module_item_tree(
+    mut ctx: ResolverContext, file_id: FileId
+) -> AnalysisResult[ItemTree]:
+    """Load and memoize a source file's header-only `ItemTree` via `query_db`."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    ctx.state._sync_single_file_input(ctx.db, file_id)
+    var qres = ctx.db.fetch(_item_tree_key(file_id), ctx.state)
+    if qres.is_indeterminate():
+        return AnalysisResult[ItemTree].indeterminate(
+            qres.reason, qres.diag_id
+        )
+    if qres.is_failed():
+        return AnalysisResult[ItemTree].failed(qres.diag_id)
+    if case .some(tree) = ctx.state._item_trees.find(file_id):
+        return AnalysisResult[ItemTree].known(tree.copy())
+    return AnalysisResult[ItemTree].indeterminate(
+        IndeterminateReason.UPSTREAM_ERROR
+    )
+
+
+# upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:830 (importModuleState)
+def module_scope(
+    mut ctx: ResolverContext, module_name: String
+) -> AnalysisResult[ModuleScope]:
+    """Resolve and memoize `module_name`'s `ModuleScope` via `query_db`."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    var mod_id = ctx.state._intern_mod_name(module_name)
+    var qres = ctx.db.fetch(_module_scope_key(mod_id), ctx.state)
+    if qres.is_indeterminate():
+        return AnalysisResult[ModuleScope].indeterminate(
+            qres.reason, qres.diag_id
+        )
+    if qres.is_failed():
+        return AnalysisResult[ModuleScope].failed(qres.diag_id)
+    if case .some(scope) = ctx.state._module_scopes.find(mod_id):
+        return AnalysisResult[ModuleScope].known(scope.copy())
+    return AnalysisResult[ModuleScope].indeterminate(
+        IndeterminateReason.UNRESOLVED_IMPORT
+    )
+
+
+# upstream: Mojo/lib/MojoParser/DeclResolver.cpp:331 (attachDeclToParentNameTable)
+# upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1357 (importDeclFromModule)
+def resolve_path(
+    mut ctx: ResolverContext, scope: ModuleScope, name: String
+) -> AnalysisResult[List[ResolvedSymbol]]:
+    """Resolve a simple or dotted `name` inside `scope` (with prelude fallback)."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
+        ctx.db.stats.cancel_count += UInt64(1)
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            IndeterminateReason.CANCELLED
+        )
+
+    var segs = _split_segments(name)
+    if len(segs) == 0:
+        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+
+    var head = segs[0]
+    var head_sym = ctx.state.sym_interner.intern(head)
+    var current: List[ResolvedSymbol]
+
+    # Route named module scopes through `query_db` for automatic dep tracking & cutoff.
+    if (
+        scope.kind == ScopeKind.SOURCE_MODULE
+        or scope.kind == ScopeKind.BASE_MODULE
+        or scope.kind == ScopeKind.PRELUDE
+    ) and scope.name.byte_length() > 0:
+        var mod_id = ctx.state._intern_mod_name(scope.name)
+        var qk = _resolve_path_key(mod_id, head_sym)
+        var qres = ctx.db.fetch(qk, ctx.state)
+        if qres.is_indeterminate():
+            return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                qres.reason, qres.diag_id
+            )
+        if qres.is_failed():
+            return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+        if case .some(cached) = ctx.state._resolve_cache.find(qk):
+            current = cached.copy()
+        else:
+            current = List[ResolvedSymbol]()
+    else:
+        if case .some(hits) = scope.lookup_local(head_sym):
+            current = hits.copy()
+        elif scope.has_prelude_fallback:
+            var prel_res = module_scope(ctx, String(PRELUDE_MODULE_NAME))
+            if prel_res.is_indeterminate():
+                return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                    prel_res.reason, prel_res.diag_id
+                )
+            if prel_res.is_known():
+                if case .some(phits) = prel_res.value.value().lookup_exported(
+                    head_sym, True, head
+                ):
+                    current = phits.copy()
+                else:
+                    current = List[ResolvedSymbol]()
+            else:
+                current = List[ResolvedSymbol]()
+        else:
+            current = List[ResolvedSymbol]()
+
+    # Resolve any trailing `.member` segments.
+    for idx in range(1, len(segs)):
+        if len(current) == 0:
+            return AnalysisResult[List[ResolvedSymbol]].known(
+                List[ResolvedSymbol]()
+            )
+        var seg = segs[idx]
+        var next_hits = List[ResolvedSymbol]()
+        for ci in range(len(current)):
+            var cand = current[ci].copy()
+            if cand.is_module_like() and cand.target_module.byte_length() > 0:
+                var ms_res = module_scope(ctx, cand.target_module)
+                if ms_res.is_indeterminate():
+                    return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                        ms_res.reason, ms_res.diag_id
+                    )
+                if ms_res.is_known():
+                    var s_sym = ctx.state.sym_interner.intern(seg)
+                    if case .some(sub_hits) = ms_res.value.value().lookup_exported(
+                        s_sym, False, seg
+                    ):
+                        for si in range(len(sub_hits)):
+                            next_hits.append(sub_hits[si].copy())
+            elif cand.decl_id.is_valid():
+                var mem_res = lookup_member(ctx, cand.decl_id, seg)
+                if mem_res.is_indeterminate():
+                    return mem_res^
+                if mem_res.is_known():
+                    var mlist = mem_res.value.value().copy()
+                    for mi in range(len(mlist)):
+                        next_hits.append(mlist[mi].copy())
+        collect_overload_group(next_hits)
+        current = next_hits^
+
+    return AnalysisResult[List[ResolvedSymbol]].known(current^)
+
+
+# upstream: Mojo/lib/MojoParser/DeclResolver.cpp:331 (attachDeclToParentNameTable)
+def lookup_member(
+    mut ctx: ResolverContext, owner_decl_id: DeclId, member_name: String
+) -> AnalysisResult[List[ResolvedSymbol]]:
+    """Look up `member_name` (methods, fields, nested decls, extensions) on `owner_decl_id`."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    var mem_sym = ctx.state.sym_interner.intern(member_name)
+    var qk = _lookup_member_key(owner_decl_id, mem_sym)
+    var qres = ctx.db.fetch(qk, ctx.state)
+    if qres.is_indeterminate():
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            qres.reason, qres.diag_id
+        )
+    if qres.is_failed():
+        return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+    if case .some(cached) = ctx.state._member_cache.find(qk):
+        return AnalysisResult[List[ResolvedSymbol]].known(cached.copy())
+    return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
