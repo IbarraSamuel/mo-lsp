@@ -630,6 +630,126 @@ def test_ast_views() raises:
     assert_true(saw_enum and saw_union and saw_ext)
 
 
+def _count_diag_code(diags: List[SyntaxDiagnostic], code: String) -> Int:
+    var n = 0
+    for i in range(len(diags)):
+        if diags[i].code == code:
+            n += 1
+    return n
+
+
+def _repeat_str(s: String, count: Int) -> String:
+    var out = String()
+    for _ in range(count):
+        out.write(s)
+    return out^
+
+
+def test_expr_nesting_limit() raises:
+    # 1. Default limit (1000): 1000 operands (999 `+`) passes with 0 errors.
+    var chain_1000 = String("def ok(x: Int) -> Int:\n    return x")
+    chain_1000.write(_repeat_str(" + x", 999))
+    chain_1000.write("\n")
+    var t_ok = parse_source(chain_1000, PARSE_FULL)
+    assert_true(t_ok.render_bytes_eq(chain_1000), "chain_1000 lossless")
+    assert_equal(
+        _count_diag_code(t_ok.diagnostics[], "E_EXPR_TOO_DEEP"),
+        0,
+        "chain of 1000 operands must pass default limit 1000",
+    )
+
+    # 2. Default limit (1000): 1010 operands (1009 `+`) emits exactly 1 error.
+    var chain_1010 = String("def bad(x: Int) -> Int:\n    return x")
+    chain_1010.write(_repeat_str(" + x", 1009))
+    chain_1010.write("\n")
+    var t_bad_chain = parse_source(chain_1010, PARSE_FULL)
+    assert_true(
+        t_bad_chain.render_bytes_eq(chain_1010), "chain_1010 lossless"
+    )
+    assert_equal(
+        _count_diag_code(t_bad_chain.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "chain of 1010 operands must emit 1 E_EXPR_TOO_DEEP",
+    )
+    assert_equal(
+        t_bad_chain.diagnostics[][0].message,
+        "expression is nested too deeply; split it into smaller expressions",
+        "exact upstream message wording",
+    )
+
+    # 3. Default limit (1000): 1010 nested parens does not crash and stays lossless.
+    var parens_1010 = String("def p(x: Int) -> Int:\n    return ")
+    parens_1010.write(_repeat_str("(", 1010))
+    parens_1010.write("x")
+    parens_1010.write(_repeat_str(")", 1010))
+    parens_1010.write("\n")
+    var t_parens = parse_source(parens_1010, PARSE_FULL)
+    assert_true(t_parens.render_bytes_eq(parens_1010), "parens_1010 lossless")
+    assert_equal(
+        _count_diag_code(t_parens.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "1010 nested parens must emit 1 E_EXPR_TOO_DEEP",
+    )
+
+    # 4. Default limit (1000): right-nested `x + (x + ...)` (510 levels).
+    var right_510 = String("def r(x: Int) -> Int:\n    return ")
+    right_510.write(_repeat_str("x + (", 510))
+    right_510.write("x")
+    right_510.write(_repeat_str(")", 510))
+    right_510.write("\n")
+    var t_right = parse_source(right_510, PARSE_FULL)
+    assert_true(t_right.render_bytes_eq(right_510), "right_510 lossless")
+    assert_equal(
+        _count_diag_code(t_right.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "right-nested 510 levels must emit 1 E_EXPR_TOO_DEEP",
+    )
+
+    # 5. Custom limit (20): 20 operands passes, 21 operands and 22 parens fail.
+    var c20 = String("def c20(x: Int) -> Int:\n    return x")
+    c20.write(_repeat_str(" + x", 19))
+    c20.write("\n")
+    var t_c20 = parse_source(c20, PARSE_FULL, 20)
+    assert_equal(
+        _count_diag_code(t_c20.diagnostics[], "E_EXPR_TOO_DEEP"),
+        0,
+        "20 operands must pass limit 20",
+    )
+    var c21 = String("def c21(x: Int) -> Int:\n    return x")
+    c21.write(_repeat_str(" + x", 20))
+    c21.write("\n")
+    var t_c21 = parse_source(c21, PARSE_FULL, 20)
+    assert_equal(
+        _count_diag_code(t_c21.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "21 operands must fail limit 20",
+    )
+    var p22 = String("def p22(x: Int) -> Int:\n    return ")
+    p22.write(_repeat_str("(", 22))
+    p22.write("x")
+    p22.write(_repeat_str(")", 22))
+    p22.write("\n")
+    var t_p22 = parse_source(p22, PARSE_FULL, 20)
+    assert_true(t_p22.render_bytes_eq(p22), "p22 lossless")
+    assert_equal(
+        _count_diag_code(t_p22.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "22 parens must fail limit 20",
+    )
+
+    # 6. Wide comma-separated list (1200 siblings) must NOT trigger nesting limit.
+    var wide = String("def wide() -> List[Int]:\n    return [0")
+    wide.write(_repeat_str(", 1", 1200))
+    wide.write("]\n")
+    var t_wide = parse_source(wide, PARSE_FULL)
+    assert_true(t_wide.render_bytes_eq(wide), "wide list lossless")
+    assert_equal(
+        _count_diag_code(t_wide.diagnostics[], "E_EXPR_TOO_DEEP"),
+        0,
+        "wide sibling list must not trigger E_EXPR_TOO_DEEP",
+    )
+
+
 def main() raises:
     var runner = TestRunner("test_cst")
     runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
@@ -641,4 +761,5 @@ def main() raises:
     runner.run("lazy_modes", test_lazy_modes)
     runner.run("incremental_reparse_invariants", test_incremental_reparse_invariants)
     runner.run("ast_views", test_ast_views)
+    runner.run("expr_nesting_limit", test_expr_nesting_limit)
     runner.finish()

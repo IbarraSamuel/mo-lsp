@@ -20,10 +20,13 @@ from mo_v4.resolve.module_loader import (
     resolve_relative_module_name,
     std_prelude_manifest,
 )
+from mo_v4.resolve.std_reexports import std_package_reexports
 from mo_v4.resolve.resolver import (
     PRELUDE_MODULE_NAME,
     QUERY_KIND_LOOKUP_MEMBER,
+    QUERY_KIND_MODULE_DECLS,
     QUERY_KIND_MODULE_SCOPE,
+    QUERY_KIND_RESOLVE_EXPORT,
     QUERY_KIND_RESOLVE_PATH,
     ResolverContext,
     list_module_files,

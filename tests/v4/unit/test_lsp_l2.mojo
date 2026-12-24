@@ -1,0 +1,997 @@
+"""Unit & latency benchmark tests for L2 semantic LSP (`completion` & `semantic_features`)."""
+
+from std.collections import List, Optional
+from std.os.path import join
+from std.time import perf_counter_ns
+
+from mo_v4.base import (
+    FileId,
+    FileLineIndex,
+    LspPosition,
+    LspRange,
+    Severity,
+    StringInterner,
+)
+from mo_v4.lsp.completion import (
+    CompletionCache,
+    CompletionContextKind,
+    CompletionHooks,
+    analyze_completion_cursor,
+    compute_completions,
+    compute_completions_fast_block,
+    reparse_completion_block,
+    resolve_completion_item,
+)
+from mo_v4.lsp.protocol import (
+    LSP_HIGHLIGHT_READ,
+    LSP_HIGHLIGHT_WRITE,
+    LSP_INLAY_PARAMETER,
+    LSP_INLAY_TYPE,
+    LspCodeAction,
+    LspCompletionItem,
+    LspCompletionKind,
+    LspDiagnostic,
+    LspWorkspaceEdit,
+)
+from mo_v4.lsp.json import JsonDoc
+from mo_v4.lsp.semantic_features import (
+    WorkspaceFileDoc,
+    build_mention_index_snapshot,
+    compute_code_actions,
+    compute_document_highlight,
+    compute_implementation,
+    compute_inlay_hints,
+    compute_rename,
+    compute_signature_help,
+    compute_type_definition,
+    compute_workspace_references,
+    prepare_rename,
+)
+from mo_v4.lsp.server import LspServerV4, LspV4CliConfig
+from mo_v4.mojoc_base import FrozenBaseImage, default_cache_dir
+from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
+from mo_v4.vfs import InMemoryFileSystem, OsFileSystem, VfsStore
+
+from _harness import TestRunner, assert_equal, assert_false, assert_true
+
+
+def _load_cached_base_image() -> Optional[FrozenBaseImage]:
+    """Open the prebuilt `base_1.3.0_*.moimg` from cache without depending on `mo_v4.engine`."""
+    var dir = default_cache_dir()
+    var fs = OsFileSystem()
+    if not fs.is_dir(dir):
+        return None
+    try:
+        var entries = fs.list_dir(dir)
+        for i in range(len(entries)):
+            var nm = entries[i]
+            if nm.startswith("base_") and nm.endswith(".moimg"):
+                var full = join(dir, nm)
+                var img = FrozenBaseImage.open(full)
+                return Optional(img)
+    except:
+        pass
+    return None
+
+
+def _has_label(items: List[LspCompletionItem], target: String) -> Bool:
+    for i in range(len(items)):
+        if items[i].label == target:
+            return True
+    return False
+
+
+def _find_item(
+    items: List[LspCompletionItem], target: String
+) -> Optional[LspCompletionItem]:
+    for i in range(len(items)):
+        if items[i].label == target:
+            return Optional(items[i].copy())
+    return None
+
+
+def _has_action_title_substr(
+    actions: List[LspCodeAction], needle: String
+) -> Bool:
+    for i in range(len(actions)):
+        if needle in actions[i].title:
+            return True
+    return False
+
+
+def _sort_f64(mut vals: List[Float64]):
+    var n = len(vals)
+    for i in range(1, n):
+        var key = vals[i]
+        var j = i - 1
+        while j >= 0 and vals[j] > key:
+            vals[j + 1] = vals[j]
+            j -= 1
+        vals[j + 1] = key
+
+
+def test_completion_mode1_member_access() raises:
+    var bimg = _load_cached_base_image()
+    var src = String(
+        "trait Printable:\n"
+        "    def show(self) -> String:\n"
+        "        return \"\"\n"
+        "\n"
+        "@fieldwise_init\n"
+        "struct Point(Printable):\n"
+        "    var x: Int\n"
+        "    var y: Int\n"
+        "    def norm(self) -> Int:\n"
+        "        return self.x + self.y\n"
+        "\n"
+        "struct Segment:\n"
+        "    var start: Point\n"
+        "\n"
+        "def demo(p: Point, seg: Segment, s: String, n: Int):\n"
+        "    var a = p.\n"
+        "    var b = seg.start.\n"
+        "    var c = s.\n"
+        "    var d = n.\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(1)), tree, interner)
+    var cache = CompletionCache()
+
+    # Local struct fields + method + inherited trait method.
+    var r_p = compute_completions(
+        String("/demo.mojo"), src, li, LspPosition(UInt32(15), UInt32(14)),
+        tree, itree, interner, cache, bimg, None,
+    )
+    assert_true(_has_label(r_p.items, String("x")), "expected Point.x")
+    assert_true(_has_label(r_p.items, String("y")), "expected Point.y")
+    assert_true(_has_label(r_p.items, String("norm")), "expected Point.norm")
+    assert_true(_has_label(r_p.items, String("show")), "expected inherited Printable.show")
+
+    # Chained member access `seg.start.`.
+    var r_chain = compute_completions(
+        String("/demo.mojo"), src, li, LspPosition(UInt32(16), UInt32(22)),
+        tree, itree, interner, cache, bimg, None,
+    )
+    assert_true(_has_label(r_chain.items, String("norm")), "expected Segment.start.norm")
+
+    # BaseImage `String.` and alias-unwrapped `Int.` (if cached base image available).
+    if bimg:
+        var r_s = compute_completions(
+            String("/demo.mojo"), src, li, LspPosition(UInt32(17), UInt32(14)),
+            tree, itree, interner, cache, bimg, None, CompletionHooks(), 500,
+        )
+        assert_true(len(r_s.items) > 0, "expected String members from BaseImage")
+        assert_true(_has_label(r_s.items, String("byte_length")) or _has_label(r_s.items, String("startswith")), "expected String method")
+
+        var r_n = compute_completions(
+            String("/demo.mojo"), src, li, LspPosition(UInt32(18), UInt32(14)),
+            tree, itree, interner, cache, bimg, None,
+        )
+        assert_true(len(r_n.items) > 0, "expected Int members from alias-unwrapped SIMD")
+
+
+def test_completion_mode2_contextual_dot() raises:
+    var src = String(
+        "enum Color:\n"
+        "    case Red\n"
+        "    case Green\n"
+        "    case Blue\n"
+        "\n"
+        "def paint(c: Color) -> Color:\n"
+        "    var chosen: Color = .\n"
+        "    match c:\n"
+        "        case .\n"
+        "            pass\n"
+        "    return .\n"
+        "\n"
+        "def call_site():\n"
+        "    _ = paint(.\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(2)), tree, interner)
+    var cache = CompletionCache()
+
+    # `var chosen: Color = .`
+    var r_assign = compute_completions(
+        String("/color.mojo"), src, li, LspPosition(UInt32(6), UInt32(25)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_true(_has_label(r_assign.items, String("Red")), "expected .Red")
+    assert_true(_has_label(r_assign.items, String("Green")), "expected .Green")
+    assert_true(_has_label(r_assign.items, String("Blue")), "expected .Blue")
+
+    # `case .` inside `match c:`
+    var r_case = compute_completions(
+        String("/color.mojo"), src, li, LspPosition(UInt32(8), UInt32(14)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_true(_has_label(r_case.items, String("Red")), "expected .Red in case")
+
+    # `return .`
+    var r_ret = compute_completions(
+        String("/color.mojo"), src, li, LspPosition(UInt32(10), UInt32(12)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_true(_has_label(r_ret.items, String("Blue")), "expected .Blue in return")
+
+    # `paint(.`
+    var r_arg = compute_completions(
+        String("/color.mojo"), src, li, LspPosition(UInt32(13), UInt32(15)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_true(_has_label(r_arg.items, String("Green")), "expected .Green in call arg")
+
+
+def test_completion_mode3_imports() raises:
+    var bimg = _load_cached_base_image()
+    var mem = InMemoryFileSystem()
+    mem.mkdir(String("/ws"))
+    mem.mkdir(String("/ws/mypkg"))
+    mem.write_file(String("/ws/mypkg/__init__.mojo"), String(""))
+    mem.write_file(String("/ws/mypkg/helpers.mojo"), String("def help():\n    pass\n"))
+    var vfs_opt = Optional(VfsStore(mem^))
+
+    var src = String(
+        "from std.col\n"
+        "from std.collections import Li\n"
+        "from mypkg import he\n"
+        "from std.collections import (\n"
+        "    Di\n"
+        ")\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(3)), tree, interner)
+    var cache = CompletionCache()
+    var hooks = CompletionHooks()
+    hooks.include_roots.append(String("/ws"))
+
+    var r_vfs = compute_completions(
+        String("/ws/main.mojo"), src, li, LspPosition(UInt32(2), UInt32(20)),
+        tree, itree, interner, cache, bimg, vfs_opt, hooks,
+    )
+    assert_true(_has_label(r_vfs.items, String("helpers")), "expected VFS module helpers")
+
+    if bimg:
+        var r_mod = compute_completions(
+            String("/ws/main.mojo"), src, li, LspPosition(UInt32(0), UInt32(12)),
+            tree, itree, interner, cache, bimg, vfs_opt, hooks,
+        )
+        assert_true(_has_label(r_mod.items, String("collections")), "expected std.collections")
+
+        var r_sym = compute_completions(
+            String("/ws/main.mojo"), src, li, LspPosition(UInt32(1), UInt32(30)),
+            tree, itree, interner, cache, bimg, vfs_opt, hooks,
+        )
+        assert_true(_has_label(r_sym.items, String("List")), "expected List from std.collections")
+
+        var r_multi = compute_completions(
+            String("/ws/main.mojo"), src, li, LspPosition(UInt32(4), UInt32(6)),
+            tree, itree, interner, cache, bimg, vfs_opt, hooks,
+        )
+        assert_true(_has_label(r_multi.items, String("Dict")), "expected Dict in multiline import")
+
+
+def test_completion_mode4_kwargs() raises:
+    var src = String(
+        "def draw(x: Int, y: Int, color: String = \"black\", width: Int = 1):\n"
+        "    pass\n"
+        "\n"
+        "@fieldwise_init\n"
+        "struct Box:\n"
+        "    var w: Int\n"
+        "    var h: Int\n"
+        "    def resize(mut self, dw: Int, dh: Int):\n"
+        "        pass\n"
+        "\n"
+        "def caller(mut b: Box):\n"
+        "    draw(1, color=\"red\", )\n"
+        "    b.resize(d\n"
+        "    var _ = Box(w\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(4)), tree, interner)
+    var cache = CompletionCache()
+
+    # `draw(1, color="red", ` -> skips `x` (pos) and `color` (used kw), suggests `y=` & `width=`!
+    var r_draw = compute_completions(
+        String("/kw.mojo"), src, li, LspPosition(UInt32(11), UInt32(25)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_false(_has_label(r_draw.items, String("x=")), "x already supplied positionally")
+    assert_false(_has_label(r_draw.items, String("color=")), "color already supplied as kwarg")
+    assert_true(_has_label(r_draw.items, String("y=")), "expected y=")
+    assert_true(_has_label(r_draw.items, String("width=")), "expected width=")
+
+    # `b.resize(d` -> skips `self`, suggests `dw=` & `dh=`
+    var r_meth = compute_completions(
+        String("/kw.mojo"), src, li, LspPosition(UInt32(12), UInt32(14)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_false(_has_label(r_meth.items, String("self=")), "self must be skipped")
+    assert_true(_has_label(r_meth.items, String("dw=")), "expected dw=")
+    assert_true(_has_label(r_meth.items, String("dh=")), "expected dh=")
+
+    # `@fieldwise_init` struct constructor `Box(w`
+    var r_ctor = compute_completions(
+        String("/kw.mojo"), src, li, LspPosition(UInt32(13), UInt32(17)),
+        tree, itree, interner, cache, None, None,
+    )
+    assert_true(_has_label(r_ctor.items, String("w=")), "expected Box constructor w=")
+
+
+def test_completion_mode5_lexical_and_resolve() raises:
+    var bimg = _load_cached_base_image()
+    var src = String(
+        "# Adds two integers together.\n"
+        "def my_adder(alpha: Int, beta: Int) -> Int:\n"
+        "    var local_acc = alpha + beta\n"
+        "    # loc\n"
+        "    var s = \"loc\"\n"
+        "    return loc\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(5)), tree, interner)
+    var cache = CompletionCache()
+
+    # Inside comment -> empty list.
+    var r_cmt = compute_completions(
+        String("/lex.mojo"), src, li, LspPosition(UInt32(3), UInt32(9)),
+        tree, itree, interner, cache, bimg, None,
+    )
+    assert_equal(len(r_cmt.items), 0, "no completion in comment")
+
+    # Inside string literal -> empty list.
+    var r_str = compute_completions(
+        String("/lex.mojo"), src, li, LspPosition(UInt32(4), UInt32(16)),
+        tree, itree, interner, cache, bimg, None,
+    )
+    assert_equal(len(r_str.items), 0, "no completion in string")
+
+    # Lexical prefix `loc` -> local `local_acc`
+    var r_loc = compute_completions(
+        String("/lex.mojo"), src, li, LspPosition(UInt32(5), UInt32(14)),
+        tree, itree, interner, cache, bimg, None,
+    )
+    assert_true(_has_label(r_loc.items, String("local_acc")), "expected local_acc")
+
+    # Module decl + lazy `completionItem/resolve`
+    var r_mod = compute_completions(
+        String("/lex.mojo"), src, li, LspPosition(UInt32(5), UInt32(11)),
+        tree, itree, interner, cache, bimg, None, CompletionHooks(), 500,
+    )
+    var add_item_opt = _find_item(r_mod.items, String("my_adder"))
+    assert_true(Bool(add_item_opt), "expected module decl my_adder")
+    var resolved = resolve_completion_item(
+        add_item_opt.value(), src, tree, itree, interner, bimg
+    )
+    assert_true("def my_adder" in resolved.detail, String("got detail: ", resolved.detail))
+    assert_true(Bool(resolved.docstring), "expected docstring on resolved CST item")
+    assert_true("Adds two integers" in resolved.docstring.value())
+
+    # Prelude + BaseImage lazy resolve
+    if bimg:
+        var str_opt = _find_item(r_mod.items, String("String"))
+        assert_true(Bool(str_opt), "expected prelude String")
+        var str_res = resolve_completion_item(
+            str_opt.value(), src, tree, itree, interner, bimg
+        )
+        assert_true("String" in str_res.detail, str_res.detail)
+        assert_true(Bool(str_res.docstring))
+        assert_true("mojoc://" in str_res.docstring.value())
+
+    # Keywords present when empty prefix
+    assert_true(_has_label(r_mod.items, String("return")), "expected keyword return")
+    assert_true(_has_label(r_mod.items, String("comptime")), "expected keyword comptime")
+
+    # Verify incremental block slice helper returns only enclosing function
+    var blk = reparse_completion_block(None, src, Int(li.byte_offset_from_utf16(src, LspPosition(UInt32(5), UInt32(14)))), prefix_only=True)
+    assert_true(Int(blk.text_len()) < src.byte_length(), "prefix block slice smaller than file")
+
+
+def test_completion_latency_p99() raises:
+    """Benchmark fast completion path over a 1000-line file; verify p99 <= 10.0 ms."""
+    var bimg = _load_cached_base_image()
+    var src = String(
+        "enum Mode:\n"
+        "    case Fast\n"
+        "    case Safe\n"
+        "    case Debug\n"
+        "\n"
+        "struct Metric:\n"
+        "    var count: Int\n"
+        "    var label: String\n"
+        "    def bump(mut self, delta: Int) -> Int:\n"
+        "        return self.count + delta\n"
+        "\n"
+    )
+    for i in range(250):
+        src.write("def helper_")
+        src.write(i)
+        src.write("(a: Int, b: Int) -> Int:\n    var tmp = a + b\n    return tmp\n\n")
+    src.write(
+        "def target_fn(mut m: Metric, mode: Mode):\n"
+        "    var local_val = m.count\n"
+        "    var _ = m.\n"
+        "    var next_m: Mode = .\n"
+        "    _ = m.bump(\n"
+        "    _ = loc\n"
+    )
+    var li = FileLineIndex(src)
+    var total_lines = li.line_count()
+    var p_member = LspPosition(UInt32(total_lines - 5), UInt32(14))
+    var p_dot = LspPosition(UInt32(total_lines - 4), UInt32(22))
+    var p_kw = LspPosition(UInt32(total_lines - 3), UInt32(15))
+    var p_lex = LspPosition(UInt32(total_lines - 2), UInt32(11))
+
+    var cache = CompletionCache()
+    if bimg:
+        cache.ensure_base_modules(bimg.value())
+
+    # Warm-up pass
+    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_member, cache, bimg, None)
+    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_dot, cache, bimg, None)
+    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_kw, cache, bimg, None)
+    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_lex, cache, bimg, None)
+
+    var samples = List[Float64](capacity=160)
+    for _ in range(40):
+        var t0 = perf_counter_ns()
+        var r0 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_member, cache, bimg, None)
+        var t1 = perf_counter_ns()
+        assert_true(len(r0.items) >= 0)
+        samples.append(Float64(t1 - t0) / 1_000_000.0)
+
+        var t2 = perf_counter_ns()
+        var r1 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_dot, cache, bimg, None)
+        var t3 = perf_counter_ns()
+        assert_true(len(r1.items) >= 0)
+        samples.append(Float64(t3 - t2) / 1_000_000.0)
+
+        var t4 = perf_counter_ns()
+        var r2 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_kw, cache, bimg, None)
+        var t5 = perf_counter_ns()
+        assert_true(len(r2.items) >= 0)
+        samples.append(Float64(t5 - t4) / 1_000_000.0)
+
+        var t6 = perf_counter_ns()
+        var r3 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_lex, cache, bimg, None)
+        var t7 = perf_counter_ns()
+        assert_true(len(r3.items) > 0)
+        samples.append(Float64(t7 - t6) / 1_000_000.0)
+
+    _sort_f64(samples)
+    var n = len(samples)
+    var p50 = samples[(n * 50) // 100]
+    var p95 = samples[(n * 95) // 100]
+    var p99 = samples[(n * 99) // 100]
+    print("  [completion bench] n=", n, "lines=", total_lines, "p50=", p50, "ms p95=", p95, "ms p99=", p99, "ms")
+    assert_true(p99 <= 10.0, String("completion p99 exceeded 10 ms: ", p99))
+
+
+def test_signature_help() raises:
+    var src = String(
+        "def combine(a: Int) -> Int:\n"
+        "    return a\n"
+        "\n"
+        "def combine(a: Int, b: Int, scale: Int = 1) -> Int:\n"
+        "    return (a + b) * scale\n"
+        "\n"
+        "struct Acc:\n"
+        "    var total: Int\n"
+        "    def add(mut self, value: Int, weight: Int = 1):\n"
+        "        pass\n"
+        "\n"
+        "def use_all(mut acc: Acc):\n"
+        "    _ = combine(1, 2)\n"
+        "    acc.add(10, )\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(6)), tree, interner)
+
+    # `combine(1, 2)` cursor at `2` -> picks 3-param overload, active_parameter == 1
+    var sh = compute_signature_help(
+        src, li, LspPosition(UInt32(12), UInt32(18)), tree, itree, interner
+    )
+    assert_true(Bool(sh), "expected signatureHelp for combine")
+    assert_equal(len(sh.value().signatures), 2, "expected 2 overloads")
+    assert_equal(sh.value().active_signature, 1, "expected 3-arg overload selected")
+    assert_equal(sh.value().active_parameter, 1, "expected activeParameter=1")
+
+    # `acc.add(10, )` cursor after comma -> strips self, active_parameter == 1 (`weight`)
+    var sh_m = compute_signature_help(
+        src, li, LspPosition(UInt32(13), UInt32(16)), tree, itree, interner
+    )
+    assert_true(Bool(sh_m), "expected signatureHelp for acc.add")
+    assert_equal(len(sh_m.value().signatures[0].parameters), 2, "self must be stripped")
+    assert_equal(sh_m.value().active_parameter, 1)
+
+
+def test_inlay_hints() raises:
+    var src = String(
+        "@fieldwise_init\n"
+        "struct Pair:\n"
+        "    var first: Int\n"
+        "    var second: Int\n"
+        "\n"
+        "def add_xy(width: Int, height: Int) -> Int:\n"
+        "    return width + height\n"
+        "\n"
+        "def main():\n"
+        "    var count = 42\n"
+        "    var title = \"ok\"\n"
+        "    var explicit: Int = 7\n"
+        "    var p = Pair(1, 2)\n"
+        "    _ = add_xy(10, height=20)\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(7)), tree, interner)
+    var full = LspRange(LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(20), UInt32(0)))
+    var hints = compute_inlay_hints(src, li, full, tree, itree, interner)
+
+    var saw_int = False
+    var saw_str = False
+    var saw_pair = False
+    var saw_width_param = False
+    var saw_height_param = False
+    var saw_explicit_line = False
+
+    for i in range(len(hints)):
+        ref h = hints[i]
+        if h.kind == LSP_INLAY_TYPE:
+            if h.position.line == UInt32(9) and h.label == ": Int":
+                saw_int = True
+            if h.position.line == UInt32(10) and h.label == ": String":
+                saw_str = True
+            if h.position.line == UInt32(11):
+                saw_explicit_line = True
+            if h.position.line == UInt32(12) and h.label == ": Pair":
+                saw_pair = True
+        elif h.kind == LSP_INLAY_PARAMETER:
+            if h.label == "width: ":
+                saw_width_param = True
+            if h.label == "height: ":
+                saw_height_param = True
+
+    assert_true(saw_int, "expected ': Int' inlay hint")
+    assert_true(saw_str, "expected ': String' inlay hint")
+    assert_false(saw_explicit_line, "must not hint explicitly typed var")
+    assert_true(saw_pair, "expected ': Pair' inlay hint")
+    assert_true(saw_width_param, "expected 'width: ' parameter hint")
+    assert_false(saw_height_param, "must not hint explicit kwarg height=")
+
+
+def test_references_rename_and_highlight() raises:
+    var bimg = _load_cached_base_image()
+    var src_a = String(
+        "def compute_total(val: Int) -> Int:\n"
+        "    var acc = val\n"
+        "    acc += 1\n"
+        "    var ok = acc == 2\n"
+        "    if ok:\n"
+        "        return acc\n"
+        "    return val\n"
+        "\n"
+        "def unrelated():\n"
+        "    var acc = 99\n"
+        "    _ = acc\n"
+    )
+    var src_b = String(
+        "from mod_a import compute_total\n"
+        "\n"
+        "def run() -> Int:\n"
+        "    return compute_total(41)\n"
+    )
+    var files = List[WorkspaceFileDoc]()
+    files.append(WorkspaceFileDoc(String("file:///mod_a.mojo"), String("/mod_a.mojo"), src_a, True))
+    files.append(WorkspaceFileDoc(String("file:///mod_b.mojo"), String("/mod_b.mojo"), src_b, False))
+    var mentions = build_mention_index_snapshot(files)
+    var li_a = FileLineIndex(src_a)
+    var tree_a = parse_source(src_a, PARSE_FULL)
+    var int_a = StringInterner()
+    var itree_a = extract_item_tree_from_tree(FileId(UInt32(8)), tree_a, int_a)
+
+    # Document highlight on local `acc` (line 1, col 8): 2 writes, 2 reads (NOT unrelated()!)
+    var hls = compute_document_highlight(
+        src_a, li_a, LspPosition(UInt32(1), UInt32(8)), tree_a, itree_a, int_a
+    )
+    assert_equal(len(hls), 4, "expected 4 highlights for local acc inside compute_total")
+    var writes = 0
+    var reads = 0
+    for i in range(len(hls)):
+        if hls[i].kind == LSP_HIGHLIGHT_WRITE:
+            writes += 1
+        elif hls[i].kind == LSP_HIGHLIGHT_READ:
+            reads += 1
+    assert_equal(writes, 2, "var acc + acc += 1 are writes")
+    assert_equal(reads, 2, "acc == 2 + return acc are reads")
+
+    # Workspace references on `compute_total` across open + unopened files
+    var refs_all = compute_workspace_references(
+        String("file:///mod_a.mojo"), src_a, li_a,
+        LspPosition(UInt32(0), UInt32(6)), files, True, Optional(mentions.copy())
+    )
+    assert_equal(len(refs_all), 3, "decl in mod_a + import & call in mod_b")
+    var refs_no_decl = compute_workspace_references(
+        String("file:///mod_a.mojo"), src_a, li_a,
+        LspPosition(UInt32(0), UInt32(6)), files, False, Optional(mentions.copy())
+    )
+    assert_equal(len(refs_no_decl), 2, "import & call without decl")
+
+    # Prepare rename guards
+    assert_false(
+        Bool(prepare_rename(src_a, li_a, LspPosition(UInt32(0), UInt32(1)), tree_a, itree_a, int_a, bimg)),
+        "must reject renaming keyword def",
+    )
+    var prep_ok = prepare_rename(
+        src_a, li_a, LspPosition(UInt32(0), UInt32(6)), tree_a, itree_a, int_a, bimg
+    )
+    assert_true(Bool(prep_ok))
+    assert_equal(prep_ok.value().placeholder, String("compute_total"))
+
+    # Rename collision & keyword guards
+    var r_kw = compute_rename(
+        String("file:///mod_a.mojo"), src_a, li_a, LspPosition(UInt32(0), UInt32(6)),
+        String("return"), files, bimg, Optional(mentions.copy())
+    )
+    assert_false(Bool(r_kw[0]), "cannot rename to keyword")
+
+    var r_coll = compute_rename(
+        String("file:///mod_a.mojo"), src_a, li_a, LspPosition(UInt32(0), UInt32(6)),
+        String("unrelated"), files, bimg, Optional(mentions.copy())
+    )
+    assert_false(Bool(r_coll[0]), "must guard collision with existing top-level decl")
+
+    # Valid workspace-wide rename
+    var r_ok = compute_rename(
+        String("file:///mod_a.mojo"), src_a, li_a, LspPosition(UInt32(0), UInt32(6)),
+        String("sum_total"), files, bimg, Optional(mentions.copy())
+    )
+    assert_true(Bool(r_ok[0]), r_ok[1])
+    var wedit = r_ok[0].value().copy()
+    assert_equal(len(wedit.uris), 2, "expected edits across both files")
+
+
+def test_type_definition_and_implementation() raises:
+    var bimg = _load_cached_base_image()
+    var src_types = String(
+        "trait Drawable:\n"
+        "    def draw(self):\n"
+        "        pass\n"
+        "\n"
+        "struct Circle(Drawable):\n"
+        "    var radius: Int\n"
+        "    def draw(self):\n"
+        "        pass\n"
+        "\n"
+        "struct Square(Copyable & Drawable):\n"
+        "    var side: Int\n"
+        "    def draw(self):\n"
+        "        pass\n"
+        "\n"
+        "__extension Circle:\n"
+        "    def area(self) -> Int:\n"
+        "        return self.radius * self.radius\n"
+        "\n"
+        "def render(c: Circle, s: String):\n"
+        "    _ = c\n"
+        "    _ = s\n"
+    )
+    var files = List[WorkspaceFileDoc]()
+    files.append(WorkspaceFileDoc(String("file:///shapes.mojo"), String("/shapes.mojo"), src_types, True))
+    var li = FileLineIndex(src_types)
+    var tree = parse_source(src_types, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(9)), tree, interner)
+
+    # `typeDefinition` on local `c` -> `struct Circle` at line 4
+    var td_c = compute_type_definition(
+        src_types, li, LspPosition(UInt32(19), UInt32(8)), tree, itree, interner, files, bimg
+    )
+    assert_true(Bool(td_c), "expected typeDefinition for c")
+    assert_false(td_c.value().is_mojoc)
+    assert_equal(td_c.value().location.value().range.start.line, UInt32(4))
+
+    # `typeDefinition` on `s: String` -> virtual `mojoc://` URI
+    if bimg:
+        var td_s = compute_type_definition(
+            src_types, li, LspPosition(UInt32(20), UInt32(8)), tree, itree, interner, files, bimg
+        )
+        assert_true(Bool(td_s), "expected typeDefinition for String param")
+        assert_true(td_s.value().is_mojoc)
+        assert_true(td_s.value().virtual_uri.value().startswith("mojoc://"))
+
+    # `implementation` on `trait Drawable` -> Circle + Square
+    var impls = compute_implementation(
+        src_types, li, LspPosition(UInt32(0), UInt32(8)), files, bimg
+    )
+    assert_true(len(impls) >= 2, "expected Circle and Square implementing Drawable")
+
+    # `implementation` on `struct Circle` -> `__extension Circle`
+    var exts = compute_implementation(
+        src_types, li, LspPosition(UInt32(4), UInt32(8)), files, bimg
+    )
+    assert_equal(len(exts), 1, "expected 1 __extension for Circle")
+    assert_equal(exts[0].location.value().range.start.line, UInt32(14))
+
+
+def test_code_actions_and_match_quickfix() raises:
+    var src = String(
+        "enum Color:\n"
+        "    case Red\n"
+        "    case Green\n"
+        "    case Blue\n"
+        "\n"
+        "alias OldInt = Int\n"
+        "fn legacy(borrowed x: Int, owned y: Int, inout z: Int):\n"
+        "    var colr: Color = .Red\n"
+        "    var color: Color = .Green\n"
+        "    var temp = 123\n"
+        "    match color:\n"
+        "        case .Red:\n"
+        "            pass\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(10)), tree, interner)
+
+    var diags = List[LspDiagnostic]()
+    diags.append(
+        LspDiagnostic(
+            String("file:///fix.mojo"),
+            LspRange(LspPosition(UInt32(7), UInt32(8)), LspPosition(UInt32(7), UInt32(12))),
+            Severity.ERROR,
+            String("E_UNKNOWN"),
+            String("use of unknown declaration 'colr'"),
+        )
+    )
+    diags.append(
+        LspDiagnostic(
+            String("file:///fix.mojo"),
+            LspRange(LspPosition(UInt32(9), UInt32(8)), LspPosition(UInt32(9), UInt32(12))),
+            Severity.WARNING,
+            String("W_UNUSED"),
+            String("unused variable 'temp'"),
+        )
+    )
+    diags.append(
+        LspDiagnostic(
+            String("file:///fix.mojo"),
+            LspRange(LspPosition(UInt32(9), UInt32(15)), LspPosition(UInt32(9), UInt32(18))),
+            Severity.ERROR,
+            String("E_COPY"),
+            String("value cannot be implicitly copied"),
+        )
+    )
+
+    var req = LspRange(LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(13), UInt32(0)))
+    var actions = compute_code_actions(
+        String("file:///fix.mojo"), src, li, req, diags, tree, itree, interner
+    )
+
+    # Check missing `match` cases quickfix inserts Green & Blue!
+    var saw_match_fix = False
+    for i in range(len(actions)):
+        if "Add missing match cases" in actions[i].title:
+            saw_match_fix = True
+            var edit = actions[i].edit.value().copy()
+            assert_true(len(edit.edits) == 1 and len(edit.edits[0]) == 1)
+            var txt = edit.edits[0][0].new_text
+            assert_true("case .Green:" in txt, "missing .Green in scaffold")
+            assert_true("case .Blue:" in txt, "missing .Blue in scaffold")
+            assert_false("case .Red:" in txt, "must not duplicate .Red")
+    assert_true(saw_match_fix, "expected missing match cases quickfix")
+    assert_true(_has_action_title_substr(actions, String("wildcard catch-all")))
+    assert_true(_has_action_title_substr(actions, String("alias")))
+    assert_true(_has_action_title_substr(actions, String("fn")))
+    assert_true(_has_action_title_substr(actions, String("borrowed")))
+    assert_true(_has_action_title_substr(actions, String("owned")))
+    assert_true(_has_action_title_substr(actions, String("inout")))
+    assert_true(_has_action_title_substr(actions, String("Did you mean 'color'")))
+    assert_true(_has_action_title_substr(actions, String("Prefix unused 'temp'")))
+    assert_true(_has_action_title_substr(actions, String(".copy()")))
+    assert_true(_has_action_title_substr(actions, String("^")))
+
+    # `only_kinds` filter excludes quickfixes when requesting `refactor`.
+    var only_ref = List[String]()
+    only_ref.append(String("refactor"))
+    var none_actions = compute_code_actions(
+        String("file:///fix.mojo"), src, li, req, diags, tree, itree, interner, only_ref
+    )
+    assert_equal(len(none_actions), 0, "refactor filter must exclude quickfix actions")
+
+
+def test_server_l2_dispatch() raises:
+    var bimg = _load_cached_base_image()
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var src = String(
+        "trait Drawable:\\n"
+        "    def draw(self):\\n"
+        "        pass\\n"
+        "\\n"
+        "@fieldwise_init\\n"
+        "struct Circle(Drawable):\\n"
+        "    var radius: Int\\n"
+        "    def draw(self):\\n"
+        "        pass\\n"
+        "\\n"
+        "def make_circle(r: Int) -> Circle:\\n"
+        "    var c = Circle(r)\\n"
+        "    var n = 42\\n"
+        "    return c\\n"
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"file:///srv.mojo","languageId":"mojo","version":1,"text":"',
+            src,
+            '"}}}',
+        )
+    )
+
+    # completion
+    var comp = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":13,"character":11}}}'
+        )
+    )
+    assert_equal(len(comp), 1)
+    assert_true('"label":"make_circle"' in comp[0], comp[0])
+
+    # completionItem/resolve
+    var cdoc = JsonDoc.parse(comp[0]).doc.copy()
+    var cres = cdoc.obj_get(cdoc.root, "result").value()
+    var citems = cdoc.obj_get_array(cres, "items").value()
+    var mc_json = String("")
+    for i in range(cdoc.arr_len(citems)):
+        var node = cdoc.arr_get(citems, i)
+        if cdoc.obj_get_string(node, "label").or_else(String("")) == "make_circle":
+            mc_json = cdoc.serialize_node(node)
+            break
+    assert_true(mc_json.byte_length() > 0, "expected make_circle item JSON")
+    var res_out = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":3,"method":"completionItem/resolve","params":', mc_json, '}')
+    )
+    assert_equal(len(res_out), 1)
+    assert_true("def make_circle" in res_out[0], res_out[0])
+
+    # signatureHelp on Circle(r)
+    var sh = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/signatureHelp",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":11,"character":19}}}'
+        )
+    )
+    assert_equal(len(sh), 1)
+    assert_true('"signatures":[' in sh[0], sh[0])
+
+    # inlayHint
+    var ih = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"textDocument/inlayHint",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"range":{"start":{"line":0,"character":0},"end":{"line":15,"character":0}}}}'
+        )
+    )
+    assert_equal(len(ih), 1)
+    assert_true(": Int" in ih[0], ih[0])
+
+    # references
+    var refs = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"textDocument/references",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":5,"character":8},"context":{"includeDeclaration":true}}}'
+        )
+    )
+    assert_equal(len(refs), 1)
+    assert_true('"uri":"file:///srv.mojo"' in refs[0], refs[0])
+
+    # documentHighlight
+    var hl = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"textDocument/documentHighlight",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":11,"character":8}}}'
+        )
+    )
+    assert_equal(len(hl), 1)
+    assert_true('"kind":3' in hl[0], hl[0])
+
+    # prepareRename + rename
+    var pr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"textDocument/prepareRename",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":10,"character":5}}}'
+        )
+    )
+    assert_equal(len(pr), 1)
+    assert_true('"placeholder":"make_circle"' in pr[0], pr[0])
+    var rn = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":9,"method":"textDocument/rename",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":10,"character":5},"newName":"create_circle"}}'
+        )
+    )
+    assert_equal(len(rn), 1)
+    assert_true('"newText":"create_circle"' in rn[0], rn[0])
+
+    # typeDefinition + implementation
+    var td = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":10,"method":"textDocument/typeDefinition",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":13,"character":11}}}'
+        )
+    )
+    assert_equal(len(td), 1)
+    assert_true('"line":5' in td[0], td[0])
+
+    var impl = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":11,"method":"textDocument/implementation",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"position":{"line":0,"character":8}}}'
+        )
+    )
+    assert_equal(len(impl), 1)
+    assert_true('"line":5' in impl[0], impl[0])
+
+    # codeAction (with client-sent unused diagnostic)
+    var ca = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":12,"method":"textDocument/codeAction",'
+            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
+            '"range":{"start":{"line":12,"character":8},"end":{"line":12,"character":9}},'
+            '"context":{"diagnostics":[{"range":{"start":{"line":12,"character":8},"end":{"line":12,"character":9}},'
+            '"severity":2,"code":"W_UNUSED","message":"unused variable \'n\'"}]}}}'
+        )
+    )
+    assert_equal(len(ca), 1)
+    assert_true("Prefix unused" in ca[0], ca[0])
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":13,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+    assert_equal(srv.exit_code, 0)
+
+
+def main() raises:
+    var r = TestRunner("mo_v4.lsp.l2")
+    r.run("completion_mode1_member_access", test_completion_mode1_member_access)
+    r.run("completion_mode2_contextual_dot", test_completion_mode2_contextual_dot)
+    r.run("completion_mode3_imports", test_completion_mode3_imports)
+    r.run("completion_mode4_kwargs", test_completion_mode4_kwargs)
+    r.run("completion_mode5_lexical_and_resolve", test_completion_mode5_lexical_and_resolve)
+    r.run("completion_latency_p99", test_completion_latency_p99)
+    r.run("signature_help", test_signature_help)
+    r.run("inlay_hints", test_inlay_hints)
+    r.run("references_rename_and_highlight", test_references_rename_and_highlight)
+    r.run("type_definition_and_implementation", test_type_definition_and_implementation)
+    r.run("code_actions_and_match_quickfix", test_code_actions_and_match_quickfix)
+    r.run("server_l2_dispatch", test_server_l2_dispatch)
+    r.finish()

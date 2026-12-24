@@ -1,18 +1,19 @@
 """V4 checking driver: BaseImage auto-cache, parallel ComputePool batching, and reusable single-file checking.
 
 Layer: `mo_v4.engine` (depends on `base`, `syntax`, `vfs`, `query_db`, `core_ir`,
-`mojoc_base`, `resolve`, `sig`, and `perno`).
+`mojoc_base`, `resolve`, `sig`, `sema_expr`, and `perno`).
 """
 
 from std.collections import Dict, ImmSpan, List, Optional
 from std.memory import Pointer
-from std.os.path import isfile
+from std.os.path import dirname, isfile
 from std.time import perf_counter_ns
 
 from mo_v4.base import (
     AnalysisStatus,
     CancelToken,
     DeclId,
+    DiagNote,
     DiagnosticEngine,
     FNV1A_64_OFFSET_BASIS,
     FileId,
@@ -43,6 +44,11 @@ from mo_v4.resolve import (
     load_module_item_tree,
     module_scope,
     parse_imports_from_cst,
+)
+from mo_v4.sema_expr import (
+    CheckBodyOptions,
+    LintConfig,
+    check_file_bodies,
 )
 from mo_v4.sig import (
     build_decl_signature_from_cst,
@@ -529,8 +535,14 @@ def _check_file_with_context(
         out.elapsed_ns = UInt64(perf_counter_ns() - t0)
         return out^
 
+    var effective_max_depth = (
+        config.max_expr_nesting_depth
+        if config.max_expr_nesting_depth > 0
+        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
     var line_idx = FileLineIndex(source_text)
-    var tree = parse_source(source_text, PARSE_FULL)
+    var tree = parse_source(source_text, PARSE_FULL, effective_max_depth)
+    var has_expr_too_deep = False
     ref syntax_diags = tree.diagnostics[]
     for i in range(len(syntax_diags)):
         ref sd = syntax_diags[i]
@@ -540,11 +552,21 @@ def _check_file_with_context(
             var lc = line_idx.line_col(sd.start_byte)
             line = lc[0]
             col = lc[1]
-        _ = out.diags.emit_error(
-            sd.code,
-            sd.message,
-            TextSpan(file_path, sd.start_byte, sd.end_byte, line, col),
-        )
+        var span = TextSpan(file_path, sd.start_byte, sd.end_byte, line, col)
+        var notes = List[DiagNote]()
+        if sd.code == "E_EXPR_TOO_DEEP":
+            has_expr_too_deep = True
+            notes.append(
+                DiagNote(
+                    String(
+                        "the nesting limit is ",
+                        effective_max_depth,
+                        "; raise it with --max-expr-nesting-depth",
+                    ),
+                    span,
+                )
+            )
+        _ = out.diags.emit_error(sd.code, sd.message, span, notes)
 
     if cancel.is_cancelled():
         out.cancelled = True
@@ -648,6 +670,33 @@ def _check_file_with_context(
                     _ = build_struct_layout_from_cst(
                         tree.arena[], entry, local_interner, DeclId.INVALID
                     )
+
+    # Bidirectional body checking & CoreIR emission via `mo_v4.sema_expr`.
+    # Lints remain opt-in (`enable_lints=False`) to preserve the CLI contract.
+    # Skip body checking if `parse_source` hit `max_expr_nesting_depth` so
+    # recursive expression checking cannot overflow the stack.
+    if not out.cancelled and not has_expr_too_deep:
+        var prev_wd = ctx.state.working_dir
+        if prev_wd.byte_length() == 0:
+            var fdir = dirname(file_path)
+            if fdir.byte_length() > 0:
+                ctx.set_working_dir(fdir)
+        var body_opts = CheckBodyOptions(
+            enable_lints=False,
+            file_path=file_path,
+            lint_config=LintConfig(enable_lints=False),
+        )
+        var body_res = check_file_bodies(
+            ctx, file_id, source_text, cancel, body_opts
+        )
+        if prev_wd.byte_length() == 0:
+            ctx.set_working_dir(prev_wd)
+        if cancel.is_cancelled():
+            out.cancelled = True
+        else:
+            ref body_diags = body_res[1]
+            for bi in range(len(body_diags)):
+                _ = out.diags.emit(body_diags[bi].copy())
 
     # Propagate any diagnostics recorded by `query_db` / `resolve`.
     for di in range(len(ctx.db.diagnostics.records)):

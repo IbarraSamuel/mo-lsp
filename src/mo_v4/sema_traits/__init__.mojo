@@ -1,0 +1,36 @@
+"""Public surface of `mo_v4.sema_traits` — trait conformance & `where` constraint solving."""
+
+from mo_v4.sema_traits.conformance import (
+    ConformanceResult,
+    ConformanceStatus,
+    ParsedConformanceEntry,
+    ParsedNominalInfo,
+    QUERY_KIND_CONFORMS,
+    QUERY_KIND_IS_SUBTRAIT,
+    canonicalize_trait_composition,
+    check_associated_type_requirements,
+    conforms,
+    conforms_by_name,
+    conforms_in_store,
+    is_subtrait,
+    is_subtrait_by_name,
+    merge_meta_type_bounds,
+    parse_nominal_info_from_cst,
+    reduce_trait_composition,
+    resolve_associated_type,
+)
+from mo_v4.sema_traits.constraints import (
+    TraitBound,
+    WhereClause,
+    attach_constraint_notes,
+    attr_conforms_to_trait_under_assumptions,
+    build_branch_assumption,
+    check_all_constraints,
+    check_where_clause,
+    de_short_circuit_cond,
+    emit_constraint_inconclusive_note,
+    get_trait_bound_from_assumptions,
+    parse_where_clause,
+    satisfies_trait_bound,
+    satisfies_trait_bound_by_name,
+)

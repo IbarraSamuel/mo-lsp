@@ -8,7 +8,7 @@ Layer: `mo_v4.resolve` (depends on `base`, `syntax`, `vfs`, `query_db`,
 # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp
 """
 
-from std.collections import Dict, List, Optional
+from std.collections import Dict, List, Optional, Set
 from std.os.path import basename, dirname, join
 
 from mo_v4.base import (
@@ -85,13 +85,17 @@ from .scope import (
     classify_symbol_visibility,
     collect_overload_group,
     is_internal_name,
+    is_visible_in_scope,
 )
+from .std_reexports import std_package_reexports
 
 
 # Query kinds assigned above `QUERY_KIND_USER_BASE` (100).
 comptime QUERY_KIND_MODULE_SCOPE: UInt16 = QUERY_KIND_USER_BASE + UInt16(1)
 comptime QUERY_KIND_RESOLVE_PATH: UInt16 = QUERY_KIND_USER_BASE + UInt16(2)
 comptime QUERY_KIND_LOOKUP_MEMBER: UInt16 = QUERY_KIND_USER_BASE + UInt16(3)
+comptime QUERY_KIND_MODULE_DECLS: UInt16 = QUERY_KIND_USER_BASE + UInt16(4)
+comptime QUERY_KIND_RESOLVE_EXPORT: UInt16 = QUERY_KIND_USER_BASE + UInt16(5)
 
 # Reserved input key representing the immutable `FrozenBaseImage` at HIGH durability.
 comptime _BASE_IMAGE_INPUT_RAW_ID: UInt64 = UInt64(0xFFFF_FFFF_FFFF_0001)
@@ -133,8 +137,11 @@ def _item_kind_to_decl_kind(k: ItemKind) -> UInt8:
 
 
 def _syntax_vis_to_core_vis(v: Visibility) -> UInt8:
+    # Leading-`_` declarations are internal (excluded from wildcard imports,
+    # still accessible within the same module and via explicit imports).
+    # upstream: Mojo/lib/MojoParser/MojoUtils.cpp:179 (LIT::isInternalName)
     if v == Visibility.PRIVATE:
-        return VIS_PRIVATE
+        return VIS_INTERNAL
     if v == Visibility.DUNDER:
         return VIS_PUBLIC
     return VIS_PUBLIC
@@ -150,6 +157,18 @@ def _file_input_key(file_id: FileId) -> QueryKey:
 
 def _item_tree_key(file_id: FileId) -> QueryKey:
     return QueryKey.make(QUERY_KIND_ITEM_TREE, UInt64(file_id.raw), UInt64(0))
+
+
+def _module_decls_key(mod_name_id: UInt32) -> QueryKey:
+    return QueryKey.make(
+        QUERY_KIND_MODULE_DECLS, UInt64(mod_name_id), UInt64(0)
+    )
+
+
+def _resolve_export_key(mod_name_id: UInt32, name_sym: SymId) -> QueryKey:
+    return QueryKey.make(
+        QUERY_KIND_RESOLVE_EXPORT, UInt64(mod_name_id), UInt64(name_sym.raw)
+    )
 
 
 def _module_scope_key(mod_name_id: UInt32) -> QueryKey:
@@ -184,6 +203,23 @@ def _hash_symbol_list(syms: List[ResolvedSymbol]) -> UInt64:
         h = fnv1a_64_u32(h, UInt32(len(syms[i].overload_group)))
         if syms[i].target_module.byte_length() > 0:
             h ^= fnv1a_64_str(syms[i].target_module)
+    return h
+
+
+def _hash_parsed_imports(imports: List[ParsedImport]) -> UInt64:
+    var h = fnv1a_64_u32(FNV1A_64_OFFSET_BASIS, UInt32(len(imports)))
+    for i in range(len(imports)):
+        ref imp = imports[i]
+        h = fnv1a_64_u32(h, UInt32(1) if imp.is_from else UInt32(0))
+        h = fnv1a_64_u32(h, UInt32(1) if imp.is_wildcard else UInt32(0))
+        h = fnv1a_64_u32(h, UInt32(imp.module_path.relative_level))
+        h ^= fnv1a_64_str(imp.module_path.to_dotted_string())
+        h = fnv1a_64_u32(h, UInt32(len(imp.items)))
+        for j in range(len(imp.items)):
+            h ^= fnv1a_64_str(imp.items[j].source_name)
+            h = (h ^ fnv1a_64_str(imp.items[j].alias_name)) * UInt64(
+                0x0000_0100_0000_01B3
+            )
     return h
 
 
@@ -322,7 +358,10 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     # Derived value caches kept aligned with `QueryDb` memos.
     var _green_trees: Dict[FileId, GreenTree]
     var _item_trees: Dict[FileId, ItemTree]
+    var _module_decls: Dict[UInt32, ModuleScope]
+    var _module_imports: Dict[UInt32, List[ParsedImport]]
     var _module_scopes: Dict[UInt32, ModuleScope]
+    var _export_cache: Dict[QueryKey, List[ResolvedSymbol]]
     var _resolve_cache: Dict[QueryKey, List[ResolvedSymbol]]
     var _member_cache: Dict[QueryKey, List[ResolvedSymbol]]
 
@@ -357,7 +396,10 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._base_mod_children = Dict[UInt32, List[UInt32]]()
         self._green_trees = Dict[FileId, GreenTree]()
         self._item_trees = Dict[FileId, ItemTree]()
+        self._module_decls = Dict[UInt32, ModuleScope]()
+        self._module_imports = Dict[UInt32, List[ParsedImport]]()
         self._module_scopes = Dict[UInt32, ModuleScope]()
+        self._export_cache = Dict[QueryKey, List[ResolvedSymbol]]()
         self._resolve_cache = Dict[QueryKey, List[ResolvedSymbol]]()
         self._member_cache = Dict[QueryKey, List[ResolvedSymbol]]()
         self._decl_bindings = Dict[DeclId, _DeclBinding]()
@@ -805,6 +847,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             )
             empty_scope.finalize_hash()
             var mid = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
+            self._module_decls[mid] = empty_scope.copy()
             self._module_scopes[mid] = empty_scope^
             return AnalysisResult[QueryPayload].known(
                 QueryPayload.from_u64(FNV1A_64_OFFSET_BASIS)
@@ -852,6 +895,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         scope.finalize_hash()
         var h = scope.scope_hash
         var mod_name_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
+        self._module_decls[mod_name_id] = scope.copy()
         self._module_scopes[mod_name_id] = scope^
         return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
@@ -895,243 +939,6 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._item_trees[file_id] = tree^
         return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
-    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1357 (importDeclFromModule)
-    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1506 (importWildcardDeclsFromModule)
-    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1949 (importModuleExtensions)
-    def _apply_imports_to_scope(
-        mut self,
-        mut db: QueryDb,
-        file_id: FileId,
-        current_mod_name: String,
-        current_is_package: Bool,
-        mut scope: ModuleScope,
-    ) -> IndeterminateReason:
-        var file_path = self.vfs.path_for_file_id(file_id).or_else(
-            String("<unknown>")
-        )
-        var imports: List[ParsedImport]
-        if case .some(gt) = self._green_trees.find(file_id):
-            imports = parse_imports_from_cst(gt.arena[], gt.root)
-        else:
-            return IndeterminateReason.NONE
-
-        for i in range(len(imports)):
-            ref imp = imports[i]
-            var target_mod: String
-            try:
-                target_mod = resolve_relative_module_name(
-                    current_mod_name, current_is_package, imp.module_path
-                )
-            except err:
-                _ = self._emit_diag(
-                    db,
-                    Severity.ERROR,
-                    String("E_INVALID_IMPORT"),
-                    String(err),
-                    file_path,
-                    imp.byte_offset,
-                )
-                continue
-
-            if not imp.is_from:
-                # `import a.b` or `import a.b as c`
-                scope.add_import_edge(target_mod)
-                var target_id = self._intern_mod_name(target_mod)
-                var t_res = db.fetch(_module_scope_key(target_id), self)
-                if t_res.is_indeterminate():
-                    if t_res.reason == IndeterminateReason.CYCLE:
-                        _ = self._emit_diag(
-                            db,
-                            Severity.ERROR,
-                            String("E_IMPORT_CYCLE"),
-                            String(
-                                t"cyclic import detected while importing '{target_mod}' from '{current_mod_name}'"
-                            ),
-                            file_path,
-                            imp.byte_offset,
-                        )
-                        return IndeterminateReason.CYCLE
-                    if (
-                        t_res.reason == IndeterminateReason.CANCELLED
-                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
-                    ):
-                        return t_res.reason
-                    _ = self._emit_diag(
-                        db,
-                        Severity.ERROR,
-                        String("E_UNRESOLVED_IMPORT"),
-                        String(t"unable to resolve module '{target_mod}'"),
-                        file_path,
-                        imp.byte_offset,
-                    )
-                    continue
-                if len(imp.items) > 0:
-                    var item = imp.items[0].copy()
-                    var stub_target = (
-                        target_mod if item.has_alias else item.source_name
-                    )
-                    var stub = self._register_module_stub(
-                        stub_target, item.alias_name
-                    )
-                    scope.insert_binding(stub^)
-                continue
-
-            # `from <target_mod> import ...`
-            if imp.is_wildcard:
-                if target_mod == current_mod_name:
-                    continue
-                scope.add_import_edge(target_mod)
-                var target_id = self._intern_mod_name(target_mod)
-                var t_res = db.fetch(_module_scope_key(target_id), self)
-                if t_res.is_indeterminate():
-                    if t_res.reason == IndeterminateReason.CYCLE:
-                        _ = self._emit_diag(
-                            db,
-                            Severity.ERROR,
-                            String("E_IMPORT_CYCLE"),
-                            String(
-                                t"cyclic import detected while importing '{target_mod}' from '{current_mod_name}'"
-                            ),
-                            file_path,
-                            imp.byte_offset,
-                        )
-                        return IndeterminateReason.CYCLE
-                    if (
-                        t_res.reason == IndeterminateReason.CANCELLED
-                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
-                    ):
-                        return t_res.reason
-                    _ = self._emit_diag(
-                        db,
-                        Severity.ERROR,
-                        String("E_UNRESOLVED_IMPORT"),
-                        String(t"unable to resolve module '{target_mod}'"),
-                        file_path,
-                        imp.byte_offset,
-                    )
-                    continue
-                if case .some(tscope) = self._module_scopes.find(target_id):
-                    var tnames = tscope.all_names()
-                    for ni in range(len(tnames)):
-                        var sym_id = tnames[ni]
-                        var nm_text = self.sym_interner.resolve(sym_id)
-                        if is_internal_name(nm_text):
-                            continue
-                        if case .some(exps) = tscope.lookup_exported(
-                            sym_id, True, nm_text
-                        ):
-                            for ei in range(len(exps)):
-                                var s = exps[ei].copy()
-                                s.is_wildcard_import = True
-                                if current_is_package:
-                                    scope.insert_reexport(s^)
-                                else:
-                                    scope.insert_binding(s^)
-                    for ex in range(len(tscope.extension_decls)):
-                        scope.add_extension_decl(tscope.extension_decls[ex])
-                continue
-
-            # Explicit `from <target_mod> import a, b as c`
-            for ii in range(len(imp.items)):
-                var item = imp.items[ii].copy()
-                # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1367
-                # Avoid spurious self-recursion for `from . import sub` inside a
-                # package `__init__.mojo` or sibling module by checking direct
-                # submodule `<target_mod>.<source_name>` first.
-                var child_mod = String(target_mod, ".", item.source_name)
-                if (
-                    target_mod == current_mod_name
-                    or (
-                        current_mod_name.startswith(String(target_mod, "."))
-                        and imp.module_path.relative_level > 0
-                        and len(imp.module_path.components) == 0
-                    )
-                ):
-                    if self._module_exists_anywhere(child_mod):
-                        scope.add_import_edge(child_mod)
-                        var stub = self._register_module_stub(
-                            child_mod, item.alias_name
-                        )
-                        if current_is_package:
-                            scope.insert_reexport(stub.copy())
-                        scope.insert_binding(stub^)
-                        continue
-                    if target_mod == current_mod_name:
-                        continue
-
-                scope.add_import_edge(target_mod)
-                var target_id = self._intern_mod_name(target_mod)
-                var t_res = db.fetch(_module_scope_key(target_id), self)
-                if t_res.is_indeterminate():
-                    if t_res.reason == IndeterminateReason.CYCLE:
-                        _ = self._emit_diag(
-                            db,
-                            Severity.ERROR,
-                            String("E_IMPORT_CYCLE"),
-                            String(
-                                t"cyclic import detected while importing '{target_mod}' from '{current_mod_name}'"
-                            ),
-                            file_path,
-                            imp.byte_offset,
-                        )
-                        return IndeterminateReason.CYCLE
-                    if (
-                        t_res.reason == IndeterminateReason.CANCELLED
-                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
-                    ):
-                        return t_res.reason
-                    _ = self._emit_diag(
-                        db,
-                        Severity.ERROR,
-                        String("E_UNRESOLVED_IMPORT"),
-                        String(t"unable to resolve module '{target_mod}'"),
-                        file_path,
-                        imp.byte_offset,
-                    )
-                    continue
-
-                var src_sym = self.sym_interner.intern(item.source_name)
-                var dst_sym = self.sym_interner.intern(item.alias_name)
-                var found_any = False
-                if case .some(tscope) = self._module_scopes.find(target_id):
-                    if case .some(exps) = tscope.lookup_exported(
-                        src_sym, False, item.source_name
-                    ):
-                        found_any = True
-                        for ei in range(len(exps)):
-                            var s = exps[ei].copy()
-                            s.name = dst_sym
-                            s.is_wildcard_import = False
-                            if current_is_package:
-                                scope.insert_reexport(s.copy())
-                            scope.insert_binding(s^)
-                    for ex in range(len(tscope.extension_decls)):
-                        scope.add_extension_decl(tscope.extension_decls[ex])
-
-                if not found_any and self._module_exists_anywhere(child_mod):
-                    # Submodule fallback matching `tryImportSubModule`.
-                    var stub = self._register_module_stub(
-                        child_mod, item.alias_name
-                    )
-                    if current_is_package:
-                        scope.insert_reexport(stub.copy())
-                    scope.insert_binding(stub^)
-                    found_any = True
-
-                if not found_any:
-                    _ = self._emit_diag(
-                        db,
-                        Severity.ERROR,
-                        String("E_UNKNOWN_IMPORT_MEMBER"),
-                        String(
-                            t"module '{target_mod}' does not contain '{item.source_name}'"
-                        ),
-                        file_path,
-                        imp.byte_offset,
-                    )
-
-        return IndeterminateReason.NONE
-
     def _module_exists_anywhere(mut self, mod_name: String) -> Bool:
         if mod_name == PRELUDE_MODULE_NAME:
             return True
@@ -1146,13 +953,38 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         )
         return spec.__bool__()
 
-    def _populate_source_file_scope(
+    def _apply_std_package_reexports(
+        mut self, mod_name: String, mut scope: ModuleScope
+    ):
+        var entries = std_package_reexports(mod_name)
+        if len(entries) == 0:
+            return
+        self._ensure_base_index()
+        for i in range(len(entries)):
+            var ent = entries[i]
+            var src_mod = String(ent.source_module)
+            var src_name = String(ent.source_name)
+            var exp_name = String(ent.export_name)
+            if src_name == "*":
+                if case .some(src_mid) = self._base_mod_name_to_id.find(src_mod):
+                    self._collect_base_module_decls(src_mid, scope, True, True)
+                continue
+            # Submodule re-export (e.g., `from . import path` in `std.os`).
+            var child_fq = String(src_mod, ".", src_name)
+            if self._has_base_module(child_fq):
+                var stub = self._register_module_stub(child_fq, exp_name)
+                scope.insert_reexport(stub^)
+                continue
+            self._lookup_base_prelude_symbol(src_mod, src_name, exp_name, scope)
+
+    def _populate_source_file_decls(
         mut self,
         mut db: QueryDb,
         file_id: FileId,
         mod_name: String,
         is_package: Bool,
         mut scope: ModuleScope,
+        mut out_imports: List[ParsedImport],
     ) -> IndeterminateReason:
         self._file_to_mod_name[file_id] = mod_name
         self._sync_single_file_input(db, file_id)
@@ -1162,7 +994,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         if it_res.is_failed():
             return IndeterminateReason.UPSTREAM_ERROR
 
-        # Register top-level local declarations from `ItemTree`.
+        # Register ALL top-level local declarations from `ItemTree` (including
+        # module-private/internal `_foo` sibling functions, structs, aliases).
         if case .some(tree) = self._item_trees.find(file_id):
             var entries = tree.items.copy()
             for i in range(len(entries)):
@@ -1179,12 +1012,13 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         scope.insert_reexport(sym.copy())
                     scope.insert_binding(sym^)
 
-        # Process imports (with relative resolution, re-exports, cycles).
-        return self._apply_imports_to_scope(
-            db, file_id, mod_name, is_package, scope
-        )
+        if case .some(gt) = self._green_trees.find(file_id):
+            out_imports = parse_imports_from_cst(gt.arena[], gt.root)
+        return IndeterminateReason.NONE
 
-    def _eval_module_scope(
+    # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:1100 (createModuleState)
+    # Tier 1 query: strictly acyclic own declarations, child stubs, and raw imports.
+    def _eval_module_decls(
         mut self, mut db: QueryDb, mod_name_id: UInt32
     ) -> AnalysisResult[QueryPayload]:
         var mod_opt = self._mod_name_for_id(mod_name_id)
@@ -1216,10 +1050,12 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 file_id=base_module_synthetic_file_id(base_mod_id),
                 base_module_id=base_mod_id,
                 is_package=is_pkg,
-                has_prelude_fallback=False,
+                has_prelude_fallback=True,
             )
             self._collect_base_module_decls(base_mod_id, scope, False, False)
-            # Expose direct child modules/packages and package `__init__` re-exports.
+            # Collect package `__init__` decls (including `_foo` like `std.ffi._Global`;
+            # wildcard imports still filter leading-`_` via `is_visible_in_scope`).
+            var child_stubs = List[ResolvedSymbol]()
             if case .some(children) = self._base_mod_children.find(base_mod_id):
                 for c in range(len(children)):
                     var cmid = children[c]
@@ -1228,14 +1064,26 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         var cfq = String(base.get_str(cm.qualified_name_sym))
                         if cname == "__init__":
                             self._collect_base_module_decls(
-                                cmid, scope, True, True
+                                cmid, scope, True, False
                             )
                         else:
-                            var stub = self._register_module_stub(cfq, cname)
-                            scope.insert_binding(stub^)
+                            child_stubs.append(
+                                self._register_module_stub(cfq, cname)
+                            )
+            # Populate Mojo 1.3.0 `__init__.mojo` re-exports from `FrozenBaseImage`
+            # before inserting auto child stubs so re-exported symbols (e.g.
+            # `std.reflection.reflect`) win over same-named submodule stubs.
+            self._apply_std_package_reexports(mod_name, scope)
+            for si in range(len(child_stubs)):
+                var stub = child_stubs[si].copy()
+                if not (stub.name in scope.reexports) and not (
+                    stub.name in scope.bindings
+                ):
+                    scope.insert_binding(stub^)
             scope.finalize_hash()
             var h = scope.scope_hash
-            self._module_scopes[mod_name_id] = scope^
+            self._module_imports[mod_name_id] = List[ParsedImport]()
+            self._module_decls[mod_name_id] = scope^
             return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
         # 3. Resolve source module / source package / namespace dir via `VfsStore`.
@@ -1271,14 +1119,16 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 is_package=False,
                 has_prelude_fallback=True,
             )
-            var err_r = self._populate_source_file_scope(
-                db, fid, mod_name, False, scope
+            var imports = List[ParsedImport]()
+            var err_r = self._populate_source_file_decls(
+                db, fid, mod_name, False, scope, imports
             )
             if err_r != IndeterminateReason.NONE:
                 return AnalysisResult[QueryPayload].indeterminate(err_r)
             scope.finalize_hash()
-            var h = scope.scope_hash
-            self._module_scopes[mod_name_id] = scope^
+            var h = scope.scope_hash ^ _hash_parsed_imports(imports)
+            self._module_imports[mod_name_id] = imports^
+            self._module_decls[mod_name_id] = scope^
             return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
         if spec.is_package_like():
@@ -1295,13 +1145,15 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 is_package=True,
                 has_prelude_fallback=True,
             )
+            var imports = List[ParsedImport]()
             if spec.is_source_package():
-                var err_r = self._populate_source_file_scope(
-                    db, init_fid, mod_name, True, scope
+                var err_r = self._populate_source_file_decls(
+                    db, init_fid, mod_name, True, scope, imports
                 )
                 if err_r != IndeterminateReason.NONE:
                     return AnalysisResult[QueryPayload].indeterminate(err_r)
-            # Register direct child modules/subpackages (excluding `__init__`).
+            # Register direct child modules/subpackages (excluding `__init__`)
+            # only where no own declaration already claims the name.
             var children = list_package_children(
                 self.vfs,
                 spec,
@@ -1314,15 +1166,606 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 var stub = self._register_module_stub(
                     child_fq, children[c].name
                 )
-                scope.insert_binding(stub^)
+                if not (stub.name in scope.reexports) and not (
+                    stub.name in scope.bindings
+                ):
+                    scope.insert_binding(stub^)
             scope.finalize_hash()
-            var h = scope.scope_hash
-            self._module_scopes[mod_name_id] = scope^
+            var h = scope.scope_hash ^ _hash_parsed_imports(imports)
+            self._module_imports[mod_name_id] = imports^
+            self._module_decls[mod_name_id] = scope^
             return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
         return AnalysisResult[QueryPayload].indeterminate(
             IndeterminateReason.UNRESOLVED_IMPORT
         )
+
+    def _is_pure_auto_module_stub(self, syms: List[ResolvedSymbol]) -> Bool:
+        if len(syms) == 0:
+            return False
+        for i in range(len(syms)):
+            if syms[i].source_kind != SYMBOL_ORIGIN_MODULE or syms[i].is_reexport:
+                return False
+        return True
+
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1357 (importDeclFromModule)
+    # Tier 2 query: demand-driven per-(module, symbol) export resolution so mutual
+    # module imports (e.g. `max._driver.max_license.hal` <-> `device_function`)
+    # never form false module-level cycles, while genuine re-export cycles
+    # (`a` re-exports `X` from `b`, `b` re-exports `X` from `a`) still report CYCLE.
+    def _eval_resolve_export(
+        mut self, mut db: QueryDb, mod_name_id: UInt32, name_sym: SymId
+    ) -> AnalysisResult[QueryPayload]:
+        var qk = _resolve_export_key(mod_name_id, name_sym)
+        var md_res = db.fetch(_module_decls_key(mod_name_id), self)
+        if md_res.is_indeterminate():
+            return AnalysisResult[QueryPayload].indeterminate(md_res.reason)
+        if md_res.is_failed():
+            return AnalysisResult[QueryPayload].failed(md_res.diag_id)
+
+        var mod_opt = self._mod_name_for_id(mod_name_id)
+        if not mod_opt:
+            var empty0 = List[ResolvedSymbol]()
+            var h0 = _hash_symbol_list(empty0)
+            self._export_cache[qk] = empty0^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h0))
+        var mod_name = mod_opt.value()
+        var name_text = self.sym_interner.resolve(name_sym)
+
+        # Snapshot decl scope and raw imports before any recursive `db.fetch`.
+        var is_package = False
+        var has_local = False
+        var local_syms = List[ResolvedSymbol]()
+        var in_reexports = False
+        if case .some(dscope) = self._module_decls.find(mod_name_id):
+            is_package = dscope.is_package
+            in_reexports = name_sym in dscope.reexports
+            if case .some(hits) = dscope.lookup_exported(
+                name_sym, False, name_text
+            ):
+                has_local = True
+                local_syms = hits.copy()
+
+        # Step 1: Own declarations and `BASE_MODULE` / `PRELUDE` re-exports win
+        # immediately (skipping pure synthesized child-module stubs so explicit
+        # imports like `from .alpha import helper as sub` can shadow them).
+        if has_local and (
+            in_reexports or not self._is_pure_auto_module_stub(local_syms)
+        ):
+            collect_overload_group(local_syms)
+            var h1 = _hash_symbol_list(local_syms)
+            self._export_cache[qk] = local_syms^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h1))
+
+        var imports = List[ParsedImport]()
+        if case .some(raw_imps) = self._module_imports.find(mod_name_id):
+            imports = raw_imps.copy()
+
+        var out = List[ResolvedSymbol]()
+
+        # Step 2: Explicit `from <target> import <src> [as <alias>]` matching `name_text`.
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if not imp.is_from or imp.is_wildcard:
+                continue
+            var target_mod: String
+            try:
+                target_mod = resolve_relative_module_name(
+                    mod_name, is_package, imp.module_path
+                )
+            except:
+                continue
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                if item.alias_name != name_text:
+                    continue
+                var child_mod = String(target_mod, ".", item.source_name)
+                if target_mod == mod_name or (
+                    mod_name.startswith(String(target_mod, "."))
+                    and imp.module_path.relative_level > 0
+                    and len(imp.module_path.components) == 0
+                ):
+                    if self._module_exists_anywhere(child_mod):
+                        out.append(
+                            self._register_module_stub(
+                                child_mod, item.alias_name
+                            )
+                        )
+                        collect_overload_group(out)
+                        var h_sub = _hash_symbol_list(out)
+                        self._export_cache[qk] = out^
+                        return AnalysisResult[QueryPayload].known(
+                            QueryPayload.from_u64(h_sub)
+                        )
+                    if target_mod == mod_name:
+                        continue
+                var target_id = self._intern_mod_name(target_mod)
+                var src_sym = self.sym_interner.intern(item.source_name)
+                var ek = _resolve_export_key(target_id, src_sym)
+                var t_res = db.fetch(ek, self)
+                if t_res.is_indeterminate():
+                    if (
+                        t_res.reason == IndeterminateReason.CYCLE
+                        or t_res.reason == IndeterminateReason.CANCELLED
+                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return AnalysisResult[QueryPayload].indeterminate(
+                            t_res.reason
+                        )
+                    continue
+                if case .some(cached) = self._export_cache.find(ek):
+                    for ci in range(len(cached)):
+                        var s = cached[ci].copy()
+                        s.name = name_sym
+                        s.is_wildcard_import = False
+                        out.append(s^)
+                if len(out) > 0:
+                    collect_overload_group(out)
+                    var h2 = _hash_symbol_list(out)
+                    self._export_cache[qk] = out^
+                    return AnalysisResult[QueryPayload].known(
+                        QueryPayload.from_u64(h2)
+                    )
+
+        # Step 3: `import <target> [as <alias>]` matching `name_text`.
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if imp.is_from or len(imp.items) == 0:
+                continue
+            var item = imp.items[0].copy()
+            if item.alias_name != name_text:
+                continue
+            var target_mod: String
+            try:
+                target_mod = resolve_relative_module_name(
+                    mod_name, is_package, imp.module_path
+                )
+            except:
+                continue
+            var stub_target = (
+                target_mod if item.has_alias else item.source_name
+            )
+            if self._module_exists_anywhere(stub_target):
+                out.append(
+                    self._register_module_stub(stub_target, item.alias_name)
+                )
+                collect_overload_group(out)
+                var h3 = _hash_symbol_list(out)
+                self._export_cache[qk] = out^
+                return AnalysisResult[QueryPayload].known(
+                    QueryPayload.from_u64(h3)
+                )
+
+        # Step 4: Wildcard `from <target> import *` (excludes leading-`_` names).
+        if not is_internal_name(name_text):
+            for i in range(len(imports)):
+                ref imp = imports[i]
+                if not imp.is_from or not imp.is_wildcard:
+                    continue
+                var target_mod: String
+                try:
+                    target_mod = resolve_relative_module_name(
+                        mod_name, is_package, imp.module_path
+                    )
+                except:
+                    continue
+                if target_mod == mod_name:
+                    continue
+                var target_id = self._intern_mod_name(target_mod)
+                var ek = _resolve_export_key(target_id, name_sym)
+                var t_res = db.fetch(ek, self)
+                if t_res.is_indeterminate():
+                    if (
+                        t_res.reason == IndeterminateReason.CYCLE
+                        or t_res.reason == IndeterminateReason.CANCELLED
+                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return AnalysisResult[QueryPayload].indeterminate(
+                            t_res.reason
+                        )
+                    continue
+                if case .some(cached) = self._export_cache.find(ek):
+                    for ci in range(len(cached)):
+                        if is_visible_in_scope(
+                            cached[ci], False, True, name_text
+                        ):
+                            var s = cached[ci].copy()
+                            s.is_wildcard_import = True
+                            out.append(s^)
+                if len(out) > 0:
+                    collect_overload_group(out)
+                    var h4 = _hash_symbol_list(out)
+                    self._export_cache[qk] = out^
+                    return AnalysisResult[QueryPayload].known(
+                        QueryPayload.from_u64(h4)
+                    )
+
+        # Step 5: Fallback to auto-generated child module stub or direct submodule.
+        if has_local and len(local_syms) > 0:
+            collect_overload_group(local_syms)
+            var h5 = _hash_symbol_list(local_syms)
+            self._export_cache[qk] = local_syms^
+            return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h5))
+
+        var child_fq = String(mod_name, ".", name_text)
+        if self._module_exists_anywhere(child_fq):
+            out.append(self._register_module_stub(child_fq, name_text))
+
+        collect_overload_group(out)
+        var h = _hash_symbol_list(out)
+        self._export_cache[qk] = out^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1506 (importWildcardDeclsFromModule)
+    # Collects all non-internal public symbols exported by `target_mod` with a
+    # `visited_mods` guard so mutual wildcard imports (`hal.plugins` <-> `base`)
+    # never produce false cycles.
+    def _collect_wildcard_exports(
+        mut self,
+        mut db: QueryDb,
+        target_mod: String,
+        mut visited_mods: Set[String],
+        mut out_syms: List[ResolvedSymbol],
+        mut out_exts: List[DeclId],
+        is_root: Bool,
+    ) -> IndeterminateReason:
+        if target_mod in visited_mods:
+            return IndeterminateReason.NONE
+        visited_mods.add(target_mod)
+
+        var target_id = self._intern_mod_name(target_mod)
+        var md_res = db.fetch(_module_decls_key(target_id), self)
+        if md_res.is_indeterminate():
+            if is_root or (
+                md_res.reason == IndeterminateReason.CANCELLED
+                or md_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+            ):
+                return md_res.reason
+            return IndeterminateReason.NONE
+        if md_res.is_failed():
+            return IndeterminateReason.NONE
+
+        var is_package = False
+        if case .some(tscope) = self._module_decls.find(target_id):
+            is_package = tscope.is_package
+            var tnames = tscope.all_names()
+            for ni in range(len(tnames)):
+                var sym_id = tnames[ni]
+                var nm_text = self.sym_interner.resolve(sym_id)
+                if is_internal_name(nm_text):
+                    continue
+                if case .some(exps) = tscope.lookup_exported(
+                    sym_id, True, nm_text
+                ):
+                    for ei in range(len(exps)):
+                        var s = exps[ei].copy()
+                        s.is_wildcard_import = True
+                        out_syms.append(s^)
+            for ex in range(len(tscope.extension_decls)):
+                out_exts.append(tscope.extension_decls[ex])
+
+        var imports = List[ParsedImport]()
+        if case .some(raw_imps) = self._module_imports.find(target_id):
+            imports = raw_imps.copy()
+
+        # Re-export non-internal explicit imports of `target_mod`.
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if not imp.is_from:
+                continue
+            var sub_mod: String
+            try:
+                sub_mod = resolve_relative_module_name(
+                    target_mod, is_package, imp.module_path
+                )
+            except:
+                continue
+            if imp.is_wildcard:
+                if sub_mod == target_mod:
+                    continue
+                var sub_r = self._collect_wildcard_exports(
+                    db, sub_mod, visited_mods, out_syms, out_exts, False
+                )
+                if (
+                    sub_r == IndeterminateReason.CANCELLED
+                    or sub_r == IndeterminateReason.FUEL_EXHAUSTED
+                ):
+                    return sub_r
+                continue
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                if is_internal_name(item.alias_name):
+                    continue
+                var src_sym = self.sym_interner.intern(item.source_name)
+                var dst_sym = self.sym_interner.intern(item.alias_name)
+                var child_mod = String(sub_mod, ".", item.source_name)
+                if sub_mod == target_mod and self._module_exists_anywhere(
+                    child_mod
+                ):
+                    var stub = self._register_module_stub(
+                        child_mod, item.alias_name
+                    )
+                    stub.is_wildcard_import = True
+                    out_syms.append(stub^)
+                    continue
+                var sub_id = self._intern_mod_name(sub_mod)
+                var ek = _resolve_export_key(sub_id, src_sym)
+                var s_res = db.fetch(ek, self)
+                if s_res.is_indeterminate():
+                    if (
+                        s_res.reason == IndeterminateReason.CANCELLED
+                        or s_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return s_res.reason
+                    continue
+                if case .some(cached) = self._export_cache.find(ek):
+                    for ci in range(len(cached)):
+                        if is_visible_in_scope(
+                            cached[ci], False, True, item.alias_name
+                        ):
+                            var s = cached[ci].copy()
+                            s.name = dst_sym
+                            s.is_wildcard_import = True
+                            out_syms.append(s^)
+
+        return IndeterminateReason.NONE
+
+    # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:830 (importModuleState)
+    # Fully populated `ModuleScope` built strictly from Tier-1 `_module_decls`
+    # and Tier-2 `_resolve_export` queries (never recursively fetches another
+    # module's full `_module_scope`).
+    def _eval_module_scope(
+        mut self, mut db: QueryDb, mod_name_id: UInt32
+    ) -> AnalysisResult[QueryPayload]:
+        var mod_opt = self._mod_name_for_id(mod_name_id)
+        if not mod_opt:
+            return AnalysisResult[QueryPayload].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
+        var mod_name = mod_opt.value()
+
+        if mod_name == PRELUDE_MODULE_NAME:
+            return self._eval_prelude_scope(db)
+
+        var md_res = db.fetch(_module_decls_key(mod_name_id), self)
+        if md_res.is_indeterminate():
+            return AnalysisResult[QueryPayload].indeterminate(md_res.reason)
+        if md_res.is_failed():
+            return AnalysisResult[QueryPayload].failed(md_res.diag_id)
+
+        var scope_opt = self._module_decls.find(mod_name_id)
+        if not scope_opt:
+            return AnalysisResult[QueryPayload].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
+        var scope = scope_opt.value().copy()
+        if scope.kind == ScopeKind.BASE_MODULE:
+            var h_base = scope.scope_hash
+            self._module_scopes[mod_name_id] = scope^
+            return AnalysisResult[QueryPayload].known(
+                QueryPayload.from_u64(h_base)
+            )
+
+        var imports = List[ParsedImport]()
+        if case .some(raw_imps) = self._module_imports.find(mod_name_id):
+            imports = raw_imps.copy()
+        var file_path = self.vfs.path_for_file_id(scope.file_id).or_else(
+            String("<unknown>")
+        )
+        var is_package = scope.is_package
+
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            var target_mod: String
+            try:
+                target_mod = resolve_relative_module_name(
+                    mod_name, is_package, imp.module_path
+                )
+            except err:
+                _ = self._emit_diag(
+                    db,
+                    Severity.ERROR,
+                    String("E_INVALID_IMPORT"),
+                    String(err),
+                    file_path,
+                    imp.byte_offset,
+                )
+                continue
+
+            if not imp.is_from:
+                scope.add_import_edge(target_mod)
+                var target_id = self._intern_mod_name(target_mod)
+                var t_res = db.fetch(_module_decls_key(target_id), self)
+                if t_res.is_indeterminate():
+                    if (
+                        t_res.reason == IndeterminateReason.CANCELLED
+                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return AnalysisResult[QueryPayload].indeterminate(
+                            t_res.reason
+                        )
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        String(t"unable to resolve module '{target_mod}'"),
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
+                if len(imp.items) > 0:
+                    var item = imp.items[0].copy()
+                    var stub_target = (
+                        target_mod if item.has_alias else item.source_name
+                    )
+                    var stub = self._register_module_stub(
+                        stub_target, item.alias_name
+                    )
+                    scope.insert_binding(stub^)
+                continue
+
+            if imp.is_wildcard:
+                if target_mod == mod_name:
+                    continue
+                scope.add_import_edge(target_mod)
+                var visited = Set[String]()
+                visited.add(mod_name)
+                var w_syms = List[ResolvedSymbol]()
+                var w_exts = List[DeclId]()
+                var wr = self._collect_wildcard_exports(
+                    db, target_mod, visited, w_syms, w_exts, True
+                )
+                if (
+                    wr == IndeterminateReason.CANCELLED
+                    or wr == IndeterminateReason.FUEL_EXHAUSTED
+                ):
+                    return AnalysisResult[QueryPayload].indeterminate(wr)
+                if wr != IndeterminateReason.NONE:
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        String(t"unable to resolve module '{target_mod}'"),
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
+                for si in range(len(w_syms)):
+                    var s = w_syms[si].copy()
+                    s.is_wildcard_import = True
+                    if is_package:
+                        scope.insert_reexport(s^)
+                    else:
+                        scope.insert_binding(s^)
+                for ex in range(len(w_exts)):
+                    scope.add_extension_decl(w_exts[ex])
+                continue
+
+            # Explicit `from <target_mod> import a, b as c`
+            var target_id = self._intern_mod_name(target_mod)
+            var checked_target = False
+            var target_missing = False
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                var child_mod = String(target_mod, ".", item.source_name)
+                if target_mod == mod_name or (
+                    mod_name.startswith(String(target_mod, "."))
+                    and imp.module_path.relative_level > 0
+                    and len(imp.module_path.components) == 0
+                ):
+                    if self._module_exists_anywhere(child_mod):
+                        scope.add_import_edge(child_mod)
+                        var stub = self._register_module_stub(
+                            child_mod, item.alias_name
+                        )
+                        if is_package:
+                            scope.insert_reexport(stub.copy())
+                        scope.insert_binding(stub^)
+                        continue
+                    if target_mod == mod_name:
+                        continue
+
+                if not checked_target:
+                    checked_target = True
+                    scope.add_import_edge(target_mod)
+                    var td_res = db.fetch(_module_decls_key(target_id), self)
+                    if td_res.is_indeterminate():
+                        if (
+                            td_res.reason == IndeterminateReason.CANCELLED
+                            or td_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                        ):
+                            return AnalysisResult[QueryPayload].indeterminate(
+                                td_res.reason
+                            )
+                        _ = self._emit_diag(
+                            db,
+                            Severity.ERROR,
+                            String("E_UNRESOLVED_IMPORT"),
+                            String(t"unable to resolve module '{target_mod}'"),
+                            file_path,
+                            imp.byte_offset,
+                        )
+                        target_missing = True
+                        break
+                    if case .some(tdecls) = self._module_decls.find(target_id):
+                        for ex in range(len(tdecls.extension_decls)):
+                            scope.add_extension_decl(tdecls.extension_decls[ex])
+            if target_missing:
+                continue
+
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                var child_mod = String(target_mod, ".", item.source_name)
+                if target_mod == mod_name or (
+                    mod_name.startswith(String(target_mod, "."))
+                    and imp.module_path.relative_level > 0
+                    and len(imp.module_path.components) == 0
+                ):
+                    continue
+                var src_sym = self.sym_interner.intern(item.source_name)
+                var dst_sym = self.sym_interner.intern(item.alias_name)
+                var ek = _resolve_export_key(target_id, src_sym)
+                var e_res = db.fetch(ek, self)
+                if e_res.is_indeterminate():
+                    if e_res.reason == IndeterminateReason.CYCLE:
+                        _ = self._emit_diag(
+                            db,
+                            Severity.ERROR,
+                            String("E_IMPORT_CYCLE"),
+                            String(
+                                t"cyclic import detected while importing '{target_mod}.{item.source_name}' from '{mod_name}'"
+                            ),
+                            file_path,
+                            imp.byte_offset,
+                        )
+                        return AnalysisResult[QueryPayload].indeterminate(
+                            IndeterminateReason.CYCLE
+                        )
+                    if (
+                        e_res.reason == IndeterminateReason.CANCELLED
+                        or e_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return AnalysisResult[QueryPayload].indeterminate(
+                            e_res.reason
+                        )
+
+                var found_any = False
+                if case .some(cached) = self._export_cache.find(ek):
+                    if len(cached) > 0:
+                        found_any = True
+                        for ei in range(len(cached)):
+                            var s = cached[ei].copy()
+                            s.name = dst_sym
+                            s.is_wildcard_import = False
+                            if is_package:
+                                scope.insert_reexport(s.copy())
+                            scope.insert_binding(s^)
+
+                if not found_any and self._module_exists_anywhere(child_mod):
+                    var stub = self._register_module_stub(
+                        child_mod, item.alias_name
+                    )
+                    if is_package:
+                        scope.insert_reexport(stub.copy())
+                    scope.insert_binding(stub^)
+                    found_any = True
+
+                if not found_any:
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNKNOWN_IMPORT_MEMBER"),
+                        String(
+                            t"module '{target_mod}' does not contain '{item.source_name}'"
+                        ),
+                        file_path,
+                        imp.byte_offset,
+                    )
+
+        scope.finalize_hash()
+        var h = scope.scope_hash
+        self._module_scopes[mod_name_id] = scope^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
     def _eval_resolve_path(
         mut self, mut db: QueryDb, mod_name_id: UInt32, name_sym: SymId
@@ -1439,20 +1882,33 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                                     did
                                 ):
                                     out.append(sym.copy())
-                    if case .some(children) = self._base_mod_children.find(
-                        owner_rec.module_id
-                    ):
-                        for c in range(len(children)):
-                            if case .some(cm) = base.module_record(children[c]):
-                                if base.get_str(cm.name_sym) == member_name:
-                                    var cfq = String(
-                                        base.get_str(cm.qualified_name_sym)
-                                    )
-                                    out.append(
-                                        self._register_module_stub(
-                                            cfq, member_name
+                    if len(out) == 0 and bind.module_name.byte_length() > 0:
+                        var bmid = self._intern_mod_name(bind.module_name)
+                        var bek = _resolve_export_key(bmid, member_sym)
+                        var ber = db.fetch(bek, self)
+                        if ber.is_indeterminate():
+                            return AnalysisResult[QueryPayload].indeterminate(
+                                ber.reason
+                            )
+                        if case .some(bhits) = self._export_cache.find(bek):
+                            out = bhits.copy()
+                    if len(out) == 0:
+                        if case .some(children) = self._base_mod_children.find(
+                            owner_rec.module_id
+                        ):
+                            for c in range(len(children)):
+                                if case .some(cm) = base.module_record(
+                                    children[c]
+                                ):
+                                    if base.get_str(cm.name_sym) == member_name:
+                                        var cfq = String(
+                                            base.get_str(cm.qualified_name_sym)
                                         )
-                                    )
+                                        out.append(
+                                            self._register_module_stub(
+                                                cfq, member_name
+                                            )
+                                        )
                 else:
                     # Methods, nested aliases/types, and enum/union members.
                     var cands = base.lookup_decls_by_name(
@@ -1485,14 +1941,12 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             or bind.decl_kind == CoreDeclKind.PACKAGE.code
         ) and bind.module_name.byte_length() > 0:
             var mid = self._intern_mod_name(bind.module_name)
-            var ms_res = db.fetch(_module_scope_key(mid), self)
-            if ms_res.is_indeterminate():
-                return AnalysisResult[QueryPayload].indeterminate(ms_res.reason)
-            if case .some(mscope) = self._module_scopes.find(mid):
-                if case .some(hits) = mscope.lookup_exported(
-                    member_sym, False, member_name
-                ):
-                    out = hits.copy()
+            var ek = _resolve_export_key(mid, member_sym)
+            var e_res = db.fetch(ek, self)
+            if e_res.is_indeterminate():
+                return AnalysisResult[QueryPayload].indeterminate(e_res.reason)
+            if case .some(hits) = self._export_cache.find(ek):
+                out = hits.copy()
         elif bind.file_id.is_valid() and bind.item_idx >= 0:
             var it_res = db.fetch(_item_tree_key(bind.file_id), self)
             if it_res.is_indeterminate():
@@ -1547,6 +2001,12 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         """Dispatch demand-driven resolution queries executed by `QueryDb.fetch`."""
         if key.kind == QUERY_KIND_ITEM_TREE:
             return self._eval_item_tree(db, FileId(UInt32(key.raw_id)))
+        if key.kind == QUERY_KIND_MODULE_DECLS:
+            return self._eval_module_decls(db, UInt32(key.raw_id))
+        if key.kind == QUERY_KIND_RESOLVE_EXPORT:
+            return self._eval_resolve_export(
+                db, UInt32(key.raw_id), SymId(UInt32(key.sub_id))
+            )
         if key.kind == QUERY_KIND_MODULE_SCOPE:
             return self._eval_module_scope(db, UInt32(key.raw_id))
         if key.kind == QUERY_KIND_RESOLVE_PATH:
@@ -1594,6 +2054,9 @@ struct ResolverContext(Deinitable, not Movable):
         self.state._base_indexed = False
         self.state._base_mod_name_to_id.clear()
         self.state._base_mod_children.clear()
+        self.state._module_decls.clear()
+        self.state._module_imports.clear()
+        self.state._export_cache.clear()
         var bkey = _base_image_input_key()
         var bh = ValueHash.from_pair(
             image.header().payload_checksum, image.header().source_checksum
@@ -1751,16 +2214,16 @@ def resolve_path(
         for ci in range(len(current)):
             var cand = current[ci].copy()
             if cand.is_module_like() and cand.target_module.byte_length() > 0:
-                var ms_res = module_scope(ctx, cand.target_module)
-                if ms_res.is_indeterminate():
+                var t_mid = ctx.state._intern_mod_name(cand.target_module)
+                var s_sym = ctx.state.sym_interner.intern(seg)
+                var ek = _resolve_export_key(t_mid, s_sym)
+                var e_res = ctx.db.fetch(ek, ctx.state)
+                if e_res.is_indeterminate():
                     return AnalysisResult[List[ResolvedSymbol]].indeterminate(
-                        ms_res.reason, ms_res.diag_id
+                        e_res.reason, e_res.diag_id
                     )
-                if ms_res.is_known():
-                    var s_sym = ctx.state.sym_interner.intern(seg)
-                    if case .some(sub_hits) = ms_res.value.value().lookup_exported(
-                        s_sym, False, seg
-                    ):
+                if e_res.is_known():
+                    if case .some(sub_hits) = ctx.state._export_cache.find(ek):
                         for si in range(len(sub_hits)):
                             next_hits.append(sub_hits[si].copy())
             elif cand.decl_id.is_valid():

@@ -25,10 +25,17 @@ from mo_v4.base import (
     FileLineIndex,
     LspPosition,
     LspRange,
+    Severity,
     StringInterner,
 )
 from mo_v4.engine import load_or_build_base_image
-from mo_v4.lsp.json import JsonDoc, JsonKind
+from mo_v4.lsp.completion import (
+    CompletionCache,
+    CompletionHooks,
+    compute_completions,
+    resolve_completion_item,
+)
+from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter
 from mo_v4.lsp.protocol import (
     DecodedRpcMessage,
     ERR_INTERNAL_ERROR,
@@ -46,6 +53,9 @@ from mo_v4.lsp.protocol import (
     WorkspaceDocumentDiagnosticReport,
     apply_content_changes,
     decode_cancel_id,
+    decode_code_action_params,
+    decode_completion_item_resolve,
+    decode_completion_params,
     decode_did_change_configuration,
     decode_did_change_params,
     decode_did_close_uri,
@@ -53,7 +63,11 @@ from mo_v4.lsp.protocol import (
     decode_did_save_params,
     decode_document_diagnostic_params,
     decode_initialize_roots,
+    decode_inlay_hint_params,
     decode_jsonrpc_message,
+    decode_range,
+    decode_reference_params,
+    decode_rename_params,
     decode_semantic_tokens_delta_params,
     decode_semantic_tokens_range_params,
     decode_selection_range_params,
@@ -62,22 +76,32 @@ from mo_v4.lsp.protocol import (
     decode_watched_file_events,
     decode_workspace_diagnostic_params,
     decode_workspace_symbol_query,
+    encode_code_actions,
+    encode_completion_item,
+    encode_completion_list,
     encode_definition,
     encode_document_diagnostic_full,
     encode_document_diagnostic_unchanged,
+    encode_document_highlights,
     encode_document_symbols,
     encode_folding_ranges,
     encode_hover,
     encode_initialize_result,
+    encode_inlay_hints,
+    encode_prepare_rename,
     encode_publish_diagnostics,
+    encode_references,
     encode_response_error,
     encode_response_result,
     encode_selection_ranges,
     encode_semantic_tokens,
     encode_semantic_tokens_delta,
+    encode_signature_help,
     encode_virtual_document,
     encode_workspace_diagnostic_report,
+    encode_workspace_edit,
     encode_workspace_symbols,
+    fs_path_to_uri,
     uri_to_fs_path,
 )
 from mo_v4.lsp.scheduler import (
@@ -86,6 +110,19 @@ from mo_v4.lsp.scheduler import (
     LspScheduler,
     cancel_error_code,
     classify_method_priority,
+)
+from mo_v4.lsp.semantic_features import (
+    WorkspaceFileDoc,
+    build_mention_index_snapshot,
+    compute_code_actions,
+    compute_document_highlight,
+    compute_implementation,
+    compute_inlay_hints,
+    compute_rename,
+    compute_signature_help,
+    compute_type_definition,
+    compute_workspace_references,
+    prepare_rename,
 )
 from mo_v4.lsp.syntax_features import (
     SemanticTokensCache,
@@ -118,7 +155,7 @@ from mo_v4.mojoc_base.mmap import (
     posix_read,
     posix_write,
 )
-from mo_v4.resolve import ResolverContext
+from mo_v4.resolve import ResolverContext, list_module_files
 from mo_v4.syntax import GreenTree, ItemTree, PARSE_FULL, extract_item_tree_from_tree, parse_source
 from mo_v4.vfs import OsFileSystem, VfsStore
 from perno import FiberIo, RuntimeConfig, run as perno_run
@@ -472,6 +509,9 @@ struct LspServerV4(Deinitable, not Movable):
     var rctx: ResolverContext
     var base_image: Optional[FrozenBaseImage]
     var sem_cache: SemanticTokensCache
+    var comp_cache: CompletionCache
+    var include_roots: List[String]
+    var last_completion_uri: String
     var docs: Dict[String, OpenDocV4]
     var doc_order: List[String]
     var virtual_docs: Dict[String, String]
@@ -503,6 +543,7 @@ struct LspServerV4(Deinitable, not Movable):
                 )
         self.base_image = bimg
         var vfs = VfsStore(OsFileSystem())
+        self.include_roots = config.include_roots.copy()
         self.rctx = ResolverContext(
             vfs^,
             bimg,
@@ -511,6 +552,8 @@ struct LspServerV4(Deinitable, not Movable):
             config.disable_prebuilt_packages,
         )
         self.sem_cache = SemanticTokensCache()
+        self.comp_cache = CompletionCache()
+        self.last_completion_uri = String("")
         self.docs = Dict[String, OpenDocV4]()
         self.doc_order = List[String]()
         self.virtual_docs = Dict[String, String]()
@@ -523,6 +566,76 @@ struct LspServerV4(Deinitable, not Movable):
         if case .some(p) = uri_to_fs_path(uri):
             return p
         return uri
+
+    def _collect_workspace_file_docs(mut self) -> List[WorkspaceFileDoc]:
+        var out = List[WorkspaceFileDoc]()
+        var seen_paths = Dict[String, Bool]()
+        for i in range(len(self.doc_order)):
+            var u = self.doc_order[i]
+            if case .some(doc) = self.docs.find(u):
+                out.append(WorkspaceFileDoc(u, doc.file_path, doc.text, True))
+                seen_paths[doc.file_path] = True
+        var limit = 256
+        for ri in range(len(self.include_roots)):
+            if len(out) >= limit:
+                break
+            var discovered = list_module_files(self.rctx, self.include_roots[ri])
+            for fi in range(len(discovered)):
+                if len(out) >= limit:
+                    break
+                var fp = discovered[fi]
+                if fp in seen_paths:
+                    continue
+                seen_paths[fp] = True
+                var fid = self.rctx.state.vfs.file_id_for_path(fp)
+                if case .some(ft) = self.rctx.state.vfs.read(fid):
+                    var txt = ft.get().text()
+                    out.append(
+                        WorkspaceFileDoc(fs_path_to_uri(fp), fp, txt, False)
+                    )
+        return out^
+
+    def _completion_hooks(self) -> CompletionHooks:
+        var hooks = CompletionHooks()
+        for i in range(len(self.include_roots)):
+            hooks.include_roots.append(self.include_roots[i].copy())
+        return hooks^
+
+    def _decode_client_diagnostics(
+        self, doc: JsonDoc, params_node: Int, fallback_path: String
+    ) -> List[LspDiagnostic]:
+        var out = List[LspDiagnostic]()
+        var ctx_opt = doc.obj_get_object(params_node, "context")
+        if not ctx_opt:
+            return out^
+        var arr_opt = doc.obj_get_array(ctx_opt.value(), "diagnostics")
+        if not arr_opt:
+            return out^
+        var arr = arr_opt.value()
+        for i in range(doc.arr_len(arr)):
+            var item = doc.arr_get(arr, i)
+            if doc.kind_of(item) != JsonKind.object:
+                continue
+            var rnode = doc.obj_get(item, "range")
+            var msg_opt = doc.obj_get_string(item, "message")
+            if not rnode or not msg_opt:
+                continue
+            var rng_opt = decode_range(doc, rnode.value())
+            if not rng_opt:
+                continue
+            var sev_i = doc.obj_get_int(item, "severity").or_else(Int64(1))
+            var sev = (
+                Severity.ERROR
+                if sev_i == 1
+                else (Severity.WARNING if sev_i == 2 else Severity.NOTE)
+            )
+            var code = doc.obj_get_string(item, "code").or_else(String(""))
+            out.append(
+                LspDiagnostic(
+                    fallback_path, rng_opt.value(), sev, code, msg_opt.value()
+                )
+            )
+        return out^
 
     def _maybe_push_diagnostics(mut self, uri: String, mut outgoing: List[String]):
         if uri not in self.docs:
@@ -673,6 +786,7 @@ struct LspServerV4(Deinitable, not Movable):
             for i in range(len(roots)):
                 if isdir(roots[i]):
                     self.rctx.add_include_root(roots[i])
+                    self.include_roots.append(roots[i].copy())
             self.initialized = True
             outgoing.append(
                 encode_response_result(
@@ -740,11 +854,7 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("null")))
             return
 
-        if (
-            msg.method == "textDocument/definition"
-            or msg.method == "textDocument/typeDefinition"
-            or msg.method == "textDocument/implementation"
-        ):
+        if msg.method == "textDocument/definition":
             var td = decode_text_doc_position(msg.doc, msg.params_node)
             if not td:
                 outgoing.append(
@@ -783,6 +893,87 @@ struct LspServerV4(Deinitable, not Movable):
                 )
             else:
                 outgoing.append(encode_response_result(msg.id, String("null")))
+            return
+
+        if msg.method == "textDocument/typeDefinition":
+            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            if not td:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid typeDefinition params"),
+                    )
+                )
+                return
+            var p = td.value().copy()
+            var duri = p[0]
+            var dpos = p[1]
+            if duri not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var doc = self.docs[duri].copy()
+            var ws_files = self._collect_workspace_file_docs()
+            var def_opt = compute_type_definition(
+                doc.text,
+                doc.line_index,
+                dpos,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                ws_files,
+                self.base_image,
+            )
+            if case .some(dt) = def_opt:
+                if dt.is_mojoc:
+                    if case .some(vuri) = dt.virtual_uri:
+                        if case .some(stub) = dt.synthesized_stub:
+                            self.virtual_docs[vuri] = stub
+                outgoing.append(
+                    encode_response_result(msg.id, encode_definition(dt))
+                )
+            else:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+            return
+
+        if msg.method == "textDocument/implementation":
+            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            if not td:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid implementation params"),
+                    )
+                )
+                return
+            var p = td.value().copy()
+            var duri = p[0]
+            var dpos = p[1]
+            if duri not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var doc = self.docs[duri].copy()
+            var ws_files = self._collect_workspace_file_docs()
+            var impls = compute_implementation(
+                doc.text,
+                doc.line_index,
+                dpos,
+                ws_files,
+                self.base_image,
+            )
+            var w = JsonWriter(capacity=len(impls) * 160 + 8)
+            w.write_raw_lit("[")
+            for ii in range(len(impls)):
+                if ii > 0:
+                    w.write_raw_lit(",")
+                if impls[ii].is_mojoc:
+                    if case .some(vuri) = impls[ii].virtual_uri:
+                        if case .some(stub) = impls[ii].synthesized_stub:
+                            self.virtual_docs[vuri] = stub
+                w.write_raw(encode_definition(impls[ii]))
+            w.write_raw_lit("]")
+            outgoing.append(encode_response_result(msg.id, w^.take()))
             return
 
         if msg.method == "mo-lsp/virtualDocument":
@@ -1043,26 +1234,301 @@ struct LspServerV4(Deinitable, not Movable):
             )
             return
 
-        if (
-            msg.method == "textDocument/references"
-            or msg.method == "textDocument/documentHighlight"
-            or msg.method == "textDocument/codeAction"
-            or msg.method == "textDocument/inlayHint"
-        ):
-            outgoing.append(encode_response_result(msg.id, String("[]")))
-            return
-
-        if (
-            msg.method == "textDocument/completion"
-            or msg.method == "textDocument/signatureHelp"
-            or msg.method == "textDocument/prepareRename"
-            or msg.method == "textDocument/rename"
-        ):
-            outgoing.append(encode_response_result(msg.id, String("null")))
+        if msg.method == "textDocument/completion":
+            var cp_opt = decode_completion_params(msg.doc, msg.params_node)
+            if not cp_opt:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid completion params"),
+                    )
+                )
+                return
+            var cp = cp_opt.value().copy()
+            if cp.uri not in self.docs:
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, String('{"isIncomplete":false,"items":[]}')
+                    )
+                )
+                return
+            self.last_completion_uri = cp.uri.copy()
+            var doc = self.docs[cp.uri].copy()
+            var hooks = self._completion_hooks()
+            var clist = compute_completions(
+                doc.file_path,
+                doc.text,
+                doc.line_index,
+                cp.position,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                self.comp_cache,
+                self.base_image,
+                None,
+                hooks,
+            )
+            outgoing.append(
+                encode_response_result(msg.id, encode_completion_list(clist))
+            )
             return
 
         if msg.method == "completionItem/resolve":
-            outgoing.append(encode_response_result(msg.id, String("null")))
+            var item_opt = decode_completion_item_resolve(
+                msg.doc, msg.params_node
+            )
+            if not item_opt:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid completionItem/resolve params"),
+                    )
+                )
+                return
+            var item = item_opt.value().copy()
+            if self.last_completion_uri in self.docs:
+                var doc = self.docs[self.last_completion_uri].copy()
+                var resolved = resolve_completion_item(
+                    item,
+                    doc.text,
+                    doc.tree,
+                    doc.item_tree,
+                    doc.interner,
+                    self.base_image,
+                )
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_completion_item(resolved)
+                    )
+                )
+            else:
+                var empty_tree = parse_source(String(""), PARSE_FULL)
+                var empty_int = StringInterner()
+                var empty_items = extract_item_tree_from_tree(
+                    FileId(UInt32(0)), empty_tree, empty_int
+                )
+                var resolved = resolve_completion_item(
+                    item,
+                    String(""),
+                    empty_tree,
+                    empty_items,
+                    empty_int,
+                    self.base_image,
+                )
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_completion_item(resolved)
+                    )
+                )
+            return
+
+        if msg.method == "textDocument/signatureHelp":
+            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            if not td:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid signatureHelp params"),
+                    )
+                )
+                return
+            var p = td.value().copy()
+            if p[0] not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var doc = self.docs[p[0]].copy()
+            var sh_opt = compute_signature_help(
+                doc.text,
+                doc.line_index,
+                p[1],
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                self.base_image,
+            )
+            if case .some(sh) = sh_opt:
+                outgoing.append(
+                    encode_response_result(msg.id, encode_signature_help(sh))
+                )
+            else:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+            return
+
+        if msg.method == "textDocument/inlayHint":
+            var ih_opt = decode_inlay_hint_params(msg.doc, msg.params_node)
+            if not ih_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var p = ih_opt.value().copy()
+            if p[0] not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var doc = self.docs[p[0]].copy()
+            var hints = compute_inlay_hints(
+                doc.text,
+                doc.line_index,
+                p[1],
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                self.base_image,
+            )
+            outgoing.append(
+                encode_response_result(msg.id, encode_inlay_hints(hints))
+            )
+            return
+
+        if msg.method == "textDocument/references":
+            var rp_opt = decode_reference_params(msg.doc, msg.params_node)
+            if not rp_opt:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid references params"),
+                    )
+                )
+                return
+            var rp = rp_opt.value().copy()
+            if rp.uri not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var doc = self.docs[rp.uri].copy()
+            var ws_files = self._collect_workspace_file_docs()
+            var mentions = build_mention_index_snapshot(ws_files)
+            var locs = compute_workspace_references(
+                rp.uri,
+                doc.text,
+                doc.line_index,
+                rp.position,
+                ws_files,
+                rp.include_declaration,
+                Optional(mentions^),
+            )
+            outgoing.append(
+                encode_response_result(msg.id, encode_references(locs))
+            )
+            return
+
+        if msg.method == "textDocument/documentHighlight":
+            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            if not td:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var p = td.value().copy()
+            if p[0] not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var doc = self.docs[p[0]].copy()
+            var hls = compute_document_highlight(
+                doc.text,
+                doc.line_index,
+                p[1],
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+            )
+            outgoing.append(
+                encode_response_result(msg.id, encode_document_highlights(hls))
+            )
+            return
+
+        if msg.method == "textDocument/prepareRename":
+            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            if not td:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var p = td.value().copy()
+            if p[0] not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var doc = self.docs[p[0]].copy()
+            var pr_opt = prepare_rename(
+                doc.text,
+                doc.line_index,
+                p[1],
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                self.base_image,
+            )
+            if case .some(pr) = pr_opt:
+                outgoing.append(
+                    encode_response_result(msg.id, encode_prepare_rename(pr))
+                )
+            else:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+            return
+
+        if msg.method == "textDocument/rename":
+            var rn_opt = decode_rename_params(msg.doc, msg.params_node)
+            if not rn_opt:
+                outgoing.append(
+                    encode_response_error(
+                        msg.id, ERR_INVALID_PARAMS, String("invalid rename params")
+                    )
+                )
+                return
+            var rn = rn_opt.value().copy()
+            if rn.uri not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var doc = self.docs[rn.uri].copy()
+            var ws_files = self._collect_workspace_file_docs()
+            var mentions = build_mention_index_snapshot(ws_files)
+            var rres = compute_rename(
+                rn.uri,
+                doc.text,
+                doc.line_index,
+                rn.position,
+                rn.new_name,
+                ws_files,
+                self.base_image,
+                Optional(mentions^),
+            )
+            if case .some(ref edit) = rres[0]:
+                outgoing.append(
+                    encode_response_result(msg.id, encode_workspace_edit(edit))
+                )
+            else:
+                outgoing.append(
+                    encode_response_error(msg.id, ERR_INVALID_PARAMS, rres[1])
+                )
+            return
+
+        if msg.method == "textDocument/codeAction":
+            var ca_opt = decode_code_action_params(msg.doc, msg.params_node)
+            if not ca_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var ca = ca_opt.value().copy()
+            if ca.uri not in self.docs:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var doc = self.docs[ca.uri].copy()
+            var diags = doc.last_diag_result.diagnostics.copy()
+            var client_diags = self._decode_client_diagnostics(
+                msg.doc, msg.params_node, doc.file_path
+            )
+            for ci in range(len(client_diags)):
+                diags.append(client_diags[ci].copy())
+            var actions = compute_code_actions(
+                ca.uri,
+                doc.text,
+                doc.line_index,
+                ca.range,
+                diags,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                ca.only_kinds,
+            )
+            outgoing.append(
+                encode_response_result(msg.id, encode_code_actions(actions))
+            )
             return
 
         outgoing.append(
@@ -1172,6 +1638,13 @@ struct LspServerV4(Deinitable, not Movable):
             while not srv_ptr[].exit_requested:
                 var res = reader.read_message(io)
                 if res.status == TransportStatus.eof:
+                    if not srv_ptr[].shutdown_requested:
+                        _log_stderr(
+                            "error",
+                            String("transport"),
+                            String("-"),
+                            String("Transport error: unexpected EOF before shutdown"),
+                        )
                     srv_ptr[].exit_code = (
                         0 if srv_ptr[].shutdown_requested else 1
                     )

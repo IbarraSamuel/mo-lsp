@@ -56,7 +56,93 @@ from .syntax_kind import (
     SyntaxKind,
 )
 
-comptime MAX_EXPR_NEST_DEPTH: Int = 48
+comptime MAX_EXPR_NEST_DEPTH: Int = 1000
+comptime EXPR_TOO_DEEP_CODE: StaticString = "E_EXPR_TOO_DEEP"
+comptime EXPR_TOO_DEEP_MSG: StaticString = "expression is nested too deeply; split it into smaller expressions"
+
+
+@always_inline
+def _effective_max_expr_depth(max_expr_nesting_depth: Int) -> Int:
+    if max_expr_nesting_depth <= 0:
+        return MAX_EXPR_NEST_DEPTH
+    return max_expr_nesting_depth
+
+
+@always_inline
+def _is_binary_expr_op(k: SyntaxKind) -> Bool:
+    return (
+        k == SyntaxKind.PLUS
+        or k == SyntaxKind.MINUS
+        or k == SyntaxKind.STAR
+        or k == SyntaxKind.SLASH
+        or k == SyntaxKind.SLASH_SLASH
+        or k == SyntaxKind.PERCENT
+        or k == SyntaxKind.STAR_STAR
+        or k == SyntaxKind.AT
+        or k == SyntaxKind.LSHIFT
+        or k == SyntaxKind.RSHIFT
+        or k == SyntaxKind.AMP
+        or k == SyntaxKind.PIPE
+        or k == SyntaxKind.CARET
+        or k == SyntaxKind.EQ_EQ
+        or k == SyntaxKind.NEQ
+        or k == SyntaxKind.NEQ_DIAMOND
+        or k == SyntaxKind.LESS
+        or k == SyntaxKind.LEQ
+        or k == SyntaxKind.GREATER
+        or k == SyntaxKind.GEQ
+        or k == SyntaxKind.KW_AND
+        or k == SyntaxKind.KW_OR
+        or k == SyntaxKind.KW_IN
+        or k == SyntaxKind.KW_IS
+    )
+
+
+@always_inline
+def _is_expr_chain_reset(k: SyntaxKind) -> Bool:
+    return (
+        k == SyntaxKind.COMMA
+        or k == SyntaxKind.SEMI
+        or k == SyntaxKind.COLON
+        or k == SyntaxKind.EQUAL
+        or k == SyntaxKind.COLON_EQ
+        or k == SyntaxKind.PLUS_EQ
+        or k == SyntaxKind.MINUS_EQ
+        or k == SyntaxKind.STAR_EQ
+        or k == SyntaxKind.SLASH_EQ
+        or k == SyntaxKind.SLASH_SLASH_EQ
+        or k == SyntaxKind.PERCENT_EQ
+        or k == SyntaxKind.STAR_STAR_EQ
+        or k == SyntaxKind.AMP_EQ
+        or k == SyntaxKind.PIPE_EQ
+        or k == SyntaxKind.CARET_EQ
+        or k == SyntaxKind.LSHIFT_EQ
+        or k == SyntaxKind.RSHIFT_EQ
+        or k == SyntaxKind.AT_EQ
+    )
+
+
+@always_inline
+def _emit_expr_too_deep(
+    mut diags: List[SyntaxDiagnostic],
+    mut expr_too_deep: Bool,
+    off: UInt32,
+    tok_len: UInt32,
+    line: UInt32,
+):
+    # upstream: Mojo/lib/MojoParser/SharedState.cpp:checkExprTooDeep
+    if not expr_too_deep:
+        expr_too_deep = True
+        diags.append(
+            SyntaxDiagnostic(
+                String(EXPR_TOO_DEEP_CODE),
+                String(EXPR_TOO_DEEP_MSG),
+                off,
+                off + tok_len,
+                line,
+                0,
+            )
+        )
 
 
 @always_inline
@@ -288,6 +374,8 @@ def _structure_expr_tokens(
     base_offset: UInt32,
     base_line: UInt32,
     depth: Int,
+    max_expr_nesting_depth: Int,
+    mut expr_too_deep: Bool,
     mut out: List[GreenHandle],
     mut diags: List[SyntaxDiagnostic],
 ):
@@ -297,6 +385,8 @@ def _structure_expr_tokens(
     var line = base_line
     var prev_sig_kind = SyntaxKind.TOK_EOF
     var prev_sig_out_idx = -1
+    var expr_depth = 0
+    var local_brace_depth = 0
 
     while i < end_idx:
         var th = tokens[i]
@@ -308,6 +398,28 @@ def _structure_expr_tokens(
             line += arena.child_nl_count(th)
             i += 1
             continue
+
+        if _is_expr_chain_reset(tk):
+            expr_depth = 0
+        elif tk == SyntaxKind.L_BRACE:
+            local_brace_depth += 1
+            if depth + expr_depth + local_brace_depth > max_expr_nesting_depth:
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
+                )
+        elif tk == SyntaxKind.R_BRACE:
+            if local_brace_depth > 0:
+                local_brace_depth -= 1
+            expr_depth = 0
+        elif _is_binary_expr_op(tk) and _is_postfix_receiver_kind(prev_sig_kind):
+            expr_depth += 1
+            if (
+                depth + expr_depth + local_brace_depth + 1
+                > max_expr_nesting_depth
+            ):
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
+                )
 
         if tk == SyntaxKind.DOT:
             var next_k = _next_non_trivia_kind(arena, tokens, i + 1, end_idx)
@@ -352,167 +464,192 @@ def _structure_expr_tokens(
                 i += 1
                 continue
 
-        if depth < MAX_EXPR_NEST_DEPTH and tk == SyntaxKind.L_PAREN:
-            var close_idx = _find_group_end(
-                arena, tokens, i, end_idx, SyntaxKind.L_PAREN, SyntaxKind.R_PAREN
-            )
-            var is_call = _is_postfix_receiver_kind(prev_sig_kind)
-            var arg_kids = List[GreenHandle]()
-            var extra_flags: UInt16 = 0
-            arg_kids.append(th)
-            var inner_off = off + arena.child_text_len(th)
-            var inner_line = line + arena.child_nl_count(th)
-            if close_idx >= 0:
-                _structure_expr_tokens(
-                    arena,
-                    tokens,
-                    i + 1,
-                    close_idx,
-                    inner_off,
-                    inner_line,
-                    depth + 1,
-                    arg_kids,
-                    diags,
+        if not expr_too_deep and tk == SyntaxKind.L_PAREN:
+            var child_depth = depth + expr_depth + local_brace_depth + 1
+            if child_depth > max_expr_nesting_depth:
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
                 )
-                var rtok = tokens[close_idx]
-                arg_kids.append(rtok)
-                for j in range(i, close_idx + 1):
-                    off += arena.child_text_len(tokens[j])
-                    line += arena.child_nl_count(tokens[j])
-                i = close_idx + 1
             else:
-                _structure_expr_tokens(
+                var close_idx = _find_group_end(
                     arena,
                     tokens,
-                    i + 1,
+                    i,
                     end_idx,
-                    inner_off,
-                    inner_line,
-                    depth + 1,
-                    arg_kids,
-                    diags,
+                    SyntaxKind.L_PAREN,
+                    SyntaxKind.R_PAREN,
                 )
-                for j in range(i, end_idx):
-                    off += arena.child_text_len(tokens[j])
-                    line += arena.child_nl_count(tokens[j])
-                var miss = arena.intern_empty_token(
-                    SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
-                )
-                arg_kids.append(miss)
-                extra_flags |= (
-                    FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
-                )
-                diags.append(
-                    SyntaxDiagnostic(
-                        "E-PARSE-UNCLOSED-CALL"
-                        if is_call
-                        else "E-PARSE-UNCLOSED-DELIM",
-                        "expected ')' in call argument list"
-                        if is_call
-                        else "expected ')' to close delimiter",
-                        off,
-                        off,
-                        line,
-                        0,
+                var is_call = _is_postfix_receiver_kind(prev_sig_kind)
+                var arg_kids = List[GreenHandle]()
+                var extra_flags: UInt16 = 0
+                arg_kids.append(th)
+                var inner_off = off + arena.child_text_len(th)
+                var inner_line = line + arena.child_nl_count(th)
+                if close_idx >= 0:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        close_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        arg_kids,
+                        diags,
                     )
-                )
-                i = end_idx
+                    var rtok = tokens[close_idx]
+                    arg_kids.append(rtok)
+                    for j in range(i, close_idx + 1):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    i = close_idx + 1
+                else:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        end_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        arg_kids,
+                        diags,
+                    )
+                    for j in range(i, end_idx):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    var miss = arena.intern_empty_token(
+                        SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    arg_kids.append(miss)
+                    extra_flags |= (
+                        FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    diags.append(
+                        SyntaxDiagnostic(
+                            "E-PARSE-UNCLOSED-CALL"
+                            if is_call
+                            else "E-PARSE-UNCLOSED-DELIM",
+                            "expected ')' in call argument list"
+                            if is_call
+                            else "expected ')' to close delimiter",
+                            off,
+                            off,
+                            line,
+                            0,
+                        )
+                    )
+                    i = end_idx
 
-            if is_call:
-                var arg_list = arena.intern_node(
-                    SyntaxKind.ARG_LIST, 0, arg_kids, extra_flags
+                if is_call:
+                    var arg_list = arena.intern_node(
+                        SyntaxKind.ARG_LIST, 0, arg_kids, extra_flags
+                    )
+                    var call_kids = List[GreenHandle]()
+                    if prev_sig_out_idx >= 0 and prev_sig_out_idx < len(out):
+                        for k in range(prev_sig_out_idx, len(out)):
+                            call_kids.append(out[k])
+                        out.resize(prev_sig_out_idx, GreenHandle.INVALID)
+                    call_kids.append(arg_list)
+                    var call_node = arena.intern_node(
+                        SyntaxKind.CALL_EXPR, 0, call_kids, extra_flags
+                    )
+                    prev_sig_out_idx = len(out)
+                    out.append(call_node)
+                    prev_sig_kind = SyntaxKind.CALL_EXPR
+                else:
+                    # Grouped expression / tuple: emit tokens cleanly (preserving MISSING if unclosed).
+                    for k in range(len(arg_kids)):
+                        out.append(arg_kids[k])
+                    prev_sig_out_idx = len(out) - 1
+                    prev_sig_kind = SyntaxKind.R_PAREN
+                continue
+
+        if not expr_too_deep and tk == SyntaxKind.L_BRACKET:
+            var child_depth = depth + expr_depth + local_brace_depth + 1
+            if child_depth > max_expr_nesting_depth:
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
                 )
-                var call_kids = List[GreenHandle]()
-                if prev_sig_out_idx >= 0 and prev_sig_out_idx < len(out):
-                    for k in range(prev_sig_out_idx, len(out)):
-                        call_kids.append(out[k])
-                    out.resize(prev_sig_out_idx, GreenHandle.INVALID)
-                call_kids.append(arg_list)
-                var call_node = arena.intern_node(
-                    SyntaxKind.CALL_EXPR, 0, call_kids, extra_flags
+            else:
+                var close_idx = _find_group_end(
+                    arena,
+                    tokens,
+                    i,
+                    end_idx,
+                    SyntaxKind.L_BRACKET,
+                    SyntaxKind.R_BRACKET,
+                )
+                var sub_kids = List[GreenHandle]()
+                var extra_flags: UInt16 = 0
+                sub_kids.append(th)
+                var inner_off = off + arena.child_text_len(th)
+                var inner_line = line + arena.child_nl_count(th)
+                if close_idx >= 0:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        close_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        sub_kids,
+                        diags,
+                    )
+                    sub_kids.append(tokens[close_idx])
+                    for j in range(i, close_idx + 1):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    i = close_idx + 1
+                else:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        end_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        sub_kids,
+                        diags,
+                    )
+                    for j in range(i, end_idx):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    var miss = arena.intern_empty_token(
+                        SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    sub_kids.append(miss)
+                    extra_flags |= (
+                        FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    diags.append(
+                        SyntaxDiagnostic(
+                            "E-PARSE-UNCLOSED-SUBSCRIPT",
+                            "expected ']' in subscript expression",
+                            off,
+                            off,
+                            line,
+                            0,
+                        )
+                    )
+                    i = end_idx
+                var sub_node = arena.intern_node(
+                    SyntaxKind.SUBSCRIPT_LIST, 0, sub_kids, extra_flags
                 )
                 prev_sig_out_idx = len(out)
-                out.append(call_node)
-                prev_sig_kind = SyntaxKind.CALL_EXPR
-            else:
-                # Grouped expression / tuple: emit tokens cleanly (preserving MISSING if unclosed).
-                for k in range(len(arg_kids)):
-                    out.append(arg_kids[k])
-                prev_sig_out_idx = len(out) - 1
-                prev_sig_kind = SyntaxKind.R_PAREN
-            continue
-
-        if depth < MAX_EXPR_NEST_DEPTH and tk == SyntaxKind.L_BRACKET:
-            var close_idx = _find_group_end(
-                arena,
-                tokens,
-                i,
-                end_idx,
-                SyntaxKind.L_BRACKET,
-                SyntaxKind.R_BRACKET,
-            )
-            var sub_kids = List[GreenHandle]()
-            var extra_flags: UInt16 = 0
-            sub_kids.append(th)
-            var inner_off = off + arena.child_text_len(th)
-            var inner_line = line + arena.child_nl_count(th)
-            if close_idx >= 0:
-                _structure_expr_tokens(
-                    arena,
-                    tokens,
-                    i + 1,
-                    close_idx,
-                    inner_off,
-                    inner_line,
-                    depth + 1,
-                    sub_kids,
-                    diags,
-                )
-                sub_kids.append(tokens[close_idx])
-                for j in range(i, close_idx + 1):
-                    off += arena.child_text_len(tokens[j])
-                    line += arena.child_nl_count(tokens[j])
-                i = close_idx + 1
-            else:
-                _structure_expr_tokens(
-                    arena,
-                    tokens,
-                    i + 1,
-                    end_idx,
-                    inner_off,
-                    inner_line,
-                    depth + 1,
-                    sub_kids,
-                    diags,
-                )
-                for j in range(i, end_idx):
-                    off += arena.child_text_len(tokens[j])
-                    line += arena.child_nl_count(tokens[j])
-                var miss = arena.intern_empty_token(
-                    SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
-                )
-                sub_kids.append(miss)
-                extra_flags |= (
-                    FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
-                )
-                diags.append(
-                    SyntaxDiagnostic(
-                        "E-PARSE-UNCLOSED-SUBSCRIPT",
-                        "expected ']' in subscript expression",
-                        off,
-                        off,
-                        line,
-                        0,
-                    )
-                )
-                i = end_idx
-            var sub_node = arena.intern_node(
-                SyntaxKind.SUBSCRIPT_LIST, 0, sub_kids, extra_flags
-            )
-            prev_sig_out_idx = len(out)
-            out.append(sub_node)
-            prev_sig_kind = SyntaxKind.SUBSCRIPT_LIST
-            continue
+                out.append(sub_node)
+                prev_sig_kind = SyntaxKind.SUBSCRIPT_LIST
+                continue
 
         prev_sig_out_idx = len(out)
         prev_sig_kind = tk
@@ -552,13 +689,25 @@ def _build_decorator_node(
     flags: UInt16,
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenHandle:
     var raw = List[GreenHandle]()
     tokenize_range(arena, bytes, start, end, raw, diags, 0, True)
     if mode == PARSE_FULL:
         var structured = List[GreenHandle](capacity=len(raw))
+        var expr_too_deep = False
         _structure_expr_tokens(
-            arena, raw, 0, len(raw), UInt32(start), 0, 0, structured, diags
+            arena,
+            raw,
+            0,
+            len(raw),
+            UInt32(start),
+            0,
+            0,
+            _effective_max_expr_depth(max_expr_nesting_depth),
+            expr_too_deep,
+            structured,
+            diags,
         )
         return arena.intern_node(
             SyntaxKind.DECORATOR, indent_cols, structured, flags
@@ -578,7 +727,9 @@ def _build_header_node(
     has_colon_or_inline: Bool,
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenHandle:
+    var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
     var kids = List[GreenHandle]()
     for di in range(len(dec_spans)):
         var sp = dec_spans[di]
@@ -599,6 +750,7 @@ def _build_header_node(
                     sp[3],
                     mode,
                     diags,
+                    eff_max,
                 )
             )
     var raw = List[GreenHandle]()
@@ -617,6 +769,7 @@ def _build_header_node(
             diags,
         )
     elif mode == PARSE_FULL and hdr_kind != HDR_IMPORT:
+        var expr_too_deep = False
         _structure_expr_tokens(
             arena,
             raw,
@@ -625,6 +778,8 @@ def _build_header_node(
             UInt32(decl_start),
             0,
             0,
+            eff_max,
+            expr_too_deep,
             kids,
             diags,
         )
@@ -643,13 +798,25 @@ def _build_stmt_node(
     flags: UInt16,
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenHandle:
     var raw = List[GreenHandle]()
     tokenize_range(arena, bytes, start, end, raw, diags, 0, True)
     if mode == PARSE_FULL:
         var structured = List[GreenHandle](capacity=len(raw))
+        var expr_too_deep = False
         _structure_expr_tokens(
-            arena, raw, 0, len(raw), UInt32(start), 0, 0, structured, diags
+            arena,
+            raw,
+            0,
+            len(raw),
+            UInt32(start),
+            0,
+            0,
+            _effective_max_expr_depth(max_expr_nesting_depth),
+            expr_too_deep,
+            structured,
+            diags,
         )
         return arena.intern_node(
             SyntaxKind.STMT_LINE, indent_cols, structured, flags
@@ -689,7 +856,9 @@ def _parse_block_contents(
     block_indent: Int16,
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenHandle:
+    var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
     var children = List[GreenHandle]()
     var pos = start
 
@@ -766,6 +935,7 @@ def _parse_block_contents(
                         cur.flags,
                         mode,
                         diags,
+                        eff_max,
                     )
                 )
                 pos = cur.end
@@ -787,6 +957,7 @@ def _parse_block_contents(
                     cur.has_block_colon or cur.has_inline_suite,
                     mode,
                     diags,
+                    eff_max,
                 )
             )
             pos = cur.end
@@ -830,6 +1001,7 @@ def _parse_block_contents(
                                 Int16(body_indent),
                                 mode,
                                 diags,
+                                eff_max,
                             )
                             item_kids.append(blk)
                             pos = body_end
@@ -849,6 +1021,7 @@ def _parse_block_contents(
                 cur.flags,
                 mode,
                 diags,
+                eff_max,
             )
         )
         pos = cur.end
@@ -861,18 +1034,33 @@ def parse_into_arena(
     mut arena: GreenArena,
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenHandle:
     var bs = source.as_bytes()
     return _parse_block_contents(
-        arena, bs, 0, len(bs), SyntaxKind.MODULE, 0, mode, diags
+        arena,
+        bs,
+        0,
+        len(bs),
+        SyntaxKind.MODULE,
+        0,
+        mode,
+        diags,
+        _effective_max_expr_depth(max_expr_nesting_depth),
     )
 
 
-def parse_source(source: String, mode: UInt8 = PARSE_FULL) -> GreenTree:
+def parse_source(
+    source: String,
+    mode: UInt8 = PARSE_FULL,
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenTree:
     """Parse `source` into an immutable, lossless `GreenTree` in the requested mode."""
     var arena = GreenArena()
     var diags = List[SyntaxDiagnostic]()
-    var root = parse_into_arena(source, arena, mode, diags)
+    var root = parse_into_arena(
+        source, arena, mode, diags, max_expr_nesting_depth
+    )
     return GreenTree(arena^, root, mode, diags^)
 
 

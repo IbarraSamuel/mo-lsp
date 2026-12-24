@@ -26,6 +26,7 @@ from mo_v4.resolve import (
     module_scope,
     resolve_module_spec,
     resolve_path,
+    std_package_reexports,
 )
 from mo_v4.query_db import QueryKey
 from mo_v4.vfs import InMemoryFileSystem, VfsStore
@@ -354,13 +355,151 @@ def test_low_edit_early_cutoff_and_high_durability_skip() raises:
     assert_true(ctx.db.key_compute_count(qk_a) > computes_a_before)
 
 
+def test_std_package_reexports_and_internal_visibility() raises:
+    var img = _build_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/reex")
+    mem.write_file(
+        "/reex/consumer.mojo",
+        (
+            "from std.reflection import SourceLocation, call_location, reflect\n"
+            "from std.sys import CompilationTarget, size_of, is_gpu\n"
+            "from std.memory import ArcPointer, MutOpaquePointer, Pointer\n"
+            "from std.ffi import CStringSpan, _Global, __fn_type_is_cabi\n"
+            "from std.collections import OptionalReg, BitSet\n"
+            "from std.math import isnan, align_up\n"
+            "from std.os import path, abort, getenv\n"
+            "from std.utils import Variant\n"
+            "from std.pathlib import Path\n"
+            "from std.compile import CompiledFunctionInfo, compile_info\n"
+            "from std.atomic import Atomic\n"
+            "from std.time import monotonic\n"
+            "from std.bit import count_trailing_zeros\n"
+            "from std.iter import downcast\n"
+            "from std.algorithm import vectorize, map, tile, unswitch\n"
+            "from std.algorithm.functional import vectorize as fn_vectorize\n"
+            "from std.collections.string import BytesIter, CodepointsIter, GraphemeSliceIter\n"
+            "from std.collections.string.string_span import CodepointSliceIter, GraphemeIndicesIter\n"
+            "from std.math.fast import exp_approx_f32\n"
+            "from std.utils.index import StaticTuple\n"
+        ),
+    )
+    mem.write_file(
+        "/reex/priv_src.mojo",
+        (
+            "comptime _InternalAlias = Int\n"
+            "def _internal_fn() -> Int:\n"
+            "    return 1\n"
+            "def public_fn() -> Int:\n"
+            "    return _internal_fn()\n"
+        ),
+    )
+    mem.write_file(
+        "/reex/priv_imp.mojo",
+        "from priv_src import _InternalAlias, _internal_fn\n",
+    )
+    mem.write_file(
+        "/reex/priv_star.mojo",
+        "from priv_src import *\n",
+    )
+    var roots = List[String]()
+    roots.append("/reex")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/reex",
+    )
+
+    var errs_before = ctx.db.diagnostics.error_count()
+    var cs = module_scope(ctx, "consumer").unwrap()
+    assert_equal(ctx.db.diagnostics.error_count(), errs_before)
+
+    var names = List[String]()
+    names.append("SourceLocation")
+    names.append("call_location")
+    names.append("reflect")
+    names.append("CompilationTarget")
+    names.append("size_of")
+    names.append("is_gpu")
+    names.append("ArcPointer")
+    names.append("MutOpaquePointer")
+    names.append("Pointer")
+    names.append("CStringSpan")
+    names.append("_Global")
+    names.append("__fn_type_is_cabi")
+    names.append("OptionalReg")
+    names.append("BitSet")
+    names.append("isnan")
+    names.append("align_up")
+    names.append("path")
+    names.append("abort")
+    names.append("getenv")
+    names.append("Variant")
+    names.append("Path")
+    names.append("CompiledFunctionInfo")
+    names.append("compile_info")
+    names.append("Atomic")
+    names.append("monotonic")
+    names.append("count_trailing_zeros")
+    names.append("downcast")
+    names.append("vectorize")
+    names.append("map")
+    names.append("tile")
+    names.append("unswitch")
+    names.append("fn_vectorize")
+    names.append("BytesIter")
+    names.append("CodepointsIter")
+    names.append("GraphemeSliceIter")
+    names.append("CodepointSliceIter")
+    names.append("GraphemeIndicesIter")
+    names.append("exp_approx_f32")
+    names.append("StaticTuple")
+    for i in range(len(names)):
+        var hits = resolve_path(ctx, cs, names[i]).unwrap()
+        assert_true(len(hits) >= 1)
+
+    # `std.reflection.reflect` must resolve to the alias, not the submodule stub.
+    var refl_hits = resolve_path(ctx, cs, "reflect").unwrap()
+    assert_equal(Int(refl_hits[0].decl_kind), Int(CoreDeclKind.ALIAS.code))
+
+    # `std.os.path` must resolve to a module stub.
+    var path_hits = resolve_path(ctx, cs, "path").unwrap()
+    assert_equal(Int(path_hits[0].decl_kind), Int(CoreDeclKind.MODULE.code))
+
+    # `BASE_MODULE` supports lexical prelude fallback (e.g. `std.sys.info`),
+    # while `lookup_exported` does not leak prelude names.
+    var info_scope = module_scope(ctx, "std.sys.info").unwrap()
+    assert_true(len(resolve_path(ctx, info_scope, "String").unwrap()) >= 1)
+    assert_true(len(resolve_path(ctx, info_scope, "StaticString").unwrap()) >= 1)
+    var str_sym = ctx.intern_sym("String")
+    assert_false(info_scope.lookup_exported(str_sym, False, "String").__bool__())
+
+    # Internal `_foo` symbols: visible explicitly and in same module, excluded from `*`.
+    var ps = module_scope(ctx, "priv_src").unwrap()
+    assert_equal(len(resolve_path(ctx, ps, "_InternalAlias").unwrap()), 1)
+    assert_equal(len(resolve_path(ctx, ps, "_internal_fn").unwrap()), 1)
+    var pi = module_scope(ctx, "priv_imp").unwrap()
+    assert_equal(len(resolve_path(ctx, pi, "_InternalAlias").unwrap()), 1)
+    assert_equal(len(resolve_path(ctx, pi, "_internal_fn").unwrap()), 1)
+    var pstar = module_scope(ctx, "priv_star").unwrap()
+    assert_equal(len(resolve_path(ctx, pstar, "public_fn").unwrap()), 1)
+    assert_equal(len(resolve_path(ctx, pstar, "_InternalAlias").unwrap()), 0)
+    assert_equal(len(resolve_path(ctx, pstar, "_internal_fn").unwrap()), 0)
+
+
 def test_import_cycle_detection_and_cancellation() raises:
     var mem = InMemoryFileSystem(working_dir="/cyc")
+    # Legal mutual module imports (matching upstream Mojo 1.3.0):
     mem.write_file("/cyc/cyc_a.mojo", "from cyc_b import B\nstruct A:\n    pass\n")
     mem.write_file("/cyc/cyc_b.mojo", "from cyc_a import A\nstruct B:\n    pass\n")
     mem.write_file("/cyc/c1.mojo", "import c2\n")
     mem.write_file("/cyc/c2.mojo", "import c3\n")
     mem.write_file("/cyc/c3.mojo", "import c1\n")
+    mem.write_file("/cyc/wa.mojo", "from wb import *\nstruct WA:\n    pass\n")
+    mem.write_file("/cyc/wb.mojo", "from wa import *\nstruct WB:\n    pass\n")
+    # Genuine re-export cycle (neither module defines Z):
+    mem.write_file("/cyc/rx_a.mojo", "from rx_b import Z\n")
+    mem.write_file("/cyc/rx_b.mojo", "from rx_a import Z\n")
 
     var roots = List[String]()
     roots.append("/cyc")
@@ -370,15 +509,23 @@ def test_import_cycle_detection_and_cancellation() raises:
         working_dir="/cyc",
     )
 
-    var r2 = module_scope(ctx, "cyc_a")
-    assert_true(r2.is_indeterminate())
-    assert_equal(r2.reason, IndeterminateReason.CYCLE)
+    # Mutual imports & mutual wildcards must resolve cleanly with zero cycle errors.
+    var sa = module_scope(ctx, "cyc_a")
+    assert_true(sa.is_known())
+    assert_equal(len(resolve_path(ctx, sa.unwrap(), "B").unwrap()), 1)
+    assert_equal(len(resolve_path(ctx, sa.unwrap(), "A").unwrap()), 1)
+    assert_true(module_scope(ctx, "c1").is_known())
+    var swa = module_scope(ctx, "wa")
+    assert_true(swa.is_known())
+    assert_equal(len(resolve_path(ctx, swa.unwrap(), "WB").unwrap()), 1)
+    assert_equal(ctx.db.diagnostics.error_count(), 0)
+
+    # Genuine re-export cycle must be caught as Indeterminate(CYCLE).
+    var rx = module_scope(ctx, "rx_a")
+    assert_true(rx.is_indeterminate())
+    assert_equal(rx.reason, IndeterminateReason.CYCLE)
     assert_true(ctx.db.stats.cycle_count >= 1)
     assert_true(ctx.db.diagnostics.error_count() >= 1)
-
-    var r3 = module_scope(ctx, "c1")
-    assert_true(r3.is_indeterminate())
-    assert_equal(r3.reason, IndeterminateReason.CYCLE)
 
     # Cancellation token checked at query boundary.
     var tok = CancelToken.new()
@@ -387,6 +534,104 @@ def test_import_cycle_detection_and_cancellation() raises:
     var rc = module_scope(ctx, "cyc_b")
     assert_true(rc.is_indeterminate())
     assert_equal(rc.reason, IndeterminateReason.CANCELLED)
+
+
+def test_all_std_reexports_resolve_in_base_image() raises:
+    var img = _build_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/reex_all")
+    var roots = List[String]()
+    roots.append("/reex_all")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/reex_all",
+    )
+
+    var pkgs = List[String]()
+    pkgs.append("std._gpu")
+    pkgs.append("std._gpu.primitives")
+    pkgs.append("std._plugin")
+    pkgs.append("std._plugin.cuda")
+    pkgs.append("std._plugin.hip")
+    pkgs.append("std._plugin.metal")
+    pkgs.append("std.algorithm")
+    pkgs.append("std.algorithm.backend")
+    pkgs.append("std.algorithm.backend.cpu")
+    pkgs.append("std.algorithm.functional")
+    pkgs.append("std.atomic")
+    pkgs.append("std.base64")
+    pkgs.append("std.benchmark")
+    pkgs.append("std.bit")
+    pkgs.append("std.collections")
+    pkgs.append("std.collections.string")
+    pkgs.append("std.collections.string.string_span")
+    pkgs.append("std.compile")
+    pkgs.append("std.complex")
+    pkgs.append("std.documentation")
+    pkgs.append("std.experimental.net.blocking")
+    pkgs.append("std.experimental.net.blocking.tcp")
+    pkgs.append("std.experimental.sync")
+    pkgs.append("std.ffi")
+    pkgs.append("std.format")
+    pkgs.append("std.hash")
+    pkgs.append("std.io")
+    pkgs.append("std.iter")
+    pkgs.append("std.itertools")
+    pkgs.append("std.logger")
+    pkgs.append("std.math")
+    pkgs.append("std.math.fast")
+    pkgs.append("std.memory")
+    pkgs.append("std.net")
+    pkgs.append("std.os")
+    pkgs.append("std.os.path")
+    pkgs.append("std.pathlib")
+    pkgs.append("std.pwd")
+    pkgs.append("std.python")
+    pkgs.append("std.random")
+    pkgs.append("std.reflection")
+    pkgs.append("std.runtime")
+    pkgs.append("std.stat")
+    pkgs.append("std.subprocess")
+    pkgs.append("std.sys")
+    pkgs.append("std.sys._epoll")
+    pkgs.append("std.tempfile")
+    pkgs.append("std.testing")
+    pkgs.append("std.testing.prop")
+    pkgs.append("std.testing.prop.strategy")
+    pkgs.append("std.time")
+    pkgs.append("std.traits")
+    pkgs.append("std.utils")
+    pkgs.append("std.utils.index")
+
+    var checked = 0
+    var missing = List[String]()
+    for i in range(len(pkgs)):
+        var pkg = pkgs[i]
+        var sc_res = module_scope(ctx, pkg)
+        if not sc_res.is_known():
+            missing.append(String("PKG:", pkg))
+            continue
+        var sc = sc_res.unwrap()
+        var entries = std_package_reexports(pkg)
+        for j in range(len(entries)):
+            if entries[j].source_name == "*":
+                continue
+            checked += 1
+            var exp = String(entries[j].export_name)
+            var hits_res = resolve_path(ctx, sc, exp)
+            if not hits_res.is_known() or len(hits_res.unwrap()) == 0:
+                missing.append(String(pkg, ".", exp))
+    if len(missing) > 0:
+        var msg = String("Unresolved std re-exports (")
+        msg.write(len(missing), "): ")
+        for k in range(len(missing)):
+            if k > 0:
+                msg.write(", ")
+            msg.write(missing[k])
+        print("  ", msg)
+    assert_equal(len(missing), 0)
+    print("  std_reexports checked=", checked, " packages=", len(pkgs))
 
 
 def main() raises:
@@ -406,6 +651,14 @@ def main() raises:
     runner.run(
         "test_low_edit_early_cutoff_and_high_durability_skip",
         test_low_edit_early_cutoff_and_high_durability_skip,
+    )
+    runner.run(
+        "test_std_package_reexports_and_internal_visibility",
+        test_std_package_reexports_and_internal_visibility,
+    )
+    runner.run(
+        "test_all_std_reexports_resolve_in_base_image",
+        test_all_std_reexports_resolve_in_base_image,
     )
     runner.run(
         "test_import_cycle_detection_and_cancellation",

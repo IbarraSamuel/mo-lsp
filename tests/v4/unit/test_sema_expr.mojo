@@ -1,0 +1,962 @@
+"""Unit and real-stdlib integration tests for `mo_v4.sema_expr`."""
+
+from std.collections import List, Optional
+from std.time import perf_counter_ns
+
+from _harness import TestRunner, assert_equal, assert_false, assert_true
+from mo_v4.base import CancelToken, Diagnostic, Severity
+from mo_v4.core_ir import CoreOpKind, ERROR_TYPE_ID
+from mo_v4.mojoc_base import (
+    BaseImageBuilder,
+    FrozenBaseImage,
+    find_default_std_mojoc_path,
+    lower_mojoc_to_core_ir,
+)
+from mo_v4.resolve import ResolverContext
+from mo_v4.sema_expr import (
+    CheckBodyOptions,
+    ConversionKind,
+    ExprContext,
+    ExprDest,
+    LintConfig,
+    can_implicitly_convert_names,
+    check_file_bodies,
+    format_implicit_convert_error,
+    format_no_attribute_error,
+)
+from mo_v4.vfs import InMemoryFileSystem, VfsStore
+
+
+def _load_std_base_image() raises -> FrozenBaseImage:
+    var img_path = String("/tmp/mo_v4_test_sema_expr_std.moimg")
+    try:
+        return FrozenBaseImage.open(img_path)
+    except:
+        pass
+    var std_path_opt = find_default_std_mojoc_path()
+    assert_true(std_path_opt.__bool__(), "default std.mojoc not found")
+    var core_mod = lower_mojoc_to_core_ir(std_path_opt.value())
+    _ = BaseImageBuilder.write_atomic(
+        core_mod,
+        img_path,
+        source_checksum=UInt64(0xCAFE_BABE_1234_5678),
+    )
+    return FrozenBaseImage.open(img_path)
+
+
+def _count_errors(diags: List[Diagnostic]) -> Int:
+    var n = 0
+    for i in range(len(diags)):
+        if (
+            diags[i].severity == Severity.ERROR
+            and not diags[i].depends_on_indeterminate
+        ):
+            n += 1
+    return n
+
+
+def _count_warnings(diags: List[Diagnostic]) -> Int:
+    var n = 0
+    for i in range(len(diags)):
+        if diags[i].severity == Severity.WARNING:
+            n += 1
+    return n
+
+
+def _has_diag_substr(diags: List[Diagnostic], needle: String) -> Bool:
+    for i in range(len(diags)):
+        if needle in diags[i].message:
+            return True
+    return False
+
+
+def _dump_diags(diags: List[Diagnostic]) -> String:
+    var out = String("")
+    for i in range(len(diags)):
+        if i > 0:
+            out += " | "
+        out += String(t"{diags[i].severity}[{diags[i].code}]: {diags[i].message}")
+    return out^
+
+
+def test_var_bad_init_keeps_declared_type_and_emits_both_errors() raises:
+    var src = String(
+        'def main():\n    var x: Int = "hi"\n    print(x.nope)\n'
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/repro.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/repro.mojo", src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/repro.mojo"),
+    )
+    var bodies = res[0].copy()
+    var diags = res[1].copy()
+
+    var dumped = _dump_diags(diags)
+    assert_equal(
+        _count_errors(diags),
+        2,
+        String(t"expected exactly 2 errors, got: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(
+            diags,
+            format_implicit_convert_error(
+                String('StringLiteral["hi"]'), String("Int")
+            ),
+        ),
+        String(t"missing implicit conversion error in: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(
+            diags,
+            format_no_attribute_error(String("Int"), String("nope")),
+        ),
+        String(t"missing no-attribute error in: {dumped}"),
+    )
+    for i in range(len(diags)):
+        assert_false(
+            "SIMD" in diags[i].message,
+            String(t"SIMD leaked into diagnostic: {diags[i].message}"),
+        )
+
+    # Confirm binding `x` kept declared type `Int` (not ERROR_TYPE_ID).
+    var found_x = False
+    for bi in range(len(bodies)):
+        for li in range(len(bodies[bi].bindings)):
+            ref lb = bodies[bi].bindings[li]
+            if lb.name_str == "x":
+                found_x = True
+                assert_equal(lb.type_name, String("Int"), "x must keep declared type Int")
+                assert_true(lb.type_id != ERROR_TYPE_ID, "x must not become ERROR_TYPE_ID")
+    assert_true(found_x, "expected binding x in TypedBody")
+
+    # Also test single-line semicolon form: `var x: Int = "hi"; print(x.nope)`
+    var src2 = String('def main():\n    var x: Int = "hi"; print(x.nope)\n')
+    var fid2 = ctx.open_overlay("/ws/repro2.mojo", src2)
+    var res2 = check_file_bodies(
+        ctx,
+        fid2,
+        src2,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/repro2.mojo"),
+    )
+    var diags2 = res2[1].copy()
+    var dumped2 = _dump_diags(diags2)
+    assert_equal(
+        _count_errors(diags2),
+        2,
+        String(t"semicolon form expected 2 errors, got: {dumped2}"),
+    )
+    assert_true(
+        _has_diag_substr(diags2, "'StringLiteral[\"hi\"]' value to 'Int'"),
+        String(t"semicolon form missing convert error: {dumped2}"),
+    )
+    assert_true(
+        _has_diag_substr(diags2, "'Int' value has no attribute 'nope'"),
+        String(t"semicolon form missing attr error: {dumped2}"),
+    )
+
+
+def test_valid_mojo_1_3_constructs_zero_false_positives() raises:
+    var src = String(
+        "from std.collections import List\n"
+        "\n"
+        "@fieldwise_init\n"
+        "struct Point(Copyable, Movable):\n"
+        "    var x: Int\n"
+        "    var y: Int\n"
+        "\n"
+        "    def sum(self) -> Int:\n"
+        "        return self.x + self.y\n"
+        "\n"
+        "enum Color:\n"
+        "    case Red\n"
+        "    case Green\n"
+        "    case Blue\n"
+        "\n"
+        "union Value:\n"
+        "    case Empty\n"
+        "    case Num(Int)\n"
+        "\n"
+        "comptime Answer = 42\n"
+        "comptime assert Answer == 42\n"
+        "\n"
+        "def identity[T: Copyable](x: T) -> T:\n"
+        "    return x.copy()\n"
+        "\n"
+        "def may_fail(flag: Bool) raises -> Int:\n"
+        "    if flag:\n"
+        '        raise Error("boom")\n'
+        "    return 7\n"
+        "\n"
+        "def caller() -> Int:\n"
+        "    return helper(3, 4)\n"
+        "\n"
+        "def helper(a: Int, b: Int) -> Int:\n"
+        "    return a + b\n"
+        "\n"
+        "def loops_and_match(n: Int, c: Color) -> Int:\n"
+        "    var total: Int = 0\n"
+        "    for i in range(n):\n"
+        "        if i == 2:\n"
+        "            continue\n"
+        "        if i > 10:\n"
+        "            break\n"
+        "        total += i\n"
+        "    var j: Int = 0\n"
+        "    while j < 2:\n"
+        "        j += 1\n"
+        "    match c:\n"
+        "        case Red:\n"
+        "            return total\n"
+        "        case _:\n"
+        "            return total + 1\n"
+        "\n"
+        "def use_all():\n"
+        "    var p = Point(1, 2)\n"
+        "    var s = p.sum()\n"
+        "    var c: Color = .Red\n"
+        "    var a, b = (1, 2)\n"
+        "    var f = lambda x: x + 1\n"
+        "    comptime if True:\n"
+        '        print("ok", s, Answer, a, b, f(1))\n'
+        "    try:\n"
+        "        _ = may_fail(False)\n"
+        "    except e:\n"
+        "        print(e)\n"
+        "    var v = loops_and_match(5, c)\n"
+        "    print(v)\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/valid.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/valid.mojo", src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/valid.mojo"),
+    )
+    var diags = res[1].copy()
+    assert_equal(
+        _count_errors(diags),
+        0,
+        String(t"expected 0 FP on valid Mojo 1.3.0 code, got: {_dump_diags(diags)}"),
+    )
+
+
+def test_core_ir_and_body_relative_span_stability() raises:
+    var src1 = String(
+        "def compute(a: Int, b: Int) -> Int:\n"
+        "    var s: Int = a + b\n"
+        "    return s\n"
+    )
+    var src2 = String(
+        "# header line 1\n"
+        "# header line 2\n"
+        "# header line 3\n"
+        "# header line 4\n"
+        "# header line 5\n"
+        "def compute(a: Int, b: Int) -> Int:\n"
+        "    var s: Int = a + b\n"
+        "    return s\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/s1.mojo", src1)
+    mem.write_file("/ws/s2.mojo", src2)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var f1 = ctx.open_overlay("/ws/s1.mojo", src1)
+    var f2 = ctx.open_overlay("/ws/s2.mojo", src2)
+    var r1 = check_file_bodies(ctx, f1, src1, CancelToken.none())
+    var r2 = check_file_bodies(ctx, f2, src2, CancelToken.none())
+    assert_equal(_count_errors(r1[1]), 0)
+    assert_equal(_count_errors(r2[1]), 0)
+
+    # First body is `compute` in both files.
+    ref b1 = r1[0][0]
+    ref b2 = r2[0][0]
+    assert_true(b1.op_count() >= 4, "expected CoreIR ops emitted for compute")
+    assert_true(b2.anchor_offset > b1.anchor_offset, "s2 anchor should shift down")
+    assert_equal(len(b1.exprs), len(b2.exprs), "relative expr counts must match")
+    for i in range(len(b1.exprs)):
+        assert_equal(
+            b1.exprs[i].node_offset,
+            b2.exprs[i].node_offset,
+            "body-relative expr offset drifted after adding comments above fn",
+        )
+        assert_equal(b1.exprs[i].node_len, b2.exprs[i].node_len)
+    assert_equal(b1.op_count(), b2.op_count(), "CoreIR op counts must match")
+    var saw_add = False
+    var saw_ret = False
+    for oi in range(b1.op_count()):
+        assert_equal(b1.ir.ops[oi].kind, b2.ir.ops[oi].kind)
+        assert_equal(
+            b1.ir.ops[oi].span_start,
+            b2.ir.ops[oi].span_start,
+            "CoreIR op relative span_start drifted",
+        )
+        assert_equal(b1.ir.ops[oi].span_end, b2.ir.ops[oi].span_end)
+        if b1.ir.ops[oi].kind == CoreOpKind.POP_ADD:
+            saw_add = True
+        if b1.ir.ops[oi].kind == CoreOpKind.LIT_RETURN:
+            saw_ret = True
+    assert_true(saw_add, "expected POP_ADD op in compute CoreIR")
+    assert_true(saw_ret, "expected LIT_RETURN op in compute CoreIR")
+
+
+def test_undefined_ident_and_call_errors() raises:
+    var src = String(
+        "def add(a: Int, b: Int) -> Int:\n"
+        "    return a + b\n"
+        "\n"
+        "def test_errs():\n"
+        "    _ = ghost_var\n"
+        "    _ = add(1)\n"
+        '    _ = add("hi", 2)\n'
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/calls.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/calls.mojo", src)
+    var res = check_file_bodies(ctx, fid, src, CancelToken.none())
+    var diags = res[1].copy()
+    var dumped = _dump_diags(diags)
+    assert_true(
+        _has_diag_substr(diags, "use of unknown declaration 'ghost_var'"),
+        String(t"missing unknown decl error: {dumped}"),
+    )
+    assert_true(
+        _count_errors(diags) >= 3,
+        String(t"expected >= 3 errors (undef, arity, arg type), got: {dumped}"),
+    )
+
+
+def test_invalid_return_type_and_missing_return() raises:
+    var src = String(
+        "def bad_ret() -> Int:\n"
+        '    return "nope"\n'
+        "\n"
+        "def missing_ret() -> Int:\n"
+        "    return\n"
+        "\n"
+        "return 1\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/ret.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/ret.mojo", src)
+    var res = check_file_bodies(ctx, fid, src, CancelToken.none())
+    var diags = res[1].copy()
+    var dumped = _dump_diags(diags)
+    assert_true(
+        _has_diag_substr(
+            diags,
+            "cannot implicitly convert 'StringLiteral[\"nope\"]' value to 'Int'",
+        ),
+        String(t"missing invalid return conversion error: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(diags, "missing return value in function returning 'Int'"),
+        String(t"missing return value error: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(diags, "'return' must be inside a function"),
+        String(t"missing top-level return error: {dumped}"),
+    )
+
+
+def test_unhandled_raises_and_raise_rules() raises:
+    var src = String(
+        "def boom() raises -> Int:\n"
+        '    raise Error("kaboom")\n'
+        "\n"
+        "def bad_caller():\n"
+        "    _ = boom()\n"
+        "\n"
+        "def bad_raise():\n"
+        '    raise Error("unhandled")\n'
+        "\n"
+        "def bad_bare() raises:\n"
+        "    raise\n"
+        "\n"
+        "def good_caller() raises:\n"
+        "    try:\n"
+        "        _ = boom()\n"
+        "    except:\n"
+        "        raise\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/raises.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/raises.mojo", src)
+    var res = check_file_bodies(ctx, fid, src, CancelToken.none())
+    var diags = res[1].copy()
+    var dumped = _dump_diags(diags)
+    assert_true(
+        _has_diag_substr(
+            diags,
+            "cannot call function that may raise in a context that cannot raise",
+        ),
+        String(t"missing unhandled call raise error: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(
+            diags,
+            "'raise' requires a surrounding 'try' block or the enclosing function to declare 'raises'",
+        ),
+        String(t"missing raise-outside error: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(
+            diags,
+            "a bare 'raise' can only re-raise an error in an 'except' block",
+        ),
+        String(t"missing bare-raise error: {dumped}"),
+    )
+    assert_equal(
+        _count_errors(diags),
+        3,
+        String(t"expected exactly 3 raise errors, got: {dumped}"),
+    )
+
+
+def test_break_continue_outside_loop_and_empty_match() raises:
+    var src = String(
+        "def bad_cf(x: Int):\n"
+        "    break\n"
+        "    continue\n"
+        "    match x:\n"
+        "        pass\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/cf.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/cf.mojo", src)
+    var res = check_file_bodies(ctx, fid, src, CancelToken.none())
+    var diags = res[1].copy()
+    var dumped = _dump_diags(diags)
+    assert_true(
+        _has_diag_substr(diags, "'break' is not inside a loop"),
+        String(t"missing break error: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(diags, "'continue' is not inside a loop"),
+        String(t"missing continue error: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(diags, "'match' statement must have at least one case"),
+        String(t"missing empty match error: {dumped}"),
+    )
+
+
+def test_opt_in_deprecated_and_docstring_lints() raises:
+    var src = String(
+        '@deprecated("use new_fn instead", use="new_fn")\n'
+        "def old_fn() -> Int:\n"
+        '    "bad lowercase summary"\n'
+        "    return 1\n"
+        "\n"
+        "def caller() -> Int:\n"
+        "    return old_fn()\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/lint.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/lint.mojo", src)
+
+    # Default: lints OFF -> 0 warnings, 0 errors.
+    var off_res = check_file_bodies(ctx, fid, src, CancelToken.none())
+    assert_equal(_count_errors(off_res[1]), 0)
+    assert_equal(_count_warnings(off_res[1]), 0)
+
+    # Opt-in: deprecated + docstring lints ON.
+    var lcfg = LintConfig(
+        enable_lints=True,
+        check_deprecated=True,
+        check_docstrings=True,
+    )
+    var on_res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(enable_lints=True, lint_config=lcfg),
+    )
+    var diags = on_res[1].copy()
+    var dumped = _dump_diags(diags)
+    assert_equal(_count_errors(diags), 0, dumped)
+    assert_true(
+        _has_diag_substr(diags, "use new_fn instead"),
+        String(t"missing @deprecated warning: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(diags, "doc string summary should begin with a capital"),
+        String(t"missing docstring summary start warning: {dumped}"),
+    )
+    assert_true(
+        _has_diag_substr(diags, "doc string summary should end with a period"),
+        String(t"missing docstring summary end warning: {dumped}"),
+    )
+
+
+def test_completion_prefix_mode() raises:
+    var src = String(
+        "def f():\n"
+        "    var count: Int = 10\n"
+        "    count.\n"
+        "    var after_cursor: Int = 99\n"
+    )
+    var marker_pos = src.find("count.")
+    assert_true(Bool(marker_pos))
+    var cursor = UInt32(marker_pos.value() + 6)
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/comp.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/comp.mojo", src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(completion_cursor_offset=Optional(cursor)),
+    )
+    ref b0 = res[0][0]
+    assert_true(b0.reached_completion_cursor, "expected completion cursor hit")
+    assert_equal(b0.completion_receiver_type_name, String("Int"))
+    var saw_count = False
+    var saw_after = False
+    for i in range(len(b0.completion_locals)):
+        if b0.completion_locals[i].name_str == "count":
+            saw_count = True
+        if b0.completion_locals[i].name_str == "after_cursor":
+            saw_after = True
+    assert_true(saw_count, "expected count in completion_locals")
+    assert_false(saw_after, "prefix check must stop before after_cursor")
+
+
+def test_implicit_conversion_rules_unit() raises:
+    var c1 = can_implicitly_convert_names(String('StringLiteral["hi"]'), String("Int"))
+    assert_true(c1.is_rejected())
+
+    var c2 = can_implicitly_convert_names(String('StringLiteral["hi"]'), String("String"))
+    assert_true(c2.is_convertible())
+
+    var c3 = can_implicitly_convert_names(String("IntLiteral"), String("Int"))
+    assert_true(c3.is_convertible())
+
+    var c4 = can_implicitly_convert_names(String("IntLiteral"), String("Float64"))
+    assert_true(c4.is_convertible())
+
+    var c5 = can_implicitly_convert_names(String("None"), String("Optional[Int]"))
+    assert_true(c5.is_convertible())
+
+    var c6 = can_implicitly_convert_names(String("Bool"), String("Int"))
+    assert_true(c6.is_rejected())
+
+    var c7 = can_implicitly_convert_names(
+        String("<error>"), String("Int"), src_is_error=True
+    )
+    assert_true(c7.is_convertible())
+    assert_equal(c7.kind, ConversionKind.ERROR_POISON)
+
+    var dest = ExprDest.for_var_init(ERROR_TYPE_ID, String("Int"))
+    assert_equal(dest.context, ExprContext.VAR_INIT)
+    assert_true(dest.has_expected_name())
+
+
+def test_wave5_scoping_postfix_and_header_regressions() raises:
+    var src = String(
+        "comptime FnT = def[a: MutOrigin](ref [a] arg: Int) thin abi(.c) -> Int\n"
+        "\n"
+        "struct PlainAliasWrapper:\n"
+        "    var ptr: FnT\n"
+        "    def __call__(self, mut x: Int) -> Int:\n"
+        "        return self.ptr(x)\n"
+        "\n"
+        "def s21_dependent_default(x: Int) -> Int:\n"
+        "    def f[a: Int, b: Int = a]() {imm} -> Int:\n"
+        "        return x + a + b\n"
+        "    return f[1]()\n"
+        "\n"
+        "def where_refines[FuncType: def() -> Int](\n"
+        "    func: FuncType,\n"
+        ") -> Int where conforms_to(FuncType, AnyType):\n"
+        "    return 7\n"
+        "\n"
+        "def use_where_refines() -> Int:\n"
+        "    def plain() -> Int:\n"
+        "        return 7\n"
+        "    return where_refines(plain)\n"
+        "\n"
+        "def use_lambda_and_partial():\n"
+        "    def takes[T: Movable, U: AnyType](f: Some[def(Int) -> T]):\n"
+        "        pass\n"
+        "    comptime bound = takes[_, Int]\n"
+        "    bound(lambda (i: Int) -> Int: i)\n"
+        "\n"
+        "def multiline_comment_hdr[\n"
+        "    T: AnyType,\n"
+        "](\n"
+        "    # comment with apostrophe's edge case\n"
+        "    x: Int,\n"
+        "):\n"
+        "    if x == 0:\n"
+        "        return\n"
+        "\n"
+        "struct Buf[dtype: DType]:\n"
+        "    comptime _Ptr = Pointer[Scalar[Self.dtype], MutAnyOrigin]\n"
+        "    comptime _SelfRef = Self._Ptr\n"
+        "    var raw: _ForwardLater\n"
+        "    def check(self, mut w: Some[Writer]):\n"
+        "        var _p = Self._SelfRef\n"
+        "        w.write('ok')\n"
+        "\n"
+        "struct _ForwardLater:\n"
+        "    var n: Int\n"
+        "\n"
+        "comptime _Pick[idx: Int] = idx\n"
+        "\n"
+        "def ref_and_patterns(opt: Optional[Int]):\n"
+        "    var vals = (1, 2)\n"
+        "    ref r = vals\n"
+        "    _ = r\n"
+        "    if case .some(v) = opt:\n"
+        "        _ = v\n"
+        "    guard case .some(g) = opt else:\n"
+        "        return\n"
+        "    _ = g\n"
+        "    var cm = 1\n"
+        "    with cm as (a, b):\n"
+        "        _ = a + b\n"
+        "\n"
+        "def mlir_intrinsic_ok(a: __mlir_type.`vector<4xf32>`):\n"
+        "    __mlir_op[`some.unregistered.op %{a}`, _type=__mlir_deferred_type]\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/w5.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/w5.mojo", src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w5.mojo"),
+    )
+    assert_equal(
+        _count_errors(res[1]),
+        0,
+        String(t"expected 0 errors on Wave 5 regression fixtures, got: {_dump_diags(res[1])}"),
+    )
+
+    # Verify nesting limit guard stops recursion cleanly without crashing.
+    var deep = String("def too_deep(x: Int) -> Int:\n    return ")
+    for _ in range(1010):
+        deep += "("
+    deep += "x"
+    for _ in range(1010):
+        deep += ")"
+    deep += "\n"
+    var fid_deep = ctx.open_overlay("/ws/deep.mojo", deep)
+    var res_deep = check_file_bodies(
+        ctx,
+        fid_deep,
+        deep,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/deep.mojo", max_expr_nesting_depth=1000),
+    )
+    assert_true(_count_errors(res_deep[1]) >= 1)
+
+    # Verify genuine undefined variable STILL emits E_UNKNOWN_DECL.
+    var bad_undef = String("def bad() -> Int:\n    return definitely_missing_xyz\n")
+    var fid_bad = ctx.open_overlay("/ws/bad_undef.mojo", bad_undef)
+    var res_bad = check_file_bodies(
+        ctx,
+        fid_bad,
+        bad_undef,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/bad_undef.mojo"),
+    )
+    assert_true(_count_errors(res_bad[1]) >= 1)
+    assert_true(
+        "use of unknown declaration 'definitely_missing_xyz'" in _dump_diags(res_bad[1])
+    )
+
+
+def test_wave5_subwave2_aliases_patterns_and_tuples() raises:
+    var src = String(
+        "from std.ffi import c_int\n"
+        "from std.memory import ArcPointer\n"
+        "from std.sys import Ordering\n"
+        "\n"
+        "comptime _, (unpacked_b, unpacked_c) = 1, (2, 3.0)\n"
+        "\n"
+        "def scalar_and_alias_members[dtype: DType](\n"
+        "    u: UInt32,\n"
+        "    s: Scalar[dtype],\n"
+        "    sp: ImmSpan[Byte, _],\n"
+        "    p: MutPointer[Byte, _],\n"
+        "    op: MutOpaquePointer[_],\n"
+        "    ss: StaticString,\n"
+        "    m: SIMD[DType.bool, 4],\n"
+        "    a: SIMD[DType.int32, 4],\n"
+        ") -> UInt64:\n"
+        "    var _n = ss.byte_length()\n"
+        "    var _ptr = sp.unsafe_ptr().unsafe_offset(1)\n"
+        "    var _q = p.unsafe_offset(1)\n"
+        "    var _bp = op.unsafe_bitcast[Byte]()\n"
+        "    var _sel = (m and m).select(a, a)\n"
+        "    var _c = s.cast[.uint64]()\n"
+        "    var _mx = Int.max\n"
+        "    return u.cast[.uint64]()\n"
+        "\n"
+        "def tuple_ret_and_c_alias(x: Int) -> Tuple[Int, Int]:\n"
+        "    comptime neg: c_int = -1\n"
+        "    _ = neg\n"
+        "    var n = 0\n"
+        "    n = x\n"
+        "    return 10, n\n"
+        "\n"
+        "def ordering_and_patterns(\n"
+        "    opt: Optional[Int],\n"
+        "    enabled: Bool,\n"
+        "    xs: List[Int],\n"
+        "):\n"
+        "    comptime ord_val: Ordering = Ordering.sequential\n"
+        "    _ = ord_val\n"
+        "    while case .some(nn) = opt:\n"
+        "        _ = nn\n"
+        "    if enabled;\n"
+        "        case .some(val) = opt;\n"
+        "        val > 0:\n"
+        "        _ = val\n"
+        "    var _comp = [i for i in range(4)]\n"
+        "    var _d = {length = 3}\n"
+        "    var _init = {init_with = lambda (): 1}\n"
+        "    var _lam = lambda [i](): i\n"
+        "    var _lam2 = lambda a, b, -> Int: a + b\n"
+        "    [(var first), second] = xs\n"
+        "    _ = first\n"
+        "    _ = second\n"
+        "    _ = unpacked_b\n"
+        "    _ = unpacked_c\n"
+        "\n"
+        "def ord_lit_non_raising() -> UInt8:\n"
+        "    comptime ord_tab = UInt8(ord('\\t'))\n"
+        "    return ord_tab\n"
+        "\n"
+        "struct _Box:\n"
+        "    var val: Int\n"
+        "\n"
+        "def arc_deref(b: ArcPointer[_Box]) -> Int:\n"
+        "    return b[].val\n"
+        "\n"
+        "def deferred_mlir_ok():\n"
+        "    _ = __mlir_deferred_type[`!llvm.struct<()>`]\n"
+        "    _ = __mlir_deferred_attr[`#index.cmp_predicate<eq>`]\n"
+        "\n"
+        "struct _Addr:\n"
+        "    var v: Int\n"
+        "    def __init__[addr_space: AddressSpace](out[addr_space] self):\n"
+        "        self.v = 0\n"
+        "\n"
+        "def local_free_fn(a: Int, b: Int, c: Int) -> Int:\n"
+        "    return a + b + c\n"
+        "\n"
+        "def method_not_hijacked(acc: Float64, z: Float64) -> Float64:\n"
+        "    return acc.fma(z, z)\n"
+        "\n"
+        "comptime _pred[T: AnyType]: Bool = True\n"
+        "comptime _use_pred = _pred[Int]\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/w5_2.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/w5_2.mojo", src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w5_2.mojo"),
+    )
+    assert_equal(
+        _count_errors(res[1]),
+        0,
+        String(t"expected 0 errors on Wave 5 Sub-Wave 2 fixtures, got: {_dump_diags(res[1])}"),
+    )
+
+    # Negative check: genuine missing attribute on Int and Bool subscript still error.
+    var bad = String(
+        "def bad(x: Int, flag: Bool) -> Int:\n"
+        "    var _a = flag[0]\n"
+        "    return x.definitely_missing_attr\n"
+    )
+    var fid_bad = ctx.open_overlay("/ws/w5_2_bad.mojo", bad)
+    var res_bad = check_file_bodies(
+        ctx,
+        fid_bad,
+        bad,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w5_2_bad.mojo"),
+    )
+    var dumped_bad = _dump_diags(res_bad[1])
+    assert_true(
+        "'Bool' is not subscriptable" in dumped_bad,
+        String(t"missing E_NOT_SUBSCRIPTABLE: {dumped_bad}"),
+    )
+    assert_true(
+        "'Int' value has no attribute 'definitely_missing_attr'" in dumped_bad,
+        String(t"missing E_NO_ATTRIBUTE: {dumped_bad}"),
+    )
+
+
+def main() raises:
+    var t0 = perf_counter_ns()
+    var runner = TestRunner("sema_expr")
+    runner.run(
+        "var_bad_init_keeps_declared_type_and_emits_both_errors",
+        test_var_bad_init_keeps_declared_type_and_emits_both_errors,
+    )
+    runner.run(
+        "valid_mojo_1_3_constructs_zero_false_positives",
+        test_valid_mojo_1_3_constructs_zero_false_positives,
+    )
+    runner.run(
+        "core_ir_and_body_relative_span_stability",
+        test_core_ir_and_body_relative_span_stability,
+    )
+    runner.run(
+        "undefined_ident_and_call_errors",
+        test_undefined_ident_and_call_errors,
+    )
+    runner.run(
+        "invalid_return_type_and_missing_return",
+        test_invalid_return_type_and_missing_return,
+    )
+    runner.run(
+        "unhandled_raises_and_raise_rules",
+        test_unhandled_raises_and_raise_rules,
+    )
+    runner.run(
+        "break_continue_outside_loop_and_empty_match",
+        test_break_continue_outside_loop_and_empty_match,
+    )
+    runner.run(
+        "opt_in_deprecated_and_docstring_lints",
+        test_opt_in_deprecated_and_docstring_lints,
+    )
+    runner.run(
+        "completion_prefix_mode",
+        test_completion_prefix_mode,
+    )
+    runner.run(
+        "implicit_conversion_rules_unit",
+        test_implicit_conversion_rules_unit,
+    )
+    runner.run(
+        "wave5_scoping_postfix_and_header_regressions",
+        test_wave5_scoping_postfix_and_header_regressions,
+    )
+    runner.run(
+        "wave5_subwave2_aliases_patterns_and_tuples",
+        test_wave5_subwave2_aliases_patterns_and_tuples,
+    )
+    var dt_ms = (perf_counter_ns() - t0) // 1_000_000
+    print(t"sema_expr suite elapsed_ms={dt_ms}")
+    runner.finish()

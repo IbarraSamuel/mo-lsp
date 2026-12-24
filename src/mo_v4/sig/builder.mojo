@@ -819,6 +819,10 @@ def _split_top_level(text: String, sep: UInt8) -> List[String]:
                 in_quote = 0
             i += 1
             continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
             in_quote = c
             i += 1
@@ -863,6 +867,10 @@ def _find_top_level_char(text: String, target: UInt8) -> Int:
                 in_quote = 0
             i += 1
             continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
             in_quote = c
             i += 1
@@ -900,6 +908,8 @@ def _parse_single_entry(
 ) -> Tuple[Bool, PassingKind, ArgSig, ParamSig]:
     """Parse one item inside `[...]` or `(...)`, handling markers `//`, `/`, `*`."""
     var item = _trim(raw_in)
+    if item.byte_length() == 0:
+        return (False, cur_pk, ArgSig(""), ParamSig(""))
     if item == "//":
         return (False, PassingKind.POS_OR_KW, ArgSig(""), ParamSig(""))
     if item == "/":
@@ -1098,6 +1108,10 @@ def _parse_header_effects(
             if c == in_quote:
                 in_quote = 0
             i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
             continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
             in_quote = c

@@ -103,6 +103,36 @@ from mo_v4.lsp.syntax_features import (
     compute_workspace_symbols,
     make_mojoc_virtual_uri,
 )
+from mo_v4.lsp.completion import (
+    CompletionCache,
+    CompletionContextKind,
+    CompletionCursorContext,
+    CompletionHooks,
+    CompletionLocalBinding,
+    DEFAULT_COMPLETION_LIMIT,
+    MAX_ALIAS_UNWRAP_HOPS,
+    analyze_completion_cursor,
+    compute_completions,
+    compute_completions_fast_block,
+    extract_enclosing_block_slice,
+    reparse_completion_block,
+    resolve_completion_item,
+    scan_block_locals,
+)
+from mo_v4.lsp.semantic_features import (
+    MentionIndexSnapshot,
+    WorkspaceFileDoc,
+    build_mention_index_snapshot,
+    compute_code_actions,
+    compute_document_highlight,
+    compute_implementation,
+    compute_inlay_hints,
+    compute_rename,
+    compute_signature_help,
+    compute_type_definition,
+    compute_workspace_references,
+    prepare_rename,
+)
 from mo_v4.lsp.transport import (
     AsyncFrameReader,
     AsyncFrameWriter,
