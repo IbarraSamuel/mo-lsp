@@ -1,0 +1,123 @@
+"""Public surface of `mo_v4.interp` — single unified CoreIR compile-time interpreter.
+
+Evaluates `CoreRegion` / `CoreBlock` / `CoreOp` from BOTH memory-mapped `.mojoc`
+`FrozenBaseImage` and source-lowered `CoreModule` identically through
+`CoreInterpreter` with zero source-vs-bytecode branching and `query_db`-backed
+memoization.
+"""
+
+from mo_v4.interp.builtins import (
+    DTYPE_CODE_BFLOAT16,
+    DTYPE_CODE_BOOL,
+    DTYPE_CODE_FLOAT16,
+    DTYPE_CODE_FLOAT32,
+    DTYPE_CODE_FLOAT4_E2M1FN,
+    DTYPE_CODE_FLOAT64,
+    DTYPE_CODE_FLOAT6_E2M3FN,
+    DTYPE_CODE_FLOAT6_E3M2FN,
+    DTYPE_CODE_FLOAT8_E3M4,
+    DTYPE_CODE_FLOAT8_E4M3FN,
+    DTYPE_CODE_FLOAT8_E4M3FNUZ,
+    DTYPE_CODE_FLOAT8_E5M2,
+    DTYPE_CODE_FLOAT8_E5M2FNUZ,
+    DTYPE_CODE_FLOAT8_E8M0FNU,
+    DTYPE_CODE_INDEX,
+    DTYPE_CODE_INT128,
+    DTYPE_CODE_INT16,
+    DTYPE_CODE_INT256,
+    DTYPE_CODE_INT32,
+    DTYPE_CODE_INT64,
+    DTYPE_CODE_INT8,
+    DTYPE_CODE_INVALID,
+    DTYPE_CODE_UINDEX,
+    DTYPE_CODE_UINT1,
+    DTYPE_CODE_UINT128,
+    DTYPE_CODE_UINT16,
+    DTYPE_CODE_UINT2,
+    DTYPE_CODE_UINT256,
+    DTYPE_CODE_UINT32,
+    DTYPE_CODE_UINT4,
+    DTYPE_CODE_UINT64,
+    DTYPE_CODE_UINT8,
+    E_COMPTIME_ARITY_ERROR,
+    E_COMPTIME_CAST_ERROR,
+    E_COMPTIME_DIV_BY_ZERO,
+    E_COMPTIME_OVERFLOW,
+    E_COMPTIME_SHIFT_OUT_OF_RANGE,
+    E_COMPTIME_TYPE_ERROR,
+    E_COMPTIME_UNDEFINED_DEFINE,
+    BuiltinResult,
+    TargetLayoutInfo,
+    checked_add_i64,
+    checked_add_u64,
+    checked_mul_i64,
+    checked_mul_u64,
+    checked_sub_i64,
+    checked_sub_u64,
+    dtype_alignof,
+    dtype_bitwidthof,
+    dtype_sizeof,
+    eval_binary_arith,
+    eval_bitcast,
+    eval_builtin_op,
+    eval_cast,
+    eval_cmp,
+    eval_define_query,
+    eval_dtype_from_ui8,
+    eval_dtype_to_ui8,
+    eval_target_query,
+    eval_unary_arith,
+    parse_target_triple,
+    value_alignof,
+    value_bitwidthof,
+    value_sizeof,
+)
+from mo_v4.interp.eval import (
+    DEFAULT_LOOP_UNROLL_WARN_THRESHOLD,
+    BaseImageIrView,
+    CoreInterpreter,
+    CoreIrSource,
+    CoreModuleIrView,
+    InterpConfig,
+    InterpResult,
+)
+from mo_v4.interp.ffi import (
+    E_COMPTIME_FFI_DISABLED,
+    E_COMPTIME_FFI_NOT_ALLOWED,
+    E_COMPTIME_FFI_UNSUPPORTED,
+    ComptimeFFIAllowlist,
+    ComptimeFFIPolicy,
+    FFIResult,
+    check_ffi_policy,
+    dispatch_comptime_ffi,
+)
+from mo_v4.interp.instantiate import (
+    InstantiationResult,
+    instantiate_fn,
+    should_instantiate_eagerly,
+)
+from mo_v4.interp.memory import ComptimeMemory, ComptimeSlot, SlotId
+from mo_v4.interp.queries import (
+    QUERY_KIND_COMPTIME_APPLY,
+    QUERY_KIND_COMPTIME_VALUE,
+    ComptimeContext,
+    canonical_apply_params_hash,
+    comptime_apply_key,
+    comptime_value_key,
+    comptime_value_key_for_config,
+    eval_apply,
+    eval_comptime_decl,
+)
+from mo_v4.interp.symbolic import (
+    eval_param_expr,
+    fold_binary_symbolic,
+    fold_binary_symbolic_expr,
+    param_expr_to_value,
+    partial_eval_param_expr,
+)
+from mo_v4.interp.value import (
+    ComptimeStructVal,
+    ComptimeValue,
+    ComptimeValueKind,
+    ComptimeValueStore,
+)

@@ -1,0 +1,50 @@
+"""Public surface of `mo_v4.resolve` — lazy name resolution & module loading."""
+
+from mo_v4.resolve.module_loader import (
+    ImportPath,
+    ModuleKind,
+    ModuleSpec,
+    ParsedImport,
+    ParsedImportItem,
+    PreludeReexport,
+    base_module_synthetic_file_id,
+    classify_module_path,
+    collect_namespace_portions,
+    collect_search_dirs,
+    is_base_image_module_sentinel,
+    list_module_files_impl,
+    list_package_children,
+    parse_imports_from_cst,
+    resolve_child_in_dir,
+    resolve_module_spec,
+    resolve_relative_module_name,
+    std_prelude_manifest,
+)
+from mo_v4.resolve.std_reexports import std_package_reexports
+from mo_v4.resolve.resolver import (
+    PRELUDE_MODULE_NAME,
+    QUERY_KIND_LOOKUP_MEMBER,
+    QUERY_KIND_MODULE_DECLS,
+    QUERY_KIND_MODULE_SCOPE,
+    QUERY_KIND_RESOLVE_EXPORT,
+    QUERY_KIND_RESOLVE_PATH,
+    ResolverContext,
+    list_module_files,
+    load_module_item_tree,
+    lookup_member,
+    module_scope,
+    resolve_path,
+)
+from mo_v4.resolve.scope import (
+    ModuleScope,
+    ResolvedSymbol,
+    SYMBOL_ORIGIN_BASE,
+    SYMBOL_ORIGIN_MODULE,
+    SYMBOL_ORIGIN_SOURCE,
+    ScopeKind,
+    can_overload_pair,
+    classify_symbol_visibility,
+    collect_overload_group,
+    is_internal_name,
+    is_visible_in_scope,
+)

@@ -1,0 +1,979 @@
+"""Unit tests and latency benchmarks for `mmap`, `base_image`, and `dump_golden`."""
+
+from std.collections import List
+from std.memory import MutPointer
+from std.time import perf_counter_ns
+
+from _harness import (
+    TestRunner,
+    assert_equal,
+    assert_false,
+    assert_true,
+)
+from mo_v4.base import DeclId, TypeId
+from mo_v4.core_ir import (
+    ARG_SPEC_HAS_DEFAULT,
+    ARG_SPEC_KWONLY,
+    ArgConvention,
+    ArgSpec,
+    BaseImageHeader,
+    CONF_CONDITIONAL,
+    CONF_IMPLEMENTS,
+    CONF_PARENT_TRAIT,
+    CONSTRAINT_CONFORMS,
+    CONSTRAINT_EQ,
+    CONSTRAINT_PROP,
+    ConformanceSpec,
+    ConstraintSpec,
+    CoreDecl,
+    CoreDeclKind,
+    CoreModule,
+    CoreOp,
+    CoreOpKind,
+    DECL_FLAG_ASYNC,
+    DECL_FLAG_COPYABLE,
+    DECL_FLAG_METHOD,
+    DECL_FLAG_PUBLIC,
+    DECL_FLAG_RAISES,
+    DECL_FLAG_REGISTER_PASSABLE,
+    DECL_FLAG_STATIC,
+    FLAT_ERR_BAD_ALIGNMENT,
+    FLAT_ERR_BAD_FLAGS,
+    FLAT_ERR_BAD_HEADER_SIZE,
+    FLAT_ERR_BAD_MAGIC,
+    FLAT_ERR_BAD_SECTION_COUNT,
+    FLAT_ERR_BAD_SECTION_KIND,
+    FLAT_ERR_BAD_VERSION,
+    FLAT_ERR_CHECKSUM_MISMATCH,
+    FLAT_ERR_DUPLICATE_SECTION,
+    FLAT_ERR_SECTION_OOB,
+    FLAT_ERR_SECTION_OVERLAP,
+    FLAT_ERR_SECTION_STRIDE,
+    FLAT_ERR_SECTION_UNALIGNED,
+    FLAT_ERR_SIZE_MISMATCH,
+    FLAT_HEADER_SIZE,
+    FieldSpec,
+    FlatSectionDesc,
+    OriginMutability,
+    OriginRecord,
+    OriginRef,
+    PARAM_SPEC_HAS_DEFAULT,
+    PARAM_SPEC_KWONLY,
+    ParamExprId,
+    ParamSpec,
+    RegionId,
+    VIS_PUBLIC,
+    ValueId,
+)
+from mo_v4.mojoc_base.base_image import (
+    BASE_ERR_MMAP,
+    BASE_ERR_VALIDATION,
+    BASE_IMAGE_DURABILITY_HIGH,
+    BaseImageBuilder,
+    FrozenBaseImage,
+    base_image_cache_path,
+)
+from mo_v4.mojoc_base.dump_golden import (
+    dump_base_image_golden_json,
+    write_base_image_golden_json,
+)
+from mo_v4.mojoc_base.mmap import (
+    MADV_RANDOM,
+    MADV_SEQUENTIAL,
+    MMAP_ERR_BOUNDS_OOB,
+    MMAP_ERR_OPEN_FAILED,
+    MMAP_ERR_TOO_SMALL,
+    MMAP_ERR_UNALIGNED,
+    MmapError,
+    MmapRegion,
+    O_CLOEXEC,
+    O_RDONLY,
+    atomic_write_file,
+    ensure_dir_all,
+    posix_close,
+    posix_fadvise_dontneed,
+    posix_getpid,
+    posix_open,
+    posix_unlink,
+)
+
+
+def _tmp_dir() -> String:
+    return String("/tmp/mo_v4_test_base_image_", posix_getpid())
+
+
+def _sort_u64(mut vals: List[UInt64]):
+    var n = len(vals)
+    for i in range(1, n):
+        var key = vals[i]
+        var j = i - 1
+        while j >= 0 and vals[j] > key:
+            vals[j + 1] = vals[j]
+            j -= 1
+        vals[j + 1] = key
+
+
+def _build_rich_core_module() -> CoreModule:
+    var m = CoreModule()
+
+    # Strings
+    var s_pkg = m.intern_str("demo")
+    var s_mod = m.intern_str("math_ops")
+    var s_mod_fq = m.intern_str("demo.math_ops")
+    var s_int = m.intern_str("Int")
+    var s_dtype_i64 = m.intern_str("DType.int64")
+    var s_copyable = m.intern_str("Copyable")
+    var s_copyable_fq = m.intern_str("demo.math_ops.Copyable")
+    var s_anytype = m.intern_str("AnyType")
+    var s_anytype_fq = m.intern_str("demo.math_ops.AnyType")
+    var s_vec = m.intern_str("Vec")
+    var s_vec_fq = m.intern_str("demo.math_ops.Vec")
+    var s_t = m.intern_str("T")
+    var s_n = m.intern_str("N")
+    var s_x = m.intern_str("x")
+    var s_y = m.intern_str("y")
+    var s_add = m.intern_str("add")
+    var s_add_fq = m.intern_str("demo.math_ops.add")
+    var s_self = m.intern_str("self")
+    var s_scale = m.intern_str("scale")
+    var s_scale_fq = m.intern_str("demo.math_ops.Vec.scale")
+    var s_myint = m.intern_str("MyInt")
+    var s_myint_fq = m.intern_str("demo.math_ops.MyInt")
+    var s_cond = m.intern_str("N > 0")
+    var s_default_n = m.intern_str("4")
+
+    # Origins (TIER_BASE)
+    var o_imm = m.origins.intern_base(OriginRecord.static_origin(OriginMutability.IMM))
+    var o_mut = m.origins.intern_base(OriginRecord.external(OriginMutability.MUT))
+    var u_members = List[OriginRef]()
+    u_members.append(o_mut)
+    u_members.append(o_imm)
+    var o_union = m.origins.intern_base_union(OriginMutability.MUT, u_members)
+    _ = o_union
+
+    # Param expressions
+    var pe_4 = m.param_exprs.int_const(Int64(4))
+    var pe_1 = m.param_exprs.int_const(Int64(1))
+    var pe_cond = m.param_exprs.unknown_symbolic(s_cond)
+    var pe_def_n = m.param_exprs.int_const(Int64(4))
+    _ = s_default_n
+
+    # Types (alias-preserving: Int -> ALIAS_REF over SIMD[DType.int64, 1])
+    var ty_dtype_i64 = m.types.dtype_type(s_dtype_i64, UInt32(64))
+    var ty_simd_i64_1 = m.types.simd_type(ty_dtype_i64, pe_1)
+    var int_alias_decl = DeclId(UInt32(6))
+    var ty_int = m.types.alias_ref(int_alias_decl, s_int, ty_simd_i64_1)
+    var ty_t = m.types.type_param(DeclId(UInt32(4)), s_t)
+    var ty_void = m.types.void_type()
+
+    # Package & Module
+    var mod_id = m.add_module(s_mod, s_mod_fq)
+    var d_pkg = CoreDecl()
+    d_pkg.kind = CoreDeclKind.PACKAGE
+    d_pkg.visibility = VIS_PUBLIC
+    d_pkg.flags = DECL_FLAG_PUBLIC
+    d_pkg.name = s_pkg
+    d_pkg.qualified_name = s_pkg
+    _ = m.add_decl(d_pkg)  # decl 0
+
+    var d_mod = CoreDecl()
+    d_mod.kind = CoreDeclKind.MODULE
+    d_mod.visibility = VIS_PUBLIC
+    d_mod.flags = DECL_FLAG_PUBLIC
+    d_mod.name = s_mod
+    d_mod.qualified_name = s_mod_fq
+    d_mod.module_id = mod_id
+    _ = m.add_decl(d_mod)  # decl 1
+
+    # Traits: AnyType (2), Copyable (3) inheriting AnyType
+    var d_any = CoreDecl()
+    d_any.kind = CoreDeclKind.TRAIT
+    d_any.visibility = VIS_PUBLIC
+    d_any.flags = DECL_FLAG_PUBLIC
+    d_any.name = s_anytype
+    d_any.qualified_name = s_anytype_fq
+    d_any.module_id = mod_id
+    var any_id = m.add_decl(d_any)  # decl 2
+
+    var d_copy = CoreDecl()
+    d_copy.kind = CoreDeclKind.TRAIT
+    d_copy.visibility = VIS_PUBLIC
+    d_copy.flags = DECL_FLAG_PUBLIC
+    d_copy.name = s_copyable
+    d_copy.qualified_name = s_copyable_fq
+    d_copy.module_id = mod_id
+    var cf_copy_any = m.add_conformance(
+        ConformanceSpec(
+            subject_decl=DeclId(UInt32(3)),
+            trait_decl=any_id,
+            subject_type=m.types.trait_type(DeclId(UInt32(3)), s_copyable),
+            trait_type=m.types.trait_type(any_id, s_anytype),
+            kind=CONF_PARENT_TRAIT,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            constraint_start=UInt32(0),
+            constraint_count=UInt32(0),
+        )
+    )
+    d_copy.conformance_start = cf_copy_any
+    d_copy.conformance_count = UInt32(1)
+    var copy_id = m.add_decl(d_copy)  # decl 3
+
+    # Struct: Vec[T: Copyable, *, N: Int = 4] with fields x, y and conditional conformance
+    var ty_copy = m.types.trait_type(copy_id, s_copyable)
+    var pc_idx = m.add_constraint(
+        ConstraintSpec(
+            kind=CONSTRAINT_CONFORMS,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            lhs_type=ty_t,
+            rhs_type=ty_copy,
+            prop_expr=ParamExprId.INVALID,
+            subject_decl=DeclId.INVALID,
+            trait_decl=copy_id,
+        )
+    )
+    var p_start = m.add_param(
+        ParamSpec(
+            name=s_t,
+            type_id=ty_copy,
+            default_expr=ParamExprId.INVALID,
+            origin=o_imm,
+            flags=UInt32(0),
+            index=UInt32(0),
+            constraint_start=pc_idx,
+            constraint_count=UInt32(1),
+        )
+    )
+    _ = m.add_param(
+        ParamSpec(
+            name=s_n,
+            type_id=ty_int,
+            default_expr=pe_def_n,
+            origin=o_imm,
+            flags=PARAM_SPEC_KWONLY | PARAM_SPEC_HAS_DEFAULT,
+            index=UInt32(1),
+            constraint_start=UInt32(0),
+            constraint_count=UInt32(0),
+        )
+    )
+    var f_start = m.add_field(
+        FieldSpec(
+            name=s_x,
+            type_id=ty_int,
+            default_expr=ParamExprId.INVALID,
+            origin=o_imm,
+            offset_index=UInt32(0),
+            flags=UInt32(0),
+        )
+    )
+    _ = m.add_field(
+        FieldSpec(
+            name=s_y,
+            type_id=ty_int,
+            default_expr=ParamExprId.INVALID,
+            origin=o_imm,
+            offset_index=UInt32(1),
+            flags=UInt32(0),
+        )
+    )
+    var cond_c_idx = m.add_constraint(
+        ConstraintSpec(
+            kind=CONSTRAINT_PROP,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            lhs_type=TypeId.INVALID,
+            rhs_type=TypeId.INVALID,
+            prop_expr=pe_cond,
+            subject_decl=DeclId.INVALID,
+            trait_decl=DeclId.INVALID,
+        )
+    )
+    var vec_ty = m.types.struct_type(DeclId(UInt32(4)), s_vec)
+    var cf_vec_start = m.add_conformance(
+        ConformanceSpec(
+            subject_decl=DeclId(UInt32(4)),
+            trait_decl=copy_id,
+            subject_type=vec_ty,
+            trait_type=ty_copy,
+            kind=CONF_CONDITIONAL,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            constraint_start=cond_c_idx,
+            constraint_count=UInt32(1),
+        )
+    )
+    _ = m.add_conformance(
+        ConformanceSpec(
+            subject_decl=DeclId(UInt32(4)),
+            trait_decl=any_id,
+            subject_type=vec_ty,
+            trait_type=m.types.trait_type(any_id, s_anytype),
+            kind=CONF_IMPLEMENTS,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            constraint_start=UInt32(0),
+            constraint_count=UInt32(0),
+        )
+    )
+    var d_vec = CoreDecl()
+    d_vec.kind = CoreDeclKind.STRUCT
+    d_vec.visibility = VIS_PUBLIC
+    d_vec.flags = DECL_FLAG_PUBLIC | DECL_FLAG_REGISTER_PASSABLE | DECL_FLAG_COPYABLE
+    d_vec.name = s_vec
+    d_vec.qualified_name = s_vec_fq
+    d_vec.module_id = mod_id
+    d_vec.type_id = vec_ty
+    d_vec.param_start = p_start
+    d_vec.param_count = UInt32(2)
+    d_vec.field_start = f_start
+    d_vec.field_count = UInt32(2)
+    d_vec.conformance_start = cf_vec_start
+    d_vec.conformance_count = UInt32(2)
+    var vec_id = m.add_decl(d_vec)  # decl 4
+
+    # Struct method: Vec.scale(mut self, x: Int = 4) raises -> Int
+    var a_scale_start = m.add_arg(
+        ArgSpec(
+            name=s_self,
+            type_id=vec_ty,
+            convention=ArgConvention.MUT,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            origin=o_mut,
+            default_expr=ParamExprId.INVALID,
+            index=UInt32(0),
+        )
+    )
+    _ = m.add_arg(
+        ArgSpec(
+            name=s_x,
+            type_id=ty_int,
+            convention=ArgConvention.READ,
+            flags=ARG_SPEC_HAS_DEFAULT | ARG_SPEC_KWONLY,
+            reserved=UInt16(0),
+            origin=o_imm,
+            default_expr=pe_4,
+            index=UInt32(1),
+        )
+    )
+    var wc_idx = m.add_constraint(
+        ConstraintSpec(
+            kind=CONSTRAINT_EQ,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            lhs_type=ty_t,
+            rhs_type=ty_int,
+            prop_expr=ParamExprId.INVALID,
+            subject_decl=DeclId.INVALID,
+            trait_decl=DeclId.INVALID,
+        )
+    )
+    var d_scale = CoreDecl()
+    d_scale.kind = CoreDeclKind.FN
+    d_scale.visibility = VIS_PUBLIC
+    d_scale.flags = DECL_FLAG_PUBLIC | DECL_FLAG_METHOD | DECL_FLAG_RAISES | DECL_FLAG_ASYNC
+    d_scale.name = s_scale
+    d_scale.qualified_name = s_scale_fq
+    d_scale.module_id = mod_id
+    d_scale.parent_decl = vec_id
+    d_scale.return_type = ty_int
+    d_scale.arg_start = a_scale_start
+    d_scale.arg_count = UInt32(2)
+    d_scale.constraint_start = wc_idx
+    d_scale.constraint_count = UInt32(1)
+    var scale_id = m.add_decl(d_scale)  # decl 5
+
+    # Attach body region/block/op to Vec.scale
+    var reg = m.new_region(parent_decl=scale_id)
+    var blk = m.new_block(reg)
+    var arg_v = m.add_block_arg(blk, ty_int, o_imm)
+    var ops_in = List[ValueId]()
+    ops_in.append(arg_v)
+    var res_tys = List[TypeId]()
+    res_tys.append(ty_int)
+    var no_regs = List[RegionId]()
+    _ = m.add_op_spans(
+        blk,
+        CoreOp.make(CoreOpKind.LIT_RETURN, type_id=ty_int, origin=o_imm),
+        ops_in,
+        res_tys,
+        no_regs,
+    )
+    m.attach_body_to_decl(scale_id, reg)
+
+    # Alias: MyInt = Int (decl 6)
+    var d_alias = CoreDecl()
+    d_alias.kind = CoreDeclKind.ALIAS
+    d_alias.visibility = VIS_PUBLIC
+    d_alias.flags = DECL_FLAG_PUBLIC
+    d_alias.name = s_myint
+    d_alias.qualified_name = s_myint_fq
+    d_alias.module_id = mod_id
+    d_alias.type_id = ty_int
+    d_alias.value_expr = pe_4
+    _ = m.add_decl(d_alias)  # decl 6
+
+    # Two overloaded functions named `add` (decls 7 and 8)
+    var a1 = m.add_arg(
+        ArgSpec(
+            name=s_x,
+            type_id=ty_int,
+            convention=ArgConvention.READ,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            origin=o_imm,
+            default_expr=ParamExprId.INVALID,
+            index=UInt32(0),
+        )
+    )
+    var d_add1 = CoreDecl()
+    d_add1.kind = CoreDeclKind.FN
+    d_add1.visibility = VIS_PUBLIC
+    d_add1.flags = DECL_FLAG_PUBLIC | DECL_FLAG_STATIC
+    d_add1.name = s_add
+    d_add1.qualified_name = s_add_fq
+    d_add1.module_id = mod_id
+    d_add1.return_type = ty_int
+    d_add1.arg_start = a1
+    d_add1.arg_count = UInt32(1)
+    _ = m.add_decl(d_add1)  # decl 7
+
+    var a2 = m.add_arg(
+        ArgSpec(
+            name=s_x,
+            type_id=ty_int,
+            convention=ArgConvention.VAR,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            origin=o_mut,
+            default_expr=ParamExprId.INVALID,
+            index=UInt32(0),
+        )
+    )
+    _ = m.add_arg(
+        ArgSpec(
+            name=s_y,
+            type_id=ty_int,
+            convention=ArgConvention.OUT,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            origin=o_mut,
+            default_expr=ParamExprId.INVALID,
+            index=UInt32(1),
+        )
+    )
+    var d_add2 = CoreDecl()
+    d_add2.kind = CoreDeclKind.FN
+    d_add2.visibility = VIS_PUBLIC
+    d_add2.flags = DECL_FLAG_PUBLIC
+    d_add2.name = s_add
+    d_add2.qualified_name = s_add_fq
+    d_add2.module_id = mod_id
+    d_add2.return_type = ty_void
+    d_add2.arg_start = a2
+    d_add2.arg_count = UInt32(2)
+    _ = m.add_decl(d_add2)  # decl 8
+
+    return m^
+
+
+def _write_tampered_and_expect_code(
+    path: String,
+    data: List[UInt8],
+    expected_kind: Int32,
+    expected_code: Int32,
+    verify_checksum: Bool = False,
+) raises:
+    try:
+        atomic_write_file(path, Span(data))
+    except err:
+        raise Error(String("write tampered failed: ", err))
+    var caught = False
+    try:
+        var _img = FrozenBaseImage.open(path, verify_checksum=verify_checksum)
+        _ = _img.file_size()
+    except err:
+        caught = True
+        assert_equal(err.kind, expected_kind, String("kind mismatch for ", path))
+        assert_equal(err.code, expected_code, String("code mismatch for ", path))
+    assert_true(caught, String("expected open failure for ", path))
+    _ = posix_unlink(path)
+
+
+def test_mmap_region_roundtrip_and_guards() raises:
+    var dir = _tmp_dir()
+    ensure_dir_all(dir)
+    var p = String(dir, "/mmap_rt.bin")
+    var content = String("0123456789ABCDEFzero_copy_mmap_test_payload_64b!")
+    atomic_write_file(p, content.as_bytes())
+
+    var reg = MmapRegion.open_readonly(p, min_size=1)
+    assert_true(reg.is_open())
+    assert_equal(reg.length(), content.byte_length())
+    assert_equal(String(reg.as_string_span(0, reg.length())), content)
+    var words = reg.as_span[UInt32](0, 2)
+    assert_equal(len(words), 2)
+    # Zero-copy address check
+    assert_equal(Int(words.unsafe_ptr()), reg.base_addr())
+
+    # Unaligned UInt32 offset rejected
+    var unaligned_ok = False
+    try:
+        _ = reg.as_span[UInt32](1, 1)
+    except e:
+        unaligned_ok = e.code == MMAP_ERR_UNALIGNED
+    assert_true(unaligned_ok, "expected MMAP_ERR_UNALIGNED")
+
+    # Out-of-bounds rejected
+    var oob_ok = False
+    try:
+        _ = reg.as_string_span(reg.length(), 1)
+    except e:
+        oob_ok = e.code == MMAP_ERR_BOUNDS_OOB
+    assert_true(oob_ok, "expected MMAP_ERR_BOUNDS_OOB")
+
+    # madvise returns 0 on valid Linux/macOS mapping
+    assert_equal(Int(reg.advise(MADV_SEQUENTIAL)), 0)
+    assert_equal(Int(reg.advise(MADV_RANDOM)), 0)
+
+    # Double-close is idempotent
+    reg.close()
+    assert_false(reg.is_open())
+    assert_equal(reg.length(), 0)
+    reg.close()
+
+    # Empty file handling
+    var ep = String(dir, "/empty.bin")
+    var empty = List[UInt8]()
+    atomic_write_file(ep, Span(empty))
+    var ereg = MmapRegion.open_readonly(ep, min_size=0)
+    assert_false(ereg.is_open())
+    assert_equal(ereg.length(), 0)
+    assert_equal(len(ereg.as_bytes()), 0)
+
+    var too_small_ok = False
+    try:
+        _ = MmapRegion.open_readonly(ep, min_size=1)
+    except e:
+        too_small_ok = e.code == MMAP_ERR_TOO_SMALL
+    assert_true(too_small_ok, "expected MMAP_ERR_TOO_SMALL")
+
+    # Missing file
+    var miss_ok = False
+    try:
+        _ = MmapRegion.open_readonly(String(dir, "/does_not_exist.bin"))
+    except e:
+        miss_ok = e.code == MMAP_ERR_OPEN_FAILED
+    assert_true(miss_ok, "expected MMAP_ERR_OPEN_FAILED")
+
+    _ = posix_unlink(p)
+    _ = posix_unlink(ep)
+
+
+def test_negative_validation_rejections() raises:
+    var dir = _tmp_dir()
+    ensure_dir_all(dir)
+    var m = _build_rich_core_module()
+    var good = BaseImageBuilder.build_bytes(m, toolchain_hash=UInt64(42))
+
+    # 1. Missing file
+    var missing_caught = False
+    try:
+        _ = FrozenBaseImage.open(String(dir, "/nope.moimg"))
+    except e:
+        missing_caught = (
+            e.kind == BASE_ERR_MMAP and e.code == MMAP_ERR_OPEN_FAILED
+        )
+    assert_true(missing_caught, "1. missing file")
+
+    # 2. Empty 0B
+    _write_tampered_and_expect_code(
+        String(dir, "/t2_empty.moimg"),
+        List[UInt8](),
+        BASE_ERR_MMAP,
+        MMAP_ERR_TOO_SMALL,
+    )
+
+    # 3. Truncated 16B header
+    _write_tampered_and_expect_code(
+        String(dir, "/t3_hdr16.moimg"),
+        List[UInt8](length=16, fill=UInt8(0)),
+        BASE_ERR_MMAP,
+        MMAP_ERR_TOO_SMALL,
+    )
+
+    # 4. Bad magic
+    var bad_magic = good.copy()
+    bad_magic[0] ^= UInt8(0xFF)
+    _write_tampered_and_expect_code(
+        String(dir, "/t4_magic.moimg"),
+        bad_magic,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_MAGIC,
+    )
+
+    # 5. Bad version
+    var bad_ver = good.copy()
+    MutPointer[BaseImageHeader, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bad_ver.unsafe_ptr())
+    )[].format_version = UInt32(99)
+    _write_tampered_and_expect_code(
+        String(dir, "/t5_ver.moimg"),
+        bad_ver,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_VERSION,
+    )
+
+    # 6. Bad flags
+    var bad_flags = good.copy()
+    MutPointer[BaseImageHeader, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bad_flags.unsafe_ptr())
+    )[].flags = UInt32(0xDEAD)
+    _write_tampered_and_expect_code(
+        String(dir, "/t6_flags.moimg"),
+        bad_flags,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_FLAGS,
+    )
+
+    # 7. Bad header_size
+    var bad_hsz = good.copy()
+    MutPointer[BaseImageHeader, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bad_hsz.unsafe_ptr())
+    )[].header_size = UInt32(128)
+    _write_tampered_and_expect_code(
+        String(dir, "/t7_hsz.moimg"),
+        bad_hsz,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_HEADER_SIZE,
+    )
+
+    # 8. Bad alignment
+    var bad_align = good.copy()
+    MutPointer[BaseImageHeader, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bad_align.unsafe_ptr())
+    )[].alignment = UInt32(32)
+    _write_tampered_and_expect_code(
+        String(dir, "/t8_align.moimg"),
+        bad_align,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_ALIGNMENT,
+    )
+
+    # 9. Bad section_count (> 64)
+    var bad_sc = good.copy()
+    MutPointer[BaseImageHeader, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bad_sc.unsafe_ptr())
+    )[].section_count = UInt32(65)
+    _write_tampered_and_expect_code(
+        String(dir, "/t9_sc.moimg"),
+        bad_sc,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_SECTION_COUNT,
+    )
+
+    # 10. Truncated minus 1 byte (size mismatch)
+    var trunc = good.copy()
+    _ = trunc.pop()
+    _write_tampered_and_expect_code(
+        String(dir, "/t10_trunc.moimg"),
+        trunc,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_SIZE_MISMATCH,
+    )
+
+    # 11. Unaligned section offset
+    var unal = good.copy()
+    MutPointer[FlatSectionDesc, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(unal.unsafe_ptr()) + FLAT_HEADER_SIZE
+    )[].offset += UInt64(8)
+    _write_tampered_and_expect_code(
+        String(dir, "/t11_unal.moimg"),
+        unal,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_SECTION_UNALIGNED,
+    )
+
+    # 12. Section OOB
+    var oob = good.copy()
+    MutPointer[FlatSectionDesc, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(oob.unsafe_ptr()) + FLAT_HEADER_SIZE
+    )[].offset = UInt64(len(oob) + 64)
+    _write_tampered_and_expect_code(
+        String(dir, "/t12_oob.moimg"),
+        oob,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_SECTION_OOB,
+    )
+
+    # 13. Section overlap (make section 1 start at section 0's offset when both non-empty)
+    var ov = good.copy()
+    var s0_ptr = MutPointer[FlatSectionDesc, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(ov.unsafe_ptr()) + FLAT_HEADER_SIZE
+    )
+    var off0 = s0_ptr[unsafe_offset=0].offset
+    s0_ptr[unsafe_offset=1].offset = off0
+    _write_tampered_and_expect_code(
+        String(dir, "/t13_ov.moimg"),
+        ov,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_SECTION_OVERLAP,
+    )
+
+    # 14. Bad section kind
+    var bk = good.copy()
+    MutPointer[FlatSectionDesc, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bk.unsafe_ptr()) + FLAT_HEADER_SIZE
+    )[].kind = UInt32(999)
+    _write_tampered_and_expect_code(
+        String(dir, "/t14_kind.moimg"),
+        bk,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_BAD_SECTION_KIND,
+    )
+
+    # 15. Duplicate section kind
+    var dup = good.copy()
+    var d_ptr = MutPointer[FlatSectionDesc, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(dup.unsafe_ptr()) + FLAT_HEADER_SIZE
+    )
+    d_ptr[unsafe_offset=1].kind = d_ptr[unsafe_offset=0].kind
+    _write_tampered_and_expect_code(
+        String(dir, "/t15_dup.moimg"),
+        dup,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_DUPLICATE_SECTION,
+    )
+
+    # 16. Bad section stride
+    var bs = good.copy()
+    MutPointer[FlatSectionDesc, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(bs.unsafe_ptr()) + FLAT_HEADER_SIZE
+    )[].elem_size = UInt32(7)
+    _write_tampered_and_expect_code(
+        String(dir, "/t16_stride.moimg"),
+        bs,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_SECTION_STRIDE,
+    )
+
+    # 17. Corrupt payload byte caught by checksum
+    var corrupt = good.copy()
+    var tail_idx = len(corrupt) - 10
+    corrupt[tail_idx] ^= UInt8(0x55)
+    _write_tampered_and_expect_code(
+        String(dir, "/t17_cksum.moimg"),
+        corrupt,
+        BASE_ERR_VALIDATION,
+        FLAT_ERR_CHECKSUM_MISMATCH,
+        verify_checksum=True,
+    )
+
+
+def test_builder_roundtrip_indices_and_golden_json() raises:
+    var dir = _tmp_dir()
+    var m = _build_rich_core_module()
+    var cache_path = BaseImageBuilder.write_to_cache(
+        m,
+        toolchain_ver="1.3.0",
+        source_sha=UInt64(0x0123456789ABCDEF),
+        toolchain_hash=UInt64(0xCAFEBABE),
+        cache_dir=dir,
+    )
+    assert_equal(
+        cache_path,
+        base_image_cache_path("1.3.0", UInt64(0x0123456789ABCDEF), dir),
+    )
+
+    var img = FrozenBaseImage.open(
+        cache_path, verify_checksum=True, advise_random=True
+    )
+    assert_true(img.is_open())
+    assert_true(img.verify_checksum())
+    assert_equal(img.durability(), BASE_IMAGE_DURABILITY_HIGH)
+    assert_equal(img.strong_count(), UInt64(1))
+    var img2 = img
+    assert_equal(img.strong_count(), UInt64(2))
+    assert_equal(img2.base_addr(), img.base_addr())
+
+    # Counts & header
+    assert_equal(img.module_count(), 1)
+    assert_equal(img.decl_count(), 9)
+    assert_equal(img.op_count(), 1)
+    assert_equal(img.region_count(), 1)
+    assert_equal(img.block_count(), 1)
+    assert_equal(img.name_index_count(), 9)
+    assert_equal(img.conformance_index_count(), 3)
+    assert_equal(img.header().toolchain_hash, UInt64(0xCAFEBABE))
+    assert_equal(img.header().source_checksum, UInt64(0x0123456789ABCDEF))
+
+    # Zero-copy address range checks
+    var decls = img.decls()
+    var base = img.base_addr()
+    var end = base + img.file_size()
+    assert_true(Int(decls.unsafe_ptr()) >= base + FLAT_HEADER_SIZE)
+    assert_true(Int(decls.unsafe_ptr()) < end)
+
+    # Alias preservation: Int stays "Int", NOT "SIMD[...]"
+    var scale_d = img.decl_record(UInt32(5)).unsafe_value()
+    assert_equal(img.format_type(scale_d.return_type), String("Int"))
+
+    # Per-decl slice views
+    assert_equal(len(img.decl_params(UInt32(4))), 2)
+    assert_equal(len(img.decl_fields(UInt32(4))), 2)
+    assert_equal(len(img.decl_conformances(UInt32(4))), 2)
+    assert_equal(len(img.decl_args(UInt32(5))), 2)
+    assert_equal(len(img.decl_constraints(UInt32(5))), 1)
+
+    # O(log N) name index (single + overloaded + global + miss)
+    var vec_lookup = img.lookup_decl_by_name(UInt32(0), "Vec")
+    assert_true(Bool(vec_lookup))
+    assert_equal(vec_lookup.unsafe_value().raw, UInt32(4))
+
+    var adds = img.lookup_decls_by_name(UInt32(0), "add")
+    assert_equal(len(adds), 2)
+    var adds_global = img.lookup_decls_by_name_global("add")
+    assert_equal(len(adds_global), 2)
+    assert_false(Bool(img.lookup_decl_by_name(UInt32(0), "MissingSymbol")))
+
+    # O(log N) conformance index (hit + miss + subject slice)
+    var cf_hit = img.conforms_lookup(UInt32(4), UInt32(3))
+    assert_true(Bool(cf_hit))
+    assert_equal(cf_hit.unsafe_value().kind, CONF_CONDITIONAL)
+    assert_false(Bool(img.conforms_lookup(UInt32(4), UInt32(99))))
+    assert_equal(len(img.conformances_for_subject(UInt32(4))), 2)
+
+    # Two-tier OriginTable view directly over mmap
+    var ot = img.as_origin_table_view()
+    assert_true(ot.is_base_frozen())
+    assert_equal(ot.base_len(), img.origin_count())
+    var local_ot = ot.fork_local()
+    var local_ref = local_ot.intern_local(
+        OriginRecord.binding(OriginMutability.MUT, UInt32(0), UInt32(1))
+    )
+    assert_true(local_ref.is_local())
+    assert_equal(ot.local_len(), 0)
+
+    # Canonical golden JSON export
+    var jpath = String(dir, "/candidate_golden.json")
+    write_base_image_golden_json(
+        img,
+        jpath,
+        source=cache_path,
+        mojo_version="Mojo 1.3.0",
+        doc_version="1.3.0",
+    )
+    var jtext = dump_base_image_golden_json(
+        img,
+        source=cache_path,
+        mojo_version="Mojo 1.3.0",
+        doc_version="1.3.0",
+    )
+    assert_true('"schema_version":1' in jtext)
+    assert_true('"root_package":"demo"' in jtext)
+    assert_true('"packages":{' in jtext)
+    assert_true('"modules":{' in jtext)
+    assert_true('"structs":{' in jtext)
+    assert_true('"traits":{' in jtext)
+    assert_true('"functions":{' in jtext)
+    assert_true('"aliases":{' in jtext)
+    assert_true('"fields":{' in jtext)
+    assert_true('"parameters":[' in jtext)
+    assert_true('"args":[' in jtext)
+    assert_true('"return_type":"Int"' in jtext)
+    assert_true('"raises":true' in jtext)
+    assert_true('"constraints":"T == Int"' in jtext)
+    assert_true('"parent_traits":[' in jtext)
+    assert_true('"condition":"N > 0"' in jtext)
+    assert_true('"overloaded_groups":1' in jtext)
+
+    _ = posix_unlink(jpath)
+    _ = posix_unlink(cache_path)
+
+
+def test_mmap_open_latency_bench() raises:
+    var dir = _tmp_dir()
+    ensure_dir_all(dir)
+    var m = CoreModule()
+    var s_mod = m.intern_str("bench")
+    var s_mod_fq = m.intern_str("bench")
+    var mod_id = m.add_module(s_mod, s_mod_fq)
+    var ty_i = m.types.int_type(UInt32(64))
+    var n_decls = 8192
+    for i in range(n_decls):
+        var nm = m.intern_str(String(t"sym_{i}"))
+        var d = CoreDecl()
+        d.kind = CoreDeclKind.FN
+        d.name = nm
+        d.qualified_name = m.intern_str(String(t"bench.sym_{i}"))
+        d.module_id = mod_id
+        d.return_type = ty_i
+        _ = m.add_decl(d)
+
+    var path = String(dir, "/bench.moimg")
+    var sz = BaseImageBuilder.write_atomic(m, path)
+
+    # Warm open + header/dir validation + 10 index lookups (n=200)
+    comptime N_ITERS: Int = 200
+    var warm_ns = List[UInt64](capacity=N_ITERS)
+    var warm_cksum_ns = List[UInt64](capacity=N_ITERS)
+    for it in range(N_ITERS):
+        var t0 = perf_counter_ns()
+        var img = FrozenBaseImage.open(path, verify_checksum=False)
+        var t1 = perf_counter_ns()
+        warm_ns.append(UInt64(t1 - t0))
+        _ = img.lookup_decl_by_name(UInt32(0), "sym_4096")
+        _ = it
+
+    for _ in range(N_ITERS):
+        var t0 = perf_counter_ns()
+        var img = FrozenBaseImage.open(path, verify_checksum=True)
+        var t1 = perf_counter_ns()
+        warm_cksum_ns.append(UInt64(t1 - t0))
+        _ = img.decl_count()
+
+    # Best-effort cold open using POSIX_FADV_DONTNEED
+    var cold_ns = List[UInt64](capacity=50)
+    for _ in range(50):
+        var fd = posix_open(path, O_RDONLY | O_CLOEXEC, 0)
+        if fd >= 0:
+            _ = posix_fadvise_dontneed(fd, Int64(0))
+            _ = posix_close(fd)
+        var t0 = perf_counter_ns()
+        var img = FrozenBaseImage.open(path, verify_checksum=False)
+        var t1 = perf_counter_ns()
+        cold_ns.append(UInt64(t1 - t0))
+        _ = img.decl_count()
+
+    _sort_u64(warm_ns)
+    _sort_u64(warm_cksum_ns)
+    _sort_u64(cold_ns)
+    var w_med_us = Int(warm_ns[N_ITERS // 2] // UInt64(1000))
+    var w_p95_us = Int(warm_ns[(N_ITERS * 95) // 100] // UInt64(1000))
+    var w_p99_us = Int(warm_ns[(N_ITERS * 99) // 100] // UInt64(1000))
+    var cksum_med_us = Int(warm_cksum_ns[N_ITERS // 2] // UInt64(1000))
+    var c_med_us = Int(cold_ns[25] // UInt64(1000))
+    var c_p95_us = Int(cold_ns[47] // UInt64(1000))
+    print(
+        t"mmap_bench bytes={sz} decls={n_decls}"
+        t" warm_med={w_med_us}us warm_p95={w_p95_us}us"
+        t" warm_p99={w_p99_us}us"
+        t" warm_cksum_med={cksum_med_us}us"
+        t" fadvise_cold_med={c_med_us}us fadvise_cold_p95={c_p95_us}us"
+    )
+    # Warm open must easily meet <= 5 ms (5000 us) target.
+    assert_true(w_med_us < 5000, "warm open median exceeded 5 ms")
+    _ = posix_unlink(path)
+
+
+def main() raises:
+    var runner = TestRunner("base_image")
+    runner.run("mmap_region_roundtrip_and_guards", test_mmap_region_roundtrip_and_guards)
+    runner.run("negative_validation_rejections", test_negative_validation_rejections)
+    runner.run(
+        "builder_roundtrip_indices_and_golden_json",
+        test_builder_roundtrip_indices_and_golden_json,
+    )
+    runner.run("mmap_open_latency_bench", test_mmap_open_latency_bench)
+    runner.finish()

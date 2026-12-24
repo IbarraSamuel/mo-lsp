@@ -1,0 +1,1740 @@
+"""Signature construction and struct layout synthesis for `mo_v4.sig`.
+
+Builds unified `DeclSignature` and `StructLayout` models from either:
+- `FrozenBaseImage` declarations (via zero-copy mmap records), or
+- Source CST `ItemTree` / `HEADER` nodes parsed via `mo_v4.syntax.ast_views`.
+
+# upstream: Mojo/lib/MojoParser/Signatures.cpp
+# upstream: Mojo/lib/MojoParser/SignatureModel.cpp
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp
+# upstream: Mojo/lib/MojoParser/DeclResolution.cpp:StructDecorators
+"""
+
+from std.collections import List
+
+from mo_v4.base import (
+    AnalysisResult,
+    DeclId,
+    INVALID_RAW_ID,
+    IndeterminateReason,
+    StringInterner,
+    TypeId,
+)
+from mo_v4.core_ir import (
+    ARG_SPEC_KWONLY,
+    ARG_SPEC_POSONLY,
+    ARG_SPEC_SELF,
+    ARG_SPEC_VARIADIC,
+    ArgConvention,
+    CONSTRAINT_CONFORMS,
+    CONSTRAINT_GE,
+    CONSTRAINT_GT,
+    CONSTRAINT_LE,
+    CONSTRAINT_LT,
+    CONSTRAINT_NE,
+    CONSTRAINT_PROP,
+    CoreDeclKind,
+    DECL_FLAG_ASYNC,
+    DECL_FLAG_COPYABLE,
+    DECL_FLAG_IMPLICIT,
+    DECL_FLAG_METHOD,
+    DECL_FLAG_MOVABLE,
+    DECL_FLAG_RAISES,
+    DECL_FLAG_REGISTER_PASSABLE,
+    DECL_FLAG_STATIC,
+    FIELD_SPEC_COMPTIME,
+    FIELD_SPEC_HAS_DEFAULT,
+    FIELD_SPEC_IMPLICIT,
+    FIELD_SPEC_PUBLIC,
+    FIELD_SPEC_VAR,
+    FlatConstraintRecord,
+    FlatDeclRecord,
+    PARAM_SPEC_INFERRED,
+    PARAM_SPEC_KWONLY,
+    PARAM_SPEC_ORIGIN_PARAM,
+    PARAM_SPEC_VARIADIC,
+)
+from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.query_db import (
+    QUERY_KIND_SIGNATURE,
+    QUERY_KIND_USER_BASE,
+    QueryKey,
+)
+from mo_v4.resolve import (
+    ResolverContext,
+    SYMBOL_ORIGIN_BASE,
+    SYMBOL_ORIGIN_MODULE,
+    SYMBOL_ORIGIN_SOURCE,
+    load_module_item_tree,
+)
+from mo_v4.sig.model import (
+    ACCESS_IMMUTABLE,
+    ACCESS_MUTABLE,
+    AccessSig,
+    ArgSig,
+    ConformanceSummarySig,
+    DeclSignature,
+    FieldSig,
+    ParamSig,
+    PassingKind,
+    StructConvention,
+    StructLayout,
+    SynthesizedMethodKind,
+    SynthesizedMethodSig,
+    TraitBoundSig,
+    VariadicKind,
+    WhereClauseSig,
+)
+from mo_v4.sig.printer import (
+    is_synthetic_param_sig,
+    normalize_default_value,
+    print_type_name,
+)
+from mo_v4.syntax import (
+    AliasDef,
+    EnumDef,
+    FnDef,
+    GreenArena,
+    GreenHandle,
+    ItemEntry,
+    ItemKind,
+    StructDef,
+    SyntaxKind,
+    TraitDef,
+    UnionDef,
+    VarDef,
+)
+
+
+# Upper bits on `CoreDecl.flags` / `ParamSpec.flags` stamped by `mo_v4.mojoc_base.lower`.
+comptime _DECL_FLAG_STABILITY_TRACKED: UInt32 = UInt32(1 << 12)
+comptime _DECL_FLAG_STABLE: UInt32 = UInt32(1 << 13)
+comptime _DECL_FLAG_DEPRECATED: UInt32 = UInt32(1 << 14)
+comptime _DECL_FLAG_SYNTHETIC: UInt32 = UInt32(1 << 15)
+comptime _DECL_FLAG_REGISTER_PASSABLE_TRIVIAL: UInt32 = UInt32(1 << 16)
+comptime _PARAM_SPEC_SYNTHETIC: UInt32 = UInt32(1 << 6)
+comptime _PARAM_SPEC_POSONLY: UInt32 = UInt32(1 << 7)
+
+
+# ===-----------------------------------------------------------------------===#
+# Tiny byte/string utilities
+# ===-----------------------------------------------------------------------===#
+
+
+def _trim(s: StringSpan[_]) -> String:
+    var b = s.as_bytes()
+    var lo = 0
+    var hi = len(b)
+    while lo < hi and (
+        b[lo] == UInt8(ord(" "))
+        or b[lo] == UInt8(ord("\t"))
+        or b[lo] == UInt8(ord("\r"))
+        or b[lo] == UInt8(ord("\n"))
+    ):
+        lo += 1
+    while hi > lo and (
+        b[hi - 1] == UInt8(ord(" "))
+        or b[hi - 1] == UInt8(ord("\t"))
+        or b[hi - 1] == UInt8(ord("\r"))
+        or b[hi - 1] == UInt8(ord("\n"))
+    ):
+        hi -= 1
+    var out = String("")
+    if lo < hi:
+        out.write(StringSpan(unsafe_from_utf8=b[lo:hi]))
+    return out^
+
+
+def _starts_with(s: StringSpan[_], pfx: StaticString) -> Bool:
+    var sb = s.as_bytes()
+    var pb = pfx.as_bytes()
+    if len(sb) < len(pb):
+        return False
+    for i in range(len(pb)):
+        if sb[i] != pb[i]:
+            return False
+    return True
+
+
+def _contains(s: StringSpan[_], needle: StaticString) -> Bool:
+    var sb = s.as_bytes()
+    var nb = needle.as_bytes()
+    if len(nb) == 0:
+        return True
+    if len(sb) < len(nb):
+        return False
+    for i in range(len(sb) - len(nb) + 1):
+        var ok = True
+        for j in range(len(nb)):
+            if sb[i + j] != nb[j]:
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+def _find_child(
+    arena: GreenArena, node: GreenHandle, target: SyntaxKind
+) -> GreenHandle:
+    if not node.is_node():
+        return GreenHandle.INVALID
+    var n = arena.node_child_count(node)
+    for i in range(n):
+        var ch = arena.node_child_at(node, i)
+        if arena.child_kind(ch) == target:
+            return ch
+    return GreenHandle.INVALID
+
+
+def _render_handle_text(arena: GreenArena, h: GreenHandle, mut out: String):
+    if h.is_token():
+        var k = arena.child_kind(h)
+        if k == SyntaxKind.TOK_SKIPPED_BODY or k == SyntaxKind.TOK_EOF:
+            return
+        out.write(arena.token_text(h))
+        return
+    var n = arena.node_child_count(h)
+    for i in range(n):
+        _render_handle_text(arena, arena.node_child_at(h, i), out)
+
+
+def _node_text(arena: GreenArena, h: GreenHandle) -> String:
+    var out = String("")
+    if h.is_valid():
+        _render_handle_text(arena, h, out)
+    return out^
+
+
+def _fq_to_doc_path(fq: String) -> String:
+    if fq.byte_length() == 0:
+        return String("")
+    var raw = fq.as_bytes()
+    var out = String("")
+    var start = 0
+    var n = len(raw)
+    var init_bytes = "__init__".as_bytes()
+    for i in range(n + 1):
+        if i == n or raw[i] == UInt8(ord(".")):
+            var seg_len = i - start
+            var is_init = seg_len == len(init_bytes)
+            if is_init:
+                for k in range(seg_len):
+                    if raw[start + k] != init_bytes[k]:
+                        is_init = False
+                        break
+            if seg_len > 0 and not is_init:
+                out.write("/")
+                out.write(StringSpan(unsafe_from_utf8=raw[start:i]))
+            start = i + 1
+    return out^
+
+
+# ===-----------------------------------------------------------------------===#
+# Struct lifecycle / @fieldwise_init synthesis
+# ===-----------------------------------------------------------------------===#
+
+
+def _has_method_named(
+    sig_names: List[String], target: StaticString
+) -> Bool:
+    var tb = target.as_bytes()
+    for i in range(len(sig_names)):
+        if sig_names[i].as_bytes() == tb:
+            return True
+    return False
+
+
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp:synthesizeFieldwiseInit
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp:synthesizeEmptyMoveOrCopyInit
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp:synthesizeEmptyDtor
+def synthesize_struct_methods(mut layout: StructLayout):
+    """Populate `layout.synthesized_methods` according to Mojo 1.3.0 struct rules."""
+    layout.synthesized_methods.clear()
+    if (
+        layout.kind != CoreDeclKind.STRUCT
+        and layout.kind != CoreDeclKind.ENUM
+        and layout.kind != CoreDeclKind.UNION
+    ):
+        return
+
+    # 1. `@fieldwise_init` (only for structs, never enums/unions).
+    if (
+        layout.kind == CoreDeclKind.STRUCT
+        and layout.has_fieldwise_init_decorator
+        and not layout.has_explicit_init
+    ):
+        var init_sig = DeclSignature(
+            "__init__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+        )
+        init_sig.is_method = True
+        init_sig.is_init = True
+        init_sig.is_synthetic = True
+        init_sig.is_implicit_conversion = layout.fieldwise_init_implicit
+        var is_rp = layout.convention != StructConvention.MEMORY_ONLY
+        if not is_rp:
+            init_sig.has_out_self_result = True
+            init_sig.args.append(
+                ArgSig(
+                    "self",
+                    "Self",
+                    convention=ArgConvention.OUT,
+                    passing_kind=PassingKind.IMPLICIT,
+                    is_self=True,
+                )
+            )
+        else:
+            init_sig.return_type = String("Self")
+        for i in range(len(layout.fields)):
+            ref f = layout.fields[i]
+            if f.is_comptime or f.is_synthetic:
+                continue
+            # StructEmitter.cpp:554-565: trivial fields are `imm`/`read`, others `var`.
+            var conv = ArgConvention.VAR
+            init_sig.args.append(
+                ArgSig(
+                    f.name,
+                    f.type_name,
+                    type_id=f.type_id,
+                    default_expr=f.default_expr if f.has_default else "",
+                    convention=conv,
+                    passing_kind=PassingKind.POS_OR_KW,
+                )
+            )
+        layout.synthesized_methods.append(
+            SynthesizedMethodSig(
+                SynthesizedMethodKind.FIELDWISE_INIT,
+                init_sig^,
+                layout.fieldwise_init_implicit,
+            )
+        )
+    elif (
+        layout.kind == CoreDeclKind.STRUCT
+        and not layout.has_explicit_init
+        and len(layout.fields) == 0
+    ):
+        var dinit = DeclSignature(
+            "__init__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+        )
+        dinit.is_method = True
+        dinit.is_init = True
+        dinit.is_synthetic = True
+        if layout.convention == StructConvention.MEMORY_ONLY:
+            dinit.has_out_self_result = True
+            dinit.args.append(
+                ArgSig(
+                    "self",
+                    "Self",
+                    convention=ArgConvention.OUT,
+                    passing_kind=PassingKind.IMPLICIT,
+                    is_self=True,
+                )
+            )
+        else:
+            dinit.return_type = String("Self")
+        layout.synthesized_methods.append(
+            SynthesizedMethodSig(SynthesizedMethodKind.DEFAULT_INIT, dinit^)
+        )
+
+    # 2. `__copyinit__` synthesis for `Copyable` / `ImplicitlyCopyable` / `TrivialRegisterPassable`.
+    var wants_copy = (
+        layout.is_copyable
+        or layout.convention == StructConvention.REGISTER_PASSABLE_TRIVIAL
+        or layout.conforms_to("Copyable")
+        or layout.conforms_to("ImplicitlyCopyable")
+        or layout.conforms_to("TrivialRegisterPassable")
+    )
+    if wants_copy and not layout.has_explicit_copyinit:
+        var copy_sig = DeclSignature(
+            "__copyinit__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+        )
+        copy_sig.is_method = True
+        copy_sig.is_synthetic = True
+        copy_sig.has_out_self_result = True
+        copy_sig.args.append(
+            ArgSig(
+                "self",
+                "Self",
+                convention=ArgConvention.OUT,
+                passing_kind=PassingKind.POS_ONLY,
+                is_self=True,
+            )
+        )
+        copy_sig.args.append(
+            ArgSig(
+                "copy",
+                "Self",
+                convention=ArgConvention.READ,
+                passing_kind=PassingKind.KW_ONLY,
+            )
+        )
+        layout.synthesized_methods.append(
+            SynthesizedMethodSig(SynthesizedMethodKind.COPYINIT, copy_sig^)
+        )
+
+    # 3. `__moveinit__` synthesis for `Movable` / `TrivialRegisterPassable`.
+    var wants_move = (
+        layout.is_movable
+        or layout.convention == StructConvention.REGISTER_PASSABLE_TRIVIAL
+        or layout.conforms_to("Movable")
+        or layout.conforms_to("TrivialRegisterPassable")
+    )
+    if wants_move and not layout.has_explicit_moveinit:
+        var move_sig = DeclSignature(
+            "__moveinit__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+        )
+        move_sig.is_method = True
+        move_sig.is_synthetic = True
+        move_sig.has_out_self_result = True
+        move_sig.args.append(
+            ArgSig(
+                "self",
+                "Self",
+                convention=ArgConvention.OUT,
+                passing_kind=PassingKind.POS_ONLY,
+                is_self=True,
+            )
+        )
+        move_sig.args.append(
+            ArgSig(
+                "move",
+                "Self",
+                convention=ArgConvention.DEINIT,
+                passing_kind=PassingKind.KW_ONLY,
+            )
+        )
+        layout.synthesized_methods.append(
+            SynthesizedMethodSig(SynthesizedMethodKind.MOVEINIT, move_sig^)
+        )
+
+    # 4. `__deinit__` synthesis (unless `@explicit_destroy` or explicitly defined).
+    if not layout.is_explicit_destroy and not layout.has_explicit_deinit:
+        var dtor_sig = DeclSignature(
+            "__deinit__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+        )
+        dtor_sig.is_method = True
+        dtor_sig.is_synthetic = True
+        dtor_sig.args.append(
+            ArgSig(
+                "self",
+                "Self",
+                convention=ArgConvention.DEINIT,
+                passing_kind=PassingKind.POS_ONLY,
+                is_self=True,
+            )
+        )
+        layout.synthesized_methods.append(
+            SynthesizedMethodSig(SynthesizedMethodKind.DEINIT, dtor_sig^)
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# FrozenBaseImage builders
+# ===-----------------------------------------------------------------------===#
+
+
+def _param_passing_kind_from_flags(flags: UInt32) -> PassingKind:
+    if (flags & PARAM_SPEC_INFERRED) != 0:
+        return PassingKind.INFERRED
+    if (flags & PARAM_SPEC_KWONLY) != 0:
+        return PassingKind.KW_ONLY
+    if (flags & _PARAM_SPEC_POSONLY) != 0:
+        return PassingKind.POS_ONLY
+    return PassingKind.POS_OR_KW
+
+
+def _arg_passing_kind_from_flags(flags: UInt8) -> PassingKind:
+    if (flags & ARG_SPEC_KWONLY) != 0:
+        return PassingKind.KW_ONLY
+    if (flags & ARG_SPEC_POSONLY) != 0:
+        return PassingKind.POS_ONLY
+    return PassingKind.POS_OR_KW
+
+
+def _struct_convention_from_flags(flags: UInt32) -> StructConvention:
+    if (flags & _DECL_FLAG_REGISTER_PASSABLE_TRIVIAL) != 0:
+        return StructConvention.REGISTER_PASSABLE_TRIVIAL
+    if (flags & DECL_FLAG_REGISTER_PASSABLE) != 0:
+        if (flags & DECL_FLAG_COPYABLE) != 0:
+            return StructConvention.REGISTER_PASSABLE_TRIVIAL
+        return StructConvention.REGISTER_PASSABLE
+    return StructConvention.MEMORY_ONLY
+
+
+def _base_decl_name(img: FrozenBaseImage, decl_raw: UInt32) -> String:
+    if case .some(d) = img.decl_record(decl_raw):
+        if d.name_sym != INVALID_RAW_ID:
+            return String(img.get_str(d.name_sym))
+    return String("")
+
+
+def _base_decl_fq(img: FrozenBaseImage, d: FlatDeclRecord) -> String:
+    if d.qualified_name_sym != INVALID_RAW_ID:
+        var q = String(img.get_str(d.qualified_name_sym))
+        if q.byte_length() > 0:
+            return q^
+    return String(img.get_str(d.name_sym))
+
+
+def _base_format_constraint(
+    img: FrozenBaseImage, c: FlatConstraintRecord
+) -> WhereClauseSig:
+    if c.kind == CONSTRAINT_CONFORMS:
+        var lhs = print_type_name(img, c.lhs_type)
+        if lhs.byte_length() == 0 and c.subject_decl != INVALID_RAW_ID:
+            lhs = _base_decl_name(img, c.subject_decl)
+        var rhs = print_type_name(img, c.rhs_type)
+        if rhs.byte_length() == 0 and c.trait_decl != INVALID_RAW_ID:
+            rhs = _base_decl_name(img, c.trait_decl)
+        if lhs.byte_length() > 0 and rhs.byte_length() > 0:
+            return WhereClauseSig(
+                String("conforms_to(", lhs, ", ", rhs, ")"),
+                "",
+                True,
+                lhs,
+                rhs,
+            )
+        var txt = rhs if rhs.byte_length() > 0 else lhs
+        return WhereClauseSig(txt)
+    if c.kind == CONSTRAINT_PROP:
+        return WhereClauseSig(
+            img.format_param_expr(c.prop_expr, quote_strings=True)
+        )
+    var lhs = print_type_name(img, c.lhs_type)
+    var rhs = print_type_name(img, c.rhs_type)
+    if rhs.byte_length() == 0 and c.prop_expr != INVALID_RAW_ID:
+        rhs = img.format_param_expr(c.prop_expr, quote_strings=True)
+    var op = "=="
+    if c.kind == CONSTRAINT_NE:
+        op = "!="
+    elif c.kind == CONSTRAINT_LT:
+        op = "<"
+    elif c.kind == CONSTRAINT_LE:
+        op = "<="
+    elif c.kind == CONSTRAINT_GT:
+        op = ">"
+    elif c.kind == CONSTRAINT_GE:
+        op = ">="
+    if lhs.byte_length() > 0 and rhs.byte_length() > 0:
+        return WhereClauseSig(String(t"{lhs} {op} {rhs}"))
+    return WhereClauseSig(img.format_param_expr(c.prop_expr, quote_strings=True))
+
+
+# upstream: Mojo/lib/MojoParser/SignatureModel.cpp:populateRenderedParameters
+# upstream: Mojo/lib/MojoParser/SignatureModel.cpp:getRenderedArguments
+def build_decl_signature_from_base_image(
+    img: FrozenBaseImage, decl_id: DeclId
+) -> AnalysisResult[DeclSignature]:
+    """Construct a `DeclSignature` from a `FrozenBaseImage` declaration record."""
+    if not decl_id.is_valid():
+        return AnalysisResult[DeclSignature].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var opt = img.decl_record(decl_id.raw)
+    if not opt:
+        return AnalysisResult[DeclSignature].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var d = opt.unsafe_value()
+    var name = String(img.get_str(d.name_sym))
+    var fq = _base_decl_fq(img, d)
+    var owner = String("")
+    if d.parent_decl != INVALID_RAW_ID:
+        owner = _base_decl_name(img, d.parent_decl)
+    var kind = CoreDeclKind(d.kind)
+    var sig = DeclSignature(name, kind, decl_id, fq, owner)
+    sig.is_static = (d.flags & DECL_FLAG_STATIC) != 0
+    sig.is_async = (d.flags & DECL_FLAG_ASYNC) != 0
+    sig.is_implicit_conversion = (d.flags & DECL_FLAG_IMPLICIT) != 0
+    sig.is_method = (d.flags & DECL_FLAG_METHOD) != 0 or owner.byte_length() > 0
+    sig.is_init = name == "__init__"
+    sig.is_synthetic = (d.flags & _DECL_FLAG_SYNTHETIC) != 0
+    sig.is_deprecated = (d.flags & _DECL_FLAG_DEPRECATED) != 0
+    sig.is_stability_tracked = (d.flags & _DECL_FLAG_STABILITY_TRACKED) != 0
+    sig.is_stable = (d.flags & _DECL_FLAG_STABLE) != 0
+    sig.raises = (d.flags & DECL_FLAG_RAISES) != 0
+    if d.raises_type != INVALID_RAW_ID:
+        sig.raises_type_id = TypeId(d.raises_type)
+        sig.raises_type = print_type_name(img, d.raises_type)
+
+    # Parameters
+    var params = img.decl_params(d.decl_id)
+    for i in range(len(params)):
+        var p = params[i]
+        var pname = String(img.get_str(p.name_sym))
+        var ptype = print_type_name(img, p.type_id)
+        var pdef = normalize_default_value(
+            img.format_param_expr(p.default_expr, quote_strings=True), ptype
+        )
+        var pk = _param_passing_kind_from_flags(p.flags)
+        var vk = (
+            VariadicKind.POS_VARARG
+            if (p.flags & PARAM_SPEC_VARIADIC) != 0
+            else VariadicKind.NONE
+        )
+        var is_synth = (p.flags & _PARAM_SPEC_SYNTHETIC) != 0
+        var is_orig = (p.flags & PARAM_SPEC_ORIGIN_PARAM) != 0
+        var ps = ParamSig(
+            pname,
+            ptype,
+            TypeId(p.type_id),
+            pdef,
+            ArgConvention.READ,
+            pk,
+            vk,
+            (p.flags & PARAM_SPEC_INFERRED) != 0,
+            vk.is_variadic(),
+            is_synth,
+            is_orig,
+        )
+        # Filter implicit `AnyType` when more specific trait bounds exist.
+        var pcs = img.param_constraints(p)
+        var has_non_any = False
+        var raw_bounds = List[TraitBoundSig]()
+        for j in range(len(pcs)):
+            var c = pcs[j]
+            if c.kind == CONSTRAINT_CONFORMS:
+                var tname = String("")
+                var tpath = String("")
+                if c.trait_decl != INVALID_RAW_ID:
+                    tname = _base_decl_name(img, c.trait_decl)
+                    if case .some(td) = img.decl_record(c.trait_decl):
+                        tpath = _fq_to_doc_path(_base_decl_fq(img, td))
+                if tname.byte_length() == 0:
+                    tname = print_type_name(img, c.rhs_type)
+                if tname != "AnyType":
+                    has_non_any = True
+                raw_bounds.append(
+                    TraitBoundSig(
+                        tname, tpath, TypeId(c.rhs_type), DeclId(c.trait_decl)
+                    )
+                )
+        for j in range(len(raw_bounds)):
+            if has_non_any and raw_bounds[j].name == "AnyType":
+                continue
+            ps.traits.append(raw_bounds[j].copy())
+        if is_synthetic_param_sig(ps):
+            ps.is_synthetic = True
+        sig.params.append(ps^)
+
+    # Aliases & fields
+    if kind == CoreDeclKind.ALIAS:
+        var aval = img.format_param_expr(d.value_expr, quote_strings=False)
+        var atype = print_type_name(img, d.type_id)
+        sig.alias_value = aval
+        sig.alias_type = String("") if aval.byte_length() > 0 else atype
+    elif kind == CoreDeclKind.FIELD or kind == CoreDeclKind.GLOBAL:
+        sig.return_type_id = TypeId(d.type_id)
+        sig.return_type = print_type_name(img, d.type_id)
+        if d.value_expr != INVALID_RAW_ID:
+            sig.alias_value = img.format_param_expr(
+                d.value_expr, quote_strings=True
+            )
+    else:
+        # Args & return type
+        var args = img.decl_args(d.decl_id)
+        for i in range(len(args)):
+            var a = args[i]
+            var aname = String(img.get_str(a.name_sym))
+            var atype = print_type_name(img, a.type_id)
+            var adef = normalize_default_value(
+                img.format_param_expr(a.default_expr, quote_strings=True), atype
+            )
+            var conv = ArgConvention(a.convention)
+            var pk = _arg_passing_kind_from_flags(a.flags)
+            var vk = (
+                VariadicKind.POS_VARARG
+                if (a.flags & ARG_SPEC_VARIADIC) != 0
+                else VariadicKind.NONE
+            )
+            var is_self = (a.flags & ARG_SPEC_SELF) != 0 or (
+                sig.is_method and not sig.is_static and i == 0 and aname == "self"
+            )
+            if sig.is_init and conv == ArgConvention.OUT and aname == "self":
+                is_self = True
+                sig.has_out_self_result = True
+            sig.args.append(
+                ArgSig(
+                    aname,
+                    atype,
+                    TypeId(a.type_id),
+                    adef,
+                    conv,
+                    "",
+                    pk,
+                    vk,
+                    vk.is_variadic(),
+                    is_self,
+                    False,
+                )
+            )
+        if d.return_type != INVALID_RAW_ID:
+            sig.return_type_id = TypeId(d.return_type)
+            sig.return_type = print_type_name(img, d.return_type)
+            if sig.return_type == "None":
+                sig.has_explicit_return = False
+
+    # Where clauses
+    var cs = img.decl_constraints(d.decl_id)
+    for i in range(len(cs)):
+        var wc = _base_format_constraint(img, cs[i])
+        if wc.text.byte_length() > 0:
+            sig.where_clauses.append(wc^)
+
+    return AnalysisResult[DeclSignature].known(sig^)
+
+
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp
+def build_struct_layout_from_base_image(
+    img: FrozenBaseImage, decl_id: DeclId
+) -> AnalysisResult[StructLayout]:
+    """Construct a `StructLayout` with synthesized methods from a `FrozenBaseImage` decl."""
+    if not decl_id.is_valid():
+        return AnalysisResult[StructLayout].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var opt = img.decl_record(decl_id.raw)
+    if not opt:
+        return AnalysisResult[StructLayout].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var d = opt.unsafe_value()
+    var kind = CoreDeclKind(d.kind)
+    var name = String(img.get_str(d.name_sym))
+    var fq = _base_decl_fq(img, d)
+    var layout = StructLayout(name, kind, decl_id, fq)
+    layout.convention = _struct_convention_from_flags(d.flags)
+    layout.is_copyable = (d.flags & DECL_FLAG_COPYABLE) != 0
+    layout.is_movable = (d.flags & DECL_FLAG_MOVABLE) != 0
+
+    var sig_res = build_decl_signature_from_base_image(img, decl_id)
+    if sig_res.is_known():
+        var s = sig_res.value.value().copy()
+        layout.params = s.params.copy()
+        layout.where_clauses = s.where_clauses.copy()
+
+    # Fields
+    var fs = img.decl_fields(d.decl_id)
+    for i in range(len(fs)):
+        var f = fs[i]
+        var fname = String(img.get_str(f.name_sym))
+        var ftype = print_type_name(img, f.type_id)
+        var fdef = normalize_default_value(
+            img.format_param_expr(f.default_expr, quote_strings=True), ftype
+        )
+        layout.fields.append(
+            FieldSig(
+                fname,
+                ftype,
+                f.offset_index,
+                TypeId(f.type_id),
+                (f.flags & FIELD_SPEC_HAS_DEFAULT) != 0,
+                fdef,
+                (f.flags & FIELD_SPEC_VAR) != 0,
+                (f.flags & FIELD_SPEC_COMPTIME) != 0,
+                (f.flags & FIELD_SPEC_IMPLICIT) != 0,
+                (f.flags & FIELD_SPEC_PUBLIC) != 0,
+                (f.flags & _DECL_FLAG_SYNTHETIC) != 0,
+            )
+        )
+
+    # Conformances
+    var cfs = img.decl_conformances(d.decl_id)
+    for i in range(len(cfs)):
+        var cf = cfs[i]
+        var tname = String("")
+        var tpath = String("")
+        if cf.trait_decl != INVALID_RAW_ID:
+            tname = _base_decl_name(img, cf.trait_decl)
+            if case .some(td) = img.decl_record(cf.trait_decl):
+                tpath = _fq_to_doc_path(_base_decl_fq(img, td))
+        if tname.byte_length() == 0:
+            tname = print_type_name(img, cf.trait_type)
+        var cond_str = String("")
+        var ccs = img.conformance_constraints(cf)
+        for j in range(len(ccs)):
+            var part = _base_format_constraint(img, ccs[j])
+            if part.text.byte_length() > 0:
+                if cond_str.byte_length() > 0:
+                    cond_str.write(" and ")
+                cond_str.write(part.text)
+        if tname == "Copyable" or tname == "ImplicitlyCopyable":
+            layout.is_copyable = True
+        if tname == "Movable":
+            layout.is_movable = True
+        if tname == "TrivialRegisterPassable":
+            layout.convention = StructConvention.REGISTER_PASSABLE_TRIVIAL
+            layout.is_copyable = True
+            layout.is_movable = True
+        elif tname == "RegisterPassable" and layout.convention == StructConvention.MEMORY_ONLY:
+            layout.convention = StructConvention.REGISTER_PASSABLE
+        layout.conformances.append(
+            ConformanceSummarySig(tname, DeclId(cf.trait_decl), tpath, cond_str)
+        )
+
+    # Detect explicit lifecycle methods owned by this struct in the BaseImage.
+    var all_decls = img.decls()
+    for i in range(len(all_decls)):
+        var cd = all_decls[i]
+        if cd.parent_decl != d.decl_id or cd.kind != CoreDeclKind.FN.code:
+            continue
+        if (cd.flags & _DECL_FLAG_SYNTHETIC) != 0:
+            continue
+        var cname = String(img.get_str(cd.name_sym))
+        if cname == "__init__":
+            layout.has_explicit_init = True
+        elif cname == "__copyinit__":
+            layout.has_explicit_copyinit = True
+        elif cname == "__moveinit__":
+            layout.has_explicit_moveinit = True
+        elif cname == "__deinit__" or cname == "__del__":
+            layout.has_explicit_deinit = True
+
+    synthesize_struct_methods(layout)
+    return AnalysisResult[StructLayout].known(layout^)
+
+
+# ===-----------------------------------------------------------------------===#
+# Source CST / ItemTree header parsing (via `mo_v4.syntax.ast_views`)
+# ===-----------------------------------------------------------------------===#
+
+
+def _split_top_level(text: String, sep: UInt8) -> List[String]:
+    var out = List[String]()
+    var b = text.as_bytes()
+    var n = len(b)
+    var paren = 0
+    var bracket = 0
+    var brace = 0
+    var in_quote: UInt8 = 0
+    var start = 0
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if in_quote != 0:
+            if c == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if c == in_quote:
+                in_quote = 0
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_quote = c
+            i += 1
+            continue
+        if c == UInt8(ord("(")):
+            paren += 1
+        elif c == UInt8(ord(")")) and paren > 0:
+            paren -= 1
+        elif c == UInt8(ord("[")):
+            bracket += 1
+        elif c == UInt8(ord("]")) and bracket > 0:
+            bracket -= 1
+        elif c == UInt8(ord("{")):
+            brace += 1
+        elif c == UInt8(ord("}")) and brace > 0:
+            brace -= 1
+        elif c == sep and paren == 0 and bracket == 0 and brace == 0:
+            out.append(_trim(StringSpan(unsafe_from_utf8=b[start:i])))
+            start = i + 1
+        i += 1
+    var tail = _trim(StringSpan(unsafe_from_utf8=b[start:n]))
+    if tail.byte_length() > 0 or len(out) > 0:
+        out.append(tail^)
+    return out^
+
+
+def _find_top_level_char(text: String, target: UInt8) -> Int:
+    var b = text.as_bytes()
+    var n = len(b)
+    var paren = 0
+    var bracket = 0
+    var brace = 0
+    var in_quote: UInt8 = 0
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if in_quote != 0:
+            if c == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if c == in_quote:
+                in_quote = 0
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_quote = c
+            i += 1
+            continue
+        if c == UInt8(ord("(")):
+            paren += 1
+        elif c == UInt8(ord(")")) and paren > 0:
+            paren -= 1
+        elif c == UInt8(ord("[")):
+            bracket += 1
+        elif c == UInt8(ord("]")) and bracket > 0:
+            bracket -= 1
+        elif c == UInt8(ord("{")):
+            brace += 1
+        elif c == UInt8(ord("}")) and brace > 0:
+            brace -= 1
+        elif c == target and paren == 0 and bracket == 0 and brace == 0:
+            return i
+        i += 1
+    return -1
+
+
+def _strip_outer_delims(text: String, open_b: UInt8, close_b: UInt8) -> String:
+    var t = _trim(text)
+    var b = t.as_bytes()
+    if len(b) >= 2 and b[0] == open_b and b[len(b) - 1] == close_b:
+        return _trim(StringSpan(unsafe_from_utf8=b[1 : len(b) - 1]))
+    return t^
+
+
+def _parse_single_entry(
+    raw_in: String,
+    cur_pk: PassingKind,
+    is_param: Bool,
+) -> Tuple[Bool, PassingKind, ArgSig, ParamSig]:
+    """Parse one item inside `[...]` or `(...)`, handling markers `//`, `/`, `*`."""
+    var item = _trim(raw_in)
+    if item.byte_length() == 0:
+        return (False, cur_pk, ArgSig(""), ParamSig(""))
+    if item == "//":
+        return (False, PassingKind.POS_OR_KW, ArgSig(""), ParamSig(""))
+    if item == "/":
+        return (False, PassingKind.POS_OR_KW, ArgSig(""), ParamSig(""))
+    if item == "*":
+        return (False, PassingKind.KW_ONLY, ArgSig(""), ParamSig(""))
+
+    var conv = ArgConvention.READ
+    var ref_prefix = String("")
+    var rest = item
+
+    if not is_param:
+        if _starts_with(rest, "read "):
+            conv = ArgConvention.READ
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[5:]))
+            rest = tmp^
+        elif _starts_with(rest, "imm "):
+            conv = ArgConvention.READ
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
+            rest = tmp^
+        elif _starts_with(rest, "borrowed "):
+            conv = ArgConvention.READ
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[9:]))
+            rest = tmp^
+        elif _starts_with(rest, "mut "):
+            conv = ArgConvention.MUT
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
+            rest = tmp^
+        elif _starts_with(rest, "inout "):
+            conv = ArgConvention.MUT
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[6:]))
+            rest = tmp^
+        elif _starts_with(rest, "var "):
+            conv = ArgConvention.VAR
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
+            rest = tmp^
+        elif _starts_with(rest, "owned "):
+            conv = ArgConvention.VAR
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[6:]))
+            rest = tmp^
+        elif _starts_with(rest, "out "):
+            conv = ArgConvention.OUT
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
+            rest = tmp^
+        elif _starts_with(rest, "deinit "):
+            conv = ArgConvention.DEINIT
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[7:]))
+            rest = tmp^
+        elif _starts_with(rest, "ref["):
+            conv = ArgConvention.REF
+            var rb = rest.as_bytes()
+            var depth = 0
+            var next_rest = String("")
+            var found_close = False
+            for ri in range(3, len(rb)):
+                if rb[ri] == UInt8(ord("[")):
+                    depth += 1
+                elif rb[ri] == UInt8(ord("]")):
+                    depth -= 1
+                    if depth == 0:
+                        ref_prefix = String(
+                            StringSpan(unsafe_from_utf8=rb[3 : ri + 1]), " "
+                        )
+                        next_rest = _trim(
+                            StringSpan(unsafe_from_utf8=rb[ri + 1 :])
+                        )
+                        found_close = True
+                        break
+            if found_close:
+                rest = next_rest^
+        elif _starts_with(rest, "ref "):
+            conv = ArgConvention.REF
+            var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
+            rest = tmp^
+
+    var vk = VariadicKind.NONE
+    if _starts_with(rest, "**"):
+        vk = VariadicKind.KW_VARARG
+        var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[2:]))
+        rest = tmp^
+    elif _starts_with(rest, "*"):
+        vk = VariadicKind.POS_VARARG
+        var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[1:]))
+        rest = tmp^
+
+    var def_expr = String("")
+    var eq_pos = _find_top_level_char(rest, UInt8(ord("=")))
+    if eq_pos >= 0:
+        def_expr = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[eq_pos + 1 :]))
+        var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[:eq_pos]))
+        rest = tmp^
+
+    var name = rest
+    var type_name = String("")
+    var colon_pos = _find_top_level_char(rest, UInt8(ord(":")))
+    if colon_pos >= 0:
+        name = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[:colon_pos]))
+        type_name = _trim(
+            StringSpan(unsafe_from_utf8=rest.as_bytes()[colon_pos + 1 :])
+        )
+    def_expr = normalize_default_value(def_expr, type_name)
+
+    var arg = ArgSig(
+        name,
+        type_name,
+        TypeId.INVALID,
+        def_expr,
+        conv,
+        ref_prefix,
+        cur_pk,
+        vk,
+        vk.is_variadic(),
+        name == "self",
+        False,
+    )
+    var param = ParamSig(
+        name,
+        type_name,
+        TypeId.INVALID,
+        def_expr,
+        ArgConvention.READ,
+        cur_pk,
+        vk,
+        cur_pk == PassingKind.INFERRED,
+        vk.is_variadic(),
+        False,
+        _contains(type_name, "Origin"),
+    )
+    return (True, cur_pk, arg^, param^)
+
+
+def _parse_entry_list(
+    raw_list: String, is_param: Bool
+) -> Tuple[List[ArgSig], List[ParamSig]]:
+    var inner = _strip_outer_delims(
+        raw_list,
+        UInt8(ord("[")) if is_param else UInt8(ord("(")),
+        UInt8(ord("]")) if is_param else UInt8(ord(")")),
+    )
+    var args = List[ArgSig]()
+    var params = List[ParamSig]()
+    if inner.byte_length() == 0:
+        return (args^, params^)
+    var parts = _split_top_level(inner, UInt8(ord(",")))
+    # Pre-scan for `//` and `/` markers to assign passing kinds accurately.
+    var slash_slash_idx = -1
+    var slash_idx = -1
+    var star_idx = -1
+    for i in range(len(parts)):
+        if parts[i] == "//":
+            slash_slash_idx = i
+        elif parts[i] == "/":
+            slash_idx = i
+        elif parts[i] == "*" or (
+            _starts_with(parts[i], "*")
+            and not _starts_with(parts[i], "**")
+            and star_idx < 0
+        ):
+            star_idx = i
+    for i in range(len(parts)):
+        var pk = PassingKind.POS_OR_KW
+        if slash_slash_idx >= 0 and i < slash_slash_idx:
+            pk = PassingKind.INFERRED
+        elif slash_idx >= 0 and i < slash_idx:
+            pk = PassingKind.POS_ONLY
+        elif star_idx >= 0 and i > star_idx:
+            pk = PassingKind.KW_ONLY
+        var res = _parse_single_entry(parts[i], pk, is_param)
+        if not res[0]:
+            continue
+        if is_param:
+            params.append(res[3].copy())
+        else:
+            args.append(res[2].copy())
+    return (args^, params^)
+
+
+def _parse_header_effects(
+    hdr_text: String, mut sig: DeclSignature
+):
+    """Extract `raises`, return type (`-> ...`), and `where ...` clauses from a def header."""
+    # Find end of arg list `)` at top level.
+    var b = hdr_text.as_bytes()
+    var n = len(b)
+    var paren_depth = 0
+    var bracket_depth = 0
+    var last_close_paren = -1
+    var in_quote: UInt8 = 0
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if in_quote != 0:
+            if c == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if c == in_quote:
+                in_quote = 0
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_quote = c
+            i += 1
+            continue
+        if c == UInt8(ord("[")):
+            bracket_depth += 1
+        elif c == UInt8(ord("]")) and bracket_depth > 0:
+            bracket_depth -= 1
+        elif c == UInt8(ord("(")) and bracket_depth == 0:
+            paren_depth += 1
+        elif c == UInt8(ord(")")) and bracket_depth == 0 and paren_depth > 0:
+            paren_depth -= 1
+            if paren_depth == 0:
+                last_close_paren = i
+        i += 1
+
+    if last_close_paren < 0 or last_close_paren + 1 >= n:
+        return
+    var tail = _trim(StringSpan(unsafe_from_utf8=b[last_close_paren + 1 :]))
+    var tb = tail.as_bytes()
+    if len(tb) > 0 and tb[len(tb) - 1] == UInt8(ord(":")):
+        var tmp_tail = _trim(StringSpan(unsafe_from_utf8=tb[: len(tb) - 1]))
+        tail = tmp_tail^
+
+    # Split off `where ...` clauses.
+    var where_pos = -1
+    var wb = tail.as_bytes()
+    for wi in range(len(wb)):
+        if wi + 6 <= len(wb) and (
+            wi == 0
+            or wb[wi - 1] == UInt8(ord(" "))
+            or wb[wi - 1] == UInt8(ord("\t"))
+        ):
+            var sub = StringSpan(unsafe_from_utf8=wb[wi : wi + 6])
+            if sub == "where " or sub == "where\t":
+                where_pos = wi
+                break
+    var before_where = tail
+    if where_pos >= 0:
+        before_where = _trim(StringSpan(unsafe_from_utf8=wb[:where_pos]))
+        var wtext = _trim(StringSpan(unsafe_from_utf8=wb[where_pos + 6 :]))
+        if wtext.byte_length() > 0:
+            sig.where_clauses.append(WhereClauseSig(wtext))
+
+    # Extract `-> <return_type>`.
+    var arrow_pos = -1
+    var ab = before_where.as_bytes()
+    for ai in range(len(ab) - 1):
+        if ab[ai] == UInt8(ord("-")) and ab[ai + 1] == UInt8(ord(">")):
+            arrow_pos = ai
+            break
+    var effects_part = before_where
+    if arrow_pos >= 0:
+        effects_part = _trim(StringSpan(unsafe_from_utf8=ab[:arrow_pos]))
+        var rtype = _trim(StringSpan(unsafe_from_utf8=ab[arrow_pos + 2 :]))
+        if rtype.byte_length() > 0:
+            sig.return_type = rtype
+            sig.has_explicit_return = True
+
+    if _contains(effects_part, "raises"):
+        sig.raises = True
+    if _contains(effects_part, "__accesses("):
+        var eb = effects_part.as_bytes()
+        for xi in range(len(eb)):
+            if xi + 11 <= len(eb) and StringSpan(
+                unsafe_from_utf8=eb[xi : xi + 11]
+            ) == "__accesses(":
+                var end_p = xi + 11
+                while end_p < len(eb) and eb[end_p] != UInt8(ord(")")):
+                    end_p += 1
+                var inner = _trim(
+                    StringSpan(unsafe_from_utf8=eb[xi + 11 : end_p])
+                )
+                var acc_parts = _split_top_level(inner, UInt8(ord(",")))
+                for ai in range(len(acc_parts)):
+                    var ap = acc_parts[ai]
+                    if _starts_with(ap, "mut "):
+                        sig.accesses.append(
+                            AccessSig(
+                                ACCESS_MUTABLE,
+                                _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                            )
+                        )
+                    elif _starts_with(ap, "read "):
+                        sig.accesses.append(
+                            AccessSig(
+                                ACCESS_IMMUTABLE,
+                                _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                            )
+                        )
+                    elif ap.byte_length() > 0:
+                        sig.accesses.append(AccessSig(ACCESS_IMMUTABLE, ap))
+                break
+
+
+def _item_kind_to_core_decl_kind(ik: ItemKind) -> CoreDeclKind:
+    if ik == ItemKind.FUNC:
+        return CoreDeclKind.FN
+    if ik == ItemKind.STRUCT:
+        return CoreDeclKind.STRUCT
+    if ik == ItemKind.TRAIT:
+        return CoreDeclKind.TRAIT
+    if ik == ItemKind.ENUM:
+        return CoreDeclKind.ENUM
+    if ik == ItemKind.UNION:
+        return CoreDeclKind.UNION
+    if ik == ItemKind.EXTENSION:
+        return CoreDeclKind.EXTENSION
+    if ik == ItemKind.ALIAS or ik == ItemKind.COMPTIME:
+        return CoreDeclKind.ALIAS
+    if ik == ItemKind.VAR or ik == ItemKind.VARIANT:
+        return CoreDeclKind.FIELD
+    return CoreDeclKind.MODULE
+
+
+def _apply_decorators(
+    arena: GreenArena, hdr: GreenHandle, mut sig: DeclSignature
+):
+    var n = arena.node_child_count(hdr)
+    for i in range(n):
+        var ch = arena.node_child_at(hdr, i)
+        if arena.child_kind(ch) != SyntaxKind.DECORATOR:
+            continue
+        var dtext = _trim(_node_text(arena, ch))
+        if _starts_with(dtext, "@staticmethod"):
+            sig.is_static = True
+        elif _starts_with(dtext, "@implicit"):
+            sig.is_implicit_conversion = True
+
+
+# upstream: Mojo/lib/MojoParser/Signatures.cpp:TypeCheckedFnSignature
+def _build_decl_signature_from_cst_named(
+    arena: GreenArena,
+    item: ItemEntry,
+    name: String,
+    decl_id: DeclId = DeclId.INVALID,
+    owner_name: String = "",
+    is_method: Bool = False,
+) -> AnalysisResult[DeclSignature]:
+    """Build a `DeclSignature` from a CST `ItemEntry` via `ast_views` (`FnDef`, `StructDef`, etc.)."""
+    var kind = _item_kind_to_core_decl_kind(item.kind)
+    var sig = DeclSignature(name, kind, decl_id, name, owner_name)
+    sig.is_method = is_method or owner_name.byte_length() > 0
+
+    var hdr = GreenHandle.INVALID
+    if case .some(fn_view) = FnDef.cast(arena, item.node_handle):
+        sig.is_async = fn_view.is_async(arena)
+        sig.raises = fn_view.has_raises(arena)
+        var pls = fn_view.param_lists(arena)
+        for i in range(len(pls)):
+            var raw_pl = _node_text(arena, pls[i].handle)
+            if pls[i].is_type_params(arena):
+                var parsed_p = _parse_entry_list(raw_pl, True)
+                sig.params = parsed_p[1].copy()
+            else:
+                var parsed_a = _parse_entry_list(raw_pl, False)
+                sig.args = parsed_a[0].copy()
+        if case .some(h) = fn_view.header(arena):
+            hdr = h
+    elif case .some(st_view) = StructDef.cast(arena, item.node_handle):
+        var pls = st_view.param_lists(arena)
+        for i in range(len(pls)):
+            if pls[i].is_type_params(arena):
+                var parsed_p = _parse_entry_list(
+                    _node_text(arena, pls[i].handle), True
+                )
+                sig.params = parsed_p[1].copy()
+        if case .some(h) = st_view.header(arena):
+            hdr = h
+    elif case .some(tr_view) = TraitDef.cast(arena, item.node_handle):
+        var pls = tr_view.param_lists(arena)
+        for i in range(len(pls)):
+            if pls[i].is_type_params(arena):
+                var parsed_p = _parse_entry_list(
+                    _node_text(arena, pls[i].handle), True
+                )
+                sig.params = parsed_p[1].copy()
+        if case .some(h) = tr_view.header(arena):
+            hdr = h
+    elif case .some(en_view) = EnumDef.cast(arena, item.node_handle):
+        if case .some(h) = en_view.header(arena):
+            hdr = h
+    elif case .some(un_view) = UnionDef.cast(arena, item.node_handle):
+        if case .some(h) = un_view.header(arena):
+            hdr = h
+    elif case .some(al_view) = AliasDef.cast(arena, item.node_handle):
+        if case .some(h) = al_view.header(arena):
+            hdr = h
+    elif case .some(var_view) = VarDef.cast(arena, item.node_handle):
+        if case .some(h) = var_view.header(arena):
+            hdr = h
+    else:
+        hdr = _find_child(arena, item.node_handle, SyntaxKind.HEADER)
+
+    if not hdr.is_valid():
+        return AnalysisResult[DeclSignature].known(sig^)
+
+    _apply_decorators(arena, hdr, sig)
+
+    var hdr_text = _node_text(arena, hdr)
+    if kind == CoreDeclKind.FN:
+        _parse_header_effects(hdr_text, sig)
+        for i in range(len(sig.args)):
+            if (
+                sig.is_init
+                and sig.args[i].convention == ArgConvention.OUT
+                and sig.args[i].name == "self"
+            ):
+                sig.args[i].is_self = True
+                sig.has_out_self_result = True
+    elif kind == CoreDeclKind.ALIAS:
+        var eq_pos = _find_top_level_char(hdr_text, UInt8(ord("=")))
+        if eq_pos >= 0:
+            sig.alias_value = _trim(
+                StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[eq_pos + 1 :])
+            )
+            var lhs = _trim(
+                StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[:eq_pos])
+            )
+            var cp = _find_top_level_char(lhs, UInt8(ord(":")))
+            if cp >= 0:
+                sig.alias_type = _trim(
+                    StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :])
+                )
+        else:
+            var cp = _find_top_level_char(hdr_text, UInt8(ord(":")))
+            if cp >= 0:
+                sig.alias_type = _trim(
+                    StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[cp + 1 :])
+                )
+    elif kind == CoreDeclKind.FIELD or kind == CoreDeclKind.GLOBAL:
+        var eq_pos = _find_top_level_char(hdr_text, UInt8(ord("=")))
+        var lhs = hdr_text
+        if eq_pos >= 0:
+            sig.alias_value = _trim(
+                StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[eq_pos + 1 :])
+            )
+            lhs = _trim(StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[:eq_pos]))
+        var cp = _find_top_level_char(lhs, UInt8(ord(":")))
+        if cp >= 0:
+            sig.return_type = _trim(
+                StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :])
+            )
+
+    return AnalysisResult[DeclSignature].known(sig^)
+
+
+def build_decl_signature_from_cst(
+    arena: GreenArena,
+    item: ItemEntry,
+    interner: StringInterner,
+    decl_id: DeclId = DeclId.INVALID,
+    owner_name: String = "",
+    is_method: Bool = False,
+) -> AnalysisResult[DeclSignature]:
+    """Build a `DeclSignature` from a source CST `ItemEntry` via `ast_views` / `HEADER`."""
+    var name = interner.resolve(item.name)
+    return _build_decl_signature_from_cst_named(
+        arena, item, name, decl_id, owner_name, is_method
+    )
+
+
+def _apply_struct_decorators(
+    arena: GreenArena,
+    decs: List[GreenHandle],
+    mut layout: StructLayout,
+):
+    for i in range(len(decs)):
+        var dt = _trim(_node_text(arena, decs[i]))
+        if _starts_with(dt, "@fieldwise_init"):
+            layout.has_fieldwise_init_decorator = True
+            if _contains(dt, '"implicit"') or _contains(dt, "'implicit'"):
+                layout.fieldwise_init_implicit = True
+        elif _starts_with(dt, "@register_passable"):
+            if _contains(dt, '"trivial"') or _contains(dt, "'trivial'"):
+                layout.convention = StructConvention.REGISTER_PASSABLE_TRIVIAL
+                layout.is_copyable = True
+                layout.is_movable = True
+            elif layout.convention == StructConvention.MEMORY_ONLY:
+                layout.convention = StructConvention.REGISTER_PASSABLE
+        elif _starts_with(dt, "@explicit_destroy"):
+            layout.is_explicit_destroy = True
+        elif _starts_with(dt, "@__transparent_wrapper"):
+            layout.is_transparent_wrapper = True
+
+
+def _apply_struct_conformances(raw_paren: String, mut layout: StructLayout):
+    var inner = _strip_outer_delims(
+        raw_paren, UInt8(ord("(")), UInt8(ord(")"))
+    )
+    var parts = _split_top_level(inner, UInt8(ord(",")))
+    for pi in range(len(parts)):
+        var tr = _trim(parts[pi])
+        if tr.byte_length() == 0:
+            continue
+        if tr == "Copyable" or tr == "ImplicitlyCopyable":
+            layout.is_copyable = True
+        elif tr == "Movable":
+            layout.is_movable = True
+        elif tr == "TrivialRegisterPassable":
+            layout.convention = StructConvention.REGISTER_PASSABLE_TRIVIAL
+            layout.is_copyable = True
+            layout.is_movable = True
+        elif (
+            tr == "RegisterPassable"
+            and layout.convention == StructConvention.MEMORY_ONLY
+        ):
+            layout.convention = StructConvention.REGISTER_PASSABLE
+        layout.conformances.append(ConformanceSummarySig(tr))
+
+
+def _record_explicit_method(name: String, mut layout: StructLayout):
+    if name == "__init__":
+        layout.has_explicit_init = True
+    elif name == "__copyinit__":
+        layout.has_explicit_copyinit = True
+    elif name == "__moveinit__":
+        layout.has_explicit_moveinit = True
+    elif name == "__deinit__" or name == "__del__":
+        layout.has_explicit_deinit = True
+
+
+# upstream: Mojo/lib/MojoParser/DeclResolution.cpp:processFieldwiseInitDecorator
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp
+def _build_struct_layout_from_cst_named(
+    arena: GreenArena,
+    item: ItemEntry,
+    name: String,
+    decl_id: DeclId = DeclId.INVALID,
+) -> AnalysisResult[StructLayout]:
+    """Build a `StructLayout` with synthesized lifecycle methods via `ast_views`."""
+    var kind = _item_kind_to_core_decl_kind(item.kind)
+    var layout = StructLayout(name, kind, decl_id, name)
+
+    if case .some(sv) = StructDef.cast(arena, item.node_handle):
+        _apply_struct_decorators(arena, sv.decorators(arena), layout)
+        var pls = sv.param_lists(arena)
+        for i in range(len(pls)):
+            var raw = _trim(_node_text(arena, pls[i].handle))
+            if pls[i].is_type_params(arena):
+                var parsed_p = _parse_entry_list(raw, True)
+                layout.params = parsed_p[1].copy()
+            elif _starts_with(raw, "("):
+                _apply_struct_conformances(raw, layout)
+        var fdefs = sv.fields(arena)
+        for fi in range(len(fdefs)):
+            var fhdr_opt = fdefs[fi].header(arena)
+            if not fhdr_opt:
+                continue
+            var ft = _trim(_node_text(arena, fhdr_opt.value()))
+            if _starts_with(ft, "var "):
+                var tmp_ft = _trim(StringSpan(unsafe_from_utf8=ft.as_bytes()[4:]))
+                ft = tmp_ft^
+            var eq_pos = _find_top_level_char(ft, UInt8(ord("=")))
+            var fdef = String("")
+            var lhs = ft
+            if eq_pos >= 0:
+                fdef = _trim(
+                    StringSpan(unsafe_from_utf8=ft.as_bytes()[eq_pos + 1 :])
+                )
+                lhs = _trim(StringSpan(unsafe_from_utf8=ft.as_bytes()[:eq_pos]))
+            var cp = _find_top_level_char(lhs, UInt8(ord(":")))
+            var fname = lhs
+            var ftype = String("")
+            if cp >= 0:
+                fname = _trim(StringSpan(unsafe_from_utf8=lhs.as_bytes()[:cp]))
+                ftype = _trim(
+                    StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :])
+                )
+            layout.fields.append(
+                FieldSig(
+                    fname,
+                    ftype,
+                    UInt32(fi),
+                    TypeId.INVALID,
+                    eq_pos >= 0,
+                    fdef,
+                    True,
+                    False,
+                    False,
+                    not _starts_with(fname, "_"),
+                    False,
+                )
+            )
+        var mdefs = sv.methods(arena)
+        for mi in range(len(mdefs)):
+            _record_explicit_method(mdefs[mi].name(arena), layout)
+    elif case .some(tv) = TraitDef.cast(arena, item.node_handle):
+        _apply_struct_decorators(arena, tv.decorators(arena), layout)
+        var mdefs = tv.methods(arena)
+        for mi in range(len(mdefs)):
+            _record_explicit_method(mdefs[mi].name(arena), layout)
+    elif case .some(ev) = EnumDef.cast(arena, item.node_handle):
+        _apply_struct_decorators(arena, ev.decorators(arena), layout)
+        var mdefs = ev.methods(arena)
+        for mi in range(len(mdefs)):
+            _record_explicit_method(mdefs[mi].name(arena), layout)
+    elif case .some(uv) = UnionDef.cast(arena, item.node_handle):
+        _apply_struct_decorators(arena, uv.decorators(arena), layout)
+        var mdefs = uv.methods(arena)
+        for mi in range(len(mdefs)):
+            _record_explicit_method(mdefs[mi].name(arena), layout)
+
+    synthesize_struct_methods(layout)
+    return AnalysisResult[StructLayout].known(layout^)
+
+
+def build_struct_layout_from_cst(
+    arena: GreenArena,
+    item: ItemEntry,
+    interner: StringInterner,
+    decl_id: DeclId = DeclId.INVALID,
+) -> AnalysisResult[StructLayout]:
+    """Build a `StructLayout` with synthesized lifecycle methods from a CST struct/enum/union."""
+    var name = interner.resolve(item.name)
+    return _build_struct_layout_from_cst_named(arena, item, name, decl_id)
+
+
+# ===-----------------------------------------------------------------------===#
+# Demand-driven QueryDb-backed queries over `mo_v4.resolve.ResolverContext`
+# ===-----------------------------------------------------------------------===#
+
+comptime QUERY_KIND_STRUCT_LAYOUT: UInt16 = QUERY_KIND_USER_BASE + UInt16(10)
+
+
+def _sig_query_key(decl_id: DeclId) -> QueryKey:
+    return QueryKey.make(QUERY_KIND_SIGNATURE, UInt64(decl_id.raw), UInt64(0))
+
+
+def _layout_query_key(decl_id: DeclId) -> QueryKey:
+    return QueryKey.make(QUERY_KIND_STRUCT_LAYOUT, UInt64(decl_id.raw), UInt64(0))
+
+
+def _build_base_field_sig(
+    img: FrozenBaseImage,
+    decl_id: DeclId,
+    owner_base_decl_idx: UInt32,
+    field_name: String,
+) -> AnalysisResult[DeclSignature]:
+    var owner_opt = img.decl_record(owner_base_decl_idx)
+    if not owner_opt:
+        return AnalysisResult[DeclSignature].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var owner_name = String(img.get_str(owner_opt.unsafe_value().name_sym))
+    var fs = img.decl_fields(owner_base_decl_idx)
+    for i in range(len(fs)):
+        var fnm = String(img.get_str(fs[i].name_sym))
+        if fnm == field_name:
+            var sig = DeclSignature(
+                fnm, CoreDeclKind.FIELD, decl_id, String(owner_name, ".", fnm), owner_name
+            )
+            sig.return_type_id = TypeId(fs[i].type_id)
+            sig.return_type = print_type_name(img, fs[i].type_id)
+            if fs[i].default_expr != INVALID_RAW_ID:
+                sig.alias_value = normalize_default_value(
+                    img.format_param_expr(fs[i].default_expr, quote_strings=True),
+                    sig.return_type,
+                )
+            return AnalysisResult[DeclSignature].known(sig^)
+    return AnalysisResult[DeclSignature].indeterminate(
+        IndeterminateReason.UNRESOLVED_IMPORT
+    )
+
+
+# upstream: Mojo/lib/MojoParser/DeclSignaturePrinter.cpp:synthesizeDeclSignature
+# upstream: Mojo/lib/MojoParser/Signatures.cpp
+def decl_signature(
+    mut ctx: ResolverContext, decl_id: DeclId
+) -> AnalysisResult[DeclSignature]:
+    """Demand-driven signature query unified over `FrozenBaseImage` and source `ItemTree`."""
+    var qk = _sig_query_key(decl_id)
+    var begin_r = ctx.db.begin_query(qk)
+    if begin_r != IndeterminateReason.NONE:
+        return AnalysisResult[DeclSignature].indeterminate(begin_r)
+
+    var bind_opt = ctx.state._decl_bindings.find(decl_id)
+    if not bind_opt:
+        ctx.db.abort_query()
+        return AnalysisResult[DeclSignature].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var bind = bind_opt.value().copy()
+    var res: AnalysisResult[DeclSignature]
+    if bind.source_kind == SYMBOL_ORIGIN_BASE or bind.source_kind == SYMBOL_ORIGIN_MODULE:
+        if not ctx.state.base_image:
+            res = AnalysisResult[DeclSignature].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
+        elif bind.base_decl_idx != INVALID_RAW_ID:
+            res = build_decl_signature_from_base_image(
+                ctx.state.base_image.value(), DeclId(bind.base_decl_idx)
+            )
+            if res.is_known():
+                var s = res.value.value().copy()
+                s.decl_id = decl_id
+                res = AnalysisResult[DeclSignature].known(s^)
+        elif (
+            bind.decl_kind == CoreDeclKind.FIELD.code
+            and bind.owner_decl_id.is_valid()
+        ):
+            var owner_bind_opt = ctx.state._decl_bindings.find(bind.owner_decl_id)
+            if owner_bind_opt and owner_bind_opt.value().base_decl_idx != INVALID_RAW_ID:
+                res = _build_base_field_sig(
+                    ctx.state.base_image.value(),
+                    decl_id,
+                    owner_bind_opt.value().base_decl_idx,
+                    ctx.state.sym_interner.resolve(bind.name_sym),
+                )
+            else:
+                res = AnalysisResult[DeclSignature].indeterminate(
+                    IndeterminateReason.UNRESOLVED_IMPORT
+                )
+        else:
+            var mod_nm = bind.module_name if bind.module_name.byte_length() > 0 else ctx.state.sym_interner.resolve(bind.name_sym)
+            res = AnalysisResult[DeclSignature].known(
+                DeclSignature(mod_nm, CoreDeclKind.MODULE, decl_id, mod_nm)
+            )
+    elif bind.source_kind == SYMBOL_ORIGIN_SOURCE:
+        var it_res = load_module_item_tree(ctx, bind.file_id)
+        if it_res.is_indeterminate():
+            ctx.db.abort_query()
+            return AnalysisResult[DeclSignature].indeterminate(
+                it_res.reason, it_res.diag_id
+            )
+        if it_res.is_failed():
+            ctx.db.abort_query()
+            return AnalysisResult[DeclSignature].failed(it_res.diag_id)
+        var it = it_res.value.value().copy()
+        var gt_opt = ctx.state._green_trees.find(bind.file_id)
+        var idx = Int(bind.item_idx)
+        if not gt_opt or idx < 0 or idx >= len(it.items):
+            res = AnalysisResult[DeclSignature].indeterminate(
+                IndeterminateReason.UPSTREAM_ERROR
+            )
+        else:
+            var owner_nm = String("")
+            var is_method = False
+            if bind.owner_decl_id.is_valid():
+                if case .some(ob) = ctx.state._decl_bindings.find(
+                    bind.owner_decl_id
+                ):
+                    owner_nm = ctx.state.sym_interner.resolve(ob.name_sym)
+                    is_method = True
+            var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
+            res = _build_decl_signature_from_cst_named(
+                gt_opt.value().arena[],
+                it.items[idx],
+                nm,
+                decl_id,
+                owner_nm,
+                is_method,
+            )
+    else:
+        res = AnalysisResult[DeclSignature].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+
+    ctx.db.abort_query()
+    return res^
+
+
+# upstream: Mojo/lib/MojoParser/StructEmitter.cpp
+def struct_layout(
+    mut ctx: ResolverContext, decl_id: DeclId
+) -> AnalysisResult[StructLayout]:
+    """Demand-driven struct layout & lifecycle synthesis query over `ResolverContext`."""
+    var qk = _layout_query_key(decl_id)
+    var begin_r = ctx.db.begin_query(qk)
+    if begin_r != IndeterminateReason.NONE:
+        return AnalysisResult[StructLayout].indeterminate(begin_r)
+
+    var bind_opt = ctx.state._decl_bindings.find(decl_id)
+    if not bind_opt:
+        ctx.db.abort_query()
+        return AnalysisResult[StructLayout].indeterminate(
+            IndeterminateReason.UNRESOLVED_IMPORT
+        )
+    var bind = bind_opt.value().copy()
+    var res: AnalysisResult[StructLayout]
+    if bind.source_kind == SYMBOL_ORIGIN_BASE:
+        if not ctx.state.base_image or bind.base_decl_idx == INVALID_RAW_ID:
+            res = AnalysisResult[StructLayout].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
+        else:
+            res = build_struct_layout_from_base_image(
+                ctx.state.base_image.value(), DeclId(bind.base_decl_idx)
+            )
+            if res.is_known():
+                var lay = res.value.value().copy()
+                lay.decl_id = decl_id
+                res = AnalysisResult[StructLayout].known(lay^)
+    elif bind.source_kind == SYMBOL_ORIGIN_SOURCE:
+        var it_res = load_module_item_tree(ctx, bind.file_id)
+        if it_res.is_indeterminate():
+            ctx.db.abort_query()
+            return AnalysisResult[StructLayout].indeterminate(
+                it_res.reason, it_res.diag_id
+            )
+        if it_res.is_failed():
+            ctx.db.abort_query()
+            return AnalysisResult[StructLayout].failed(it_res.diag_id)
+        var it = it_res.value.value().copy()
+        var gt_opt = ctx.state._green_trees.find(bind.file_id)
+        var idx = Int(bind.item_idx)
+        if not gt_opt or idx < 0 or idx >= len(it.items):
+            res = AnalysisResult[StructLayout].indeterminate(
+                IndeterminateReason.UPSTREAM_ERROR
+            )
+        else:
+            var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
+            res = _build_struct_layout_from_cst_named(
+                gt_opt.value().arena[],
+                it.items[idx],
+                nm,
+                decl_id,
+            )
+    else:
+        res = AnalysisResult[StructLayout].indeterminate(
+            IndeterminateReason.UNSUPPORTED_OP
+        )
+
+    ctx.db.abort_query()
+    return res^

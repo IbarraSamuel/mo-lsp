@@ -1,0 +1,1779 @@
+"""Full lossless CST parser with recovery, dual-phase body skipping, and incremental reparse.
+
+Features:
+- Lossless byte-exact green tree construction (`render(parse(s)) == s`) across all
+  three `LazyParsing.md` modes (`PARSE_FULL`, `PARSE_LAZY_DECL`, `PARSE_TOP_SKIP`).
+- Syntax recovery matching v3 semantics:
+  - Missing-node insertion (`SyntaxKind.MISSING` with `FLAG_IS_MISSING | FLAG_HAS_ERROR`)
+    for unclosed `(`/`[`/`{`, unclosed call/subscript argument lists, and missing `:`.
+  - Col-0 delimiter recovery when an unclosed delimiter leaks into a col-0 top-level
+    declaration starter (`E-LEX-UNCLOSED-DELIM`).
+  - Partial `foo.` and bare `.` nodes wrapped in `ATTR_EXPR` with `MISSING` member
+    and `E-PARSE-EXPECTED-MEMBER`.
+  - Unclosed `foo(x` / `foo[x` wrapped in `CALL_EXPR`/`ARG_LIST`/`SUBSCRIPT_LIST`
+    with `MISSING` closer and `E-PARSE-UNCLOSED-CALL` / `E-PARSE-UNCLOSED-SUBSCRIPT`.
+- Indentation-block incremental reparse (`reparse_edit` and zero-copy
+  `reparse_edit_in_place`) preserving all 6 block-isolation invariants + trailing
+  colon safety + ancestor escalation + clean fallback to full-file parse.
+"""
+
+from std.collections import List
+
+from .green import GreenArena, GreenHandle, GreenTree, SyntaxDiagnostic
+from .lexer import (
+    find_body_end,
+    peek_next_code_indent,
+    scan_logical_line,
+    skip_indented_body,
+    tokenize_range,
+)
+from .syntax_kind import (
+    FLAG_EOF_NO_NL,
+    FLAG_HAS_ERROR,
+    FLAG_HAS_LEX_ERROR,
+    FLAG_IS_MISSING,
+    FLAG_MIXED_INDENT,
+    FLAG_TRAILING_CONTINUATION,
+    FLAG_UNCLOSED_DELIM,
+    HDR_COMPOUND,
+    HDR_DECL_ALIAS,
+    HDR_DECL_COMPTIME,
+    HDR_DECL_ENUM,
+    HDR_DECL_EXTENSION,
+    HDR_DECL_FUNC,
+    HDR_DECL_STRUCT,
+    HDR_DECL_TRAIT,
+    HDR_DECL_UNION,
+    HDR_DECL_VAR,
+    HDR_IMPORT,
+    HDR_NONE,
+    LINE_BLANK,
+    LINE_CODE,
+    LINE_COMMENT,
+    PARSE_FULL,
+    PARSE_LAZY_DECL,
+    PARSE_TOP_SKIP,
+    SyntaxKind,
+)
+
+comptime MAX_EXPR_NEST_DEPTH: Int = 1000
+comptime EXPR_TOO_DEEP_CODE: StaticString = "E_EXPR_TOO_DEEP"
+comptime EXPR_TOO_DEEP_MSG: StaticString = "expression is nested too deeply; split it into smaller expressions"
+
+
+@always_inline
+def _effective_max_expr_depth(max_expr_nesting_depth: Int) -> Int:
+    if max_expr_nesting_depth <= 0:
+        return MAX_EXPR_NEST_DEPTH
+    return max_expr_nesting_depth
+
+
+@always_inline
+def _is_binary_expr_op(k: SyntaxKind) -> Bool:
+    return (
+        k == SyntaxKind.PLUS
+        or k == SyntaxKind.MINUS
+        or k == SyntaxKind.STAR
+        or k == SyntaxKind.SLASH
+        or k == SyntaxKind.SLASH_SLASH
+        or k == SyntaxKind.PERCENT
+        or k == SyntaxKind.STAR_STAR
+        or k == SyntaxKind.AT
+        or k == SyntaxKind.LSHIFT
+        or k == SyntaxKind.RSHIFT
+        or k == SyntaxKind.AMP
+        or k == SyntaxKind.PIPE
+        or k == SyntaxKind.CARET
+        or k == SyntaxKind.EQ_EQ
+        or k == SyntaxKind.NEQ
+        or k == SyntaxKind.NEQ_DIAMOND
+        or k == SyntaxKind.LESS
+        or k == SyntaxKind.LEQ
+        or k == SyntaxKind.GREATER
+        or k == SyntaxKind.GEQ
+        or k == SyntaxKind.KW_AND
+        or k == SyntaxKind.KW_OR
+        or k == SyntaxKind.KW_IN
+        or k == SyntaxKind.KW_IS
+    )
+
+
+@always_inline
+def _is_expr_chain_reset(k: SyntaxKind) -> Bool:
+    return (
+        k == SyntaxKind.COMMA
+        or k == SyntaxKind.SEMI
+        or k == SyntaxKind.COLON
+        or k == SyntaxKind.EQUAL
+        or k == SyntaxKind.COLON_EQ
+        or k == SyntaxKind.PLUS_EQ
+        or k == SyntaxKind.MINUS_EQ
+        or k == SyntaxKind.STAR_EQ
+        or k == SyntaxKind.SLASH_EQ
+        or k == SyntaxKind.SLASH_SLASH_EQ
+        or k == SyntaxKind.PERCENT_EQ
+        or k == SyntaxKind.STAR_STAR_EQ
+        or k == SyntaxKind.AMP_EQ
+        or k == SyntaxKind.PIPE_EQ
+        or k == SyntaxKind.CARET_EQ
+        or k == SyntaxKind.LSHIFT_EQ
+        or k == SyntaxKind.RSHIFT_EQ
+        or k == SyntaxKind.AT_EQ
+    )
+
+
+@always_inline
+def _emit_expr_too_deep(
+    mut diags: List[SyntaxDiagnostic],
+    mut expr_too_deep: Bool,
+    off: UInt32,
+    tok_len: UInt32,
+    line: UInt32,
+):
+    # upstream: Mojo/lib/MojoParser/SharedState.cpp:checkExprTooDeep
+    if not expr_too_deep:
+        expr_too_deep = True
+        diags.append(
+            SyntaxDiagnostic(
+                String(EXPR_TOO_DEEP_CODE),
+                String(EXPR_TOO_DEEP_MSG),
+                off,
+                off + tok_len,
+                line,
+                0,
+            )
+        )
+
+
+@always_inline
+def _hdr_to_node_kind(hdr_kind: UInt8) -> SyntaxKind:
+    if hdr_kind == HDR_DECL_FUNC:
+        return SyntaxKind.DECL_FUNC
+    if hdr_kind == HDR_DECL_STRUCT:
+        return SyntaxKind.DECL_STRUCT
+    if hdr_kind == HDR_DECL_TRAIT:
+        return SyntaxKind.DECL_TRAIT
+    if hdr_kind == HDR_DECL_ENUM:
+        return SyntaxKind.DECL_ENUM
+    if hdr_kind == HDR_DECL_UNION:
+        return SyntaxKind.DECL_UNION
+    if hdr_kind == HDR_DECL_EXTENSION:
+        return SyntaxKind.DECL_EXTENSION
+    if hdr_kind == HDR_DECL_ALIAS:
+        return SyntaxKind.DECL_ALIAS
+    if hdr_kind == HDR_DECL_COMPTIME:
+        return SyntaxKind.DECL_COMPTIME
+    if hdr_kind == HDR_DECL_VAR:
+        return SyntaxKind.DECL_VAR
+    if hdr_kind == HDR_IMPORT:
+        return SyntaxKind.IMPORT_STMT
+    return SyntaxKind.COMPOUND_STMT
+
+
+@always_inline
+def _is_decl_with_decorators(hdr_kind: UInt8) -> Bool:
+    return (
+        hdr_kind == HDR_DECL_FUNC
+        or hdr_kind == HDR_DECL_STRUCT
+        or hdr_kind == HDR_DECL_TRAIT
+        or hdr_kind == HDR_DECL_ENUM
+        or hdr_kind == HDR_DECL_UNION
+        or hdr_kind == HDR_DECL_EXTENSION
+    )
+
+
+@always_inline
+def _is_decl_with_param_lists(hdr_kind: UInt8) -> Bool:
+    return (
+        hdr_kind == HDR_DECL_FUNC
+        or hdr_kind == HDR_DECL_STRUCT
+        or hdr_kind == HDR_DECL_TRAIT
+        or hdr_kind == HDR_DECL_ENUM
+        or hdr_kind == HDR_DECL_UNION
+        or hdr_kind == HDR_DECL_EXTENSION
+    )
+
+
+@always_inline
+def _is_postfix_receiver_kind(k: SyntaxKind) -> Bool:
+    return (
+        k.is_ident_like()
+        or k.is_literal()
+        or k == SyntaxKind.KW_SELF_TYPE
+        or k == SyntaxKind.KW_TRUE
+        or k == SyntaxKind.KW_FALSE
+        or k == SyntaxKind.KW_NONE
+        or k == SyntaxKind.R_PAREN
+        or k == SyntaxKind.R_BRACKET
+        or k == SyntaxKind.R_BRACE
+        or k == SyntaxKind.CALL_EXPR
+        or k == SyntaxKind.ATTR_EXPR
+        or k == SyntaxKind.SUBSCRIPT_LIST
+    )
+
+
+@always_inline
+def _is_attr_member_kind(k: SyntaxKind) -> Bool:
+    return k.is_ident_like() or k.is_keyword()
+
+
+@always_inline
+def _matching_close_kind(open_k: SyntaxKind) -> SyntaxKind:
+    if open_k == SyntaxKind.L_PAREN:
+        return SyntaxKind.R_PAREN
+    if open_k == SyntaxKind.L_BRACKET:
+        return SyntaxKind.R_BRACKET
+    return SyntaxKind.R_BRACE
+
+
+@always_inline
+def _is_ident_byte(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or b == UInt8(ord("_"))
+    )
+
+
+def _line_first_code_pos(bytes: Span[UInt8, _], start: Int, end: Int) -> Int:
+    var p = start
+    while p < end and (bytes[p] == UInt8(ord(" ")) or bytes[p] == UInt8(ord("\t"))):
+        p += 1
+    return p
+
+
+def _starts_with_kw(
+    bytes: Span[UInt8, _], pos: Int, end: Int, kw: StaticString
+) -> Bool:
+    var kbs = kw.as_bytes()
+    var klen = len(kbs)
+    if pos + klen > end:
+        return False
+    for i in range(klen):
+        if bytes[pos + i] != kbs[i]:
+            return False
+    if pos + klen < end and _is_ident_byte(bytes[pos + klen]):
+        return False
+    return True
+
+
+def _scan_header_line_tail(
+    bytes: Span[UInt8, _], start: Int, end: Int
+) -> Tuple[Bool, Bool, Bool, UInt8]:
+    """Scan a logical header line returning `(has_block_colon, has_inline_suite, has_d0_eq, last_sig_byte)`."""
+    var p = start
+    var depth = 0
+    var in_quote: UInt8 = 0
+    var triple = False
+    var saw_d0_colon = False
+    var saw_tok_after_colon = False
+    var has_d0_eq = False
+    var last_sig: UInt8 = 0
+    while p < end:
+        var b = bytes[p]
+        if in_quote != 0:
+            if b == UInt8(ord("\\")) and p + 1 < end:
+                p += 2
+                continue
+            if triple:
+                if (
+                    p + 2 < end
+                    and bytes[p] == in_quote
+                    and bytes[p + 1] == in_quote
+                    and bytes[p + 2] == in_quote
+                ):
+                    in_quote = 0
+                    triple = False
+                    p += 3
+                    continue
+                p += 1
+                continue
+            if b == in_quote:
+                in_quote = 0
+            p += 1
+            continue
+        if b == UInt8(ord("#")):
+            while p < end and bytes[p] != UInt8(ord("\n")) and bytes[p] != UInt8(ord("\r")):
+                p += 1
+            continue
+        if b == UInt8(ord(" ")) or b == UInt8(ord("\t")) or b == UInt8(ord("\n")) or b == UInt8(ord("\r")) or b == UInt8(ord("\\")):
+            p += 1
+            continue
+        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+            in_quote = b
+            if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
+                triple = True
+                p += 3
+            else:
+                triple = False
+                p += 1
+            last_sig = b
+            if saw_d0_colon:
+                saw_tok_after_colon = True
+            continue
+        if b == UInt8(ord("(")) or b == UInt8(ord("[")) or b == UInt8(ord("{")):
+            depth += 1
+            last_sig = b
+            if saw_d0_colon:
+                saw_tok_after_colon = True
+            p += 1
+            continue
+        if b == UInt8(ord(")")) or b == UInt8(ord("]")) or b == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+            last_sig = b
+            if saw_d0_colon:
+                saw_tok_after_colon = True
+            p += 1
+            continue
+        if depth == 0 and b == UInt8(ord(":")):
+            if p + 1 < end and bytes[p + 1] == UInt8(ord("=")):
+                last_sig = UInt8(ord("="))
+                if saw_d0_colon:
+                    saw_tok_after_colon = True
+                p += 2
+                continue
+            if not saw_d0_colon:
+                saw_d0_colon = True
+                last_sig = b
+                p += 1
+                continue
+        if depth == 0 and b == UInt8(ord("=")):
+            var prev_cmp = p > start and (
+                bytes[p - 1] == UInt8(ord("="))
+                or bytes[p - 1] == UInt8(ord("!"))
+                or bytes[p - 1] == UInt8(ord("<"))
+                or bytes[p - 1] == UInt8(ord(">"))
+            )
+            var next_eq = p + 1 < end and bytes[p + 1] == UInt8(ord("="))
+            if not prev_cmp and not next_eq:
+                has_d0_eq = True
+        last_sig = b
+        if saw_d0_colon:
+            saw_tok_after_colon = True
+        p += 1
+    var has_block_colon = (
+        saw_d0_colon and not saw_tok_after_colon and last_sig == UInt8(ord(":"))
+    )
+    var has_inline_suite = saw_d0_colon and saw_tok_after_colon
+    return (has_block_colon, has_inline_suite, has_d0_eq, last_sig)
+
+
+def _is_decl_header_continuation(
+    bytes: Span[UInt8, _],
+    nxt_start: Int,
+    nxt_end: Int,
+    nxt_indent: Int,
+    hdr_indent: Int,
+    hdr_kind: UInt8,
+    last_sig_byte: UInt8,
+    has_d0_eq: Bool,
+) -> Bool:
+    var p = _line_first_code_pos(bytes, nxt_start, nxt_end)
+    if p >= nxt_end:
+        return False
+    if hdr_kind == HDR_DECL_COMPTIME or hdr_kind == HDR_DECL_ALIAS:
+        if has_d0_eq:
+            return False
+        return _starts_with_kw(bytes, p, nxt_end, "where")
+    if _starts_with_kw(bytes, p, nxt_end, "where"):
+        return True
+    if nxt_indent > hdr_indent:
+        if (
+            bytes[p] == UInt8(ord("("))
+            and last_sig_byte == UInt8(ord("]"))
+        ):
+            return True
+        if (
+            p + 1 < nxt_end
+            and bytes[p] == UInt8(ord("-"))
+            and bytes[p + 1] == UInt8(ord(">"))
+        ):
+            return True
+        if _starts_with_kw(bytes, p, nxt_end, "raises") or _starts_with_kw(
+            bytes, p, nxt_end, "capturing"
+        ):
+            return True
+    return False
+
+
+def _next_non_trivia_kind(
+    arena: GreenArena, tokens: List[GreenHandle], start_idx: Int, end_idx: Int
+) -> SyntaxKind:
+    var i = start_idx
+    while i < end_idx:
+        var k = arena.child_kind(tokens[i])
+        if not k.is_trivia():
+            return k
+        i += 1
+    return SyntaxKind.TOK_EOF
+
+
+def _find_group_end(
+    arena: GreenArena,
+    tokens: List[GreenHandle],
+    open_idx: Int,
+    end_idx: Int,
+    open_k: SyntaxKind,
+    close_k: SyntaxKind,
+) -> Int:
+    """Return index of matching `close_k`, or `-1` if unclosed within `[open_idx, end_idx)`."""
+    var depth = 0
+    for i in range(open_idx, end_idx):
+        var k = arena.child_kind(tokens[i])
+        if k == open_k:
+            depth += 1
+        elif k == close_k:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _structure_header_tokens(
+    mut arena: GreenArena,
+    tokens: List[GreenHandle],
+    start_idx: Int,
+    end_idx: Int,
+    hdr_kind: UInt8,
+    has_colon_or_inline: Bool,
+    base_offset: UInt32,
+    base_line: UInt32,
+    mut out: List[GreenHandle],
+    mut diags: List[SyntaxDiagnostic],
+):
+    """Wrap decl header `[...]`/`(...)` into `PARAM_LIST` with missing-delim/colon recovery."""
+    var i = start_idx
+    var off = base_offset
+    var line = base_line
+    var param_lists_seen = 0
+    var stopped_params = False
+    var in_params_phase = _is_decl_with_param_lists(hdr_kind)
+
+    while i < end_idx:
+        var th = tokens[i]
+        var tk = arena.child_kind(th)
+        if (
+            in_params_phase
+            and not stopped_params
+            and (tk == SyntaxKind.COLON or tk == SyntaxKind.ARROW or tk == SyntaxKind.KW_WHERE or tk == SyntaxKind.KW_RAISES)
+        ):
+            stopped_params = True
+
+        if (
+            in_params_phase
+            and not stopped_params
+            and param_lists_seen < 3
+            and (tk == SyntaxKind.L_PAREN or tk == SyntaxKind.L_BRACKET)
+        ):
+            var close_k = _matching_close_kind(tk)
+            var close_idx = _find_group_end(
+                arena, tokens, i, end_idx, tk, close_k
+            )
+            var kids = List[GreenHandle]()
+            var extra_flags: UInt16 = 0
+            if close_idx >= 0:
+                for j in range(i, close_idx + 1):
+                    var jt = tokens[j]
+                    kids.append(jt)
+                    off += arena.child_text_len(jt)
+                    line += arena.child_nl_count(jt)
+                i = close_idx + 1
+            else:
+                for j in range(i, end_idx):
+                    var jt = tokens[j]
+                    kids.append(jt)
+                    off += arena.child_text_len(jt)
+                    line += arena.child_nl_count(jt)
+                var miss = arena.intern_empty_token(
+                    SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+                )
+                kids.append(miss)
+                extra_flags |= FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                diags.append(
+                    SyntaxDiagnostic(
+                        "E-PARSE-UNCLOSED-DELIM",
+                        "unclosed parameter list delimiter",
+                        off,
+                        off,
+                        line,
+                        0,
+                    )
+                )
+                i = end_idx
+            out.append(
+                arena.intern_node(SyntaxKind.PARAM_LIST, 0, kids, extra_flags)
+            )
+            param_lists_seen += 1
+            continue
+
+        out.append(th)
+        off += arena.child_text_len(th)
+        line += arena.child_nl_count(th)
+        i += 1
+
+    # Missing colon recovery on declarations requiring `:`.
+    if (
+        _is_decl_with_param_lists(hdr_kind)
+        and not has_colon_or_inline
+    ):
+        var miss_col = arena.intern_empty_token(
+            SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+        )
+        # Insert missing colon right before trailing newline/ws/comment if present.
+        var insert_pos = len(out)
+        while insert_pos > 0 and arena.child_kind(out[insert_pos - 1]).is_trivia():
+            insert_pos -= 1
+        out.insert(insert_pos, miss_col)
+        diags.append(
+            SyntaxDiagnostic(
+                "E-PARSE-EXPECTED-COLON",
+                "expected ':' after declaration header",
+                off,
+                off,
+                line,
+                0,
+            )
+        )
+
+
+def _structure_expr_tokens(
+    mut arena: GreenArena,
+    tokens: List[GreenHandle],
+    start_idx: Int,
+    end_idx: Int,
+    base_offset: UInt32,
+    base_line: UInt32,
+    depth: Int,
+    max_expr_nesting_depth: Int,
+    mut expr_too_deep: Bool,
+    mut out: List[GreenHandle],
+    mut diags: List[SyntaxDiagnostic],
+):
+    """Build CALL_EXPR / ARG_LIST / SUBSCRIPT_LIST / ATTR_EXPR with v3-parity recovery."""
+    var i = start_idx
+    var off = base_offset
+    var line = base_line
+    var prev_sig_kind = SyntaxKind.TOK_EOF
+    var prev_sig_out_idx = -1
+    var expr_depth = 0
+    var local_brace_depth = 0
+
+    while i < end_idx:
+        var th = tokens[i]
+        var tk = arena.child_kind(th)
+
+        if tk.is_trivia():
+            out.append(th)
+            off += arena.child_text_len(th)
+            line += arena.child_nl_count(th)
+            i += 1
+            continue
+
+        if _is_expr_chain_reset(tk):
+            expr_depth = 0
+        elif tk == SyntaxKind.L_BRACE:
+            local_brace_depth += 1
+            if depth + expr_depth + local_brace_depth > max_expr_nesting_depth:
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
+                )
+        elif tk == SyntaxKind.R_BRACE:
+            if local_brace_depth > 0:
+                local_brace_depth -= 1
+            expr_depth = 0
+        elif _is_binary_expr_op(tk) and _is_postfix_receiver_kind(prev_sig_kind):
+            expr_depth += 1
+            if (
+                depth + expr_depth + local_brace_depth + 1
+                > max_expr_nesting_depth
+            ):
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
+                )
+
+        if tk == SyntaxKind.DOT:
+            var next_k = _next_non_trivia_kind(arena, tokens, i + 1, end_idx)
+            if not _is_attr_member_kind(next_k):
+                # Partial `foo.` or bare `.` recovery (matching v3 E-PARSE-EXPECTED-MEMBER).
+                var attr_kids = List[GreenHandle]()
+                if (
+                    _is_postfix_receiver_kind(prev_sig_kind)
+                    and prev_sig_out_idx >= 0
+                    and prev_sig_out_idx < len(out)
+                ):
+                    for k in range(prev_sig_out_idx, len(out)):
+                        attr_kids.append(out[k])
+                    out.resize(prev_sig_out_idx, GreenHandle.INVALID)
+                attr_kids.append(th)
+                var dot_start = off
+                off += arena.child_text_len(th)
+                line += arena.child_nl_count(th)
+                var miss = arena.intern_empty_token(
+                    SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+                )
+                attr_kids.append(miss)
+                var attr_node = arena.intern_node(
+                    SyntaxKind.ATTR_EXPR,
+                    0,
+                    attr_kids,
+                    FLAG_IS_MISSING | FLAG_HAS_ERROR,
+                )
+                prev_sig_out_idx = len(out)
+                out.append(attr_node)
+                prev_sig_kind = SyntaxKind.ATTR_EXPR
+                diags.append(
+                    SyntaxDiagnostic(
+                        "E-PARSE-EXPECTED-MEMBER",
+                        "expected member identifier after '.'",
+                        dot_start,
+                        off,
+                        line,
+                        0,
+                    )
+                )
+                i += 1
+                continue
+
+        if not expr_too_deep and tk == SyntaxKind.L_PAREN:
+            var child_depth = depth + expr_depth + local_brace_depth + 1
+            if child_depth > max_expr_nesting_depth:
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
+                )
+            else:
+                var close_idx = _find_group_end(
+                    arena,
+                    tokens,
+                    i,
+                    end_idx,
+                    SyntaxKind.L_PAREN,
+                    SyntaxKind.R_PAREN,
+                )
+                var is_call = _is_postfix_receiver_kind(prev_sig_kind)
+                var arg_kids = List[GreenHandle]()
+                var extra_flags: UInt16 = 0
+                arg_kids.append(th)
+                var inner_off = off + arena.child_text_len(th)
+                var inner_line = line + arena.child_nl_count(th)
+                if close_idx >= 0:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        close_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        arg_kids,
+                        diags,
+                    )
+                    var rtok = tokens[close_idx]
+                    arg_kids.append(rtok)
+                    for j in range(i, close_idx + 1):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    i = close_idx + 1
+                else:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        end_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        arg_kids,
+                        diags,
+                    )
+                    for j in range(i, end_idx):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    var miss = arena.intern_empty_token(
+                        SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    arg_kids.append(miss)
+                    extra_flags |= (
+                        FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    diags.append(
+                        SyntaxDiagnostic(
+                            "E-PARSE-UNCLOSED-CALL"
+                            if is_call
+                            else "E-PARSE-UNCLOSED-DELIM",
+                            "expected ')' in call argument list"
+                            if is_call
+                            else "expected ')' to close delimiter",
+                            off,
+                            off,
+                            line,
+                            0,
+                        )
+                    )
+                    i = end_idx
+
+                if is_call:
+                    var arg_list = arena.intern_node(
+                        SyntaxKind.ARG_LIST, 0, arg_kids, extra_flags
+                    )
+                    var call_kids = List[GreenHandle]()
+                    if prev_sig_out_idx >= 0 and prev_sig_out_idx < len(out):
+                        for k in range(prev_sig_out_idx, len(out)):
+                            call_kids.append(out[k])
+                        out.resize(prev_sig_out_idx, GreenHandle.INVALID)
+                    call_kids.append(arg_list)
+                    var call_node = arena.intern_node(
+                        SyntaxKind.CALL_EXPR, 0, call_kids, extra_flags
+                    )
+                    prev_sig_out_idx = len(out)
+                    out.append(call_node)
+                    prev_sig_kind = SyntaxKind.CALL_EXPR
+                else:
+                    # Grouped expression / tuple: emit tokens cleanly (preserving MISSING if unclosed).
+                    for k in range(len(arg_kids)):
+                        out.append(arg_kids[k])
+                    prev_sig_out_idx = len(out) - 1
+                    prev_sig_kind = SyntaxKind.R_PAREN
+                continue
+
+        if not expr_too_deep and tk == SyntaxKind.L_BRACKET:
+            var child_depth = depth + expr_depth + local_brace_depth + 1
+            if child_depth > max_expr_nesting_depth:
+                _emit_expr_too_deep(
+                    diags, expr_too_deep, off, arena.child_text_len(th), line
+                )
+            else:
+                var close_idx = _find_group_end(
+                    arena,
+                    tokens,
+                    i,
+                    end_idx,
+                    SyntaxKind.L_BRACKET,
+                    SyntaxKind.R_BRACKET,
+                )
+                var sub_kids = List[GreenHandle]()
+                var extra_flags: UInt16 = 0
+                sub_kids.append(th)
+                var inner_off = off + arena.child_text_len(th)
+                var inner_line = line + arena.child_nl_count(th)
+                if close_idx >= 0:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        close_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        sub_kids,
+                        diags,
+                    )
+                    sub_kids.append(tokens[close_idx])
+                    for j in range(i, close_idx + 1):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    i = close_idx + 1
+                else:
+                    _structure_expr_tokens(
+                        arena,
+                        tokens,
+                        i + 1,
+                        end_idx,
+                        inner_off,
+                        inner_line,
+                        child_depth,
+                        max_expr_nesting_depth,
+                        expr_too_deep,
+                        sub_kids,
+                        diags,
+                    )
+                    for j in range(i, end_idx):
+                        off += arena.child_text_len(tokens[j])
+                        line += arena.child_nl_count(tokens[j])
+                    var miss = arena.intern_empty_token(
+                        SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    sub_kids.append(miss)
+                    extra_flags |= (
+                        FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                    )
+                    diags.append(
+                        SyntaxDiagnostic(
+                            "E-PARSE-UNCLOSED-SUBSCRIPT",
+                            "expected ']' in subscript expression",
+                            off,
+                            off,
+                            line,
+                            0,
+                        )
+                    )
+                    i = end_idx
+                var sub_node = arena.intern_node(
+                    SyntaxKind.SUBSCRIPT_LIST, 0, sub_kids, extra_flags
+                )
+                prev_sig_out_idx = len(out)
+                out.append(sub_node)
+                prev_sig_kind = SyntaxKind.SUBSCRIPT_LIST
+                continue
+
+        prev_sig_out_idx = len(out)
+        prev_sig_kind = tk
+        out.append(th)
+        off += arena.child_text_len(th)
+        line += arena.child_nl_count(th)
+        i += 1
+
+
+# ---------------------------------------------------------------------------
+# Node builders
+# ---------------------------------------------------------------------------
+
+
+def _build_trivia_group(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    indent_cols: Int16,
+    flags: UInt16,
+    mut diags: List[SyntaxDiagnostic],
+) -> GreenHandle:
+    var kids = List[GreenHandle]()
+    tokenize_range(arena, bytes, start, end, kids, diags, 0, False)
+    return arena.intern_node(
+        SyntaxKind.TRIVIA_GROUP, indent_cols, kids, flags
+    )
+
+
+def _build_decorator_node(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    indent_cols: Int16,
+    flags: UInt16,
+    mode: UInt8,
+    mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenHandle:
+    var raw = List[GreenHandle]()
+    tokenize_range(arena, bytes, start, end, raw, diags, 0, True)
+    if mode == PARSE_FULL:
+        var structured = List[GreenHandle](capacity=len(raw))
+        var expr_too_deep = False
+        _structure_expr_tokens(
+            arena,
+            raw,
+            0,
+            len(raw),
+            UInt32(start),
+            0,
+            0,
+            _effective_max_expr_depth(max_expr_nesting_depth),
+            expr_too_deep,
+            structured,
+            diags,
+        )
+        return arena.intern_node(
+            SyntaxKind.DECORATOR, indent_cols, structured, flags
+        )
+    return arena.intern_node(SyntaxKind.DECORATOR, indent_cols, raw, flags)
+
+
+def _build_header_node(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    dec_spans: List[Tuple[Int, Int, Int, UInt16]],
+    decl_start: Int,
+    decl_end: Int,
+    hdr_indent: Int16,
+    hdr_flags: UInt16,
+    hdr_kind: UInt8,
+    has_colon_or_inline: Bool,
+    mode: UInt8,
+    mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenHandle:
+    var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
+    var kids = List[GreenHandle]()
+    for di in range(len(dec_spans)):
+        var sp = dec_spans[di]
+        if sp[2] < 0:
+            kids.append(
+                _build_trivia_group(
+                    arena, bytes, sp[0], sp[1], Int16(-sp[2] - 1), sp[3], diags
+                )
+            )
+        else:
+            kids.append(
+                _build_decorator_node(
+                    arena,
+                    bytes,
+                    sp[0],
+                    sp[1],
+                    Int16(sp[2]),
+                    sp[3],
+                    mode,
+                    diags,
+                    eff_max,
+                )
+            )
+    var raw = List[GreenHandle]()
+    tokenize_range(arena, bytes, decl_start, decl_end, raw, diags, 0, True)
+    if _is_decl_with_param_lists(hdr_kind):
+        _structure_header_tokens(
+            arena,
+            raw,
+            0,
+            len(raw),
+            hdr_kind,
+            has_colon_or_inline,
+            UInt32(decl_start),
+            0,
+            kids,
+            diags,
+        )
+    elif mode == PARSE_FULL and hdr_kind != HDR_IMPORT:
+        var expr_too_deep = False
+        _structure_expr_tokens(
+            arena,
+            raw,
+            0,
+            len(raw),
+            UInt32(decl_start),
+            0,
+            0,
+            eff_max,
+            expr_too_deep,
+            kids,
+            diags,
+        )
+    else:
+        for j in range(len(raw)):
+            kids.append(raw[j])
+    return arena.intern_node(SyntaxKind.HEADER, hdr_indent, kids, hdr_flags)
+
+
+def _build_stmt_node(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    indent_cols: Int16,
+    flags: UInt16,
+    mode: UInt8,
+    mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenHandle:
+    var raw = List[GreenHandle]()
+    tokenize_range(arena, bytes, start, end, raw, diags, 0, True)
+    if mode == PARSE_FULL:
+        var structured = List[GreenHandle](capacity=len(raw))
+        var expr_too_deep = False
+        _structure_expr_tokens(
+            arena,
+            raw,
+            0,
+            len(raw),
+            UInt32(start),
+            0,
+            0,
+            _effective_max_expr_depth(max_expr_nesting_depth),
+            expr_too_deep,
+            structured,
+            diags,
+        )
+        return arena.intern_node(
+            SyntaxKind.STMT_LINE, indent_cols, structured, flags
+        )
+    return arena.intern_node(SyntaxKind.STMT_LINE, indent_cols, raw, flags)
+
+
+def _build_skipped_block(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    body_indent: Int16,
+    flags: UInt16,
+) -> GreenHandle:
+    var kids = List[GreenHandle]()
+    if end > start:
+        kids.append(
+            arena.intern_token_bytes(
+                SyntaxKind.TOK_SKIPPED_BODY, flags, bytes[start:end]
+            )
+        )
+    return arena.intern_node(SyntaxKind.BLOCK, body_indent, kids, flags)
+
+
+# ---------------------------------------------------------------------------
+# Recursive CST parser supporting FULL / LAZY_DECL / TOP_SKIP
+# ---------------------------------------------------------------------------
+
+
+def _parse_block_contents(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    block_kind: SyntaxKind,
+    block_indent: Int16,
+    mode: UInt8,
+    mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenHandle:
+    var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
+    var children = List[GreenHandle]()
+    var pos = start
+
+    while pos < end:
+        var line = scan_logical_line(bytes, pos, end)
+        if line.kind == LINE_BLANK or line.kind == LINE_COMMENT:
+            var t_start = line.start
+            var t_end = line.end
+            var t_flags = line.flags
+            var t_ind = line.indent_cols
+            pos = line.end
+            while pos < end:
+                var nxt = scan_logical_line(bytes, pos, end)
+                if nxt.kind == LINE_BLANK or nxt.kind == LINE_COMMENT:
+                    t_end = nxt.end
+                    t_flags |= nxt.flags
+                    pos = nxt.end
+                else:
+                    break
+            children.append(
+                _build_trivia_group(
+                    arena, bytes, t_start, t_end, Int16(t_ind), t_flags, diags
+                )
+            )
+            continue
+
+        var dec_spans = List[Tuple[Int, Int, Int, UInt16]]()
+        var hdr_indent = line.indent_cols
+        var hdr_flags = line.flags
+        var cur = line.copy()
+
+        if cur.is_decorator:
+            dec_spans.append((cur.start, cur.end, cur.indent_cols, cur.flags))
+            var p = cur.end
+            var dec_ok = False
+            var cand_line = cur.copy()
+            var dec_flags = cur.flags
+            while p < end:
+                var nxt = scan_logical_line(bytes, p, end)
+                if nxt.kind == LINE_BLANK or nxt.kind == LINE_COMMENT:
+                    dec_spans.append(
+                        (nxt.start, nxt.end, -(nxt.indent_cols + 1), nxt.flags)
+                    )
+                    dec_flags |= nxt.flags
+                    p = nxt.end
+                    continue
+                if nxt.indent_cols == hdr_indent and nxt.is_decorator:
+                    dec_spans.append(
+                        (nxt.start, nxt.end, nxt.indent_cols, nxt.flags)
+                    )
+                    dec_flags |= nxt.flags
+                    p = nxt.end
+                    continue
+                if nxt.indent_cols == hdr_indent and _is_decl_with_decorators(
+                    nxt.header_kind
+                ):
+                    dec_flags |= nxt.flags
+                    cand_line = nxt.copy()
+                    dec_ok = True
+                    break
+                break
+            if dec_ok:
+                hdr_flags = dec_flags
+                cur = cand_line.copy()
+            else:
+                # Standalone decorator (e.g. `@parameter` before `for`/`if`).
+                children.append(
+                    _build_decorator_node(
+                        arena,
+                        bytes,
+                        cur.start,
+                        cur.end,
+                        Int16(cur.indent_cols),
+                        cur.flags,
+                        mode,
+                        diags,
+                        eff_max,
+                    )
+                )
+                pos = cur.end
+                continue
+
+        var eff_hdr_kind = cur.header_kind
+        var hdr_end = cur.end
+        var hdr_has_block_colon = cur.has_block_colon
+        var hdr_has_inline_suite = cur.has_inline_suite
+        if eff_hdr_kind == HDR_NONE:
+            var fp = _line_first_code_pos(bytes, cur.start, cur.end)
+            if _starts_with_kw(bytes, fp, cur.end, "__mlir_region"):
+                var mt = _scan_header_line_tail(bytes, cur.start, cur.end)
+                eff_hdr_kind = HDR_COMPOUND
+                hdr_has_block_colon = mt[0]
+                hdr_has_inline_suite = mt[1]
+
+        if eff_hdr_kind != HDR_NONE:
+            if (
+                (
+                    _is_decl_with_param_lists(eff_hdr_kind)
+                    and not (hdr_has_block_colon or hdr_has_inline_suite)
+                )
+                or eff_hdr_kind == HDR_DECL_COMPTIME
+                or eff_hdr_kind == HDR_DECL_ALIAS
+            ):
+                var tail = _scan_header_line_tail(bytes, cur.start, hdr_end)
+                var has_d0_eq = tail[2]
+                var last_sig = tail[3]
+                var cont_pos = hdr_end
+                var cont_flags = hdr_flags
+                var saw_cont = False
+                while cont_pos < end:
+                    if (
+                        _is_decl_with_param_lists(eff_hdr_kind)
+                        and (hdr_has_block_colon or hdr_has_inline_suite)
+                    ):
+                        break
+                    if (
+                        (
+                            eff_hdr_kind == HDR_DECL_COMPTIME
+                            or eff_hdr_kind == HDR_DECL_ALIAS
+                        )
+                        and has_d0_eq
+                    ):
+                        break
+                    var p2 = cont_pos
+                    var pending_flags = cont_flags
+                    var matched = False
+                    while p2 < end:
+                        var nxt = scan_logical_line(bytes, p2, end)
+                        if nxt.kind == LINE_BLANK or nxt.kind == LINE_COMMENT:
+                            pending_flags |= nxt.flags
+                            p2 = nxt.end
+                            continue
+                        if _is_decl_header_continuation(
+                            bytes,
+                            nxt.start,
+                            nxt.end,
+                            nxt.indent_cols,
+                            hdr_indent,
+                            eff_hdr_kind,
+                            last_sig,
+                            has_d0_eq,
+                        ):
+                            pending_flags |= nxt.flags
+                            hdr_end = nxt.end
+                            cont_pos = nxt.end
+                            cont_flags = pending_flags
+                            saw_cont = True
+                            var nt = _scan_header_line_tail(
+                                bytes, nxt.start, nxt.end
+                            )
+                            if _is_decl_with_param_lists(eff_hdr_kind):
+                                hdr_has_block_colon = nt[0]
+                                hdr_has_inline_suite = nt[1]
+                            if nt[2]:
+                                has_d0_eq = True
+                            if nt[3] != 0:
+                                last_sig = nt[3]
+                            matched = True
+                        break
+                    if not matched:
+                        break
+                if saw_cont:
+                    hdr_flags = cont_flags
+
+            var node_kind = _hdr_to_node_kind(eff_hdr_kind)
+            var item_kids = List[GreenHandle]()
+            item_kids.append(
+                _build_header_node(
+                    arena,
+                    bytes,
+                    dec_spans,
+                    cur.start,
+                    hdr_end,
+                    Int16(hdr_indent),
+                    hdr_flags,
+                    eff_hdr_kind,
+                    hdr_has_block_colon or hdr_has_inline_suite,
+                    mode,
+                    diags,
+                    eff_max,
+                )
+            )
+            pos = hdr_end
+
+            if hdr_has_block_colon:
+                var peek = peek_next_code_indent(bytes, pos, end)
+                if peek[0] and peek[1] > hdr_indent:
+                    var body_indent = peek[1]
+                    var should_skip = mode == PARSE_TOP_SKIP or (
+                        mode == PARSE_LAZY_DECL
+                        and cur.header_kind == HDR_DECL_FUNC
+                    )
+                    if should_skip:
+                        var sk = skip_indented_body(
+                            bytes, pos, end, body_indent
+                        )
+                        var body_end = sk[0]
+                        if body_end > pos:
+                            item_kids.append(
+                                _build_skipped_block(
+                                    arena,
+                                    bytes,
+                                    pos,
+                                    body_end,
+                                    Int16(body_indent),
+                                    sk[1],
+                                )
+                            )
+                            pos = body_end
+                    else:
+                        var body_end = find_body_end(
+                            bytes, pos, end, body_indent
+                        )
+                        if body_end > pos:
+                            var blk = _parse_block_contents(
+                                arena,
+                                bytes,
+                                pos,
+                                body_end,
+                                SyntaxKind.BLOCK,
+                                Int16(body_indent),
+                                mode,
+                                diags,
+                                eff_max,
+                            )
+                            item_kids.append(blk)
+                            pos = body_end
+
+            children.append(
+                arena.intern_node(node_kind, Int16(hdr_indent), item_kids)
+            )
+            continue
+
+        children.append(
+            _build_stmt_node(
+                arena,
+                bytes,
+                cur.start,
+                cur.end,
+                Int16(cur.indent_cols),
+                cur.flags,
+                mode,
+                diags,
+                eff_max,
+            )
+        )
+        pos = cur.end
+
+    return arena.intern_node(block_kind, block_indent, children)
+
+
+def parse_into_arena(
+    source: String,
+    mut arena: GreenArena,
+    mode: UInt8,
+    mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenHandle:
+    var bs = source.as_bytes()
+    return _parse_block_contents(
+        arena,
+        bs,
+        0,
+        len(bs),
+        SyntaxKind.MODULE,
+        0,
+        mode,
+        diags,
+        _effective_max_expr_depth(max_expr_nesting_depth),
+    )
+
+
+def parse_source(
+    source: String,
+    mode: UInt8 = PARSE_FULL,
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+) -> GreenTree:
+    """Parse `source` into an immutable, lossless `GreenTree` in the requested mode."""
+    var arena = GreenArena()
+    var diags = List[SyntaxDiagnostic]()
+    var root = parse_into_arena(
+        source, arena, mode, diags, max_expr_nesting_depth
+    )
+    return GreenTree(arena^, root, mode, diags^)
+
+
+# ---------------------------------------------------------------------------
+# Incremental indentation-block reparse with all 6 block-isolation invariants
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct _PathFrame(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
+    var node: GreenHandle
+    var child_idx: Int
+    var abs_offset: UInt32
+
+
+struct InPlaceIncrementalResult(Copyable, Movable):
+    var root: GreenHandle
+    var did_fallback: Bool
+    var escalated: Bool
+    var reparsed_bytes: Int
+    var reason: String
+
+    def __init__(
+        out self,
+        root: GreenHandle,
+        did_fallback: Bool,
+        escalated: Bool,
+        reparsed_bytes: Int,
+        var reason: String,
+    ):
+        self.root = root
+        self.did_fallback = did_fallback
+        self.escalated = escalated
+        self.reparsed_bytes = reparsed_bytes
+        self.reason = reason^
+
+    def __init__(out self, *, copy: Self):
+        self.root = copy.root
+        self.did_fallback = copy.did_fallback
+        self.escalated = copy.escalated
+        self.reparsed_bytes = copy.reparsed_bytes
+        self.reason = copy.reason
+
+
+struct IncrementalResult(Copyable, Movable):
+    var tree: GreenTree
+    var did_fallback: Bool
+    var escalated: Bool
+    var reparsed_bytes: Int
+    var reason: String
+
+    def __init__(
+        out self,
+        var tree: GreenTree,
+        did_fallback: Bool,
+        escalated: Bool,
+        reparsed_bytes: Int,
+        var reason: String,
+    ):
+        self.tree = tree^
+        self.did_fallback = did_fallback
+        self.escalated = escalated
+        self.reparsed_bytes = reparsed_bytes
+        self.reason = reason^
+
+    def __init__(out self, *, copy: Self):
+        self.tree = copy.tree.copy()
+        self.did_fallback = copy.did_fallback
+        self.escalated = copy.escalated
+        self.reparsed_bytes = copy.reparsed_bytes
+        self.reason = copy.reason
+
+
+def _build_edited_source(
+    old_source: String, edit_start: Int, edit_end: Int, replacement: String
+) -> String:
+    var old_bs = old_source.as_bytes()
+    var rep_bs = replacement.as_bytes()
+    var out = List[UInt8](
+        capacity=len(old_bs) - (edit_end - edit_start) + len(rep_bs)
+    )
+    for i in range(edit_start):
+        out.append(old_bs[i])
+    for i in range(len(rep_bs)):
+        out.append(rep_bs[i])
+    for i in range(edit_end, len(old_bs)):
+        out.append(old_bs[i])
+    return String(unsafe_from_utf8=out)
+
+
+def _apply_local_edit(
+    arena: GreenArena,
+    old_block: GreenHandle,
+    local_start: Int,
+    local_end: Int,
+    replacement: String,
+) -> String:
+    var old_text = arena.render(old_block)
+    return _build_edited_source(old_text, local_start, local_end, replacement)
+
+
+def _validate_block_text(
+    bytes: Span[UInt8, _],
+    expected_indent: Int,
+) -> Tuple[Bool, UInt16, String]:
+    """Validate all 6 block-isolation invariants plus trailing-colon safety.
+
+    Returns `(ok, combined_flags, reason)`. Matches `skip_indented_body` flag
+    accumulation by deferring blank-line flags until a subsequent in-block line.
+    """
+    var end = len(bytes)
+    if end == 0:
+        return (False, 0, "empty_block")
+    var p = 0
+    var saw_code = False
+    var first_code_indent = -1
+    var last_kind = LINE_BLANK
+    var last_has_block_colon = False
+    var flags: UInt16 = 0
+    var pending_blank_flags: UInt16 = 0
+
+    while p < end:
+        var line = scan_logical_line(bytes, p, end)
+        if (line.flags & FLAG_HAS_LEX_ERROR) != 0:
+            return (False, flags | line.flags, "lex_or_bracket_crossing")
+        if (line.flags & FLAG_TRAILING_CONTINUATION) != 0:
+            return (False, flags | line.flags, "trailing_continuation")
+        if line.kind == LINE_BLANK:
+            pending_blank_flags |= line.flags
+            last_kind = LINE_BLANK
+            p = line.end
+            continue
+        if line.indent_cols < expected_indent:
+            return (False, flags | line.flags, "dedent_below_block")
+        if (line.flags & FLAG_MIXED_INDENT) != 0:
+            return (False, flags | line.flags, "mixed_indent")
+        flags |= pending_blank_flags | line.flags
+        pending_blank_flags = 0
+        if line.kind == LINE_CODE:
+            if not saw_code:
+                saw_code = True
+                first_code_indent = line.indent_cols
+            last_kind = LINE_CODE
+            last_has_block_colon = line.has_block_colon
+        else:
+            last_kind = LINE_COMMENT
+            last_has_block_colon = False
+        p = line.end
+
+    if not saw_code:
+        return (False, flags, "no_code_lines")
+    if first_code_indent != expected_indent:
+        return (False, flags, "first_line_indent_changed")
+    if last_kind == LINE_BLANK:
+        return (False, flags, "trailing_blank_line")
+    if (flags & FLAG_EOF_NO_NL) != 0 or (
+        pending_blank_flags & FLAG_EOF_NO_NL
+    ) != 0:
+        return (False, flags, "missing_trailing_newline")
+    if last_has_block_colon:
+        return (False, flags, "trailing_block_colon")
+    return (True, flags, "ok")
+
+
+def _collect_block_candidates(
+    arena: GreenArena,
+    root: GreenHandle,
+    edit_start: Int,
+    edit_end: Int,
+    mut path: List[_PathFrame],
+    mut block_candidates: List[Int],
+    mut leaf_cur: GreenHandle,
+    mut leaf_off: UInt32,
+):
+    var cur = root
+    var cur_off: UInt32 = 0
+
+    while cur.is_node():
+        var found_child = -1
+        var child_off = cur_off
+        var n = arena.node_child_count(cur)
+        for i in range(n):
+            var ch = arena.node_child_at(cur, i)
+            var tlen = arena.child_text_len(ch)
+            var c_start = Int(child_off)
+            var c_end = c_start + Int(tlen)
+            if ch.is_node() and c_start <= edit_start and edit_end <= c_end:
+                var is_block_start_ins = (
+                    edit_start == edit_end
+                    and edit_start == c_start
+                    and arena.child_kind(ch) == SyntaxKind.BLOCK
+                )
+                if (
+                    edit_start == edit_end
+                    and not is_block_start_ins
+                    and (edit_start == c_start or edit_start == c_end)
+                ):
+                    child_off += tlen
+                    continue
+                found_child = i
+                break
+            child_off += tlen
+        if found_child < 0:
+            break
+        path.append(_PathFrame(cur, found_child, cur_off))
+        cur = arena.node_child_at(cur, found_child)
+        cur_off = child_off
+
+    leaf_cur = cur
+    leaf_off = cur_off
+    if cur.is_node() and arena.child_kind(cur) == SyntaxKind.BLOCK:
+        block_candidates.append(-1)
+    var p_idx = len(path) - 1
+    while p_idx >= 0:
+        if arena.child_kind(path[p_idx].node) == SyntaxKind.BLOCK:
+            block_candidates.append(p_idx)
+        p_idx -= 1
+
+
+def _splice_path(
+    mut arena: GreenArena,
+    path: List[_PathFrame],
+    depth: Int,
+    new_child: GreenHandle,
+) -> GreenHandle:
+    var cur = new_child
+    var d = depth
+    while d >= 0:
+        var frame = path[d]
+        var n = arena.node_child_count(frame.node)
+        var new_kids = List[GreenHandle](capacity=n)
+        for i in range(n):
+            if i == frame.child_idx:
+                new_kids.append(cur)
+            else:
+                new_kids.append(arena.node_child_at(frame.node, i))
+        cur = arena.intern_node(
+            arena.child_kind(frame.node),
+            arena.node_indent_cols(frame.node),
+            new_kids,
+        )
+        d -= 1
+    return cur
+
+
+def _find_valid_candidate(
+    arena: GreenArena,
+    old_root: GreenHandle,
+    edit_start: Int,
+    edit_end: Int,
+    replacement: String,
+    mut path: List[_PathFrame],
+) -> Tuple[Bool, Int, Int, UInt16, String, String]:
+    """Validate candidate enclosing blocks without mutating `arena`.
+
+    Returns `(found, cand_index, splice_depth, validated_flags, new_blk_src, reason)`.
+    """
+    var candidates = List[Int]()
+    var leaf_cur = old_root
+    var leaf_off: UInt32 = 0
+    _collect_block_candidates(
+        arena,
+        old_root,
+        edit_start,
+        edit_end,
+        path,
+        candidates,
+        leaf_cur,
+        leaf_off,
+    )
+
+    var last_reason = String("no_enclosing_block")
+    for ci in range(len(candidates)):
+        var slot = candidates[ci]
+        var cand_node: GreenHandle
+        var cand_off: UInt32
+        var splice_depth: Int
+        if slot == -1:
+            cand_node = leaf_cur
+            cand_off = leaf_off
+            splice_depth = len(path) - 1
+        else:
+            cand_node = path[slot].node
+            cand_off = path[slot].abs_offset
+            splice_depth = slot - 1
+
+        if splice_depth < 0:
+            continue
+
+        var cand_flags = arena.child_flags(cand_node)
+        if (cand_flags & FLAG_HAS_LEX_ERROR) != 0:
+            last_reason = "old_block_has_lex_error"
+            continue
+        if (cand_flags & FLAG_EOF_NO_NL) != 0:
+            last_reason = "old_block_no_trailing_nl"
+            continue
+        if (cand_flags & FLAG_MIXED_INDENT) != 0:
+            last_reason = "old_block_mixed_indent"
+            continue
+
+        var local_start = edit_start - Int(cand_off)
+        var local_end = edit_end - Int(cand_off)
+        if local_start < 0 or local_end > Int(arena.child_text_len(cand_node)):
+            last_reason = "edit_at_block_boundary"
+            continue
+
+        var new_blk_src = _apply_local_edit(
+            arena, cand_node, local_start, local_end, replacement
+        )
+        var exp_ind = Int(arena.node_indent_cols(cand_node))
+        var v = _validate_block_text(new_blk_src.as_bytes(), exp_ind)
+        if not v[0]:
+            last_reason = v[2]
+            continue
+        return (True, ci, splice_depth, v[1], new_blk_src^, "ok_escalated" if ci > 0 else "ok_block_splice")
+
+    return (False, -1, -1, 0, String(""), last_reason^)
+
+
+def _block_is_single_skip(arena: GreenArena, blk: GreenHandle) -> Bool:
+    return (
+        arena.node_child_count(blk) == 1
+        and arena.node_child_at(blk, 0).is_token()
+        and arena.child_kind(arena.node_child_at(blk, 0))
+        == SyntaxKind.TOK_SKIPPED_BODY
+    )
+
+
+def reparse_edit_in_place(
+    mut arena: GreenArena,
+    old_root: GreenHandle,
+    old_source: String,
+    edit_start: Int,
+    edit_end: Int,
+    replacement: String,
+    mode: UInt8 = PARSE_FULL,
+) -> InPlaceIncrementalResult:
+    """Zero-copy O(block) incremental reparse appending only new nodes into `arena`."""
+    var total_len = Int(arena.child_text_len(old_root))
+    var diags = List[SyntaxDiagnostic]()
+    if edit_start < 0 or edit_end < edit_start or edit_end > total_len:
+        var full_src = _build_edited_source(
+            old_source, edit_start, edit_end, replacement
+        )
+        var root = parse_into_arena(full_src, arena, mode, diags)
+        return InPlaceIncrementalResult(
+            root, True, False, full_src.byte_length(), "out_of_bounds"
+        )
+
+    var path = List[_PathFrame]()
+    var found = _find_valid_candidate(
+        arena, old_root, edit_start, edit_end, replacement, path
+    )
+    if not found[0]:
+        var full_src = _build_edited_source(
+            old_source, edit_start, edit_end, replacement
+        )
+        var root = parse_into_arena(full_src, arena, mode, diags)
+        return InPlaceIncrementalResult(
+            root, True, False, full_src.byte_length(), found[5]
+        )
+
+    var splice_depth = found[2]
+    var cand_node = arena.node_child_at(
+        path[splice_depth].node, path[splice_depth].child_idx
+    )
+    var exp_ind = arena.node_indent_cols(cand_node)
+    var new_blk_src = found[4]
+    var new_blk_bs = new_blk_src.as_bytes()
+    var new_blk: GreenHandle
+    if _block_is_single_skip(arena, cand_node) and mode != PARSE_FULL:
+        new_blk = _build_skipped_block(
+            arena, new_blk_bs, 0, len(new_blk_bs), exp_ind, found[3]
+        )
+    else:
+        new_blk = _parse_block_contents(
+            arena,
+            new_blk_bs,
+            0,
+            len(new_blk_bs),
+            SyntaxKind.BLOCK,
+            exp_ind,
+            mode,
+            diags,
+        )
+    var new_root = _splice_path(arena, path, splice_depth, new_blk)
+    return InPlaceIncrementalResult(
+        new_root, False, found[1] > 0, new_blk_src.byte_length(), found[5]
+    )
+
+
+def reparse_edit(
+    old_tree: GreenTree,
+    old_source: String,
+    edit_start: Int,
+    edit_end: Int,
+    replacement: String,
+) -> IncrementalResult:
+    """Immutable incremental reparse returning a new `GreenTree` without mutating `old_tree`."""
+    var mode = old_tree.mode
+    var total_len = Int(old_tree.text_len())
+    if edit_start < 0 or edit_end < edit_start or edit_end > total_len:
+        var full_src = _build_edited_source(
+            old_source, edit_start, edit_end, replacement
+        )
+        return IncrementalResult(
+            parse_source(full_src, mode),
+            True,
+            False,
+            full_src.byte_length(),
+            "out_of_bounds",
+        )
+
+    var path = List[_PathFrame]()
+    var found = _find_valid_candidate(
+        old_tree.arena[], old_tree.root, edit_start, edit_end, replacement, path
+    )
+    if not found[0]:
+        # Fallback builds a brand new arena so stale nodes are reclaimed immediately.
+        var full_src = _build_edited_source(
+            old_source, edit_start, edit_end, replacement
+        )
+        return IncrementalResult(
+            parse_source(full_src, mode),
+            True,
+            False,
+            full_src.byte_length(),
+            found[5],
+        )
+
+    var new_arena = old_tree.arena[].copy()
+    var splice_depth = found[2]
+    var cand_node = new_arena.node_child_at(
+        path[splice_depth].node, path[splice_depth].child_idx
+    )
+    var exp_ind = new_arena.node_indent_cols(cand_node)
+    var new_blk_src = found[4]
+    var new_blk_bs = new_blk_src.as_bytes()
+    var diags = List[SyntaxDiagnostic]()
+    var new_blk: GreenHandle
+    if _block_is_single_skip(new_arena, cand_node) and mode != PARSE_FULL:
+        new_blk = _build_skipped_block(
+            new_arena, new_blk_bs, 0, len(new_blk_bs), exp_ind, found[3]
+        )
+    else:
+        new_blk = _parse_block_contents(
+            new_arena,
+            new_blk_bs,
+            0,
+            len(new_blk_bs),
+            SyntaxKind.BLOCK,
+            exp_ind,
+            mode,
+            diags,
+        )
+    var new_root = _splice_path(new_arena, path, splice_depth, new_blk)
+    return IncrementalResult(
+        GreenTree(new_arena^, new_root, mode, diags^),
+        False,
+        found[1] > 0,
+        new_blk_src.byte_length(),
+        found[5],
+    )

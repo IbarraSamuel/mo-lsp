@@ -1,0 +1,805 @@
+"""Unit tests for mo_v4.syntax: GreenArena, RedNode, Lexer, Parser recovery, lazy modes, incremental reparse, AST views."""
+
+from std.collections import List
+from std.sys import size_of
+
+from _harness import (
+    TestRunner,
+    assert_equal,
+    assert_false,
+    assert_true,
+)
+from mo_v4.syntax import (
+    AliasDef,
+    ArgList,
+    ComptimeDef,
+    EnumDef,
+    ExtensionDef,
+    FLAG_COL0_RECOVERY,
+    FLAG_HAS_TAB,
+    FLAG_IS_MISSING,
+    FLAG_MIXED_INDENT,
+    FLAG_UNCLOSED_DELIM,
+    FnDef,
+    GreenArena,
+    GreenHandle,
+    GreenNodeData,
+    GreenTokenData,
+    ImportStmt,
+    PARSE_FULL,
+    PARSE_LAZY_DECL,
+    PARSE_TOP_SKIP,
+    ParamList,
+    RedNode,
+    StructDef,
+    SyntaxDiagnostic,
+    SyntaxKind,
+    TraitDef,
+    TreeStats,
+    UnionDef,
+    VarDef,
+    collect_stats,
+    lex_source,
+    line_col_at,
+    lookup_keyword,
+    parse_into_arena,
+    parse_source,
+    reparse_edit,
+    reparse_edit_in_place,
+    trees_equal,
+)
+
+
+def _find_sub(haystack: String, needle: String) raises -> Int:
+    var h = haystack.as_bytes()
+    var n = needle.as_bytes()
+    if len(n) == 0:
+        return 0
+    for i in range(len(h) - len(n) + 1):
+        var ok = True
+        for j in range(len(n)):
+            if h[i + j] != n[j]:
+                ok = False
+                break
+        if ok:
+            return i
+    raise Error("needle not found: " + needle)
+
+
+def _apply_edit(
+    src: String, start: Int, end: Int, replacement: String
+) -> String:
+    var bs = src.as_bytes()
+    var rep = replacement.as_bytes()
+    var out = List[UInt8](capacity=len(bs) - (end - start) + len(rep))
+    for i in range(start):
+        out.append(bs[i])
+    for i in range(len(rep)):
+        out.append(rep[i])
+    for i in range(end, len(bs)):
+        out.append(bs[i])
+    return String(unsafe_from_utf8=out)
+
+
+def _has_node_kind(
+    arena: GreenArena, h: GreenHandle, target: SyntaxKind
+) -> Bool:
+    if arena.child_kind(h) == target:
+        return True
+    if not h.is_node():
+        return False
+    for i in range(arena.node_child_count(h)):
+        if _has_node_kind(arena, arena.node_child_at(h, i), target):
+            return True
+    return False
+
+
+def _assert_roundtrip_all_modes(src: String, label: String) raises:
+    var t_full = parse_source(src, PARSE_FULL)
+    var t_lazy = parse_source(src, PARSE_LAZY_DECL)
+    var t_top = parse_source(src, PARSE_TOP_SKIP)
+    assert_true(t_full.render_bytes_eq(src), label + " FULL roundtrip")
+    assert_true(t_lazy.render_bytes_eq(src), label + " LAZY_DECL roundtrip")
+    assert_true(t_top.render_bytes_eq(src), label + " TOP_SKIP roundtrip")
+
+
+def _assert_inc_matches(
+    src: String,
+    edit_start: Int,
+    edit_end: Int,
+    replacement: String,
+    expect_fallback: Bool,
+    label: String,
+    mode: UInt8 = PARSE_FULL,
+    expect_escalated: Bool = False,
+) raises:
+    var old_t = parse_source(src, mode)
+    var res = reparse_edit(old_t, src, edit_start, edit_end, replacement)
+    var new_src = _apply_edit(src, edit_start, edit_end, replacement)
+    var full_t = parse_source(new_src, mode)
+    assert_true(old_t.render_bytes_eq(src), label + " old tree mutated")
+    assert_true(res.tree.render_bytes_eq(new_src), label + " inc render mismatch")
+    assert_true(
+        trees_equal(res.tree, full_t),
+        label + " inc != full (reason=" + res.reason + ")",
+    )
+    assert_equal(res.did_fallback, expect_fallback, label + " fallback flag")
+    if not expect_fallback:
+        assert_equal(res.escalated, expect_escalated, label + " escalated flag")
+
+
+def _count_bytes_line_col(src: String, target: Int) -> Tuple[UInt32, UInt32]:
+    var bs = src.as_bytes()
+    var line: UInt32 = 0
+    var col: UInt32 = 0
+    var i = 0
+    var limit = target if target <= len(bs) else len(bs)
+    while i < limit:
+        var b = bs[i]
+        if b == UInt8(ord("\n")):
+            line += 1
+            col = 0
+            i += 1
+        elif b == UInt8(ord("\r")):
+            line += 1
+            col = 0
+            if i + 1 < limit and bs[i + 1] == UInt8(ord("\n")):
+                i += 2
+            else:
+                i += 1
+        else:
+            col += 1
+            i += 1
+    return (line, col)
+
+
+def test_compact_sizes_and_hash_consing() raises:
+    assert_equal(size_of[GreenHandle](), 4, "GreenHandle must be 4 B")
+    assert_equal(size_of[GreenTokenData](), 16, "GreenTokenData must be 16 B")
+    assert_equal(size_of[GreenNodeData](), 32, "GreenNodeData must be 32 B")
+    assert_equal(size_of[FnDef](), 4, "FnDef zero-cost wrapper must be 4 B")
+    assert_equal(size_of[StructDef](), 4, "StructDef zero-cost wrapper must be 4 B")
+
+    var src = (
+        "def a():\n"
+        "    return 1\n"
+        "def b():\n"
+        "    return 1\n"
+        "def c():\n"
+        "    return 1\n"
+    )
+    var tree = parse_source(src, PARSE_FULL)
+    assert_true(tree.render_bytes_eq(src))
+    assert_true(
+        tree.arena[].token_dedup_hits > 0, "expected token hash-consing hits"
+    )
+    assert_true(
+        tree.arena[].node_dedup_hits > 0,
+        "expected identical `block` node hash-consing hits",
+    )
+
+
+def test_keywords_coverage() raises:
+    var kw_pairs = List[Tuple[String, SyntaxKind]]()
+    kw_pairs.append(("def", SyntaxKind.KW_DEF))
+    kw_pairs.append(("fn", SyntaxKind.KW_FN))
+    kw_pairs.append(("comptime", SyntaxKind.KW_COMPTIME))
+    kw_pairs.append(("var", SyntaxKind.KW_VAR))
+    kw_pairs.append(("struct", SyntaxKind.KW_STRUCT))
+    kw_pairs.append(("trait", SyntaxKind.KW_TRAIT))
+    kw_pairs.append(("enum", SyntaxKind.KW_ENUM))
+    kw_pairs.append(("__enum", SyntaxKind.KW_ENUM))
+    kw_pairs.append(("union", SyntaxKind.KW_UNION))
+    kw_pairs.append(("__union", SyntaxKind.KW_UNION))
+    kw_pairs.append(("where", SyntaxKind.KW_WHERE))
+    kw_pairs.append(("raises", SyntaxKind.KW_RAISES))
+    kw_pairs.append(("ref", SyntaxKind.KW_REF))
+    kw_pairs.append(("mut", SyntaxKind.KW_MUT))
+    kw_pairs.append(("read", SyntaxKind.KW_READ))
+    kw_pairs.append(("out", SyntaxKind.KW_OUT))
+    kw_pairs.append(("deinit", SyntaxKind.KW_DEINIT))
+    kw_pairs.append(("owned", SyntaxKind.KW_OWNED))
+    kw_pairs.append(("borrowed", SyntaxKind.KW_BORROWED))
+    kw_pairs.append(("inout", SyntaxKind.KW_INOUT))
+    kw_pairs.append(("__extension", SyntaxKind.KW_EXTENSION))
+    kw_pairs.append(("match", SyntaxKind.KW_MATCH))
+    kw_pairs.append(("case", SyntaxKind.KW_CASE))
+    kw_pairs.append(("async", SyntaxKind.KW_ASYNC))
+    kw_pairs.append(("await", SyntaxKind.KW_AWAIT))
+    kw_pairs.append(("try", SyntaxKind.KW_TRY))
+    kw_pairs.append(("except", SyntaxKind.KW_EXCEPT))
+    kw_pairs.append(("finally", SyntaxKind.KW_FINALLY))
+    kw_pairs.append(("with", SyntaxKind.KW_WITH))
+    kw_pairs.append(("for", SyntaxKind.KW_FOR))
+    kw_pairs.append(("while", SyntaxKind.KW_WHILE))
+    kw_pairs.append(("if", SyntaxKind.KW_IF))
+    kw_pairs.append(("elif", SyntaxKind.KW_ELIF))
+    kw_pairs.append(("else", SyntaxKind.KW_ELSE))
+    kw_pairs.append(("return", SyntaxKind.KW_RETURN))
+    kw_pairs.append(("yield", SyntaxKind.KW_YIELD))
+    kw_pairs.append(("break", SyntaxKind.KW_BREAK))
+    kw_pairs.append(("continue", SyntaxKind.KW_CONTINUE))
+    kw_pairs.append(("pass", SyntaxKind.KW_PASS))
+    kw_pairs.append(("import", SyntaxKind.KW_IMPORT))
+    kw_pairs.append(("from", SyntaxKind.KW_FROM))
+    kw_pairs.append(("as", SyntaxKind.KW_AS))
+    kw_pairs.append(("alias", SyntaxKind.KW_ALIAS))
+    kw_pairs.append(("and", SyntaxKind.KW_AND))
+    kw_pairs.append(("or", SyntaxKind.KW_OR))
+    kw_pairs.append(("not", SyntaxKind.KW_NOT))
+    kw_pairs.append(("in", SyntaxKind.KW_IN))
+    kw_pairs.append(("is", SyntaxKind.KW_IS))
+    kw_pairs.append(("guard", SyntaxKind.KW_GUARD))
+    kw_pairs.append(("__guard", SyntaxKind.KW_GUARD))
+
+    for i in range(len(kw_pairs)):
+        var w = kw_pairs[i][0]
+        var bs = w.as_bytes()
+        assert_equal(lookup_keyword(bs, 0, len(bs)), kw_pairs[i][1], w)
+
+
+def test_roundtrip_mojo_edge_cases() raises:
+    var s_raw = (
+        "def f() -> String:\n"
+        '    var a = r"\\\\"\n'
+        '    var b = r"abc\\""\n'
+        '    var bb = rb"\\x00"\n'
+        "    var c = '''line1\n"
+        "def fake():\n"
+        "    pass\n"
+        "'''\n"
+        '    var d = """\\\n'
+        "continued docstring\n"
+        '"""\n'
+        '    var e = rt"raw_t {a}"\n'
+        '    var g = fr"raw_f {a}"\n'
+        "    return a\n"
+    )
+    _assert_roundtrip_all_modes(s_raw, "raw_bytes_triple_combined")
+
+    var s_interp = (
+        "def fmt(x: Int) -> String:\n"
+        '    var a = t"val={x + 1} {{esc}} {String(\'hi\')}"\n'
+        '    var b = f"""multi\n'
+        "    {x:04d}\n"
+        "    def not_a_func():\n"
+        '    """\n'
+        "    return a\n"
+    )
+    _assert_roundtrip_all_modes(s_interp, "interp_strings")
+
+    var s_crlf = (
+        "def `in`(x: Int) -> Int:\r\n"
+        "    var y = x + 1\r\n"
+        "    return y\r\n"
+        "\r\n"
+        "def `def`():\r\n"
+        "    pass\r\n"
+    )
+    _assert_roundtrip_all_modes(s_crlf, "crlf_backticks")
+
+    var s_dec = (
+        "@decorator(\n"
+        "    arg=1,\n"
+        "    flag=True,\n"
+        ")\n"
+        "@always_inline\n"
+        "def foo(\n"
+        "    a: Int,\n"
+        "    b: Int,\n"
+        ") raises -> Int:\n"
+        "    var s = a \\\n"
+        "        + b\n"
+        "    return s\n"
+    )
+    _assert_roundtrip_all_modes(s_dec, "decorators_continuations")
+
+    # Deep nesting (> 16) exercises BracketStack heap spill.
+    var s_deep = "def deep():\n    var x = (((((((((((((((((((1)))))))))))))))))))\n"
+    _assert_roundtrip_all_modes(s_deep, "deep_bracket_spill")
+
+    # Tabs, mixed indent, unclosed quote, EOF without trailing newline.
+    var s_tabs = "def t():\n\tvar x = 1\n\treturn x\n"
+    _assert_roundtrip_all_modes(s_tabs, "tabs")
+
+    var s_broken = 'def bad():\n    var s = "unterminated\n    return 0'
+    _assert_roundtrip_all_modes(s_broken, "unclosed_eof_no_nl")
+
+
+def test_red_node_line_col() raises:
+    var src = (
+        "def f() -> String:\r\n"
+        '    var doc = """line1\r\n'
+        "line2\n"
+        'line3"""\r\n'
+        "    var x = 42\r\n"
+        "    return doc\r\n"
+    )
+    var tree = parse_source(src, PARSE_FULL)
+    var root = RedNode.root(tree.root)
+    assert_equal(root.nl_count(tree.arena[]), UInt32(6))
+    for off in range(src.byte_length() + 1):
+        var got = line_col_at(tree.arena[], tree.root, UInt32(off))
+        var exp = _count_bytes_line_col(src, off)
+        assert_equal(got.line, exp[0], String(t"line mismatch at byte {off}"))
+        assert_equal(got.col, exp[1], String(t"col mismatch at byte {off}"))
+
+
+def test_lexer_indent_and_recovery() raises:
+    var src = "def f():\n    var x = 1\n    if x:\n        pass\nvar y = 2\n"
+    var lex = lex_source(src)
+    var indents = 0
+    var dedents = 0
+    for i in range(len(lex.tokens)):
+        if lex.tokens[i].kind == SyntaxKind.TOK_INDENT:
+            indents += 1
+        elif lex.tokens[i].kind == SyntaxKind.TOK_DEDENT:
+            dedents += 1
+    assert_equal(indents, 2, "expected 2 INDENT tokens")
+    assert_equal(dedents, 2, "expected 2 DEDENT tokens")
+    assert_equal(len(lex.diagnostics), 0, "expected 0 lex diagnostics")
+
+    # Col-0 delimiter recovery
+    var col0 = "var x = f(1\ndef bar():\n    return 2\n"
+    var l2 = lex_source(col0)
+    var saw_col0_diag = False
+    for i in range(len(l2.diagnostics)):
+        if l2.diagnostics[i].code == "E-LEX-UNCLOSED-DELIM":
+            saw_col0_diag = True
+    assert_true(saw_col0_diag, "expected E-LEX-UNCLOSED-DELIM")
+    var saw_col0_tok = False
+    for i in range(len(l2.tokens)):
+        if (l2.tokens[i].flags & FLAG_COL0_RECOVERY) != 0:
+            saw_col0_tok = True
+    assert_true(saw_col0_tok, "expected FLAG_COL0_RECOVERY ERROR token")
+
+    # Mixed indentation diagnostic
+    var mixed = "def m():\n \tvar x = 1\n"
+    var l3 = lex_source(mixed)
+    var saw_mixed = False
+    for i in range(len(l3.diagnostics)):
+        if l3.diagnostics[i].code == "E-LEX-MIXED-INDENT":
+            saw_mixed = True
+    assert_true(saw_mixed, "expected E-LEX-MIXED-INDENT")
+
+
+def test_parser_recovery_semantics() raises:
+    # 1. Missing colon
+    var s_col = "def foo()\n    pass\n"
+    var t_col = parse_source(s_col, PARSE_FULL)
+    assert_true(t_col.render_bytes_eq(s_col))
+    assert_true(_has_node_kind(t_col.arena[], t_col.root, SyntaxKind.MISSING))
+    var saw_colon = False
+    for i in range(len(t_col.diagnostics[])):
+        if t_col.diagnostics[][i].code == "E-PARSE-EXPECTED-COLON":
+            saw_colon = True
+    assert_true(saw_colon, "expected E-PARSE-EXPECTED-COLON")
+
+    # 2. Col-0 recovery preserves subsequent top-level `def bar()`
+    var s_c0 = "var x = foo(1\ndef bar():\n    return 2\n"
+    var t_c0 = parse_source(s_c0, PARSE_FULL)
+    assert_true(t_c0.render_bytes_eq(s_c0))
+    var found_bar = False
+    for i in range(t_c0.arena[].node_child_count(t_c0.root)):
+        var ch = t_c0.arena[].node_child_at(t_c0.root, i)
+        if case .some(fn_view) = FnDef.cast(t_c0.arena[], ch):
+            if fn_view.name(t_c0.arena[]) == "bar":
+                found_bar = True
+    assert_true(found_bar, "bar() must be recovered as top-level DECL_FUNC")
+
+    # 3. Partial `foo.` and bare `.`
+    var s_dot = "def f():\n    var a = foo.\n    var b = .\n"
+    var t_dot = parse_source(s_dot, PARSE_FULL)
+    assert_true(t_dot.render_bytes_eq(s_dot))
+    assert_true(_has_node_kind(t_dot.arena[], t_dot.root, SyntaxKind.ATTR_EXPR))
+    assert_true(_has_node_kind(t_dot.arena[], t_dot.root, SyntaxKind.MISSING))
+    var dot_diags = 0
+    for i in range(len(t_dot.diagnostics[])):
+        if t_dot.diagnostics[][i].code == "E-PARSE-EXPECTED-MEMBER":
+            dot_diags += 1
+    assert_equal(dot_diags, 2, "expected 2 E-PARSE-EXPECTED-MEMBER diags")
+
+    # 4. Unclosed call `foo(a, b` and unclosed subscript `arr[0`
+    var s_call = "def f():\n    var a = foo(1, 2\n    var b = arr[0\n"
+    var t_call = parse_source(s_call, PARSE_FULL)
+    assert_true(t_call.render_bytes_eq(s_call))
+    assert_true(_has_node_kind(t_call.arena[], t_call.root, SyntaxKind.CALL_EXPR))
+    assert_true(_has_node_kind(t_call.arena[], t_call.root, SyntaxKind.ARG_LIST))
+    assert_true(
+        _has_node_kind(t_call.arena[], t_call.root, SyntaxKind.SUBSCRIPT_LIST)
+    )
+    var saw_ucall = False
+    var saw_usub = False
+    for i in range(len(t_call.diagnostics[])):
+        if t_call.diagnostics[][i].code == "E-PARSE-UNCLOSED-CALL":
+            saw_ucall = True
+        if t_call.diagnostics[][i].code == "E-PARSE-UNCLOSED-SUBSCRIPT":
+            saw_usub = True
+    assert_true(saw_ucall, "expected E-PARSE-UNCLOSED-CALL")
+    assert_true(saw_usub, "expected E-PARSE-UNCLOSED-SUBSCRIPT")
+
+    # 5. Valid relative import, `.5`, `1.`, and `...` produce zero errors
+    var s_ok = "from . import foo\nvar x = .5\nvar y = 1.\nvar z = ...\n"
+    var t_ok = parse_source(s_ok, PARSE_FULL)
+    assert_true(t_ok.render_bytes_eq(s_ok))
+    assert_equal(len(t_ok.diagnostics[]), 0, "valid dots must not emit diags")
+
+
+def test_lazy_modes() raises:
+    var src = (
+        "struct S:\n"
+        "    var field: Int\n"
+        "    def method(self) -> Int:\n"
+        "        var a = 1 + 2\n"
+        "        return a\n"
+        "\n"
+        "def top(x: Int) -> Int:\n"
+        "    return x * 2\n"
+    )
+    var t_full = parse_source(src, PARSE_FULL)
+    var t_lazy = parse_source(src, PARSE_LAZY_DECL)
+    var t_top = parse_source(src, PARSE_TOP_SKIP)
+
+    var st_full = TreeStats()
+    var st_lazy = TreeStats()
+    var st_top = TreeStats()
+    collect_stats(t_full.arena[], t_full.root, st_full)
+    collect_stats(t_lazy.arena[], t_lazy.root, st_lazy)
+    collect_stats(t_top.arena[], t_top.root, st_top)
+
+    assert_equal(st_full.skipped_bodies, 0, "FULL must skip 0 bodies")
+    assert_equal(st_lazy.skipped_bodies, 2, "LAZY_DECL must skip 2 fn bodies")
+    assert_equal(st_top.skipped_bodies, 2, "TOP_SKIP must skip 2 top-level bodies")
+    assert_true(st_top.nodes < st_lazy.nodes, "TOP_SKIP must build fewer nodes")
+    assert_true(st_lazy.nodes < st_full.nodes, "LAZY_DECL must build fewer nodes")
+
+
+def test_incremental_reparse_invariants() raises:
+    var s_fb = (
+        "def alpha():\n"
+        "    var x = 1\n"
+        "    if x > 0:\n"
+        "        x += 1\n"
+        "    return x\n"
+        "\n"
+        "def beta():\n"
+        "    return 2\n"
+    )
+    var p_x1 = _find_sub(s_fb, "        x += 1\n")
+    var p_ret = _find_sub(s_fb, "    return x\n")
+
+    # Normal body edit (FULL & LAZY_DECL)
+    _assert_inc_matches(
+        s_fb, p_ret, p_ret, "    var z = 99\n", False, "body_insert_full"
+    )
+    _assert_inc_matches(
+        s_fb,
+        p_ret,
+        p_ret,
+        "    var z = 99\n",
+        False,
+        "body_insert_lazy",
+        PARSE_LAZY_DECL,
+    )
+    # Block-start insertion at col 0 of first body line
+    var p_start = _find_sub(s_fb, "    var x = 1\n")
+    _assert_inc_matches(
+        s_fb, p_start, p_start, "    var pre = 0\n", False, "block_start_insert"
+    )
+    # Escalation from inner `if` block to enclosing `def alpha`
+    _assert_inc_matches(
+        s_fb,
+        p_x1,
+        p_x1,
+        "    var outer = 5\n",
+        False,
+        "nested_dedent_escalates",
+        PARSE_FULL,
+        True,
+    )
+    # Crossing-boundary fallbacks (all 6 invariants + trailing colon)
+    _assert_inc_matches(
+        s_fb, p_x1, p_x1, '        var s = """\n', True, "unclosed_triple"
+    )
+    _assert_inc_matches(
+        s_fb, p_x1, p_x1, "        var s = (\n", True, "unclosed_paren"
+    )
+    _assert_inc_matches(
+        s_fb, p_x1, p_x1, "def injected():\n    pass\n", True, "dedent_col0"
+    )
+    var p_end = p_ret + "    return x\n".byte_length()
+    _assert_inc_matches(
+        s_fb, p_end - 1, p_end - 1, "\n", True, "trailing_blank"
+    )
+    _assert_inc_matches(
+        s_fb, p_ret, p_end, "    if True:\n", True, "trailing_block_colon"
+    )
+    _assert_inc_matches(
+        s_fb, p_start, p_start, "      var shifted = 1\n", True, "first_indent_chg"
+    )
+    _assert_inc_matches(
+        s_fb, p_ret, p_ret, " \tvar mix = 1\n", True, "mixed_indent"
+    )
+    _assert_inc_matches(
+        s_fb, p_ret, p_end, "    var c = a \\\n", True, "trailing_cont"
+    )
+    var p_hdr = _find_sub(s_fb, "alpha")
+    _assert_inc_matches(
+        s_fb, p_hdr, p_hdr + 5, "alpha2", True, "header_edit_fallback"
+    )
+
+    # Zero-copy in-place API check
+    var arena = GreenArena()
+    var d0 = List[SyntaxDiagnostic]()
+    var root0 = parse_into_arena(s_fb, arena, PARSE_FULL, d0)
+    var r_ip = reparse_edit_in_place(
+        arena, root0, s_fb, p_ret, p_ret, "    var ip = 7\n", PARSE_FULL
+    )
+    assert_false(r_ip.did_fallback, "in-place reparse should splice")
+    var expected = _apply_edit(s_fb, p_ret, p_ret, "    var ip = 7\n")
+    assert_true(arena.render_bytes_eq(r_ip.root, expected.as_bytes()))
+
+
+def test_ast_views() raises:
+    var src = (
+        "from std.collections import List\n"
+        "alias MyInt = Int\n"
+        "comptime N: Int = 8\n"
+        "var global_x: Int = 1\n"
+        "@always_inline\n"
+        "async def compute[T: Copyable](x: T) raises -> T:\n"
+        "    return x\n"
+        "struct Box[T: Copyable]:\n"
+        "    var value: T\n"
+        "    def get(self) -> T:\n"
+        "        return self.value\n"
+        "trait Printable:\n"
+        "    def show(self) -> String:\n"
+        "        ...\n"
+        "enum Color:\n"
+        "    case red\n"
+        "    case blue\n"
+        "union Either:\n"
+        "    case left(Int)\n"
+        "    case right(String)\n"
+        "__extension Box:\n"
+        "    def reset(mut self):\n"
+        "        pass\n"
+    )
+    var tree = parse_source(src, PARSE_LAZY_DECL)
+    ref arena = tree.arena[]
+    var saw_import = False
+    var saw_alias = False
+    var saw_comptime = False
+    var saw_var = False
+    var saw_fn = False
+    var saw_struct = False
+    var saw_trait = False
+    var saw_enum = False
+    var saw_union = False
+    var saw_ext = False
+
+    for i in range(arena.node_child_count(tree.root)):
+        var ch = arena.node_child_at(tree.root, i)
+        if case .some(imp) = ImportStmt.cast(arena, ch):
+            assert_true(imp.is_from_import(arena))
+            saw_import = True
+        if case .some(al) = AliasDef.cast(arena, ch):
+            assert_equal(al.name(arena), "MyInt")
+            assert_true(al.has_initializer(arena))
+            saw_alias = True
+        if case .some(ct) = ComptimeDef.cast(arena, ch):
+            assert_equal(ct.name(arena), "N")
+            assert_true(ct.has_type_annotation(arena))
+            saw_comptime = True
+        if case .some(vd) = VarDef.cast(arena, ch):
+            assert_equal(vd.name(arena), "global_x")
+            saw_var = True
+        if case .some(fnv) = FnDef.cast(arena, ch):
+            assert_equal(fnv.name(arena), "compute")
+            assert_true(fnv.is_async(arena))
+            assert_true(fnv.has_raises(arena))
+            assert_equal(len(fnv.decorators(arena)), 1)
+            assert_true(Bool(fnv.type_params(arena)))
+            assert_true(Bool(fnv.params(arena)))
+            saw_fn = True
+        if case .some(sv) = StructDef.cast(arena, ch):
+            assert_equal(sv.name(arena), "Box")
+            assert_equal(len(sv.fields(arena)), 1)
+            assert_equal(len(sv.methods(arena)), 1)
+            saw_struct = True
+        if case .some(tv) = TraitDef.cast(arena, ch):
+            assert_equal(tv.name(arena), "Printable")
+            assert_equal(len(tv.methods(arena)), 1)
+            saw_trait = True
+        if case .some(ev) = EnumDef.cast(arena, ch):
+            assert_equal(ev.name(arena), "Color")
+            assert_equal(len(ev.variants(arena)), 2)
+            saw_enum = True
+        if case .some(uv) = UnionDef.cast(arena, ch):
+            assert_equal(uv.name(arena), "Either")
+            assert_equal(len(uv.variants(arena)), 2)
+            saw_union = True
+        if case .some(xv) = ExtensionDef.cast(arena, ch):
+            assert_equal(xv.name(arena), "Box")
+            assert_equal(len(xv.methods(arena)), 1)
+            saw_ext = True
+
+    assert_true(saw_import and saw_alias and saw_comptime and saw_var)
+    assert_true(saw_fn and saw_struct and saw_trait)
+    assert_true(saw_enum and saw_union and saw_ext)
+
+
+def _count_diag_code(diags: List[SyntaxDiagnostic], code: String) -> Int:
+    var n = 0
+    for i in range(len(diags)):
+        if diags[i].code == code:
+            n += 1
+    return n
+
+
+def _repeat_str(s: String, count: Int) -> String:
+    var out = String()
+    for _ in range(count):
+        out.write(s)
+    return out^
+
+
+def test_expr_nesting_limit() raises:
+    # 1. Default limit (1000): 1000 operands (999 `+`) passes with 0 errors.
+    var chain_1000 = String("def ok(x: Int) -> Int:\n    return x")
+    chain_1000.write(_repeat_str(" + x", 999))
+    chain_1000.write("\n")
+    var t_ok = parse_source(chain_1000, PARSE_FULL)
+    assert_true(t_ok.render_bytes_eq(chain_1000), "chain_1000 lossless")
+    assert_equal(
+        _count_diag_code(t_ok.diagnostics[], "E_EXPR_TOO_DEEP"),
+        0,
+        "chain of 1000 operands must pass default limit 1000",
+    )
+
+    # 2. Default limit (1000): 1010 operands (1009 `+`) emits exactly 1 error.
+    var chain_1010 = String("def bad(x: Int) -> Int:\n    return x")
+    chain_1010.write(_repeat_str(" + x", 1009))
+    chain_1010.write("\n")
+    var t_bad_chain = parse_source(chain_1010, PARSE_FULL)
+    assert_true(
+        t_bad_chain.render_bytes_eq(chain_1010), "chain_1010 lossless"
+    )
+    assert_equal(
+        _count_diag_code(t_bad_chain.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "chain of 1010 operands must emit 1 E_EXPR_TOO_DEEP",
+    )
+    assert_equal(
+        t_bad_chain.diagnostics[][0].message,
+        "expression is nested too deeply; split it into smaller expressions",
+        "exact upstream message wording",
+    )
+
+    # 3. Default limit (1000): 1010 nested parens does not crash and stays lossless.
+    var parens_1010 = String("def p(x: Int) -> Int:\n    return ")
+    parens_1010.write(_repeat_str("(", 1010))
+    parens_1010.write("x")
+    parens_1010.write(_repeat_str(")", 1010))
+    parens_1010.write("\n")
+    var t_parens = parse_source(parens_1010, PARSE_FULL)
+    assert_true(t_parens.render_bytes_eq(parens_1010), "parens_1010 lossless")
+    assert_equal(
+        _count_diag_code(t_parens.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "1010 nested parens must emit 1 E_EXPR_TOO_DEEP",
+    )
+
+    # 4. Default limit (1000): right-nested `x + (x + ...)` (510 levels).
+    var right_510 = String("def r(x: Int) -> Int:\n    return ")
+    right_510.write(_repeat_str("x + (", 510))
+    right_510.write("x")
+    right_510.write(_repeat_str(")", 510))
+    right_510.write("\n")
+    var t_right = parse_source(right_510, PARSE_FULL)
+    assert_true(t_right.render_bytes_eq(right_510), "right_510 lossless")
+    assert_equal(
+        _count_diag_code(t_right.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "right-nested 510 levels must emit 1 E_EXPR_TOO_DEEP",
+    )
+
+    # 5. Custom limit (20): 20 operands passes, 21 operands and 22 parens fail.
+    var c20 = String("def c20(x: Int) -> Int:\n    return x")
+    c20.write(_repeat_str(" + x", 19))
+    c20.write("\n")
+    var t_c20 = parse_source(c20, PARSE_FULL, 20)
+    assert_equal(
+        _count_diag_code(t_c20.diagnostics[], "E_EXPR_TOO_DEEP"),
+        0,
+        "20 operands must pass limit 20",
+    )
+    var c21 = String("def c21(x: Int) -> Int:\n    return x")
+    c21.write(_repeat_str(" + x", 20))
+    c21.write("\n")
+    var t_c21 = parse_source(c21, PARSE_FULL, 20)
+    assert_equal(
+        _count_diag_code(t_c21.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "21 operands must fail limit 20",
+    )
+    var p22 = String("def p22(x: Int) -> Int:\n    return ")
+    p22.write(_repeat_str("(", 22))
+    p22.write("x")
+    p22.write(_repeat_str(")", 22))
+    p22.write("\n")
+    var t_p22 = parse_source(p22, PARSE_FULL, 20)
+    assert_true(t_p22.render_bytes_eq(p22), "p22 lossless")
+    assert_equal(
+        _count_diag_code(t_p22.diagnostics[], "E_EXPR_TOO_DEEP"),
+        1,
+        "22 parens must fail limit 20",
+    )
+
+    # 6. Wide comma-separated list (1200 siblings) must NOT trigger nesting limit.
+    var wide = String("def wide() -> List[Int]:\n    return [0")
+    wide.write(_repeat_str(", 1", 1200))
+    wide.write("]\n")
+    var t_wide = parse_source(wide, PARSE_FULL)
+    assert_true(t_wide.render_bytes_eq(wide), "wide list lossless")
+    assert_equal(
+        _count_diag_code(t_wide.diagnostics[], "E_EXPR_TOO_DEEP"),
+        0,
+        "wide sibling list must not trigger E_EXPR_TOO_DEEP",
+    )
+
+
+def test_trailing_where_headers() raises:
+    var src = (
+        "def foldable_requires_1[x: Int]()\n"
+        "    where x:\n"
+        "        pass\n"
+        "\n"
+        "def foldable_requires_2[x: Int, y: Int]()\n"
+        "    where y > 10  # comment\n"
+        "    where x < 1:\n"
+        "        pass\n"
+        "\n"
+        "struct Cond[T: AnyType](Movable where False)\n"
+        "    where conforms_to(T, Deinitable):\n"
+        "    var value: Int\n"
+        "\n"
+        "comptime passthrough[T: AnyType]\n"
+        "    where conforms_to(T, AnyType) = T\n"
+        "\n"
+        "def wrapped_params[T: AnyType]\n"
+        "                  (x: T):\n"
+        "    pass\n"
+        "\n"
+        "def missing_colon(x: Int)\n"
+        "    var y = x\n"
+    )
+    var t_full = parse_source(src, PARSE_FULL)
+    assert_true(t_full.render_bytes_eq(src), "trailing where lossless FULL")
+    var t_lazy = parse_source(src, PARSE_LAZY_DECL)
+    assert_true(t_lazy.render_bytes_eq(src), "trailing where lossless LAZY")
+    var t_top = parse_source(src, PARSE_TOP_SKIP)
+    assert_true(t_top.render_bytes_eq(src), "trailing where lossless TOP")
+    # Only the genuinely missing-colon function at the end should emit E-PARSE-EXPECTED-COLON.
+    assert_equal(
+        _count_diag_code(t_full.diagnostics[], "E-PARSE-EXPECTED-COLON"),
+        1,
+        "trailing where / wrapped params must not trigger E-PARSE-EXPECTED-COLON",
+    )
+
+
+def main() raises:
+    var runner = TestRunner("test_cst")
+    runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
+    runner.run("keywords_coverage", test_keywords_coverage)
+    runner.run("roundtrip_mojo_edge_cases", test_roundtrip_mojo_edge_cases)
+    runner.run("red_node_line_col", test_red_node_line_col)
+    runner.run("lexer_indent_and_recovery", test_lexer_indent_and_recovery)
+    runner.run("parser_recovery_semantics", test_parser_recovery_semantics)
+    runner.run("lazy_modes", test_lazy_modes)
+    runner.run("incremental_reparse_invariants", test_incremental_reparse_invariants)
+    runner.run("ast_views", test_ast_views)
+    runner.run("expr_nesting_limit", test_expr_nesting_limit)
+    runner.run("trailing_where_headers", test_trailing_where_headers)
+    runner.finish()
