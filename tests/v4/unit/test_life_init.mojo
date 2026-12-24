@@ -1377,6 +1377,154 @@ def _test_pipeline_forwards_access_contracts() raises:
         )
 
 
+def _make_self_pair_body(file_path: String) -> Tuple[TypedBody, List[VarLifeMeta]]:
+    var body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=file_path,
+        body_name=String("_grow_slow"),
+    )
+    var sym_self = body.ir.intern_str("self")
+    var sym_old = body.ir.intern_str("old")
+    var ty_s = TypeId(UInt32(20))
+    var ty_f = TypeId(UInt32(21))
+    _ = body.record_binding(
+        LocalBinding(sym_self, String("self"), ty_s, String("S"), is_param=True, is_mut=True)
+    )
+    _ = body.record_binding(
+        LocalBinding(sym_old, String("old"), ty_f, String("A"), is_mut=True)
+    )
+    var fields = List[FieldLifeMeta]()
+    fields.append(FieldLifeMeta(String("a"), DestroyMode.TRIVIAL))
+    fields.append(FieldLifeMeta(String("b"), DestroyMode.TRIVIAL))
+    var metas = List[VarLifeMeta]()
+    metas.append(
+        VarLifeMeta(
+            name=String("self"),
+            type_name=String("S"),
+            destroy_mode=DestroyMode.TRIVIAL,
+            fields=fields,
+            initially_initialized=True,
+        )
+    )
+    return (body^, metas^)
+
+
+def _emit_move_field_and_read_nested(
+    mut body: TypedBody, move_field: String, read_base: String, read_sub: String
+):
+    var ty_s = TypeId(UInt32(20))
+    var ty_f = TypeId(UInt32(21))
+    var sym_self = body.ir.intern_str("self")
+    var sym_old = body.ir.intern_str("old")
+    var sym_move = body.ir.intern_str(move_field)
+    var sym_base = body.ir.intern_str(read_base)
+    var sym_sub = body.ir.intern_str(read_sub)
+
+    var ref1 = body.ir.get_op_result(
+        body.emit_op(
+            body.entry_block,
+            CoreOp.make(CoreOpKind.LIT_REF, type_id=ty_s, name_sym=sym_self),
+            List[ValueId](),
+            [ty_s],
+        ),
+        0,
+    )
+    var ga_move = body.ir.get_op_result(
+        body.emit_op(
+            body.entry_block,
+            CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty_f, name_sym=sym_move),
+            [ref1],
+            [ty_f],
+        ),
+        0,
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_ALLOCA,
+            type_id=ty_f,
+            name_sym=sym_old,
+            flags=LIFE_FLAG_HAS_INIT | LIFE_FLAG_CONSUME,
+        ),
+        [ga_move],
+    )
+    var ref2 = body.ir.get_op_result(
+        body.emit_op(
+            body.entry_block,
+            CoreOp.make(CoreOpKind.LIT_REF, type_id=ty_s, name_sym=sym_self),
+            List[ValueId](),
+            [ty_s],
+        ),
+        0,
+    )
+    var ga_base = body.ir.get_op_result(
+        body.emit_op(
+            body.entry_block,
+            CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty_f, name_sym=sym_base),
+            [ref2],
+            [ty_f],
+        ),
+        0,
+    )
+    var ga_sub = body.ir.get_op_result(
+        body.emit_op(
+            body.entry_block,
+            CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty_f, name_sym=sym_sub),
+            [ga_base],
+            [ty_f],
+        ),
+        0,
+    )
+    # Use `ga_sub` in a non-address op so it is excluded from `pure_addr_vals`.
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_CALL, type_id=ty_f),
+        [ga_sub],
+    )
+
+
+def _test_nested_getattr_no_root_widening() raises:
+    # 1. Mirrors dict.mojo:2037,2054: `var old = self.a^; use(self.b._len)` -> 0 errors.
+    var p1 = _make_self_pair_body(String("dict_nested_ok.mojo"))
+    var b1 = p1[0].copy()
+    var m1 = p1[1].copy()
+    _emit_move_field_and_read_nested(b1, String("a"), String("b"), String("_len"))
+    var r1 = check_init_deinit_and_asap(build_semantic_cfg(b1), b1, m1)
+    assert_equal(len(r1.diagnostics), 0, "self.b._len after moving self.a must emit 0 errors")
+
+    # 2. Sibling name collision: `var old = self.a^; use(self.b.a)` -> 0 errors.
+    var p2 = _make_self_pair_body(String("dict_nested_collision_ok.mojo"))
+    var b2 = p2[0].copy()
+    var m2 = p2[1].copy()
+    _emit_move_field_and_read_nested(b2, String("a"), String("b"), String("a"))
+    var r2 = check_init_deinit_and_asap(build_semantic_cfg(b2), b2, m2)
+    assert_equal(len(r2.diagnostics), 0, "self.b.a must not alias moved sibling self.a")
+
+    # 3. Same-base nested read: `var old = self.a^; use(self.a._len)` -> E_USE_AFTER_MOVE on self.a.
+    var p3 = _make_self_pair_body(String("dict_nested_uam.mojo"))
+    var b3 = p3[0].copy()
+    var m3 = p3[1].copy()
+    _emit_move_field_and_read_nested(b3, String("a"), String("a"), String("_len"))
+    var r3 = check_init_deinit_and_asap(build_semantic_cfg(b3), b3, m3)
+    assert_true(_has_code(r3.diagnostics, String("E_USE_AFTER_MOVE")), "self.a._len after self.a^ must fail")
+    assert_true(
+        "self.a" in _find_diag_msg(r3.diagnostics, String("E_USE_AFTER_MOVE")),
+        "expected E_USE_AFTER_MOVE naming self.a",
+    )
+
+    # 4. Sibling name collision soundness: `var old = self.b^; use(self.b.a)` -> E_USE_AFTER_MOVE on self.b.
+    var p4 = _make_self_pair_body(String("dict_nested_collision_uam.mojo"))
+    var b4 = p4[0].copy()
+    var m4 = p4[1].copy()
+    _emit_move_field_and_read_nested(b4, String("b"), String("b"), String("a"))
+    var r4 = check_init_deinit_and_asap(build_semantic_cfg(b4), b4, m4)
+    assert_true(_has_code(r4.diagnostics, String("E_USE_AFTER_MOVE")), "self.b.a after self.b^ must fail")
+    assert_true(
+        "self.b" in _find_diag_msg(r4.diagnostics, String("E_USE_AFTER_MOVE")),
+        "expected E_USE_AFTER_MOVE naming self.b",
+    )
+
+
 def main() raises:
     var r = TestRunner("lifetimes_init")
     r.run("use_before_init", _test_use_before_init)
@@ -1392,4 +1540,5 @@ def main() raises:
     r.run("partial_move_dtor_and_explicit_drop", _test_partial_move_dtor_and_explicit_drop)
     r.run("try_finally_raise", _test_try_finally_raise)
     r.run("pipeline_forwards_access_contracts", _test_pipeline_forwards_access_contracts)
+    r.run("nested_getattr_no_root_widening", _test_nested_getattr_no_root_widening)
     r.finish()

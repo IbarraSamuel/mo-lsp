@@ -25,6 +25,11 @@ from mo_v4.cli import (
     run_cli_with_args,
     usage_text,
 )
+from mo_v4.core_ir import (
+    IMPORT_FLAG_MODULE,
+    IMPORT_FLAG_RESOLVED,
+    IMPORT_FLAG_WILDCARD,
+)
 from mo_v4.engine import (
     CheckerConfig,
     CheckerEngine,
@@ -406,7 +411,7 @@ def test_base_image_cache_and_hello_world_timing() raises:
             "def main():\n    print(\"hello world\")\n",
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v2).
+        # 1. Cold build into fresh cache directory (schema mov4-base-v3).
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")
@@ -439,6 +444,66 @@ def test_base_image_cache_and_hello_world_timing() raises:
         assert_true(saw_callee, "expected BaseImage op with callee_decl")
         assert_true(saw_param_expr, "expected BaseImage op with param_expr")
         assert_true(saw_subregion, "expected BaseImage op with sub-region")
+        assert_true(cold_img.import_count() > 0, "expected populated SEC_IMPORTS")
+        var mods_span = cold_img.modules()
+        var prelude_init_id = INVALID_RAW_ID
+        var os_init_id = INVALID_RAW_ID
+        var strategy_init_id = INVALID_RAW_ID
+        for mi in range(len(mods_span)):
+            var mq = cold_img.get_str(mods_span[mi].qualified_name_sym)
+            if mq == "std.prelude.__init__":
+                prelude_init_id = mods_span[mi].module_id
+            elif mq == "std.os.__init__":
+                os_init_id = mods_span[mi].module_id
+            elif mq == "std.testing.prop.strategy.__init__":
+                strategy_init_id = mods_span[mi].module_id
+        assert_true(
+            prelude_init_id != INVALID_RAW_ID, "expected std.prelude.__init__"
+        )
+        assert_true(os_init_id != INVALID_RAW_ID, "expected std.os.__init__")
+        assert_true(
+            strategy_init_id != INVALID_RAW_ID,
+            "expected std.testing.prop.strategy.__init__",
+        )
+        var prel_imps = cold_img.imports_for_module(prelude_init_id)
+        assert_true(
+            len(prel_imps) >= 160,
+            String("expected >=160 std.prelude.__init__ imports, got ", len(prel_imps)),
+        )
+        var os_imps = cold_img.imports_for_module(os_init_id)
+        var saw_os_path = False
+        var saw_os_listdir = False
+        for ii in range(len(os_imps)):
+            var rec = os_imps[ii]
+            var exp_nm = cold_img.get_str(rec.export_name_sym)
+            var src_mod = cold_img.get_str(rec.source_module_sym)
+            if (
+                exp_nm == "path"
+                and (rec.flags & (IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED))
+                == (IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED)
+            ):
+                saw_os_path = True
+            if (
+                exp_nm == "listdir"
+                and rec.relative_level == UInt16(1)
+                and src_mod == "os"
+            ):
+                saw_os_listdir = True
+        assert_true(saw_os_path, "expected std.os.__init__ module import `path`")
+        assert_true(
+            saw_os_listdir,
+            "expected std.os.__init__ relative import `listdir` from `os`",
+        )
+        var strat_imps = cold_img.imports_for_module(strategy_init_id)
+        var strat_wc = 0
+        for ii in range(len(strat_imps)):
+            if (strat_imps[ii].flags & IMPORT_FLAG_WILDCARD) != UInt16(0):
+                strat_wc += 1
+        assert_equal(
+            strat_wc,
+            3,
+            "expected 3 wildcard imports in std.testing.prop.strategy.__init__",
+        )
 
         # 2. Warm mmap reuse (< 1 ms typical).
         var warm = load_or_build_base_image(cache_dir=cache_dir)

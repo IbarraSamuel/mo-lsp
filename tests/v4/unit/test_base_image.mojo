@@ -10,7 +10,7 @@ from _harness import (
     assert_false,
     assert_true,
 )
-from mo_v4.base import DeclId, TypeId
+from mo_v4.base import DeclId, INVALID_RAW_ID, ModuleId, SymId, TypeId
 from mo_v4.core_ir import (
     ARG_SPEC_HAS_DEFAULT,
     ARG_SPEC_KWONLY,
@@ -27,6 +27,7 @@ from mo_v4.core_ir import (
     ConstraintSpec,
     CoreDecl,
     CoreDeclKind,
+    CoreImportRecord,
     CoreModule,
     CoreOp,
     CoreOpKind,
@@ -54,6 +55,12 @@ from mo_v4.core_ir import (
     FLAT_HEADER_SIZE,
     FieldSpec,
     FlatSectionDesc,
+    IMPORT_FLAG_MODULE,
+    IMPORT_FLAG_NESTED,
+    IMPORT_FLAG_NONE,
+    IMPORT_FLAG_PRIVATE,
+    IMPORT_FLAG_RESOLVED,
+    IMPORT_FLAG_WILDCARD,
     OriginMutability,
     OriginRecord,
     OriginRef,
@@ -69,6 +76,7 @@ from mo_v4.mojoc_base.base_image import (
     BASE_ERR_MMAP,
     BASE_ERR_VALIDATION,
     BASE_IMAGE_DURABILITY_HIGH,
+    BASE_IMAGE_SECTION_COUNT,
     BaseImageBuilder,
     FrozenBaseImage,
     base_image_cache_path,
@@ -805,6 +813,9 @@ def test_builder_roundtrip_indices_and_golden_json() raises:
     assert_equal(img.block_count(), 1)
     assert_equal(img.name_index_count(), 9)
     assert_equal(img.conformance_index_count(), 3)
+    assert_equal(img.header().section_count, UInt32(BASE_IMAGE_SECTION_COUNT))
+    assert_equal(img.header().section_count, UInt32(30))
+    assert_equal(img.import_count(), 0)
     assert_equal(img.header().toolchain_hash, UInt64(0xCAFEBABE))
     assert_equal(img.header().source_checksum, UInt64(0x0123456789ABCDEF))
 
@@ -967,6 +978,144 @@ def test_mmap_open_latency_bench() raises:
     _ = posix_unlink(path)
 
 
+def test_imports_section_roundtrip_and_sorting() raises:
+    var dir = _tmp_dir()
+    ensure_dir_all(dir)
+    var m = _build_rich_core_module()
+    var s_m2 = m.intern_str("other")
+    var s_m2_fq = m.intern_str("demo.other")
+    var mod0 = ModuleId(UInt32(0))
+    var mod1 = m.add_module(s_m2, s_m2_fq)
+
+    var s_std_mem = m.intern_str("std.memory")
+    var s_std_os = m.intern_str("std.os")
+    var s_alloc = m.intern_str("alloc")
+    var s_priv_alloc = m.intern_str("_alloc")
+    var s_star = m.intern_str("*")
+    var s_path = m.intern_str("path")
+    var s_std_os_path = m.intern_str("std.os.path")
+    var s_report = m.intern_str("Report")
+
+    # Insert deliberately unsorted across both modules and all import kinds.
+    _ = m.add_import(
+        CoreImportRecord(
+            module_id=mod1,
+            source_module=s_std_mem,
+            source_name=s_alloc,
+            export_name=s_priv_alloc,
+            relative_level=UInt16(0),
+            flags=IMPORT_FLAG_NONE,
+            reserved=UInt32(0),
+        )
+    )
+    _ = m.add_import(
+        CoreImportRecord(
+            module_id=mod0,
+            source_module=s_std_os_path,
+            source_name=SymId.INVALID,
+            export_name=s_path,
+            relative_level=UInt16(0),
+            flags=IMPORT_FLAG_RESOLVED | IMPORT_FLAG_MODULE | IMPORT_FLAG_PRIVATE,
+            reserved=UInt32(0),
+        )
+    )
+    _ = m.add_import(
+        CoreImportRecord(
+            module_id=mod1,
+            source_module=s_std_os,
+            source_name=s_star,
+            export_name=s_star,
+            relative_level=UInt16(1),
+            flags=IMPORT_FLAG_WILDCARD,
+            reserved=UInt32(0),
+        )
+    )
+    _ = m.add_import(
+        CoreImportRecord(
+            module_id=mod0,
+            source_module=SymId.INVALID,
+            source_name=s_report,
+            export_name=s_report,
+            relative_level=UInt16(2),
+            flags=IMPORT_FLAG_NONE,
+            reserved=UInt32(0),
+        )
+    )
+    _ = m.add_import(
+        CoreImportRecord(
+            module_id=mod0,
+            source_module=s_std_mem,
+            source_name=SymId.INVALID,
+            export_name=s_alloc,
+            relative_level=UInt16(0),
+            flags=IMPORT_FLAG_RESOLVED | IMPORT_FLAG_MODULE | IMPORT_FLAG_NESTED,
+            reserved=UInt32(0),
+        )
+    )
+
+    var p = BaseImageBuilder.write_to_cache(
+        m,
+        toolchain_ver="1.3.0",
+        source_sha=UInt64(0x1122334455667788),
+        toolchain_hash=UInt64(0xABCDEF01),
+        cache_dir=dir,
+    )
+    var img = FrozenBaseImage.open(p, verify_checksum=True)
+    assert_equal(img.header().section_count, UInt32(BASE_IMAGE_SECTION_COUNT))
+    assert_equal(img.import_count(), 5)
+
+    var all_imps = img.imports()
+    assert_equal(len(all_imps), 5)
+    for i in range(1, len(all_imps)):
+        var prev = all_imps[i - 1]
+        var cur = all_imps[i]
+        assert_true(
+            prev.module_id < cur.module_id
+            or (
+                prev.module_id == cur.module_id
+                and prev.export_name_sym <= cur.export_name_sym
+            ),
+            "SEC_IMPORTS must be sorted by (module_id, export_name_sym, ...)",
+        )
+
+    var m0_imps = img.imports_for_module(mod0.raw)
+    assert_equal(len(m0_imps), 3)
+    var saw_empty_src = False
+    var saw_nested = False
+    var saw_priv_mod = False
+    for i in range(len(m0_imps)):
+        var r = m0_imps[i]
+        if r.source_module_sym == INVALID_RAW_ID and r.relative_level == UInt16(2):
+            saw_empty_src = True
+            assert_equal(String(img.get_str(r.export_name_sym)), String("Report"))
+        if (r.flags & IMPORT_FLAG_NESTED) != UInt16(0):
+            saw_nested = True
+        if (r.flags & (IMPORT_FLAG_PRIVATE | IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED)) == (
+            IMPORT_FLAG_PRIVATE | IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED
+        ):
+            saw_priv_mod = True
+    assert_true(saw_empty_src, "expected relative_level=2 empty-source import")
+    assert_true(saw_nested, "expected IMPORT_FLAG_NESTED import")
+    assert_true(saw_priv_mod, "expected private resolved module import")
+
+    var m1_imps = img.imports_for_module(mod1.raw)
+    assert_equal(len(m1_imps), 2)
+    var saw_wc = False
+    var saw_renamed = False
+    for i in range(len(m1_imps)):
+        var r = m1_imps[i]
+        if (r.flags & IMPORT_FLAG_WILDCARD) != UInt16(0):
+            saw_wc = True
+            assert_equal(r.relative_level, UInt16(1))
+        if String(img.get_str(r.source_name_sym)) == String("alloc") and String(img.get_str(r.export_name_sym)) == String("_alloc"):
+            saw_renamed = True
+    assert_true(saw_wc, "expected wildcard import")
+    assert_true(saw_renamed, "expected renamed import alloc -> _alloc")
+
+    assert_equal(len(img.imports_for_module(UInt32(999))), 0)
+    _ = posix_unlink(p)
+
+
 def main() raises:
     var runner = TestRunner("base_image")
     runner.run("mmap_region_roundtrip_and_guards", test_mmap_region_roundtrip_and_guards)
@@ -974,6 +1123,10 @@ def main() raises:
     runner.run(
         "builder_roundtrip_indices_and_golden_json",
         test_builder_roundtrip_indices_and_golden_json,
+    )
+    runner.run(
+        "imports_section_roundtrip_and_sorting",
+        test_imports_section_roundtrip_and_sorting,
     )
     runner.run("mmap_open_latency_bench", test_mmap_open_latency_bench)
     runner.finish()

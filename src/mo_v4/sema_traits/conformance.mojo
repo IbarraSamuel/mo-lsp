@@ -1278,6 +1278,57 @@ def _decode_conformance_payload(
 # ===-----------------------------------------------------------------------===#
 
 
+def _is_decl_in_prelude_imports(img: FrozenBaseImage, target_decl: UInt32, name: StringSpan[_]) -> Bool:
+    var mods = img.modules()
+    var target_mod: UInt32 = INVALID_RAW_ID
+    if case .some(drec) = img.decl_record(target_decl):
+        target_mod = drec.module_id
+    var target_mod_fq = String("")
+    if target_mod != INVALID_RAW_ID:
+        if case .some(mrec) = img.module_record(target_mod):
+            target_mod_fq = String(img.get_str(mrec.qualified_name_sym))
+    for mi in range(len(mods)):
+        var mq = img.get_str(mods[mi].qualified_name_sym)
+        if mq != "std.prelude" and mq != "std.prelude.__init__":
+            continue
+        var imps = img.imports_for_module(mods[mi].module_id)
+        for ii in range(len(imps)):
+            var imp = imps[ii]
+            if img.get_str(imp.export_name_sym) != name:
+                continue
+            var src_mod = String(img.get_str(imp.source_module_sym))
+            if src_mod.byte_length() > 0 and (
+                target_mod_fq == src_mod
+                or target_mod_fq.startswith(String(src_mod, "."))
+            ):
+                return True
+    return False
+
+
+def _find_base_struct_by_short_name(
+    img: FrozenBaseImage, name: StringSpan[_]
+) -> UInt32:
+    var cands = img.lookup_decls_by_name_global(name)
+    var matches = List[UInt32]()
+    for i in range(len(cands)):
+        var raw = cands[i].raw
+        if case .some(rec) = img.decl_record(raw):
+            if (
+                rec.kind == CoreDeclKind.STRUCT.code
+                or rec.kind == CoreDeclKind.ENUM.code
+                or rec.kind == CoreDeclKind.UNION.code
+            ):
+                matches.append(raw)
+    if len(matches) == 0:
+        return INVALID_RAW_ID
+    if len(matches) == 1:
+        return matches[0]
+    for i in range(len(matches)):
+        if _is_decl_in_prelude_imports(img, matches[i], name):
+            return matches[i]
+    return matches[0]
+
+
 def _find_preferred_base_struct_decl(
     img: FrozenBaseImage, name: StringSpan[_], preferred_fq: StringSpan[_]
 ) -> UInt32:
@@ -1367,65 +1418,52 @@ def _resolve_base_type_to_decl(
                 return (_find_preferred_base_struct_decl(img, nm, nm), display_name^)
             return (INVALID_RAW_ID, display_name^)
         if k == CoreTypeKind.SIMD:
+            var nm = display_name if display_name.byte_length() > 0 else String("SIMD")
             if rec.decl_id != INVALID_RAW_ID:
-                return (rec.decl_id, display_name^)
-            return (
-                _find_preferred_base_struct_decl(img, "SIMD", "std.simd.SIMD"),
-                display_name if display_name.byte_length() > 0 else String("SIMD"),
-            )
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "SIMD"), nm^)
         if k == CoreTypeKind.BOOL:
-            return (
-                _find_preferred_base_struct_decl(img, "Bool", "std.builtin.bool.Bool"),
-                display_name if display_name.byte_length() > 0 else String("Bool"),
-            )
+            var nm = display_name if display_name.byte_length() > 0 else String("Bool")
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "Bool"), nm^)
         if k == CoreTypeKind.INT:
-            return (
-                _find_preferred_base_struct_decl(img, "SIMD", "std.simd.SIMD"),
-                display_name if display_name.byte_length() > 0 else String("Int"),
-            )
+            var nm = display_name if display_name.byte_length() > 0 else String("Int")
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "SIMD"), nm^)
         if k == CoreTypeKind.FLOAT:
-            return (
-                _find_preferred_base_struct_decl(img, "SIMD", "std.simd.SIMD"),
-                display_name if display_name.byte_length() > 0 else String("Float"),
-            )
+            var nm = display_name if display_name.byte_length() > 0 else String("Float")
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "SIMD"), nm^)
         if k == CoreTypeKind.LIST_TYPE:
-            return (
-                _find_preferred_base_struct_decl(img, "List", "std.collections.list.List"),
-                display_name if display_name.byte_length() > 0 else String("List"),
-            )
+            var nm = display_name if display_name.byte_length() > 0 else String("List")
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "List"), nm^)
         if k == CoreTypeKind.TUPLE:
-            return (
-                _find_preferred_base_struct_decl(img, "Tuple", "std.builtin.tuple.Tuple"),
-                display_name if display_name.byte_length() > 0 else String("Tuple"),
-            )
+            var nm = display_name if display_name.byte_length() > 0 else String("Tuple")
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "Tuple"), nm^)
         if k == CoreTypeKind.ARRAY:
-            return (
-                _find_preferred_base_struct_decl(
-                    img, "InlineArray", "std.collections.inline_array.InlineArray"
-                ),
-                display_name if display_name.byte_length() > 0 else String("InlineArray"),
-            )
+            var nm = display_name if display_name.byte_length() > 0 else String("Array")
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, nm^)
+            return (_find_base_struct_by_short_name(img, "Array"), nm^)
         if k == CoreTypeKind.INT_LITERAL:
-            return (
-                _find_preferred_base_struct_decl(
-                    img, "IntLiteral", "std.builtin.int_literal.IntLiteral"
-                ),
-                String("IntLiteral"),
-            )
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, String("IntLiteral"))
+            return (_find_base_struct_by_short_name(img, "IntLiteral"), String("IntLiteral"))
         if k == CoreTypeKind.FLOAT_LITERAL:
-            return (
-                _find_preferred_base_struct_decl(
-                    img, "FloatLiteral", "std.builtin.float_literal.FloatLiteral"
-                ),
-                String("FloatLiteral"),
-            )
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, String("FloatLiteral"))
+            return (_find_base_struct_by_short_name(img, "FloatLiteral"), String("FloatLiteral"))
         if k == CoreTypeKind.STRING_LITERAL:
-            return (
-                _find_preferred_base_struct_decl(
-                    img, "StringLiteral", "std.builtin.string_literal.StringLiteral"
-                ),
-                String("StringLiteral"),
-            )
+            if rec.decl_id != INVALID_RAW_ID:
+                return (rec.decl_id, String("StringLiteral"))
+            return (_find_base_struct_by_short_name(img, "StringLiteral"), String("StringLiteral"))
         return (INVALID_RAW_ID, display_name^)
     return (INVALID_RAW_ID, display_name^)
 

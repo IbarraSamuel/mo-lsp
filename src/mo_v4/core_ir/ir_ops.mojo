@@ -489,6 +489,13 @@ comptime VIS_PRIVATE: UInt8 = UInt8(0)
 comptime VIS_PUBLIC: UInt8 = UInt8(1)
 comptime VIS_INTERNAL: UInt8 = UInt8(2)
 
+comptime IMPORT_FLAG_NONE: UInt16 = UInt16(0)
+comptime IMPORT_FLAG_WILDCARD: UInt16 = UInt16(1 << 0)  # lit.unresolved_wildcard_import
+comptime IMPORT_FLAG_RESOLVED: UInt16 = UInt16(1 << 1)  # lit.import (vs unresolved placeholder)
+comptime IMPORT_FLAG_PRIVATE: UInt16 = UInt16(1 << 2)  # sym_visibility == "private"
+comptime IMPORT_FLAG_MODULE: UInt16 = UInt16(1 << 3)  # lit.import (module/submodule import, no declName)
+comptime IMPORT_FLAG_NESTED: UInt16 = UInt16(1 << 4)  # nested inside enclosing lit.import region
+
 
 # ===-----------------------------------------------------------------------===#
 # Declaration & signature specs
@@ -623,6 +630,28 @@ struct CoreModuleEntry(Defaultable, Equatable, TrivialRegisterPassable):
         self.decl_start = UInt32(0)
         self.decl_count = UInt32(0)
         self.flags = UInt32(0)
+
+
+@fieldwise_init
+struct CoreImportRecord(Defaultable, Equatable, TrivialRegisterPassable):
+    """24-byte module-level import/re-export record (1:1 with `FlatImportRecord`)."""
+
+    var module_id: ModuleId  # @0
+    var source_module: SymId  # @4
+    var source_name: SymId  # @8
+    var export_name: SymId  # @12
+    var relative_level: UInt16  # @16
+    var flags: UInt16  # @18
+    var reserved: UInt32  # @20
+
+    def __init__(out self):
+        self.module_id = ModuleId.INVALID
+        self.source_module = SymId.INVALID
+        self.source_name = SymId.INVALID
+        self.export_name = SymId.INVALID
+        self.relative_level = UInt16(0)
+        self.flags = IMPORT_FLAG_NONE
+        self.reserved = UInt32(0)
 
 
 @fieldwise_init
@@ -818,6 +847,7 @@ struct CoreModule(Copyable, Movable):
     var fields: List[FieldSpec]
     var constraints: List[ConstraintSpec]
     var conformances: List[ConformanceSpec]
+    var imports: List[CoreImportRecord]
 
     var regions: List[CoreRegion]
     var blocks: List[CoreBlock]
@@ -844,6 +874,7 @@ struct CoreModule(Copyable, Movable):
         self.fields = List[FieldSpec]()
         self.constraints = List[ConstraintSpec]()
         self.conformances = List[ConformanceSpec]()
+        self.imports = List[CoreImportRecord]()
         self.regions = List[CoreRegion]()
         self.blocks = List[CoreBlock]()
         self.ops = List[CoreOp]()
@@ -865,6 +896,10 @@ struct CoreModule(Copyable, Movable):
     @always_inline
     def decl_count(self) -> Int:
         return len(self.decls)
+
+    @always_inline
+    def import_count(self) -> Int:
+        return len(self.imports)
 
     @always_inline
     def op_count(self) -> Int:
@@ -948,6 +983,11 @@ struct CoreModule(Copyable, Movable):
     def add_conformance(mut self, spec: ConformanceSpec) -> UInt32:
         var idx = UInt32(len(self.conformances))
         self.conformances.append(spec)
+        return idx
+
+    def add_import(mut self, spec: CoreImportRecord) -> UInt32:
+        var idx = UInt32(len(self.imports))
+        self.imports.append(spec)
         return idx
 
     # -- SSA / Region builders --

@@ -52,6 +52,9 @@ from mo_v4.core_ir import (
     CoreDeclKind,
     CoreTypeKind,
     FlatDeclRecord,
+    IMPORT_FLAG_NESTED,
+    IMPORT_FLAG_PRIVATE,
+    IMPORT_FLAG_WILDCARD,
 )
 from mo_v4.lsp.json import JsonDoc, JsonWriter
 from mo_v4.lsp.protocol import (
@@ -65,7 +68,6 @@ from mo_v4.resolve import (
     PRELUDE_MODULE_NAME,
     ResolverContext,
     module_scope,
-    std_prelude_manifest,
 )
 from mo_v4.sig.builder import (
     build_decl_signature_from_base_image,
@@ -243,13 +245,6 @@ struct CompletionCache(Copyable, Movable):
         self._child_modules = Dict[String, List[String]]()
         self._decls_by_parent = Dict[UInt32, List[UInt32]]()
         self._decls_by_module = Dict[UInt32, List[UInt32]]()
-        var manifest = std_prelude_manifest()
-        for i in range(len(manifest)):
-            var nm = String(manifest[i].export_name)
-            var mq = String(manifest[i].source_module)
-            if nm not in self._prelude_modules:
-                self._prelude_names.append(nm.copy())
-                self._prelude_modules[nm] = mq^
 
     def __init__(out self, *, copy: Self):
         self._indexed_checksum = copy._indexed_checksum
@@ -268,6 +263,8 @@ struct CompletionCache(Copyable, Movable):
             return
         self._indexed_checksum = csum
         self._base_ready = True
+        self._prelude_names.clear()
+        self._prelude_modules.clear()
         self._module_names.clear()
         self._module_ids_by_qname.clear()
         self._child_modules.clear()
@@ -337,6 +334,76 @@ struct CompletionCache(Copyable, Movable):
                     var fresh = List[UInt32]()
                     fresh.append(rec.decl_id)
                     self._decls_by_module[rec.module_id] = fresh^
+
+        # Populate prelude symbol names from `FrozenBaseImage` direct public decls
+        # and non-internal `SEC_IMPORTS` entries on `std.prelude` / `std.prelude.__init__`.
+        var direct_roots = List[String]()
+        direct_roots.append(String("std.prelude"))
+        direct_roots.append(String("std.prelude.__init__"))
+        direct_roots.append(String("std.builtin"))
+        direct_roots.append(String("std.builtin.__init__"))
+        for ri in range(len(direct_roots)):
+            var rname = direct_roots[ri]
+            if case .some(rmid) = self._module_ids_by_qname.find(rname):
+                if case .some(dids) = self._decls_by_module.find(rmid):
+                    for j in range(len(dids)):
+                        if case .some(drec) = img.decl_record(dids[j]):
+                            if drec.kind == CoreDeclKind.EXTENSION.code:
+                                continue
+                            var nm = String(img.get_str(drec.name_sym))
+                            if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
+                                continue
+                            if nm not in self._prelude_modules:
+                                self._prelude_names.append(nm.copy())
+                                self._prelude_modules[nm] = rname.copy()
+
+        var import_roots = List[String]()
+        import_roots.append(String("std.prelude"))
+        import_roots.append(String("std.prelude.__init__"))
+        for ri in range(len(import_roots)):
+            var rname = import_roots[ri]
+            if case .some(rmid) = self._module_ids_by_qname.find(rname):
+                var imps = img.imports_for_module(rmid)
+                for ii in range(len(imps)):
+                    var irec = imps[ii]
+                    if (
+                        (irec.flags & IMPORT_FLAG_NESTED) != UInt16(0)
+                        or (irec.flags & IMPORT_FLAG_PRIVATE) != UInt16(0)
+                        or (irec.flags & IMPORT_FLAG_WILDCARD) != UInt16(0)
+                    ):
+                        continue
+                    var exp_nm = String(img.get_str(irec.export_name_sym))
+                    if exp_nm.byte_length() == 0 or exp_nm.as_bytes()[0] == UInt8(ord("_")):
+                        continue
+                    var src_mod = String(img.get_str(irec.source_module_sym))
+                    if src_mod == "std" and exp_nm == "std":
+                        continue
+                    if irec.relative_level > UInt16(0):
+                        var base_q = String(PRELUDE_MODULE_NAME)
+                        var parts = List[String]()
+                        var bs = base_q.as_bytes()
+                        var st = 0
+                        for bi in range(len(bs)):
+                            if bs[bi] == UInt8(ord(".")):
+                                if bi > st:
+                                    parts.append(String(base_q[byte=st:bi]))
+                                st = bi + 1
+                        if st < len(bs):
+                            parts.append(String(base_q[byte=st:len(bs)]))
+                        var keep = len(parts) - (Int(irec.relative_level) - 1)
+                        if keep > 0:
+                            var resolved = String("")
+                            for ki in range(keep):
+                                if ki > 0:
+                                    resolved.write(".")
+                                resolved.write(parts[ki])
+                            if src_mod.byte_length() > 0:
+                                resolved.write(".")
+                                resolved.write(src_mod)
+                            src_mod = resolved^
+                    if exp_nm not in self._prelude_modules:
+                        self._prelude_names.append(exp_nm.copy())
+                        self._prelude_modules[exp_nm] = src_mod^
 
 
 # ---------------------------------------------------------------------------
@@ -2611,12 +2678,14 @@ def _complete_lexical_scope(
     item_tree: ItemTree,
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
-    cache: CompletionCache,
+    mut cache: CompletionCache,
     priority_base: UInt8,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
 ):
     """Mode 5: locals -> module decls -> prelude -> Mojo keywords."""
+    if case .some(img) = base_image:
+        cache.ensure_base_modules(img)
     # 1. Locals & params (innermost / latest first wins dedup).
     var li = len(locals_list) - 1
     while li >= 0:

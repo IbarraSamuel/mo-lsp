@@ -29,6 +29,7 @@ from mo_v4.core_ir import (
     ConstraintSpec,
     CoreDecl,
     CoreDeclKind,
+    CoreImportRecord,
     CoreModule,
     CoreOp,
     CoreOpKind,
@@ -50,6 +51,12 @@ from mo_v4.core_ir import (
     FIELD_SPEC_NONE,
     FIELD_SPEC_PUBLIC,
     FieldSpec,
+    IMPORT_FLAG_MODULE,
+    IMPORT_FLAG_NESTED,
+    IMPORT_FLAG_NONE,
+    IMPORT_FLAG_PRIVATE,
+    IMPORT_FLAG_RESOLVED,
+    IMPORT_FLAG_WILDCARD,
     OpId,
     OriginMutability,
     OriginRecord,
@@ -235,6 +242,7 @@ struct MojocLowerStats(Copyable, Movable, Writable):
     var fields: Int
     var enum_cases: Int
     var globals: Int
+    var imports: Int
     var params: Int
     var args: Int
     var constraints: Int
@@ -269,6 +277,7 @@ struct MojocLowerStats(Copyable, Movable, Writable):
         self.fields = 0
         self.enum_cases = 0
         self.globals = 0
+        self.imports = 0
         self.params = 0
         self.args = 0
         self.constraints = 0
@@ -313,6 +322,8 @@ struct MojocLowerStats(Copyable, Movable, Writable):
             self.aliases,
             ", fields=",
             self.fields,
+            ", imports=",
+            self.imports,
             ", params=",
             self.params,
             ", args=",
@@ -1568,6 +1579,37 @@ struct _MojocLowerer(Movable):
             return rec.aux_i64 != 0
         return False
 
+    # upstream: Mojo/include/Mojo/LITDialect/LITAttrs.td:260 (ImportPathAttr)
+    # upstream: Mojo/include/Mojo/LITDialect/LITDialectBytecode.td:161 (ImportPathAttr)
+    def _decode_import_path_attr(
+        mut self, bc: MLIRBytecodeFile, attr_idx: Int
+    ) raises -> Tuple[UInt16, String]:
+        """Decode `LitAttrTag.IMPORT_PATH_ATTR` -> `(relative_level, dotted_components)`."""
+        if attr_idx < 0 or attr_idx >= len(self.attrs):
+            return (UInt16(0), String(""))
+        self.decode_attr(bc, attr_idx)
+        var rec = self.attrs[attr_idx].copy()
+        if (
+            rec.dialect_id != DIALECT_ID_LIT
+            or rec.tag != LitAttrTag.IMPORT_PATH_ATTR
+        ):
+            return (UInt16(0), String(""))
+        var rel_u64 = UInt64(self._field_at(rec, 0).int_val)
+        var rel_u16 = (
+            UInt16.max if rel_u64 > UInt64(UInt16.max) else UInt16(rel_u64)
+        )
+        var comp_f = self._field_at(rec, 1)
+        var parts = List[String](capacity=Int(comp_f.list_span.count))
+        if comp_f.kind == FIELD_ATTR_ARRAY:
+            var st = Int(comp_f.list_span.start)
+            var cnt = Int(comp_f.list_span.count)
+            for i in range(cnt):
+                var elem_idx = Int(self.u32_pool[st + i])
+                var s = self._get_string_attr(bc, elem_idx)
+                if s.byte_length() > 0:
+                    parts.append(s^)
+        return (rel_u16, self._join_parts(parts))
+
     # ------------------------------------------------------------------
     # Pass 1: Walk module/package/decl tree in Section 4 (kIR)
     # ------------------------------------------------------------------
@@ -1580,6 +1622,7 @@ struct _MojocLowerer(Movable):
         parent_decl_id: DeclId,
         owner_fq: String,
         owner_kind: CoreDeclKind,
+        in_import_region: Bool = False,
     ) raises:
         if self.cancel.is_cancelled():
             raise Error("mojoc lowering cancelled")
@@ -1591,7 +1634,11 @@ struct _MojocLowerer(Movable):
                 var op_hdr = bc.read_op_header(c)
                 var reg_start = op_hdr.region_payload_start
                 var reg_len = op_hdr.region_payload_len
+                var inline_start = c.pos
                 bc.skip_op_regions(c, op_hdr)
+                if not op_hdr.is_isolated_from_above and op_hdr.num_regions > 0:
+                    reg_start = inline_start
+                    reg_len = c.pos - inline_start
                 self._visit_decl_op(bc, 
                     op_hdr,
                     reg_start,
@@ -1601,6 +1648,7 @@ struct _MojocLowerer(Movable):
                     parent_decl_id,
                     owner_fq,
                     owner_kind,
+                    in_import_region,
                 )
 
     def _visit_decl_op(
@@ -1612,6 +1660,7 @@ struct _MojocLowerer(Movable):
         parent_decl_id: DeclId,
         owner_fq: String,
         owner_kind: CoreDeclKind,
+        in_import_region: Bool = False,
     ) raises:
         var op_idx = op_hdr.op_name_idx
         var full_name = self.op_full_names[op_idx]
@@ -1628,6 +1677,112 @@ struct _MojocLowerer(Movable):
         var kgen_tag = KgenOpTag.INVALID
         if d_id == DIALECT_ID_LIT:
             lit_tag = lit_op_tag_from_name(full_name)
+            # upstream: Mojo/include/Mojo/LITDialect/LITOps.td:1491,1530,1552
+            if (
+                lit_tag == LitOpTag.IMPORT
+                or lit_tag == LitOpTag.UNRESOLVED_IMPORT
+                or lit_tag == LitOpTag.UNRESOLVED_WILDCARD_IMPORT
+            ):
+                if parent_mod_id.is_valid() and op_hdr.prop_idx >= 0:
+                    var pc = bc.prop_cursor(op_hdr.prop_idx)
+                    try:
+                        var rec = CoreImportRecord()
+                        rec.module_id = parent_mod_id
+                        if lit_tag == LitOpTag.IMPORT:
+                            var iprops = _read_props_for_op("lit.import", pc)
+                            var mp_idx = iprops.get_attr("lit.import", "modulePath")
+                            var mp = self._decode_import_path_attr(bc, mp_idx)
+                            rec.relative_level = mp[0]
+                            if mp[1].byte_length() > 0:
+                                rec.source_module = self.mod.intern_str(mp[1])
+                            var sn_idx = iprops.get_attr("lit.import", "sym_name")
+                            var sn = self._get_string_attr(bc, sn_idx)
+                            if sn.byte_length() > 0:
+                                rec.export_name = self.mod.intern_str(sn)
+                            var vis_idx = iprops.get_attr("lit.import", "sym_visibility")
+                            var fl = IMPORT_FLAG_RESOLVED | IMPORT_FLAG_MODULE
+                            if (
+                                vis_idx >= 0
+                                and self._get_string_attr(bc, vis_idx) == "private"
+                            ):
+                                fl |= IMPORT_FLAG_PRIVATE
+                            if in_import_region:
+                                fl |= IMPORT_FLAG_NESTED
+                            rec.flags = fl
+                            _ = self.mod.add_import(rec)
+                            self.stats.imports += 1
+                            if reg_len > 0:
+                                self._walk_container_region(
+                                    bc,
+                                    reg_start,
+                                    reg_start + reg_len,
+                                    parent_node_idx,
+                                    parent_mod_id,
+                                    parent_decl_id,
+                                    owner_fq,
+                                    owner_kind,
+                                    in_import_region=True,
+                                )
+                        elif lit_tag == LitOpTag.UNRESOLVED_IMPORT:
+                            var iprops = _read_props_for_op(
+                                "lit.unresolved_import", pc
+                            )
+                            var mp_idx = iprops.get_attr(
+                                "lit.unresolved_import", "modulePath"
+                            )
+                            var mp = self._decode_import_path_attr(bc, mp_idx)
+                            rec.relative_level = mp[0]
+                            if mp[1].byte_length() > 0:
+                                rec.source_module = self.mod.intern_str(mp[1])
+                            var imp_idx = iprops.get_attr(
+                                "lit.unresolved_import", "importName"
+                            )
+                            var imp_nm = self._get_string_attr(bc, imp_idx)
+                            var decl_idx = iprops.get_attr(
+                                "lit.unresolved_import", "declName"
+                            )
+                            var decl_nm = (
+                                self._get_string_attr(bc, decl_idx)
+                                if decl_idx >= 0
+                                else imp_nm
+                            )
+                            if decl_nm.byte_length() == 0:
+                                decl_nm = imp_nm
+                            if decl_nm.byte_length() > 0:
+                                rec.source_name = self.mod.intern_str(decl_nm)
+                            if imp_nm.byte_length() > 0:
+                                rec.export_name = self.mod.intern_str(imp_nm)
+                            rec.flags = (
+                                IMPORT_FLAG_NESTED
+                                if in_import_region
+                                else IMPORT_FLAG_NONE
+                            )
+                            _ = self.mod.add_import(rec)
+                            self.stats.imports += 1
+                        else:
+                            var iprops = _read_props_for_op(
+                                "lit.unresolved_wildcard_import", pc
+                            )
+                            var mp_idx = iprops.get_attr(
+                                "lit.unresolved_wildcard_import", "modulePath"
+                            )
+                            var mp = self._decode_import_path_attr(bc, mp_idx)
+                            rec.relative_level = mp[0]
+                            if mp[1].byte_length() > 0:
+                                rec.source_module = self.mod.intern_str(mp[1])
+                            var star = self.mod.intern_str("*")
+                            rec.source_name = star
+                            rec.export_name = star
+                            rec.flags = IMPORT_FLAG_WILDCARD | (
+                                IMPORT_FLAG_NESTED
+                                if in_import_region
+                                else IMPORT_FLAG_NONE
+                            )
+                            _ = self.mod.add_import(rec)
+                            self.stats.imports += 1
+                    except:
+                        self.stats.decode_warnings += 1
+                return
             if (
                 lit_tag == LitOpTag.PACKAGE
                 or lit_tag == LitOpTag.FILE_MODULE
@@ -1647,7 +1802,7 @@ struct _MojocLowerer(Movable):
                 is_container_or_decl = True
 
         if is_builtin_mod:
-            if op_hdr.is_isolated_from_above and reg_len > 0:
+            if reg_len > 0:
                 self._walk_container_region(bc, 
                     reg_start,
                     reg_start + reg_len,
@@ -1656,6 +1811,7 @@ struct _MojocLowerer(Movable):
                     parent_decl_id,
                     owner_fq,
                     owner_kind,
+                    in_import_region,
                 )
             return
 
@@ -2709,6 +2865,33 @@ struct _MojocLowerer(Movable):
                 )
         return TypeId.INVALID
 
+    def _primitive_decl_id(self, kind: CoreTypeKind) -> DeclId:
+        var fq = String("")
+        if (
+            kind == CoreTypeKind.SIMD
+            or kind == CoreTypeKind.INT
+            or kind == CoreTypeKind.FLOAT
+        ):
+            fq = "std.simd.SIMD"
+        elif kind == CoreTypeKind.BOOL:
+            fq = "std.builtin.bool.Bool"
+        elif kind == CoreTypeKind.TUPLE:
+            fq = "std.builtin.tuple.Tuple"
+        elif kind == CoreTypeKind.ARRAY:
+            fq = "std.collections.array.Array"
+        elif kind == CoreTypeKind.INT_LITERAL:
+            fq = "std.builtin.int_literal.IntLiteral"
+        elif kind == CoreTypeKind.FLOAT_LITERAL:
+            fq = "std.builtin.float_literal.FloatLiteral"
+        elif kind == CoreTypeKind.STRING_LITERAL:
+            fq = "std.builtin.string_literal.StringLiteral"
+        elif kind == CoreTypeKind.LIST_TYPE:
+            fq = "std.collections.list.List"
+        if fq.byte_length() > 0:
+            if case .some(d) = self.sym_to_decl.find(fq):
+                return d
+        return DeclId.INVALID
+
     def _lower_type_to_id(mut self, bc: MLIRBytecodeFile,type_idx: Int, depth: Int = 0) raises -> TypeId:
         if type_idx < 0 or type_idx >= len(self.types) or depth > 16:
             return ERROR_TYPE_ID
@@ -2724,7 +2907,9 @@ struct _MojocLowerer(Movable):
                 res = self.mod.types.void_type()
             elif rec.tag == _BUILTIN_TYPE_INDEX:
                 var int_sym = self.mod.intern_str("Int")
-                var raw_i64 = self.mod.types.int_type(64, False)
+                var raw_i64 = self.mod.types.int_type(
+                    64, False, decl_id=self._primitive_decl_id(CoreTypeKind.INT)
+                )
                 if case .some(ad) = self.alias_leaf_to_decl.find("Int"):
                     self.stats.alias_types_preserved += 1
                     res = self.mod.types.alias_ref(ad, int_sym, raw_i64)
@@ -2734,25 +2919,43 @@ struct _MojocLowerer(Movable):
                 var bw = UInt32(rec.aux_i64)
                 var is_unsigned = rec.aux_u32 == 2
                 if bw == 1:
-                    res = self.mod.types.bool_type()
+                    res = self.mod.types.bool_type(
+                        decl_id=self._primitive_decl_id(CoreTypeKind.BOOL)
+                    )
                 else:
-                    res = self.mod.types.int_type(bw, is_unsigned)
+                    res = self.mod.types.int_type(
+                        bw,
+                        is_unsigned,
+                        decl_id=self._primitive_decl_id(CoreTypeKind.INT),
+                    )
             elif rec.tag == _BUILTIN_TYPE_F16 or rec.tag == _BUILTIN_TYPE_BF16:
-                res = self.mod.types.float_type(16)
+                res = self.mod.types.float_type(
+                    16, decl_id=self._primitive_decl_id(CoreTypeKind.FLOAT)
+                )
             elif rec.tag == _BUILTIN_TYPE_F32:
-                res = self.mod.types.float_type(32)
+                res = self.mod.types.float_type(
+                    32, decl_id=self._primitive_decl_id(CoreTypeKind.FLOAT)
+                )
             elif rec.tag == _BUILTIN_TYPE_F64:
-                res = self.mod.types.float_type(64)
+                res = self.mod.types.float_type(
+                    64, decl_id=self._primitive_decl_id(CoreTypeKind.FLOAT)
+                )
             elif rec.tag == _BUILTIN_TYPE_F80:
-                res = self.mod.types.float_type(80)
+                res = self.mod.types.float_type(
+                    80, decl_id=self._primitive_decl_id(CoreTypeKind.FLOAT)
+                )
             elif rec.tag == _BUILTIN_TYPE_F128:
-                res = self.mod.types.float_type(128)
+                res = self.mod.types.float_type(
+                    128, decl_id=self._primitive_decl_id(CoreTypeKind.FLOAT)
+                )
             elif rec.tag == _BUILTIN_TYPE_TUPLE:
                 var elems = List[TypeId](capacity=Int(rec.aux_list0.count))
                 var st = Int(rec.aux_list0.start)
                 for i in range(Int(rec.aux_list0.count)):
                     elems.append(self._lower_type_to_id(bc, Int(self.u32_pool[st + i]), depth + 1))
-                res = self.mod.types.tuple_type(elems)
+                res = self.mod.types.tuple_type(
+                    elems, decl_id=self._primitive_decl_id(CoreTypeKind.TUPLE)
+                )
             elif rec.tag == _BUILTIN_TYPE_FUNCTION:
                 var in_args = List[TypeId](capacity=Int(rec.aux_list0.count))
                 var ist = Int(rec.aux_list0.start)
@@ -2790,7 +2993,9 @@ struct _MojocLowerer(Movable):
                         dt_ty = self.mod.types.dtype_type(
                             self.mod.intern_str(_dtype_name(dcode)), UInt32(dcode)
                         )
-                        var simd_ty = self.mod.types.simd_type(dt_ty, p_exprs[1])
+                        var simd_ty = self.mod.types.simd_type(
+                            dt_ty, p_exprs[1], decl_id=d_id
+                        )
                         if w_e.op == ParamOpKind.INT_CONST and w_e.as_int() == 1:
                             var al_nm = _scalar_dtype_alias_name(dcode)
                             if al_nm.byte_length() > 0:
@@ -2810,7 +3015,9 @@ struct _MojocLowerer(Movable):
                         dt_ty = self.mod.types.type_param(
                             DeclId.INVALID, self.mod.intern_str(dt_param_s)
                         )
-                        res = self.mod.types.simd_type(dt_ty, p_exprs[1])
+                        res = self.mod.types.simd_type(
+                            dt_ty, p_exprs[1], decl_id=d_id
+                        )
                 else:
                     var st_ty = self.mod.types.struct_type(
                         d_id, self.mod.intern_str(leaf), List[TypeId](), p_exprs
@@ -3063,11 +3270,17 @@ struct _MojocLowerer(Movable):
                         var df0 = self._field_at(dtr, 0)
                         var dcode = UInt8(df0.int_val & 0xFF)
                         dt_t = self.mod.types.dtype_type(self.mod.intern_str(_dtype_name(dcode)), UInt32(dcode))
-                res = self.mod.types.simd_type(dt_t, width_e)
+                res = self.mod.types.simd_type(
+                    dt_t,
+                    width_e,
+                    decl_id=self._primitive_decl_id(CoreTypeKind.SIMD),
+                )
             elif rec.tag == KgenTypeTag.D_TYPE_TYPE:
                 res = self.mod.types.dtype_type(self.mod.intern_str("DType"))
             elif rec.tag == KgenTypeTag.STRING_TYPE:
-                res = self.mod.types.string_literal_type()
+                res = self.mod.types.string_literal_type(
+                    decl_id=self._primitive_decl_id(CoreTypeKind.STRING_LITERAL)
+                )
             elif rec.tag == KgenTypeTag.NEVER_TYPE:
                 res = self.mod.types.never_type()
 
@@ -3077,11 +3290,19 @@ struct _MojocLowerer(Movable):
                 var el_f = self._field_at(rec, 1)
                 var el_t = self._lower_type_to_id(bc, Int(el_f.ref_idx), depth + 1)
                 var len_e = self._lower_param_attr_to_expr(bc, Int(sf.ref_idx), depth + 1)
-                res = self.mod.types.array_type(el_t, len_e)
+                res = self.mod.types.array_type(
+                    el_t,
+                    len_e,
+                    decl_id=self._primitive_decl_id(CoreTypeKind.ARRAY),
+                )
             elif rec.tag == PopTypeTag.INT_LITERAL_TYPE:
-                res = self.mod.types.int_literal_type()
+                res = self.mod.types.int_literal_type(
+                    decl_id=self._primitive_decl_id(CoreTypeKind.INT_LITERAL)
+                )
             elif rec.tag == PopTypeTag.FLOAT_LITERAL_TYPE:
-                res = self.mod.types.float_literal_type()
+                res = self.mod.types.float_literal_type(
+                    decl_id=self._primitive_decl_id(CoreTypeKind.FLOAT_LITERAL)
+                )
 
         if depth == 0 and len(self.param_scopes) == 0:
             self.lowered_type_cache[type_idx] = res

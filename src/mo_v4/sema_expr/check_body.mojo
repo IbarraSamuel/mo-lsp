@@ -618,6 +618,26 @@ def _collect_non_trivia(
     return out^
 
 
+def _collect_non_trivia_into(
+    arena: GreenArena,
+    node: GreenHandle,
+    base_abs: UInt32,
+    mut out: List[_FlatTok],
+):
+    out.clear()
+    if not node.is_node():
+        return
+    var off = base_abs
+    var n = arena.node_child_count(node)
+    for i in range(n):
+        var ch = arena.node_child_at(node, i)
+        var tlen = arena.child_text_len(ch)
+        var k = arena.child_kind(ch)
+        if not k.is_trivia() and k != SyntaxKind.TOK_EOF:
+            out.append(_FlatTok(ch, k, off, off + tlen))
+        off += tlen
+
+
 def _find_child(
     arena: GreenArena, node: GreenHandle, target: SyntaxKind
 ) -> Optional[Tuple[GreenHandle, UInt32]]:
@@ -929,6 +949,95 @@ def _split_top_level_commas(
     if seg_start < end:
         out.append((seg_start, end))
     return out^
+
+
+def _split_top_level_commas_into(
+    toks: List[_FlatTok], start: Int, end: Int, mut out: List[Tuple[Int, Int]]
+):
+    out.clear()
+    var seg_start = start
+    var depth = 0
+    var in_lambda_header = False
+    for i in range(start, end):
+        var k = toks[i].kind
+        if k.is_open_delim():
+            depth += 1
+        elif k.is_close_delim() and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if k == SyntaxKind.KW_LAMBDA:
+                in_lambda_header = True
+            elif k == SyntaxKind.COLON and in_lambda_header:
+                in_lambda_header = False
+            elif k == SyntaxKind.COMMA and not in_lambda_header:
+                if i > seg_start:
+                    out.append((seg_start, i))
+                seg_start = i + 1
+    if seg_start < end:
+        out.append((seg_start, end))
+
+
+def _copy_tok_slice(
+    toks: List[_FlatTok], start: Int, end: Int
+) -> List[_FlatTok]:
+    var n = end - start if end > start else 0
+    var out = List[_FlatTok](capacity=n)
+    for i in range(start, end):
+        out.append(toks[i].copy())
+    return out^
+
+
+def _binop_prec_static(k: SyntaxKind) -> Int:
+    if k == SyntaxKind.KW_OR:
+        return 1
+    if k == SyntaxKind.KW_AND:
+        return 2
+    if _is_comparison_op(k):
+        return 3
+    if k == SyntaxKind.PIPE:
+        return 4
+    if k == SyntaxKind.CARET:
+        return 5
+    if k == SyntaxKind.AMP:
+        return 6
+    if k == SyntaxKind.LSHIFT or k == SyntaxKind.RSHIFT:
+        return 7
+    if k == SyntaxKind.PLUS or k == SyntaxKind.MINUS:
+        return 8
+    if (
+        k == SyntaxKind.STAR
+        or k == SyntaxKind.SLASH
+        or k == SyntaxKind.SLASH_SLASH
+        or k == SyntaxKind.PERCENT
+        or k == SyntaxKind.AT
+    ):
+        return 9
+    if k == SyntaxKind.STAR_STAR:
+        return 10
+    return -1
+
+
+def _has_top_level_binop_static(
+    toks: List[_FlatTok], start: Int, end: Int, min_prec: Int
+) -> Bool:
+    var depth = 0
+    for i in range(start, end):
+        var k = toks[i].kind
+        if k.is_open_delim():
+            depth += 1
+        elif k.is_close_delim() and depth > 0:
+            depth -= 1
+        elif depth == 0 and i > start:
+            if _binop_prec_static(k) >= min_prec:
+                return True
+            if (
+                k == SyntaxKind.KW_NOT
+                and i + 1 < end
+                and toks[i + 1].kind == SyntaxKind.KW_IN
+                and _binop_prec_static(SyntaxKind.KW_IN) >= min_prec
+            ):
+                return True
+    return False
 
 
 def _is_ident_byte_local(b: UInt8) -> Bool:
@@ -2568,6 +2677,131 @@ struct FileSemaTables(Copyable, Movable):
 
 
 # ===-----------------------------------------------------------------------===#
+# Iterative expression-synthesis continuation frames (O(1) C-stack depth)
+# ===-----------------------------------------------------------------------===#
+
+comptime _EF_EXPR: UInt8 = 1
+comptime _EF_EXPR_CONV: UInt8 = 2
+comptime _EF_IF_THEN: UInt8 = 3
+comptime _EF_IF_COND: UInt8 = 4
+comptime _EF_IF_ELSE: UInt8 = 5
+comptime _EF_WALRUS_DONE: UInt8 = 6
+comptime _EF_BINOP_START: UInt8 = 7
+comptime _EF_BINOP_LOOP: UInt8 = 8
+comptime _EF_UNARY_APPLY: UInt8 = 9
+comptime _EF_POSTFIX_LOOP: UInt8 = 10
+comptime _EF_CALL_EXPR_ENTER: UInt8 = 11
+comptime _EF_CALL_EXPR_LOOP: UInt8 = 12
+comptime _EF_CALL_START: UInt8 = 13
+comptime _EF_CALL_ARG_NEXT: UInt8 = 14
+comptime _EF_SUBSCRIPT_START: UInt8 = 15
+comptime _EF_SUBSCRIPT_SEG_NEXT: UInt8 = 16
+comptime _EF_ATOM_CALL_AFTER_CALLEE: UInt8 = 17
+comptime _EF_ATOM_ATTR_AFTER_BASE: UInt8 = 18
+comptime _EF_PAREN_CALL_AFTER_BASE: UInt8 = 19
+comptime _EF_TUPLE_SEG_NEXT: UInt8 = 20
+comptime _EF_LIST_SEG_NEXT: UInt8 = 21
+comptime _EF_COMP_STEP: UInt8 = 22
+comptime _EF_BRACE_COMP_AFTER_ITER: UInt8 = 23
+comptime _EF_BRACE_SEG_NEXT: UInt8 = 24
+comptime _EF_POP_SCOPE_RET_INDET: UInt8 = 25
+comptime _EF_RELEASE_TOK: UInt8 = 26
+
+
+struct _ExprFrame(Copyable, Movable):
+    """Heap-pooled continuation frame for stack-safe `_synth_expr_slice`."""
+
+    var kind: UInt8
+    var tok_id: Int
+    var start: Int
+    var end: Int
+    var pos: Int
+    var dest: ExprDest
+    var depth_delta: UInt8
+    var flags: UInt8
+    var i0: Int
+    var i1: Int
+    var i2: Int
+    var pool_id: Int
+    var aux_id: Int
+    var aux2: Int
+    var s_tp: Int
+    var s_sp: Int
+    var s_cop: Int
+    var s_iop: Int
+    var s_iap: Int
+    var s_itp: Int
+    var s_typ: Int
+    var u0: UInt32
+    var u1: UInt32
+    var u2: UInt32
+    var h0: GreenHandle
+    var op_k: SyntaxKind
+    var val0: _ExprVal
+    var s0: String
+
+    def __init__(
+        out self,
+        kind: UInt8,
+        tok_id: Int = -1,
+        start: Int = 0,
+        end: Int = 0,
+        pos: Int = 0,
+        dest: ExprDest = ExprDest(),
+        depth_delta: UInt8 = UInt8(0),
+        flags: UInt8 = UInt8(0),
+        i0: Int = 0,
+        i1: Int = 0,
+        i2: Int = 0,
+        pool_id: Int = -1,
+        aux_id: Int = -1,
+        aux2: Int = -1,
+        s_tp: Int = 0,
+        s_sp: Int = 0,
+        s_cop: Int = 0,
+        s_iop: Int = 0,
+        s_iap: Int = 0,
+        s_itp: Int = 0,
+        s_typ: Int = 0,
+        u0: UInt32 = UInt32(0),
+        u1: UInt32 = UInt32(0),
+        u2: UInt32 = UInt32(0),
+        h0: GreenHandle = GreenHandle.INVALID,
+        op_k: SyntaxKind = SyntaxKind.TOK_EOF,
+        val0: _ExprVal = _ExprVal(),
+        s0: String = "",
+    ):
+        self.kind = kind
+        self.tok_id = tok_id
+        self.start = start
+        self.end = end
+        self.pos = pos
+        self.dest = dest.copy()
+        self.depth_delta = depth_delta
+        self.flags = flags
+        self.i0 = i0
+        self.i1 = i1
+        self.i2 = i2
+        self.pool_id = pool_id
+        self.aux_id = aux_id
+        self.aux2 = aux2
+        self.s_tp = s_tp
+        self.s_sp = s_sp
+        self.s_cop = s_cop
+        self.s_iop = s_iop
+        self.s_iap = s_iap
+        self.s_itp = s_itp
+        self.s_typ = s_typ
+        self.u0 = u0
+        self.u1 = u1
+        self.u2 = u2
+        self.h0 = h0
+        self.op_k = op_k
+        self.val0 = val0.copy()
+        self.s0 = s0
+
+
+# ===-----------------------------------------------------------------------===#
 # _BodyChecker (stateful per-body checker owning local scopes & IR cursor)
 # ===-----------------------------------------------------------------------===#
 
@@ -2588,6 +2822,24 @@ struct _BodyChecker(Deinitable, not Movable):
     var cur_region: RegionId
     var fuel: UInt32
     var expr_depth: Int
+    var _expr_too_deep_diagnosed: Bool
+    var _expr_frames: List[_ExprFrame]
+    var _expr_tok_pool: List[List[_FlatTok]]
+    var _expr_segs_pool: List[List[Tuple[Int, Int]]]
+    var _expr_call_ops_pool: List[List[CallOperand]]
+    var _expr_ir_ops_pool: List[List[ValueId]]
+    var _expr_ir_arg_idxs_pool: List[List[Int]]
+    var _expr_ir_arg_xfers_pool: List[List[Bool]]
+    var _expr_type_ids_pool: List[List[TypeId]]
+    var _expr_unary_pool: List[List[Tuple[Bool, UInt32]]]
+    var _expr_tok_used: Int
+    var _expr_segs_used: Int
+    var _expr_call_ops_used: Int
+    var _expr_ir_ops_used: Int
+    var _expr_ir_arg_idxs_used: Int
+    var _expr_ir_arg_xfers_used: Int
+    var _expr_type_ids_used: Int
+    var _expr_unary_used: Int
     var _overlay_enum_infos: Dict[String, _EnumOrUnionInfo]
     var _overlay_decorators: Dict[String, DecoratorInfo]
     var _overlay_fn_sigs: Dict[String, List[DeclSignature]]
@@ -2653,6 +2905,24 @@ struct _BodyChecker(Deinitable, not Movable):
         self.type_stack = List[_TypeCtxFrame]()
         self.fuel = options.fuel_limit
         self.expr_depth = 0
+        self._expr_too_deep_diagnosed = False
+        self._expr_frames = List[_ExprFrame]()
+        self._expr_tok_pool = List[List[_FlatTok]]()
+        self._expr_segs_pool = List[List[Tuple[Int, Int]]]()
+        self._expr_call_ops_pool = List[List[CallOperand]]()
+        self._expr_ir_ops_pool = List[List[ValueId]]()
+        self._expr_ir_arg_idxs_pool = List[List[Int]]()
+        self._expr_ir_arg_xfers_pool = List[List[Bool]]()
+        self._expr_type_ids_pool = List[List[TypeId]]()
+        self._expr_unary_pool = List[List[Tuple[Bool, UInt32]]]()
+        self._expr_tok_used = 0
+        self._expr_segs_used = 0
+        self._expr_call_ops_used = 0
+        self._expr_ir_ops_used = 0
+        self._expr_ir_arg_idxs_used = 0
+        self._expr_ir_arg_xfers_used = 0
+        self._expr_type_ids_used = 0
+        self._expr_unary_used = 0
         self._overlay_enum_infos = Dict[String, _EnumOrUnionInfo]()
         self._overlay_decorators = Dict[String, DecoratorInfo]()
         self._overlay_fn_sigs = Dict[String, List[DeclSignature]]()
@@ -3009,6 +3279,120 @@ struct _BodyChecker(Deinitable, not Movable):
         return self.body.emit_error(
             code, message, abs_start, abs_end, self.line_index_ptr[], notes, dep
         )
+
+    def _emit_expr_too_deep(mut self, abs_start: UInt32, abs_end: UInt32):
+        # upstream: Mojo/lib/MojoParser/SharedState.cpp:checkExprTooDeep
+        self.body.mark_indeterminate(IndeterminateReason.UPSTREAM_ERROR)
+        if self._expr_too_deep_diagnosed:
+            return
+        self._expr_too_deep_diagnosed = True
+        var lc = self.line_index_ptr[].line_col(abs_start)
+        var notes = List[DiagNote]()
+        notes.append(
+            DiagNote(
+                String(
+                    "the nesting limit is ",
+                    self.options.max_expr_nesting_depth,
+                    "; raise it with --max-expr-nesting-depth",
+                ),
+                TextSpan(self.file_path, abs_start, abs_end, lc[0], lc[1]),
+            )
+        )
+        _ = self._emit_error(
+            String("E_EXPR_TOO_DEEP"),
+            String(
+                "expression is nested too deeply; split it into smaller expressions"
+            ),
+            abs_start,
+            abs_end,
+            notes,
+        )
+
+    def _alloc_tok_slot(mut self) -> Int:
+        var idx = self._expr_tok_used
+        if idx == len(self._expr_tok_pool):
+            self._expr_tok_pool.append(List[_FlatTok]())
+        else:
+            self._expr_tok_pool[idx].clear()
+        self._expr_tok_used = idx + 1
+        return idx
+
+    def _alloc_segs_slot(mut self) -> Int:
+        var idx = self._expr_segs_used
+        if idx == len(self._expr_segs_pool):
+            self._expr_segs_pool.append(List[Tuple[Int, Int]]())
+        else:
+            self._expr_segs_pool[idx].clear()
+        self._expr_segs_used = idx + 1
+        return idx
+
+    def _alloc_call_ops_slot(mut self) -> Int:
+        var idx = self._expr_call_ops_used
+        if idx == len(self._expr_call_ops_pool):
+            self._expr_call_ops_pool.append(List[CallOperand]())
+        else:
+            self._expr_call_ops_pool[idx].clear()
+        self._expr_call_ops_used = idx + 1
+        return idx
+
+    def _alloc_ir_ops_slot(mut self) -> Int:
+        var idx = self._expr_ir_ops_used
+        if idx == len(self._expr_ir_ops_pool):
+            self._expr_ir_ops_pool.append(List[ValueId]())
+        else:
+            self._expr_ir_ops_pool[idx].clear()
+        self._expr_ir_ops_used = idx + 1
+        return idx
+
+    def _alloc_ir_arg_idxs_slot(mut self) -> Int:
+        var idx = self._expr_ir_arg_idxs_used
+        if idx == len(self._expr_ir_arg_idxs_pool):
+            self._expr_ir_arg_idxs_pool.append(List[Int]())
+        else:
+            self._expr_ir_arg_idxs_pool[idx].clear()
+        self._expr_ir_arg_idxs_used = idx + 1
+        return idx
+
+    def _alloc_ir_arg_xfers_slot(mut self) -> Int:
+        var idx = self._expr_ir_arg_xfers_used
+        if idx == len(self._expr_ir_arg_xfers_pool):
+            self._expr_ir_arg_xfers_pool.append(List[Bool]())
+        else:
+            self._expr_ir_arg_xfers_pool[idx].clear()
+        self._expr_ir_arg_xfers_used = idx + 1
+        return idx
+
+    def _alloc_type_ids_slot(mut self) -> Int:
+        var idx = self._expr_type_ids_used
+        if idx == len(self._expr_type_ids_pool):
+            self._expr_type_ids_pool.append(List[TypeId]())
+        else:
+            self._expr_type_ids_pool[idx].clear()
+        self._expr_type_ids_used = idx + 1
+        return idx
+
+    def _alloc_unary_slot(mut self) -> Int:
+        var idx = self._expr_unary_used
+        if idx == len(self._expr_unary_pool):
+            self._expr_unary_pool.append(List[Tuple[Bool, UInt32]]())
+        else:
+            self._expr_unary_pool[idx].clear()
+        self._expr_unary_used = idx + 1
+        return idx
+
+    def _frame_tok(
+        self, root_toks: List[_FlatTok], tok_id: Int, idx: Int
+    ) -> _FlatTok:
+        if tok_id < 0:
+            return root_toks[idx].copy()
+        return self._expr_tok_pool[tok_id][idx].copy()
+
+    def _copy_frame_slice(
+        self, root_toks: List[_FlatTok], tok_id: Int, start: Int, end: Int
+    ) -> List[_FlatTok]:
+        if tok_id < 0:
+            return _copy_tok_slice(root_toks, start, end)
+        return _copy_tok_slice(self._expr_tok_pool[tok_id], start, end)
 
     def _resolve_symbol_in_scope(
         mut self, mut ctx: ResolverContext, name: String
@@ -5759,98 +6143,20 @@ struct _BodyChecker(Deinitable, not Movable):
         )
         return _ExprVal.error_val(err_start, err_end)
 
-    def _check_call(
+    def _finish_check_call(
         mut self,
         mut ctx: ResolverContext,
         arena: GreenArena,
         callee: _ExprVal,
-        arg_list_node: GreenHandle,
-        arg_list_abs: UInt32,
         call_end: UInt32,
-        dest: ExprDest,
+        mut operands: List[CallOperand],
+        mut ir_ops: List[ValueId],
+        mut ir_arg_orig_idxs: List[Int],
+        mut ir_arg_transfers: List[Bool],
+        any_error_arg: Bool,
+        any_indet_arg: Bool,
     ) -> _ExprVal:
-        """Check call arguments, run `sema_overload.resolve_overload_set`, and propagate `raises`."""
-        var raw_toks = _collect_non_trivia(arena, arg_list_node, arg_list_abs)
-        var inner_start = 0
-        var inner_end = len(raw_toks)
-        if inner_start < inner_end and raw_toks[inner_start].kind == SyntaxKind.L_PAREN:
-            inner_start += 1
-        if inner_end > inner_start and raw_toks[inner_end - 1].kind == SyntaxKind.R_PAREN:
-            inner_end -= 1
-
-        var arg_segs = _split_top_level_commas(raw_toks, inner_start, inner_end)
-        var operands = List[CallOperand](capacity=len(arg_segs))
-        var ir_ops = List[ValueId]()
-        var ir_arg_orig_idxs = List[Int]()
-        var ir_arg_transfers = List[Bool]()
-        var any_error_arg = False
-        var any_indet_arg = False
-
-        for ai in range(len(arg_segs)):
-            var s = arg_segs[ai][0]
-            var e = arg_segs[ai][1]
-            if s >= e:
-                continue
-            var is_starred = False
-            var is_dstarred = False
-            var kw_name: Optional[SymId] = None
-            var kw_str = String("")
-            var val_s = s
-            if raw_toks[val_s].kind == SyntaxKind.STAR_STAR:
-                is_dstarred = True
-                val_s += 1
-            elif raw_toks[val_s].kind == SyntaxKind.STAR:
-                is_starred = True
-                val_s += 1
-            elif (
-                val_s + 1 < e
-                and _is_ident_token_kind(raw_toks[val_s].kind)
-                and raw_toks[val_s + 1].kind == SyntaxKind.EQUAL
-            ):
-                kw_str = _node_text(arena, raw_toks[val_s].handle)
-                kw_name = Optional(ctx.intern_sym(kw_str))
-                val_s += 2
-            var aval = self._synth_expr_slice(
-                ctx,
-                arena,
-                raw_toks,
-                val_s,
-                e,
-                ExprDest.null(ExprContext.CALL_ARG_VALUE),
-            )
-            if aval.is_error or aval.type_id == ERROR_TYPE_ID:
-                any_error_arg = True
-            if aval.is_indeterminate or (
-                aval.is_callable_fn and not aval.type_id.is_valid()
-            ):
-                any_indet_arg = True
-            var op_idx = len(operands)
-            if aval.value_id.is_valid():
-                ir_ops.append(aval.value_id)
-                ir_arg_orig_idxs.append(op_idx)
-                ir_arg_transfers.append(aval.is_transfer)
-            var a_pos = self.line_index_ptr[].line_col(aval.abs_start)
-            operands.append(
-                CallOperand(
-                    expr_node=NodeId(self.body.alloc_node_id()),
-                    name=kw_name,
-                    type_id=aval.type_id,
-                    convention=ArgConvention.READ,
-                    is_variadic=False,
-                    is_starred=is_starred,
-                    name_str=kw_str,
-                    is_double_starred=is_dstarred,
-                    is_rvalue=not aval.is_mut,
-                    is_mutable=aval.is_mut,
-                    span=TextSpan(
-                        self.file_path,
-                        aval.abs_start,
-                        aval.abs_end,
-                        a_pos[0],
-                        a_pos[1],
-                    ),
-                )
-            )
+        """Resolve overload set and emit CoreIR for a call whose arguments are synthesized."""
 
         # Emit CoreIR `lit.call` op with body-relative span.
         var call_op = CoreOp.make(
@@ -6826,25 +7132,218 @@ struct _BodyChecker(Deinitable, not Movable):
             abs_end=call_end,
         )
 
-    def _synth_atom(
+    def _synth_fn_type_atom(
         mut self,
         mut ctx: ResolverContext,
         arena: GreenArena,
         toks: List[_FlatTok],
         idx: Int,
         end: Int,
+    ) -> Tuple[_ExprVal, Int]:
+        """Synthesize a function-type expression (`def[...](...) -> RetType`)."""
+        var a_s = toks[idx].abs_start
+        var a_e = toks[idx].abs_end
+        self._push_scope()
+        var ti = idx + 1
+        if ti < end and toks[ti].kind == SyntaxKind.SUBSCRIPT_LIST:
+            var gkids = _collect_non_trivia(arena, toks[ti].handle, toks[ti].abs_start)
+            var glo = 1 if (len(gkids) > 0 and gkids[0].kind == SyntaxKind.L_BRACKET) else 0
+            var ghi = len(gkids) - 1 if (len(gkids) > 0 and gkids[len(gkids) - 1].kind == SyntaxKind.R_BRACKET) else len(gkids)
+            var gparams = _parse_param_entries_from_slice(arena, gkids, glo, ghi)
+            for gi in range(len(gparams)):
+                self._bind_local(
+                    ctx,
+                    gparams[gi][0],
+                    TypeId.INVALID,
+                    gparams[gi][1],
+                    is_param=True,
+                    is_comptime=True,
+                    abs_offset=gparams[gi][2],
+                    length=gparams[gi][3],
+                    is_indeterminate=True,
+                )
+            ti += 1
+        elif ti < end and toks[ti].kind == SyntaxKind.L_BRACKET:
+            var cb = _find_matching_delim(toks, ti, end)
+            if cb > ti:
+                var gparams = _parse_param_entries_from_slice(arena, toks, ti + 1, cb)
+                for gi in range(len(gparams)):
+                    self._bind_local(
+                        ctx,
+                        gparams[gi][0],
+                        TypeId.INVALID,
+                        gparams[gi][1],
+                        is_param=True,
+                        is_comptime=True,
+                        abs_offset=gparams[gi][2],
+                        length=gparams[gi][3],
+                        is_indeterminate=True,
+                    )
+                ti = cb + 1
+        var end_i = end
+        if ti < end and (toks[ti].kind == SyntaxKind.ARG_LIST or toks[ti].kind == SyntaxKind.L_PAREN):
+            if toks[ti].kind == SyntaxKind.ARG_LIST:
+                ti += 1
+            else:
+                var cp = _find_matching_delim(toks, ti, end)
+                ti = cp + 1 if cp >= 0 else end
+        # Advance across trailing qualifiers (`thin`, `abi(...)`, `raises`, `-> RetType`).
+        while ti < end_i:
+            var tk = toks[ti].kind
+            if tk == SyntaxKind.COMMA or tk == SyntaxKind.R_PAREN or tk == SyntaxKind.R_BRACKET or tk == SyntaxKind.EQUAL:
+                end_i = ti
+                break
+            ti += 1
+        self._pop_scope()
+        var fn_ty_end = toks[end_i - 1].abs_end if end_i > idx else a_e
+        return (
+            _ExprVal.indet_val(
+                IndeterminateReason.UNSUPPORTED_OP, a_s, fn_ty_end, String("def")
+            ),
+            end_i,
+        )
+
+    def _bind_lambda_params(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        idx: Int,
+        colon_i: Int,
+    ):
+        """Parse and bind lambda parameter names into the freshly pushed scope."""
+        # upstream: Mojo/lib/MojoParser/ClosureEmitter.cpp
+        var pi = idx + 1
+        var parsed_params = False
+        # Optional `[generic params]` or CST `CALL_EXPR(SUBSCRIPT_LIST, ARG_LIST)` for `lambda [i]():`.
+        if pi < colon_i and toks[pi].kind == SyntaxKind.CALL_EXPR:
+            var ckids = _collect_non_trivia(arena, toks[pi].handle, toks[pi].abs_start)
+            for cki in range(len(ckids)):
+                var ck = ckids[cki].kind
+                if ck == SyntaxKind.SUBSCRIPT_LIST:
+                    var gkids = _collect_non_trivia(arena, ckids[cki].handle, ckids[cki].abs_start)
+                    var glo = 1 if (len(gkids) > 0 and gkids[0].kind == SyntaxKind.L_BRACKET) else 0
+                    var ghi = len(gkids) - 1 if (len(gkids) > 0 and gkids[len(gkids) - 1].kind == SyntaxKind.R_BRACKET) else len(gkids)
+                    var gparams = _parse_param_entries_from_slice(arena, gkids, glo, ghi)
+                    for gi in range(len(gparams)):
+                        self._bind_local(
+                            ctx,
+                            gparams[gi][0],
+                            TypeId.INVALID,
+                            gparams[gi][1],
+                            is_param=True,
+                            is_comptime=True,
+                            abs_offset=gparams[gi][2],
+                            length=gparams[gi][3],
+                            is_indeterminate=True,
+                        )
+                    parsed_params = True
+                elif ck == SyntaxKind.ARG_LIST:
+                    var akids = _collect_non_trivia(arena, ckids[cki].handle, ckids[cki].abs_start)
+                    var alo = 1 if (len(akids) > 0 and akids[0].kind == SyntaxKind.L_PAREN) else 0
+                    var ahi = len(akids) - 1 if (len(akids) > 0 and akids[len(akids) - 1].kind == SyntaxKind.R_PAREN) else len(akids)
+                    var pentries = _parse_param_entries_from_slice(arena, akids, alo, ahi)
+                    for ei in range(len(pentries)):
+                        var pty_nm = pentries[ei][1]
+                        var pty_id = _intern_type_for_name(self.body, pty_nm) if pty_nm.byte_length() > 0 else TypeId.INVALID
+                        self._bind_local(
+                            ctx,
+                            pentries[ei][0],
+                            pty_id,
+                            pty_nm,
+                            is_param=True,
+                            abs_offset=pentries[ei][2],
+                            length=pentries[ei][3],
+                            is_indeterminate=True,
+                        )
+                    parsed_params = True
+            pi += 1
+        elif pi < colon_i and toks[pi].kind == SyntaxKind.SUBSCRIPT_LIST:
+            var gkids = _collect_non_trivia(arena, toks[pi].handle, toks[pi].abs_start)
+            var glo = 1 if (len(gkids) > 0 and gkids[0].kind == SyntaxKind.L_BRACKET) else 0
+            var ghi = len(gkids) - 1 if (len(gkids) > 0 and gkids[len(gkids) - 1].kind == SyntaxKind.R_BRACKET) else len(gkids)
+            var gparams = _parse_param_entries_from_slice(arena, gkids, glo, ghi)
+            for gi in range(len(gparams)):
+                self._bind_local(
+                    ctx,
+                    gparams[gi][0],
+                    TypeId.INVALID,
+                    gparams[gi][1],
+                    is_param=True,
+                    is_comptime=True,
+                    abs_offset=gparams[gi][2],
+                    length=gparams[gi][3],
+                    is_indeterminate=True,
+                )
+            pi += 1
+            parsed_params = True
+        elif pi < colon_i and toks[pi].kind == SyntaxKind.L_BRACKET:
+            var cb = _find_matching_delim(toks, pi, colon_i)
+            if cb > pi:
+                var gparams = _parse_param_entries_from_slice(arena, toks, pi + 1, cb)
+                for gi in range(len(gparams)):
+                    self._bind_local(
+                        ctx,
+                        gparams[gi][0],
+                        TypeId.INVALID,
+                        gparams[gi][1],
+                        is_param=True,
+                        is_comptime=True,
+                        abs_offset=gparams[gi][2],
+                        length=gparams[gi][3],
+                        is_indeterminate=True,
+                    )
+                pi = cb + 1
+                parsed_params = True
+        # Parenthesized `(i: Int, j: Int = 0)`.
+        if pi < colon_i and toks[pi].kind == SyntaxKind.L_PAREN:
+            var cp = _find_matching_delim(toks, pi, colon_i)
+            if cp > pi:
+                var pentries = _parse_param_entries_from_slice(arena, toks, pi + 1, cp)
+                for ei in range(len(pentries)):
+                    var pty_nm = pentries[ei][1]
+                    var pty_id = _intern_type_for_name(self.body, pty_nm) if pty_nm.byte_length() > 0 else TypeId.INVALID
+                    self._bind_local(
+                        ctx,
+                        pentries[ei][0],
+                        pty_id,
+                        pty_nm,
+                        is_param=True,
+                        abs_offset=pentries[ei][2],
+                        length=pentries[ei][3],
+                        is_indeterminate=True,
+                    )
+                parsed_params = True
+        if not parsed_params:
+            var arr_i = _find_top_level_tok(toks, idx + 1, colon_i, SyntaxKind.ARROW)
+            var pend = arr_i if arr_i >= 0 else colon_i
+            var psegs = _split_top_level_commas(toks, idx + 1, pend)
+            for si in range(len(psegs)):
+                var ps = psegs[si][0]
+                if ps < psegs[si][1] and _is_ident_token_kind(toks[ps].kind):
+                    var pn = _strip_backticks(_node_text(arena, toks[ps].handle))
+                    self._bind_local(
+                        ctx,
+                        pn,
+                        TypeId.INVALID,
+                        String(""),
+                        is_param=True,
+                        abs_offset=toks[ps].abs_start,
+                        length=toks[ps].abs_end - toks[ps].abs_start,
+                        is_indeterminate=True,
+                    )
+
+    def _synth_leaf_atom(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        tok: _FlatTok,
+        has_next: Bool,
+        next_tok: _FlatTok,
+        idx: Int,
         dest: ExprDest,
     ) -> Tuple[_ExprVal, Int]:
-        """Synthesize a primary expression atom starting at `toks[idx]`."""
-        if idx >= end:
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UPSTREAM_ERROR, UInt32(0), UInt32(0)
-                ),
-                end,
-            )
-
-        var tok = toks[idx].copy()
+        """Synthesize a non-recursive leaf expression atom starting at `tok`."""
         var k = tok.kind
         var a_s = tok.abs_start
         var a_e = tok.abs_end
@@ -6856,8 +7355,20 @@ struct _BodyChecker(Deinitable, not Movable):
                     var akids = _collect_non_trivia(arena, tok.handle, a_s)
                     var recv_name = String("")
                     if len(akids) > 0 and _is_ident_token_kind(akids[0].kind):
-                        var rval = self._synth_atom(
-                            ctx, arena, akids, 0, 1, ExprDest.null(ExprContext.ATTRIBUTE_REF_BASE)
+                        var dummy_tok = _FlatTok(
+                            GreenHandle.INVALID,
+                            SyntaxKind.TOK_EOF,
+                            UInt32(0),
+                            UInt32(0),
+                        )
+                        var rval = self._synth_leaf_atom(
+                            ctx,
+                            arena,
+                            akids[0].copy(),
+                            False,
+                            dummy_tok,
+                            0,
+                            ExprDest.null(ExprContext.ATTRIBUTE_REF_BASE),
                         )[0].copy()
                         recv_name = rval.type_name
                     self._snapshot_completion(
@@ -6870,94 +7381,12 @@ struct _BodyChecker(Deinitable, not Movable):
                         idx + 1,
                     )
 
-        # Structured `CALL_EXPR` node emitted by `mo_v4.syntax.parser`.
-        if k == SyntaxKind.CALL_EXPR:
-            var ckids = _collect_non_trivia(arena, tok.handle, a_s)
-            if len(ckids) == 0:
-                return (
-                    _ExprVal.indet_val(
-                        IndeterminateReason.UPSTREAM_ERROR, a_s, a_e
-                    ),
-                    idx + 1,
-                )
-            var arg_idx = len(ckids) - 1
-            if ckids[arg_idx].kind == SyntaxKind.ARG_LIST and arg_idx >= 1:
-                var callee_val = self._synth_expr_slice(
-                    ctx,
-                    arena,
-                    ckids,
-                    0,
-                    arg_idx,
-                    ExprDest.null(ExprContext.CALL_CALLEE_VALUE),
-                )
-                var res = self._check_call(
-                    ctx,
-                    arena,
-                    callee_val,
-                    ckids[arg_idx].handle,
-                    ckids[arg_idx].abs_start,
-                    a_e,
-                    dest,
-                )
-                return (res^, idx + 1)
-            return (
-                self._synth_expr_slice(ctx, arena, ckids, 0, len(ckids), dest),
-                idx + 1,
-            )
-
-        # Structured `ATTR_EXPR` node emitted by `mo_v4.syntax.parser` (partial `foo.`).
-        if k == SyntaxKind.ATTR_EXPR:
-            var akids = _collect_non_trivia(arena, tok.handle, a_s)
-            if len(akids) >= 2:
-                var dot_i = -1
-                for i in range(len(akids)):
-                    if akids[i].kind == SyntaxKind.DOT:
-                        dot_i = i
-                        break
-                if dot_i > 0:
-                    var base_val = self._synth_expr_slice(
-                        ctx,
-                        arena,
-                        akids,
-                        0,
-                        dot_i,
-                        ExprDest.null(ExprContext.ATTRIBUTE_REF_BASE),
-                    )
-                    if dot_i + 1 < len(akids) and _is_ident_token_kind(
-                        akids[dot_i + 1].kind
-                    ):
-                        var mname = _strip_backticks(
-                            _node_text(arena, akids[dot_i + 1].handle)
-                        )
-                        return (
-                            self._check_attr_on_type(
-                                ctx,
-                                base_val,
-                                mname,
-                                akids[dot_i + 1].abs_start,
-                                akids[dot_i + 1].abs_end,
-                            ),
-                            idx + 1,
-                        )
-                    return (
-                        _ExprVal.indet_val(
-                            IndeterminateReason.UPSTREAM_ERROR, a_s, a_e
-                        ),
-                        idx + 1,
-                    )
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UPSTREAM_ERROR, a_s, a_e
-                ),
-                idx + 1,
-            )
-
         # Contextual enum/union variant: `.Variant` / `.Variant(payload)`.
-        if k == SyntaxKind.DOT and idx + 1 < end and _is_ident_token_kind(
-            toks[idx + 1].kind
+        if k == SyntaxKind.DOT and has_next and _is_ident_token_kind(
+            next_tok.kind
         ):
-            var vname = _strip_backticks(_node_text(arena, toks[idx + 1].handle))
-            var vend = toks[idx + 1].abs_end
+            var vname = _strip_backticks(_node_text(arena, next_tok.handle))
+            var vend = next_tok.abs_end
             if dest.has_expected_name():
                 var exp_base = _strip_type_params(dest.expected_type_name)
                 var ei_hit: Optional[_EnumOrUnionInfo] = None
@@ -7091,513 +7520,6 @@ struct _BodyChecker(Deinitable, not Movable):
                     IndeterminateReason.UNSUPPORTED_OP, a_s, a_e
                 ),
                 idx + 1,
-            )
-
-        # Function-type expression (`def[a: MutOrigin](ref [a] arg: Int) thin abi(.c) -> Int`).
-        if k == SyntaxKind.KW_DEF or k == SyntaxKind.KW_FN:
-            self._push_scope()
-            var ti = idx + 1
-            if ti < end and toks[ti].kind == SyntaxKind.SUBSCRIPT_LIST:
-                var gkids = _collect_non_trivia(arena, toks[ti].handle, toks[ti].abs_start)
-                var glo = 1 if (len(gkids) > 0 and gkids[0].kind == SyntaxKind.L_BRACKET) else 0
-                var ghi = len(gkids) - 1 if (len(gkids) > 0 and gkids[len(gkids) - 1].kind == SyntaxKind.R_BRACKET) else len(gkids)
-                var gparams = _parse_param_entries_from_slice(arena, gkids, glo, ghi)
-                for gi in range(len(gparams)):
-                    self._bind_local(
-                        ctx,
-                        gparams[gi][0],
-                        TypeId.INVALID,
-                        gparams[gi][1],
-                        is_param=True,
-                        is_comptime=True,
-                        abs_offset=gparams[gi][2],
-                        length=gparams[gi][3],
-                        is_indeterminate=True,
-                    )
-                ti += 1
-            elif ti < end and toks[ti].kind == SyntaxKind.L_BRACKET:
-                var cb = _find_matching_delim(toks, ti, end)
-                if cb > ti:
-                    var gparams = _parse_param_entries_from_slice(arena, toks, ti + 1, cb)
-                    for gi in range(len(gparams)):
-                        self._bind_local(
-                            ctx,
-                            gparams[gi][0],
-                            TypeId.INVALID,
-                            gparams[gi][1],
-                            is_param=True,
-                            is_comptime=True,
-                            abs_offset=gparams[gi][2],
-                            length=gparams[gi][3],
-                            is_indeterminate=True,
-                        )
-                    ti = cb + 1
-            var end_i = end
-            if ti < end and (toks[ti].kind == SyntaxKind.ARG_LIST or toks[ti].kind == SyntaxKind.L_PAREN):
-                if toks[ti].kind == SyntaxKind.ARG_LIST:
-                    ti += 1
-                else:
-                    var cp = _find_matching_delim(toks, ti, end)
-                    ti = cp + 1 if cp >= 0 else end
-            # Advance across trailing qualifiers (`thin`, `abi(...)`, `raises`, `-> RetType`).
-            while ti < end_i:
-                var tk = toks[ti].kind
-                if tk == SyntaxKind.COMMA or tk == SyntaxKind.R_PAREN or tk == SyntaxKind.R_BRACKET or tk == SyntaxKind.EQUAL:
-                    end_i = ti
-                    break
-                ti += 1
-            self._pop_scope()
-            var fn_ty_end = toks[end_i - 1].abs_end if end_i > idx else a_e
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UNSUPPORTED_OP, a_s, fn_ty_end, String("def")
-                ),
-                end_i,
-            )
-
-        # Lambda expression (`lambda x, y: expr`, `lambda [T](x: Int) {imm} -> Int: expr`).
-        # upstream: Mojo/lib/MojoParser/ClosureEmitter.cpp
-        if k == SyntaxKind.KW_LAMBDA:
-            var colon_i = _find_top_level_tok(toks, idx + 1, end, SyntaxKind.COLON)
-            self._push_scope()
-            if colon_i >= 0:
-                var pi = idx + 1
-                var parsed_params = False
-                # Optional `[generic params]` or CST `CALL_EXPR(SUBSCRIPT_LIST, ARG_LIST)` for `lambda [i]():`.
-                if pi < colon_i and toks[pi].kind == SyntaxKind.CALL_EXPR:
-                    var ckids = _collect_non_trivia(arena, toks[pi].handle, toks[pi].abs_start)
-                    for cki in range(len(ckids)):
-                        var ck = ckids[cki].kind
-                        if ck == SyntaxKind.SUBSCRIPT_LIST:
-                            var gkids = _collect_non_trivia(arena, ckids[cki].handle, ckids[cki].abs_start)
-                            var glo = 1 if (len(gkids) > 0 and gkids[0].kind == SyntaxKind.L_BRACKET) else 0
-                            var ghi = len(gkids) - 1 if (len(gkids) > 0 and gkids[len(gkids) - 1].kind == SyntaxKind.R_BRACKET) else len(gkids)
-                            var gparams = _parse_param_entries_from_slice(arena, gkids, glo, ghi)
-                            for gi in range(len(gparams)):
-                                self._bind_local(
-                                    ctx,
-                                    gparams[gi][0],
-                                    TypeId.INVALID,
-                                    gparams[gi][1],
-                                    is_param=True,
-                                    is_comptime=True,
-                                    abs_offset=gparams[gi][2],
-                                    length=gparams[gi][3],
-                                    is_indeterminate=True,
-                                )
-                            parsed_params = True
-                        elif ck == SyntaxKind.ARG_LIST:
-                            var akids = _collect_non_trivia(arena, ckids[cki].handle, ckids[cki].abs_start)
-                            var alo = 1 if (len(akids) > 0 and akids[0].kind == SyntaxKind.L_PAREN) else 0
-                            var ahi = len(akids) - 1 if (len(akids) > 0 and akids[len(akids) - 1].kind == SyntaxKind.R_PAREN) else len(akids)
-                            var pentries = _parse_param_entries_from_slice(arena, akids, alo, ahi)
-                            for ei in range(len(pentries)):
-                                var pty_nm = pentries[ei][1]
-                                var pty_id = _intern_type_for_name(self.body, pty_nm) if pty_nm.byte_length() > 0 else TypeId.INVALID
-                                self._bind_local(
-                                    ctx,
-                                    pentries[ei][0],
-                                    pty_id,
-                                    pty_nm,
-                                    is_param=True,
-                                    abs_offset=pentries[ei][2],
-                                    length=pentries[ei][3],
-                                    is_indeterminate=True,
-                                )
-                            parsed_params = True
-                    pi += 1
-                elif pi < colon_i and toks[pi].kind == SyntaxKind.SUBSCRIPT_LIST:
-                    var gkids = _collect_non_trivia(arena, toks[pi].handle, toks[pi].abs_start)
-                    var glo = 1 if (len(gkids) > 0 and gkids[0].kind == SyntaxKind.L_BRACKET) else 0
-                    var ghi = len(gkids) - 1 if (len(gkids) > 0 and gkids[len(gkids) - 1].kind == SyntaxKind.R_BRACKET) else len(gkids)
-                    var gparams = _parse_param_entries_from_slice(arena, gkids, glo, ghi)
-                    for gi in range(len(gparams)):
-                        self._bind_local(
-                            ctx,
-                            gparams[gi][0],
-                            TypeId.INVALID,
-                            gparams[gi][1],
-                            is_param=True,
-                            is_comptime=True,
-                            abs_offset=gparams[gi][2],
-                            length=gparams[gi][3],
-                            is_indeterminate=True,
-                        )
-                    pi += 1
-                    parsed_params = True
-                elif pi < colon_i and toks[pi].kind == SyntaxKind.L_BRACKET:
-                    var cb = _find_matching_delim(toks, pi, colon_i)
-                    if cb > pi:
-                        var gparams = _parse_param_entries_from_slice(arena, toks, pi + 1, cb)
-                        for gi in range(len(gparams)):
-                            self._bind_local(
-                                ctx,
-                                gparams[gi][0],
-                                TypeId.INVALID,
-                                gparams[gi][1],
-                                is_param=True,
-                                is_comptime=True,
-                                abs_offset=gparams[gi][2],
-                                length=gparams[gi][3],
-                                is_indeterminate=True,
-                            )
-                        pi = cb + 1
-                        parsed_params = True
-                # Parenthesized `(i: Int, j: Int = 0)`.
-                if pi < colon_i and toks[pi].kind == SyntaxKind.L_PAREN:
-                    var cp = _find_matching_delim(toks, pi, colon_i)
-                    if cp > pi:
-                        var pentries = _parse_param_entries_from_slice(arena, toks, pi + 1, cp)
-                        for ei in range(len(pentries)):
-                            var pty_nm = pentries[ei][1]
-                            var pty_id = _intern_type_for_name(self.body, pty_nm) if pty_nm.byte_length() > 0 else TypeId.INVALID
-                            self._bind_local(
-                                ctx,
-                                pentries[ei][0],
-                                pty_id,
-                                pty_nm,
-                                is_param=True,
-                                abs_offset=pentries[ei][2],
-                                length=pentries[ei][3],
-                                is_indeterminate=True,
-                            )
-                        parsed_params = True
-                if not parsed_params:
-                    var arr_i = _find_top_level_tok(toks, idx + 1, colon_i, SyntaxKind.ARROW)
-                    var pend = arr_i if arr_i >= 0 else colon_i
-                    var psegs = _split_top_level_commas(toks, idx + 1, pend)
-                    for si in range(len(psegs)):
-                        var ps = psegs[si][0]
-                        if ps < psegs[si][1] and _is_ident_token_kind(toks[ps].kind):
-                            var pn = _strip_backticks(_node_text(arena, toks[ps].handle))
-                            self._bind_local(
-                                ctx,
-                                pn,
-                                TypeId.INVALID,
-                                String(""),
-                                is_param=True,
-                                abs_offset=toks[ps].abs_start,
-                                length=toks[ps].abs_end - toks[ps].abs_start,
-                                is_indeterminate=True,
-                            )
-                if colon_i + 1 < end:
-                    _ = self._synth_expr_slice(
-                        ctx,
-                        arena,
-                        toks,
-                        colon_i + 1,
-                        end,
-                        ExprDest.null(ExprContext.CLOSURE),
-                    )
-            self._pop_scope()
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UNSUPPORTED_OP,
-                    a_s,
-                    toks[end - 1].abs_end,
-                    String("lambda"),
-                ),
-                end,
-            )
-
-        # Parenthesized expression or tuple literal (unwrap nested single-expr parens iteratively).
-        if k == SyntaxKind.L_PAREN:
-            var cur_idx = idx
-            var cur_end = end
-            var close_i = _find_matching_delim(toks, cur_idx, cur_end)
-            var paren_hops = 0
-            while close_i > cur_idx and toks[cur_idx].kind == SyntaxKind.L_PAREN:
-                var inner_segs = _split_top_level_commas(toks, cur_idx + 1, close_i)
-                if len(inner_segs) != 1:
-                    break
-                var is_ = inner_segs[0][0]
-                var ie_ = inner_segs[0][1]
-                if ie_ > is_ and toks[is_].kind == SyntaxKind.L_PAREN:
-                    var iclose = _find_matching_delim(toks, is_, ie_)
-                    if iclose == ie_ - 1:
-                        paren_hops += 1
-                        if paren_hops > self.options.max_expr_nesting_depth:
-                            self.body.mark_indeterminate(IndeterminateReason.UPSTREAM_ERROR)
-                            _ = self._emit_error(
-                                String("E_EXPR_TOO_DEEP"),
-                                String("expression is nested too deeply; split it into smaller expressions"),
-                                toks[is_].abs_start,
-                                toks[is_].abs_end,
-                            )
-                            return (_ExprVal.error_val(a_s, toks[close_i].abs_end), close_i + 1)
-                        cur_idx = is_
-                        cur_end = ie_
-                        close_i = iclose
-                        continue
-                break
-            var outer_close = _find_matching_delim(toks, idx, end)
-            if self.expr_depth >= self.options.max_expr_nesting_depth or self.expr_depth >= 128:
-                self.body.mark_indeterminate(IndeterminateReason.UPSTREAM_ERROR)
-                if self.expr_depth >= self.options.max_expr_nesting_depth:
-                    _ = self._emit_error(
-                        String("E_EXPR_TOO_DEEP"),
-                        String("expression is nested too deeply; split it into smaller expressions"),
-                        toks[cur_idx].abs_start,
-                        toks[cur_idx].abs_end,
-                    )
-                var stop_end = outer_close + 1 if outer_close >= 0 else end
-                var stop_abs = toks[outer_close].abs_end if outer_close >= 0 else toks[end - 1].abs_end
-                return (_ExprVal.error_val(a_s, stop_abs), stop_end)
-            # Handle parser CST shape `[L_PAREN, expr, CALL_EXPR(R_PAREN, ARG_LIST)]` for `(expr)(args)`.
-            if outer_close < 0 and end - 1 > idx and toks[end - 1].kind == SyntaxKind.CALL_EXPR:
-                var ckids = _collect_non_trivia(arena, toks[end - 1].handle, toks[end - 1].abs_start)
-                if (
-                    len(ckids) >= 2
-                    and ckids[0].kind == SyntaxKind.R_PAREN
-                    and ckids[len(ckids) - 1].kind == SyntaxKind.ARG_LIST
-                ):
-                    var inner_segs = _split_top_level_commas(toks, idx + 1, end - 1)
-                    var base_v = (
-                        self._synth_expr_slice(
-                            ctx, arena, toks, inner_segs[0][0], inner_segs[0][1], dest
-                        )
-                        if len(inner_segs) == 1
-                        else _ExprVal.indet_val(
-                            IndeterminateReason.UNSUPPORTED_OP, a_s, toks[end - 1].abs_end
-                        )
-                    )
-                    var called = self._check_call(
-                        ctx,
-                        arena,
-                        base_v,
-                        ckids[len(ckids) - 1].handle,
-                        ckids[len(ckids) - 1].abs_start,
-                        toks[end - 1].abs_end,
-                        dest,
-                    )
-                    return (called^, end)
-            var r_end = close_i if close_i >= 0 else cur_end
-            var r_abs_end = toks[r_end].abs_end if close_i >= 0 else toks[cur_end - 1].abs_end
-            var segs = _split_top_level_commas(toks, cur_idx + 1, r_end)
-            if len(segs) == 1:
-                var inner_v = self._synth_expr_slice(
-                    ctx, arena, toks, segs[0][0], segs[0][1], dest
-                )
-                return (inner_v^, outer_close + 1 if outer_close >= 0 else end)
-            var elem_tys = List[TypeId]()
-            for si in range(len(segs)):
-                var ev = self._synth_expr_slice(
-                    ctx,
-                    arena,
-                    toks,
-                    segs[si][0],
-                    segs[si][1],
-                    ExprDest.null(ExprContext.TUPLE_ELEMENT),
-                )
-                elem_tys.append(ev.type_id)
-            var tup_ty = self.body.ir.types.tuple_type(elem_tys)
-            var tup_nm = self.body.ir.types.format_type(
-                tup_ty, self.body.ir.strings
-            )
-            _ = self.body.record_expr(a_s, r_abs_end - a_s, tup_ty, tup_nm)
-            return (
-                _ExprVal(
-                    type_id=tup_ty,
-                    type_name=tup_nm,
-                    abs_start=a_s,
-                    abs_end=r_abs_end,
-                ),
-                r_end + 1 if close_i >= 0 else end,
-            )
-
-        # List literal / comprehension `[...]` (`SUBSCRIPT_LIST` in CST).
-        if k == SyntaxKind.SUBSCRIPT_LIST or k == SyntaxKind.L_BRACKET:
-            if k == SyntaxKind.SUBSCRIPT_LIST:
-                var skids = _collect_non_trivia(arena, tok.handle, a_s)
-                if len(skids) > 0:
-                    var lo = 1 if skids[0].kind == SyntaxKind.L_BRACKET else 0
-                    var hi = (
-                        len(skids) - 1
-                        if skids[len(skids) - 1].kind == SyntaxKind.R_BRACKET
-                        else len(skids)
-                    )
-                    var for_i = _find_top_level_tok(skids, lo, hi, SyntaxKind.KW_FOR)
-                    if for_i > lo:
-                        self._push_scope()
-                        var cur_for = for_i
-                        while cur_for >= lo and cur_for < hi:
-                            var next_for = _find_top_level_tok(skids, cur_for + 1, hi, SyntaxKind.KW_FOR)
-                            var clause_e = next_for if next_for > cur_for else hi
-                            var in_i = _find_top_level_tok(skids, cur_for + 1, clause_e, SyntaxKind.KW_IN)
-                            if in_i > cur_for + 1:
-                                var if_i = _find_top_level_tok(skids, in_i + 1, clause_e, SyntaxKind.KW_IF)
-                                var iter_e = if_i if if_i > in_i else clause_e
-                                _ = self._synth_expr_slice(
-                                    ctx,
-                                    arena,
-                                    skids,
-                                    in_i + 1,
-                                    iter_e,
-                                    ExprDest.null(ExprContext.FOR_ITERATOR),
-                                )
-                                self._bind_pattern_names(
-                                    ctx,
-                                    arena,
-                                    skids,
-                                    cur_for + 1,
-                                    in_i,
-                                    TypeId.INVALID,
-                                    String(""),
-                                    DeclId.INVALID,
-                                    is_mut=False,
-                                    is_indet=True,
-                                )
-                                if if_i > in_i and if_i + 1 < clause_e:
-                                    _ = self._synth_expr_slice(
-                                        ctx,
-                                        arena,
-                                        skids,
-                                        if_i + 1,
-                                        clause_e,
-                                        ExprDest.null(ExprContext.BOOL_CONDITION),
-                                    )
-                            if next_for <= cur_for:
-                                break
-                            cur_for = next_for
-                        _ = self._synth_expr_slice(
-                            ctx,
-                            arena,
-                            skids,
-                            lo,
-                            for_i,
-                            ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                        )
-                        self._pop_scope()
-                    else:
-                        var segs = _split_top_level_commas(skids, lo, hi)
-                        for si in range(len(segs)):
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                skids,
-                                segs[si][0],
-                                segs[si][1],
-                                ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                            )
-                return (
-                    _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, a_s, a_e
-                    ),
-                    idx + 1,
-                )
-            var close_i = _find_matching_delim(toks, idx, end)
-            var r_end = close_i if close_i >= 0 else end
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UNSUPPORTED_OP,
-                    a_s,
-                    toks[r_end].abs_end if close_i >= 0 else toks[end - 1].abs_end,
-                ),
-                r_end + 1 if close_i >= 0 else end,
-            )
-
-        # Dict / set / struct literal `{...}` (incl. `{field = val, ...}` and comprehensions).
-        if k == SyntaxKind.L_BRACE:
-            var close_i = _find_matching_delim(toks, idx, end)
-            var r_end = close_i if close_i >= 0 else end
-            var r_abs_end = toks[r_end].abs_end if close_i >= 0 else toks[end - 1].abs_end
-            var for_i = _find_top_level_tok(toks, idx + 1, r_end, SyntaxKind.KW_FOR)
-            if for_i > idx + 1:
-                var in_i = _find_top_level_tok(toks, for_i + 1, r_end, SyntaxKind.KW_IN)
-                if in_i > for_i + 1:
-                    var if_i = _find_top_level_tok(toks, in_i + 1, r_end, SyntaxKind.KW_IF)
-                    var iter_e = if_i if if_i > in_i else r_end
-                    _ = self._synth_expr_slice(
-                        ctx, arena, toks, in_i + 1, iter_e, ExprDest.null(ExprContext.FOR_ITERATOR)
-                    )
-                    self._push_scope()
-                    self._bind_pattern_names(
-                        ctx, arena, toks, for_i + 1, in_i, TypeId.INVALID, String(""), DeclId.INVALID, is_mut=False, is_indet=True
-                    )
-                    if if_i > in_i and if_i + 1 < r_end:
-                        _ = self._synth_expr_slice(
-                            ctx, arena, toks, if_i + 1, r_end, ExprDest.null(ExprContext.BOOL_CONDITION)
-                        )
-                    var col = _find_top_level_tok(toks, idx + 1, for_i, SyntaxKind.COLON)
-                    if col >= 0:
-                        _ = self._synth_expr_slice(
-                            ctx, arena, toks, idx + 1, col, ExprDest.null(ExprContext.COLLECTION_LITERAL)
-                        )
-                        _ = self._synth_expr_slice(
-                            ctx, arena, toks, col + 1, for_i, ExprDest.null(ExprContext.COLLECTION_LITERAL)
-                        )
-                    else:
-                        _ = self._synth_expr_slice(
-                            ctx, arena, toks, idx + 1, for_i, ExprDest.null(ExprContext.COLLECTION_LITERAL)
-                        )
-                    self._pop_scope()
-            else:
-                var segs = _split_top_level_commas(toks, idx + 1, r_end)
-                for si in range(len(segs)):
-                    var ss = segs[si][0]
-                    var se = segs[si][1]
-                    if ss >= se:
-                        continue
-                    if (
-                        ss + 1 < se
-                        and _is_ident_token_kind(toks[ss].kind)
-                        and toks[ss + 1].kind == SyntaxKind.EQUAL
-                    ):
-                        # Mojo struct literal `{field = expr, ...}` (checked before `:` so `lambda ():` works).
-                        var fval = self._synth_expr_slice(
-                            ctx,
-                            arena,
-                            toks,
-                            ss + 2,
-                            se,
-                            ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                        )
-                        if fval.is_transfer and fval.value_id.is_valid():
-                            var lops = List[ValueId]()
-                            lops.append(fval.value_id)
-                            _ = self._emit_body_op(
-                                self.cur_block,
-                                CoreOp.make(
-                                    CoreOpKind.LIT_LOAD,
-                                    span_start=fval.abs_start,
-                                    span_end=fval.abs_end,
-                                    flags=LIFE_FLAG_CONSUME,
-                                ),
-                                lops,
-                            )
-                    else:
-                        var col = _find_top_level_tok(toks, ss, se, SyntaxKind.COLON)
-                        if col >= 0:
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                toks,
-                                ss,
-                                col,
-                                ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                            )
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                toks,
-                                col + 1,
-                                se,
-                                ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                            )
-                        else:
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                toks,
-                                ss,
-                                se,
-                                ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                            )
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UNSUPPORTED_OP, a_s, r_abs_end
-                ),
-                r_end + 1 if close_i >= 0 else end,
             )
 
         # `__generator_type[name: Type, ...] Ret` is tokenized as `KW_GENERATOR_TYPE`, not `TOK_IDENT`.
@@ -8140,61 +8062,18 @@ struct _BodyChecker(Deinitable, not Movable):
             idx + 1,
         )
 
-    def _apply_subscript_on_val(
+    def _finish_apply_subscript_on_val(
         mut self,
         mut ctx: ResolverContext,
         arena: GreenArena,
         cur: _ExprVal,
         sub_tok: _FlatTok,
+        skids: List[_FlatTok],
+        segs: List[Tuple[Int, Int]],
+        pos_type_args: Int,
     ) -> _ExprVal:
-        """Apply `[sub]` postfix (MLIR intrinsic, type application, generic fn instantiation, or subscript)."""
+        """Apply `[sub]` postfix after subscript segments have been synthesized."""
         var sub_end = sub_tok.abs_end
-        # MLIR intrinsics (`__mlir_op[...]`, `__mlir_attr[...]`, `__mlir_type[...]`, `__mlir_region[...]`)
-        # embed raw MLIR template backtick strings and `_type=` metadata — not Mojo declarations.
-        if _is_mlir_intrinsic_name(cur.type_name):
-            return _ExprVal.indet_val(
-                IndeterminateReason.UNSUPPORTED_OP, cur.abs_start, sub_end
-            )
-
-        var skids = _collect_non_trivia(arena, sub_tok.handle, sub_tok.abs_start)
-        var lo = 1 if (len(skids) > 0 and skids[0].kind == SyntaxKind.L_BRACKET) else 0
-        var hi = (
-            len(skids) - 1
-            if (len(skids) > 0 and skids[len(skids) - 1].kind == SyntaxKind.R_BRACKET)
-            else len(skids)
-        )
-        var segs = _split_top_level_commas(skids, lo, hi)
-        var pos_type_args = 0
-        for si in range(len(segs)):
-            var s = segs[si][0]
-            var e = segs[si][1]
-            if s >= e:
-                continue
-            # Skip keyword parameter name (`foo[width=4]`, `CompilationTarget[_mlir_value=...]`).
-            var is_kw_param = False
-            if (
-                s + 1 < e
-                and _is_ident_token_kind(skids[s].kind)
-                and skids[s + 1].kind == SyntaxKind.EQUAL
-            ):
-                is_kw_param = True
-                s += 2
-            if not is_kw_param:
-                pos_type_args += 1
-            if s >= e:
-                continue
-            # Skip bare partial-application wildcard `_` (`takes_closure[_, Int]`).
-            if e - s == 1 and _is_ident_token_kind(skids[s].kind):
-                if _node_text(arena, skids[s].handle) == "_":
-                    continue
-            _ = self._synth_expr_slice(
-                ctx,
-                arena,
-                skids,
-                s,
-                e,
-                ExprDest.null(ExprContext.SUBSCRIPT),
-            )
 
         if cur.is_type_value:
             # Parameterized value alias (e.g. `is_trivially_deinitable[Self.T]: Bool`).
@@ -8368,266 +8247,7 @@ struct _BodyChecker(Deinitable, not Movable):
             IndeterminateReason.UNSUPPORTED_OP, cur.abs_start, sub_end
         )
 
-    def _apply_call_expr_on_val(
-        mut self,
-        mut ctx: ResolverContext,
-        arena: GreenArena,
-        base_val: _ExprVal,
-        call_tok: _FlatTok,
-        after_dot: Bool,
-        dest: ExprDest,
-    ) -> _ExprVal:
-        """Apply a CST `CALL_EXPR` node emitted by `parser.mojo` as a postfix operation on `base_val`.
 
-        `parser.mojo` wraps only the single preceding token into `CALL_EXPR`, so:
-        - `self.ptr(x)` is `[self, DOT, CALL_EXPR(ptr, ARG_LIST(x))]`
-        - `f[1]()` is `[f, CALL_EXPR(SUBSCRIPT_LIST([1]), ARG_LIST(()))]`
-        - `a.b[T](x)` is `[a, DOT, b, CALL_EXPR(SUBSCRIPT_LIST([T]), ARG_LIST(x))]`
-        """
-        var ckids = _collect_non_trivia(arena, call_tok.handle, call_tok.abs_start)
-        if len(ckids) == 0:
-            return base_val.copy()
-        var arg_idx = len(ckids) - 1
-        var has_args = ckids[arg_idx].kind == SyntaxKind.ARG_LIST
-        var prefix_end = arg_idx if has_args else len(ckids)
-        var cur = base_val.copy()
-        var pi = 0
-        if after_dot and pi < prefix_end:
-            if _is_ident_token_kind(ckids[pi].kind):
-                var mname = _strip_backticks(_node_text(arena, ckids[pi].handle))
-                cur = self._check_attr_on_type(
-                    ctx, cur, mname, ckids[pi].abs_start, ckids[pi].abs_end
-                )
-                pi += 1
-            elif ckids[pi].kind == SyntaxKind.CALL_EXPR:
-                cur = self._apply_call_expr_on_val(
-                    ctx, arena, cur, ckids[pi], True, dest
-                )
-                pi += 1
-        while pi < prefix_end:
-            var pk = ckids[pi].kind
-            if pk == SyntaxKind.SUBSCRIPT_LIST:
-                cur = self._apply_subscript_on_val(ctx, arena, cur, ckids[pi])
-            elif pk == SyntaxKind.CALL_EXPR:
-                cur = self._apply_call_expr_on_val(
-                    ctx, arena, cur, ckids[pi], False, dest
-                )
-            elif pk == SyntaxKind.DOT and pi + 1 < prefix_end:
-                if _is_ident_token_kind(ckids[pi + 1].kind):
-                    var mname = _strip_backticks(
-                        _node_text(arena, ckids[pi + 1].handle)
-                    )
-                    cur = self._check_attr_on_type(
-                        ctx,
-                        cur,
-                        mname,
-                        ckids[pi + 1].abs_start,
-                        ckids[pi + 1].abs_end,
-                    )
-                    pi += 2
-                    continue
-                elif ckids[pi + 1].kind == SyntaxKind.CALL_EXPR:
-                    cur = self._apply_call_expr_on_val(
-                        ctx, arena, cur, ckids[pi + 1], True, dest
-                    )
-                    pi += 2
-                    continue
-            elif pk == SyntaxKind.ARG_LIST:
-                cur = self._check_call(
-                    ctx,
-                    arena,
-                    cur,
-                    ckids[pi].handle,
-                    ckids[pi].abs_start,
-                    ckids[pi].abs_end,
-                    dest,
-                )
-            elif pk == SyntaxKind.CARET:
-                if _is_postfix_caret(ckids, pi, prefix_end):
-                    cur.abs_end = ckids[pi].abs_end
-                    cur.is_transfer = True
-                else:
-                    break
-            pi += 1
-        if has_args:
-            cur = self._check_call(
-                ctx,
-                arena,
-                cur,
-                ckids[arg_idx].handle,
-                ckids[arg_idx].abs_start,
-                call_tok.abs_end,
-                dest,
-            )
-        return cur^
-
-    def _synth_postfix(
-        mut self,
-        mut ctx: ResolverContext,
-        arena: GreenArena,
-        toks: List[_FlatTok],
-        idx: Int,
-        end: Int,
-        dest: ExprDest,
-    ) -> Tuple[_ExprVal, Int]:
-        """Parse postfix `.attr`, `[sub]`, `(args)`, `CALL_EXPR`, and `^` transfer chains."""
-        var pair = self._synth_atom(ctx, arena, toks, idx, end, dest)
-        var cur = pair[0].copy()
-        var pos = pair[1]
-
-        while pos < end:
-            var k = toks[pos].kind
-            if k == SyntaxKind.DOT:
-                # MLIR dialect/attribute/type literals (`__mlir_attr.`...``, `__mlir_type.`...``, `__mlir_op.pop.add`).
-                if _is_mlir_intrinsic_name(cur.type_name):
-                    var last_end = toks[pos].abs_end
-                    pos += 1
-                    while pos < end:
-                        var nk = toks[pos].kind
-                        if _is_ident_token_kind(nk) or nk == SyntaxKind.DOT:
-                            last_end = toks[pos].abs_end
-                            pos += 1
-                            continue
-                        if nk == SyntaxKind.SUBSCRIPT_LIST or nk == SyntaxKind.CALL_EXPR:
-                            last_end = toks[pos].abs_end
-                            pos += 1
-                            break
-                        break
-                    cur = _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, cur.abs_start, last_end
-                    )
-                    continue
-                if pos + 1 < end and _is_ident_token_kind(toks[pos + 1].kind):
-                    var mtok = toks[pos + 1].copy()
-                    var mname = _strip_backticks(_node_text(arena, mtok.handle))
-                    cur = self._check_attr_on_type(
-                        ctx, cur, mname, mtok.abs_start, mtok.abs_end
-                    )
-                    pos += 2
-                    continue
-                if pos + 1 < end and toks[pos + 1].kind == SyntaxKind.CALL_EXPR:
-                    cur = self._apply_call_expr_on_val(
-                        ctx, arena, cur, toks[pos + 1], True, dest
-                    )
-                    pos += 2
-                    continue
-                if pos + 1 < end and toks[pos + 1].kind == SyntaxKind.ATTR_EXPR:
-                    var akids = _collect_non_trivia(
-                        arena, toks[pos + 1].handle, toks[pos + 1].abs_start
-                    )
-                    if len(akids) > 0 and _is_ident_token_kind(akids[0].kind):
-                        var mname = _strip_backticks(
-                            _node_text(arena, akids[0].handle)
-                        )
-                        cur = self._check_attr_on_type(
-                            ctx, cur, mname, akids[0].abs_start, akids[0].abs_end
-                        )
-                    if case .some(cursor) = self.options.completion_cursor_offset:
-                        if cursor >= toks[pos + 1].abs_start:
-                            self._snapshot_completion(
-                                dest,
-                                member_prefix=String(""),
-                                receiver_type_name=cur.type_name,
-                            )
-                    pos += 2
-                    continue
-                if case .some(cursor) = self.options.completion_cursor_offset:
-                    if cursor >= toks[pos].abs_start:
-                        self._snapshot_completion(
-                            dest,
-                            member_prefix=String(""),
-                            receiver_type_name=cur.type_name,
-                        )
-                pos += 1
-                continue
-            if k == SyntaxKind.ARG_LIST:
-                cur = self._check_call(
-                    ctx,
-                    arena,
-                    cur,
-                    toks[pos].handle,
-                    toks[pos].abs_start,
-                    toks[pos].abs_end,
-                    dest,
-                )
-                pos += 1
-                continue
-            if k == SyntaxKind.CALL_EXPR:
-                cur = self._apply_call_expr_on_val(
-                    ctx, arena, cur, toks[pos], False, dest
-                )
-                pos += 1
-                continue
-            if k == SyntaxKind.SUBSCRIPT_LIST:
-                cur = self._apply_subscript_on_val(ctx, arena, cur, toks[pos])
-                pos += 1
-                continue
-            if k == SyntaxKind.L_BRACKET and _is_mlir_intrinsic_name(cur.type_name):
-                var close_b = _find_matching_delim(toks, pos, end)
-                if close_b > pos:
-                    cur = _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP,
-                        cur.abs_start,
-                        toks[close_b].abs_end,
-                    )
-                    pos = close_b + 1
-                    continue
-            if k == SyntaxKind.CARET:
-                # Transfer suffix `x^` preserves type and signals consume semantics; binary XOR stops postfix scan.
-                if _is_postfix_caret(toks, pos, end):
-                    cur.abs_end = toks[pos].abs_end
-                    cur.is_transfer = True
-                    pos += 1
-                    continue
-                break
-            break
-
-        return (cur^, pos)
-
-    def _synth_unary(
-        mut self,
-        mut ctx: ResolverContext,
-        arena: GreenArena,
-        toks: List[_FlatTok],
-        idx: Int,
-        end: Int,
-        dest: ExprDest,
-    ) -> Tuple[_ExprVal, Int]:
-        if idx >= end:
-            return (
-                _ExprVal.indet_val(
-                    IndeterminateReason.UPSTREAM_ERROR, UInt32(0), UInt32(0)
-                ),
-                end,
-            )
-        var k = toks[idx].kind
-        if k == SyntaxKind.KW_NOT:
-            var r = self._synth_unary(
-                ctx, arena, toks, idx + 1, end, ExprDest.null(ExprContext.BOOL_CONDITION)
-            )
-            var ty = self.body.ir.types.bool_type()
-            var val = _ExprVal(
-                type_id=ty,
-                type_name=String("Bool"),
-                abs_start=toks[idx].abs_start,
-                abs_end=r[0].abs_end,
-            )
-            return (val^, r[1])
-        if (
-            k == SyntaxKind.PLUS
-            or k == SyntaxKind.MINUS
-            or k == SyntaxKind.TILDE
-            or k == SyntaxKind.KW_AWAIT
-            or k == SyntaxKind.KW_REF
-            or k == SyntaxKind.KW_MUT
-            or k == SyntaxKind.KW_READ
-            or k == SyntaxKind.KW_VAR
-        ):
-            var r = self._synth_unary(ctx, arena, toks, idx + 1, end, dest)
-            var v = r[0].copy()
-            v.abs_start = toks[idx].abs_start
-            return (v^, r[1])
-        return self._synth_postfix(ctx, arena, toks, idx, end, dest)
 
     def _emit_binop(
         mut self,
@@ -8862,167 +8482,2706 @@ struct _BodyChecker(Deinitable, not Movable):
                     return True
         return False
 
-    def _synth_binop_prec(
-        mut self,
-        mut ctx: ResolverContext,
-        arena: GreenArena,
-        toks: List[_FlatTok],
-        idx: Int,
-        end: Int,
-        min_prec: Int,
-        dest: ExprDest,
-    ) -> Tuple[_ExprVal, Int]:
-        var lhs_dest = (
-            ExprDest.null(ExprContext.OPERATOR_OPERAND_VALUE)
-            if self._has_top_level_binop(toks, idx, end, min_prec)
-            else dest.copy()
-        )
-        var res = self._synth_unary(ctx, arena, toks, idx, end, lhs_dest)
-        var lhs = res[0].copy()
-        var pos = res[1]
-
-        while pos < end:
-            var op_k = toks[pos].kind
-            var is_not_in = (
-                op_k == SyntaxKind.KW_NOT
-                and pos + 1 < end
-                and toks[pos + 1].kind == SyntaxKind.KW_IN
-            )
-            var prec = (
-                self._binop_prec(SyntaxKind.KW_IN)
-                if is_not_in
-                else self._binop_prec(op_k)
-            )
-            if prec < min_prec:
-                break
-            pos += 1
-            # Handle compound `is not` and `not in`.
-            if op_k == SyntaxKind.KW_IS and pos < end and toks[pos].kind == SyntaxKind.KW_NOT:
-                pos += 1
-            elif is_not_in:
-                op_k = SyntaxKind.KW_IN
-                pos += 1
-            var next_min = prec if op_k == SyntaxKind.STAR_STAR else prec + 1
-            var rres = self._synth_binop_prec(
-                ctx,
-                arena,
-                toks,
-                pos,
-                end,
-                next_min,
-                ExprDest.null(ExprContext.OPERATOR_OPERAND_VALUE),
-            )
-            lhs = self._emit_binop(ctx, op_k, lhs, rres[0])
-            pos = rres[1]
-
-        return (lhs^, pos)
-
     def _synth_expr_slice(
         mut self,
         mut ctx: ResolverContext,
         arena: GreenArena,
-        toks: List[_FlatTok],
+        root_toks: List[_FlatTok],
         start: Int,
         end: Int,
         dest: ExprDest,
     ) -> _ExprVal:
-        """Bidirectionally synthesize/check `toks[start:end]` against `dest`."""
-        if start >= end:
-            return _ExprVal.indet_val(
-                IndeterminateReason.UPSTREAM_ERROR, UInt32(0), UInt32(0)
-            )
-        if not self._consume_fuel(toks[start].abs_start, toks[end - 1].abs_end):
-            return _ExprVal.indet_val(
-                IndeterminateReason.FUEL_EXHAUSTED,
-                toks[start].abs_start,
-                toks[end - 1].abs_end,
-            )
-        if self.expr_depth >= self.options.max_expr_nesting_depth or self.expr_depth >= 128:
-            self.body.mark_indeterminate(IndeterminateReason.UPSTREAM_ERROR)
-            if self.expr_depth >= self.options.max_expr_nesting_depth:
-                _ = self._emit_error(
-                    String("E_EXPR_TOO_DEEP"),
-                    String("expression is nested too deeply; split it into smaller expressions"),
-                    toks[start].abs_start,
-                    toks[start].abs_end,
-                )
-            return _ExprVal.error_val(toks[start].abs_start, toks[end - 1].abs_end)
-        self.expr_depth += 1
+        """Bidirectionally synthesize/check `root_toks[start:end]` iteratively with O(1) C-stack.
 
-        # Inline conditional expression: `a if cond else b`.
-        var if_i = _find_top_level_tok(toks, start, end, SyntaxKind.KW_IF)
-        if if_i > start:
-            var else_i = _find_top_level_tok(toks, if_i + 1, end, SyntaxKind.KW_ELSE)
-            if else_i > if_i:
-                var tval = self._synth_expr_slice(
-                    ctx, arena, toks, start, if_i, dest
-                )
-                _ = self._synth_expr_slice(
-                    ctx,
-                    arena,
-                    toks,
-                    if_i + 1,
-                    else_i,
-                    ExprDest.null(ExprContext.BOOL_CONDITION),
-                )
-                var fval = self._synth_expr_slice(
-                    ctx, arena, toks, else_i + 1, end, dest
-                )
-                self.expr_depth -= 1
-                if tval.type_name == fval.type_name:
-                    return tval^
-                return _ExprVal.indet_val(
-                    IndeterminateReason.SYMBOLIC_PARAM,
-                    toks[start].abs_start,
-                    toks[end - 1].abs_end,
-                )
+        # upstream: Mojo/lib/MojoParser/SharedState.cpp:checkExprTooDeep
+        # upstream: Mojo/lib/MojoParser/ParserExprs.cpp:parseExpression
+        """
+        var base_fp = len(self._expr_frames)
+        var base_tp = self._expr_tok_used
+        var base_sp = self._expr_segs_used
+        var base_cop = self._expr_call_ops_used
+        var base_iop = self._expr_ir_ops_used
+        var base_iap = self._expr_ir_arg_idxs_used
+        var base_itp = self._expr_ir_arg_xfers_used
+        var base_typ = self._expr_type_ids_used
+        var base_unp = self._expr_unary_used
+        var base_dp = self.expr_depth
+        if base_fp == 0:
+            self._expr_too_deep_diagnosed = False
 
-        # Walrus operator `name := expr`.
-        var wal_i = _find_top_level_tok(toks, start, end, SyntaxKind.COLON_EQ)
-        if wal_i > start:
-            var rhs = self._synth_expr_slice(
-                ctx, arena, toks, wal_i + 1, end, dest
+        self._expr_frames.append(
+            _ExprFrame(
+                kind=_EF_EXPR,
+                tok_id=-1,
+                start=start,
+                end=end,
+                dest=dest,
             )
-            if _is_ident_token_kind(toks[start].kind):
-                var nm = _strip_backticks(_node_text(arena, toks[start].handle))
-                self._bind_local(
-                    ctx,
-                    nm,
-                    rhs.type_id,
-                    rhs.type_name,
-                    rhs.decl_id,
-                    is_mut=True,
-                    abs_offset=toks[start].abs_start,
-                    length=toks[start].abs_end - toks[start].abs_start,
-                    is_indeterminate=rhs.is_indeterminate,
-                )
-                if nm.byte_length() > 0 and nm != "_":
-                    var wops = List[ValueId]()
-                    if rhs.value_id.is_valid():
-                        wops.append(rhs.value_id)
-                    var wsym = self.body.ir.intern_str(nm)
-                    _ = self._emit_body_op(
-                        self.cur_block,
-                        CoreOp.make(
-                            CoreOpKind.LIT_STORE,
-                            type_id=rhs.type_id,
-                            name_sym=wsym,
-                            span_start=toks[start].abs_start,
-                            span_end=toks[end - 1].abs_end,
-                        ),
-                        wops,
+        )
+        var res_val = _ExprVal()
+        var res_pos = start
+        var dummy_tok = _FlatTok(
+            GreenHandle.INVALID, SyntaxKind.TOK_EOF, UInt32(0), UInt32(0)
+        )
+
+        while len(self._expr_frames) > base_fp:
+            var frame = self._expr_frames.pop()
+            var fk = frame.kind
+
+            if fk == _EF_EXPR:
+                var s = frame.start
+                var e = frame.end
+                var tid = frame.tok_id
+                if s >= e:
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.UPSTREAM_ERROR, UInt32(0), UInt32(0)
                     )
-            self.expr_depth -= 1
-            return rhs^
+                    res_pos = e
+                    continue
+                var st = self._frame_tok(root_toks, tid, s)
+                var et = self._frame_tok(root_toks, tid, e - 1)
+                if not self._consume_fuel(st.abs_start, et.abs_end):
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.FUEL_EXHAUSTED,
+                        st.abs_start,
+                        et.abs_end,
+                    )
+                    res_pos = e
+                    continue
+                if self.expr_depth >= self.options.max_expr_nesting_depth:
+                    self._emit_expr_too_deep(st.abs_start, st.abs_end)
+                    res_val = _ExprVal.error_val(st.abs_start, et.abs_end)
+                    res_pos = e
+                    continue
+                self.expr_depth += 1
 
-        var res = self._synth_binop_prec(ctx, arena, toks, start, end, 1, dest)
-        var val = res[0].copy()
-        if dest.kind != ExprDestKind.NULL and dest.has_expected_name():
-            val = self._emit_and_check_conversion(
-                ctx, val, dest, toks[start].abs_start, toks[end - 1].abs_end
-            )
-        self.expr_depth -= 1
-        return val^
+                # Inline conditional expression: `a if cond else b`.
+                var if_i = (
+                    _find_top_level_tok(root_toks, s, e, SyntaxKind.KW_IF)
+                    if tid < 0
+                    else _find_top_level_tok(
+                        self._expr_tok_pool[tid], s, e, SyntaxKind.KW_IF
+                    )
+                )
+                if if_i > s:
+                    var else_i = (
+                        _find_top_level_tok(
+                            root_toks, if_i + 1, e, SyntaxKind.KW_ELSE
+                        )
+                        if tid < 0
+                        else _find_top_level_tok(
+                            self._expr_tok_pool[tid],
+                            if_i + 1,
+                            e,
+                            SyntaxKind.KW_ELSE,
+                        )
+                    )
+                    if else_i > if_i:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_IF_THEN,
+                                tok_id=tid,
+                                start=s,
+                                end=e,
+                                dest=frame.dest,
+                                depth_delta=UInt8(1),
+                                i0=if_i,
+                                i1=else_i,
+                                u0=st.abs_start,
+                                u1=et.abs_end,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=tid,
+                                start=s,
+                                end=if_i,
+                                dest=frame.dest,
+                            )
+                        )
+                        continue
+
+                # Walrus operator `name := expr`.
+                var wal_i = (
+                    _find_top_level_tok(root_toks, s, e, SyntaxKind.COLON_EQ)
+                    if tid < 0
+                    else _find_top_level_tok(
+                        self._expr_tok_pool[tid], s, e, SyntaxKind.COLON_EQ
+                    )
+                )
+                if wal_i > s:
+                    var wal_is_ident = _is_ident_token_kind(st.kind)
+                    var wal_nm = (
+                        _strip_backticks(_node_text(arena, st.handle))
+                        if wal_is_ident
+                        else String("")
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_WALRUS_DONE,
+                            depth_delta=UInt8(1),
+                            flags=UInt8(1) if wal_is_ident else UInt8(0),
+                            u0=st.abs_start,
+                            u1=st.abs_end,
+                            u2=et.abs_end,
+                            s0=wal_nm,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=wal_i + 1,
+                            end=e,
+                            dest=frame.dest,
+                        )
+                    )
+                    continue
+
+                if (
+                    frame.dest.kind != ExprDestKind.NULL
+                    and frame.dest.has_expected_name()
+                ):
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR_CONV,
+                            dest=frame.dest,
+                            depth_delta=UInt8(1),
+                            u0=st.abs_start,
+                            u1=et.abs_end,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_BINOP_START,
+                            tok_id=tid,
+                            start=s,
+                            end=e,
+                            dest=frame.dest,
+                            depth_delta=UInt8(0),
+                            i0=1,
+                        )
+                    )
+                else:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_BINOP_START,
+                            tok_id=tid,
+                            start=s,
+                            end=e,
+                            dest=frame.dest,
+                            depth_delta=UInt8(1),
+                            i0=1,
+                        )
+                    )
+                continue
+
+            if fk == _EF_EXPR_CONV:
+                res_val = self._emit_and_check_conversion(
+                    ctx, res_val, frame.dest, frame.u0, frame.u1
+                )
+                self.expr_depth -= Int(frame.depth_delta)
+                continue
+
+            if fk == _EF_IF_THEN:
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_IF_COND,
+                        tok_id=frame.tok_id,
+                        end=frame.end,
+                        dest=frame.dest,
+                        depth_delta=frame.depth_delta,
+                        i1=frame.i1,
+                        u0=frame.u0,
+                        u1=frame.u1,
+                        val0=res_val,
+                    )
+                )
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_EXPR,
+                        tok_id=frame.tok_id,
+                        start=frame.i0 + 1,
+                        end=frame.i1,
+                        dest=ExprDest.null(ExprContext.BOOL_CONDITION),
+                    )
+                )
+                continue
+
+            if fk == _EF_IF_COND:
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_IF_ELSE,
+                        depth_delta=frame.depth_delta,
+                        u0=frame.u0,
+                        u1=frame.u1,
+                        val0=frame.val0,
+                    )
+                )
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_EXPR,
+                        tok_id=frame.tok_id,
+                        start=frame.i1 + 1,
+                        end=frame.end,
+                        dest=frame.dest,
+                    )
+                )
+                continue
+
+            if fk == _EF_IF_ELSE:
+                self.expr_depth -= Int(frame.depth_delta)
+                if frame.val0.type_name == res_val.type_name:
+                    res_val = frame.val0.copy()
+                else:
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.SYMBOLIC_PARAM, frame.u0, frame.u1
+                    )
+                continue
+
+            if fk == _EF_WALRUS_DONE:
+                if frame.flags != UInt8(0):
+                    self._bind_local(
+                        ctx,
+                        frame.s0,
+                        res_val.type_id,
+                        res_val.type_name,
+                        res_val.decl_id,
+                        is_mut=True,
+                        abs_offset=frame.u0,
+                        length=frame.u1 - frame.u0,
+                        is_indeterminate=res_val.is_indeterminate,
+                    )
+                    if frame.s0.byte_length() > 0 and frame.s0 != "_":
+                        var wops = List[ValueId]()
+                        if res_val.value_id.is_valid():
+                            wops.append(res_val.value_id)
+                        var wsym = self.body.ir.intern_str(frame.s0)
+                        _ = self._emit_body_op(
+                            self.cur_block,
+                            CoreOp.make(
+                                CoreOpKind.LIT_STORE,
+                                type_id=res_val.type_id,
+                                name_sym=wsym,
+                                span_start=frame.u0,
+                                span_end=frame.u2,
+                            ),
+                            wops,
+                        )
+                self.expr_depth -= Int(frame.depth_delta)
+                continue
+
+            if fk == _EF_BINOP_START:
+                var tid = frame.tok_id
+                var idx = frame.start
+                var e = frame.end
+                var min_prec = frame.i0
+                var has_binop = (
+                    _has_top_level_binop_static(root_toks, idx, e, min_prec)
+                    if tid < 0
+                    else _has_top_level_binop_static(
+                        self._expr_tok_pool[tid], idx, e, min_prec
+                    )
+                )
+                var cur_dest = (
+                    ExprDest.null(ExprContext.OPERATOR_OPERAND_VALUE)
+                    if has_binop
+                    else frame.dest.copy()
+                )
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_BINOP_LOOP,
+                        tok_id=tid,
+                        end=e,
+                        dest=frame.dest,
+                        depth_delta=frame.depth_delta,
+                        flags=UInt8(0),
+                        i0=min_prec,
+                    )
+                )
+                # Scan unary prefix chain iteratively (O(1) C-stack even for 10,000 `-` tokens).
+                var saved_unp = self._expr_unary_used
+                var uid = -1
+                while idx < e:
+                    var ut = self._frame_tok(root_toks, tid, idx)
+                    var uk = ut.kind
+                    if uk == SyntaxKind.KW_NOT:
+                        if uid < 0:
+                            uid = self._alloc_unary_slot()
+                        self._expr_unary_pool[uid].append((True, ut.abs_start))
+                        cur_dest = ExprDest.null(ExprContext.BOOL_CONDITION)
+                        idx += 1
+                    elif (
+                        uk == SyntaxKind.PLUS
+                        or uk == SyntaxKind.MINUS
+                        or uk == SyntaxKind.TILDE
+                        or uk == SyntaxKind.KW_AWAIT
+                        or uk == SyntaxKind.KW_REF
+                        or uk == SyntaxKind.KW_MUT
+                        or uk == SyntaxKind.KW_READ
+                        or uk == SyntaxKind.KW_VAR
+                    ):
+                        if uid < 0:
+                            uid = self._alloc_unary_slot()
+                        self._expr_unary_pool[uid].append((False, ut.abs_start))
+                        idx += 1
+                    else:
+                        break
+                if uid >= 0:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_UNARY_APPLY,
+                            pool_id=uid,
+                            aux_id=saved_unp,
+                        )
+                    )
+                if idx >= e:
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.UPSTREAM_ERROR, UInt32(0), UInt32(0)
+                    )
+                    res_pos = e
+                    continue
+
+                var tok = self._frame_tok(root_toks, tid, idx)
+                var k = tok.kind
+                var a_s = tok.abs_start
+                var a_e = tok.abs_end
+
+                # Structured `CALL_EXPR` atom emitted by `mo_v4.syntax.parser`.
+                if k == SyntaxKind.CALL_EXPR:
+                    var saved_tp = self._expr_tok_used
+                    var ck_tid = self._alloc_tok_slot()
+                    _collect_non_trivia_into(
+                        arena, tok.handle, a_s, self._expr_tok_pool[ck_tid]
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_POSTFIX_LOOP,
+                            tok_id=tid,
+                            end=e,
+                            pos=idx + 1,
+                            dest=cur_dest,
+                        )
+                    )
+                    var ck_len = len(self._expr_tok_pool[ck_tid])
+                    if ck_len == 0:
+                        self._expr_tok_used = saved_tp
+                        res_val = _ExprVal.indet_val(
+                            IndeterminateReason.UPSTREAM_ERROR, a_s, a_e
+                        )
+                        continue
+                    var arg_idx = ck_len - 1
+                    var last_ck = self._expr_tok_pool[ck_tid][arg_idx].copy()
+                    if last_ck.kind == SyntaxKind.ARG_LIST and arg_idx >= 1:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_ATOM_CALL_AFTER_CALLEE,
+                                dest=cur_dest,
+                                u0=last_ck.abs_start,
+                                u1=a_e,
+                                h0=last_ck.handle,
+                                s_tp=saved_tp,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=ck_tid,
+                                start=0,
+                                end=arg_idx,
+                                dest=ExprDest.null(ExprContext.CALL_CALLEE_VALUE),
+                            )
+                        )
+                    else:
+                        self._expr_frames.append(
+                            _ExprFrame(kind=_EF_RELEASE_TOK, s_tp=saved_tp)
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=ck_tid,
+                                start=0,
+                                end=ck_len,
+                                dest=cur_dest,
+                            )
+                        )
+                    continue
+
+                # Structured `ATTR_EXPR` atom (partial `foo.` or completion cursor).
+                if k == SyntaxKind.ATTR_EXPR:
+                    var handled_comp = False
+                    if case .some(cursor) = self.options.completion_cursor_offset:
+                        if a_s <= cursor and cursor <= a_e:
+                            var lr = self._synth_leaf_atom(
+                                ctx,
+                                arena,
+                                tok,
+                                False,
+                                dummy_tok,
+                                idx,
+                                cur_dest,
+                            )
+                            res_val = lr[0].copy()
+                            res_pos = lr[1]
+                            if res_pos < e:
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POSTFIX_LOOP,
+                                        tok_id=tid,
+                                        end=e,
+                                        pos=res_pos,
+                                        dest=cur_dest,
+                                    )
+                                )
+                            handled_comp = True
+                    if handled_comp:
+                        continue
+                    var saved_tp = self._expr_tok_used
+                    var ak_tid = self._alloc_tok_slot()
+                    _collect_non_trivia_into(
+                        arena, tok.handle, a_s, self._expr_tok_pool[ak_tid]
+                    )
+                    var ak_len = len(self._expr_tok_pool[ak_tid])
+                    var dot_i = -1
+                    if ak_len >= 2:
+                        for i in range(ak_len):
+                            if self._expr_tok_pool[ak_tid][i].kind == SyntaxKind.DOT:
+                                dot_i = i
+                                break
+                    if ak_len >= 2 and dot_i > 0:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=idx + 1,
+                                dest=cur_dest,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_ATOM_ATTR_AFTER_BASE,
+                                tok_id=ak_tid,
+                                i0=dot_i,
+                                u0=a_s,
+                                u1=a_e,
+                                s_tp=saved_tp,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=ak_tid,
+                                start=0,
+                                end=dot_i,
+                                dest=ExprDest.null(
+                                    ExprContext.ATTRIBUTE_REF_BASE
+                                ),
+                            )
+                        )
+                    else:
+                        self._expr_tok_used = saved_tp
+                        res_val = _ExprVal.indet_val(
+                            IndeterminateReason.UPSTREAM_ERROR, a_s, a_e
+                        )
+                        res_pos = idx + 1
+                        if res_pos < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=res_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                    continue
+
+                # Function-type expression (`def[...](...) -> RetType`).
+                if k == SyntaxKind.KW_DEF or k == SyntaxKind.KW_FN:
+                    var fr: Tuple[_ExprVal, Int]
+                    if tid < 0:
+                        fr = self._synth_fn_type_atom(
+                            ctx, arena, root_toks, idx, e
+                        )
+                    else:
+                        var fn_slice = self._copy_frame_slice(
+                            root_toks, tid, idx, e
+                        )
+                        fr = self._synth_fn_type_atom(
+                            ctx, arena, fn_slice, 0, len(fn_slice)
+                        )
+                        fr = (fr[0].copy(), idx + fr[1])
+                    res_val = fr[0].copy()
+                    res_pos = fr[1]
+                    if res_pos < e:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=res_pos,
+                                dest=cur_dest,
+                            )
+                        )
+                    continue
+
+                # Lambda expression (`lambda x, y: expr`).
+                if k == SyntaxKind.KW_LAMBDA:
+                    var colon_i = (
+                        _find_top_level_tok(
+                            root_toks, idx + 1, e, SyntaxKind.COLON
+                        )
+                        if tid < 0
+                        else _find_top_level_tok(
+                            self._expr_tok_pool[tid],
+                            idx + 1,
+                            e,
+                            SyntaxKind.COLON,
+                        )
+                    )
+                    var lam_end_abs = self._frame_tok(root_toks, tid, e - 1).abs_end
+                    self._push_scope()
+                    if colon_i >= 0:
+                        if tid < 0:
+                            self._bind_lambda_params(
+                                ctx, arena, root_toks, idx, colon_i
+                            )
+                        else:
+                            var hdr_slice = self._copy_frame_slice(
+                                root_toks, tid, idx, colon_i
+                            )
+                            self._bind_lambda_params(
+                                ctx, arena, hdr_slice, 0, len(hdr_slice)
+                            )
+                        if colon_i + 1 < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=e,
+                                    dest=cur_dest,
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POP_SCOPE_RET_INDET,
+                                    flags=UInt8(1),
+                                    u0=a_s,
+                                    u1=lam_end_abs,
+                                    s0=String("lambda"),
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_EXPR,
+                                    tok_id=tid,
+                                    start=colon_i + 1,
+                                    end=e,
+                                    dest=ExprDest.null(ExprContext.CLOSURE),
+                                )
+                            )
+                            continue
+                    self._pop_scope()
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.UNSUPPORTED_OP,
+                        a_s,
+                        lam_end_abs,
+                        String("lambda"),
+                    )
+                    res_pos = e
+                    continue
+
+                # Parenthesized expression or tuple literal (unwrap nested single-expr parens iteratively).
+                if k == SyntaxKind.L_PAREN:
+                    var cur_idx = idx
+                    var cur_end = e
+                    var close_i = (
+                        _find_matching_delim(root_toks, cur_idx, cur_end)
+                        if tid < 0
+                        else _find_matching_delim(
+                            self._expr_tok_pool[tid], cur_idx, cur_end
+                        )
+                    )
+                    var outer_close = close_i
+                    var paren_hops = 0
+                    var hit_paren_limit = False
+                    var tmp_segs_id = self._alloc_segs_slot()
+                    var saved_tmp_sp = tmp_segs_id
+                    while (
+                        close_i > cur_idx
+                        and self._frame_tok(root_toks, tid, cur_idx).kind
+                        == SyntaxKind.L_PAREN
+                    ):
+                        if tid < 0:
+                            _split_top_level_commas_into(
+                                root_toks,
+                                cur_idx + 1,
+                                close_i,
+                                self._expr_segs_pool[tmp_segs_id],
+                            )
+                        else:
+                            _split_top_level_commas_into(
+                                self._expr_tok_pool[tid],
+                                cur_idx + 1,
+                                close_i,
+                                self._expr_segs_pool[tmp_segs_id],
+                            )
+                        if len(self._expr_segs_pool[tmp_segs_id]) != 1:
+                            break
+                        var is_ = self._expr_segs_pool[tmp_segs_id][0][0]
+                        var ie_ = self._expr_segs_pool[tmp_segs_id][0][1]
+                        if (
+                            ie_ > is_
+                            and self._frame_tok(root_toks, tid, is_).kind
+                            == SyntaxKind.L_PAREN
+                        ):
+                            var iclose = (
+                                _find_matching_delim(root_toks, is_, ie_)
+                                if tid < 0
+                                else _find_matching_delim(
+                                    self._expr_tok_pool[tid], is_, ie_
+                                )
+                            )
+                            if iclose == ie_ - 1:
+                                paren_hops += 1
+                                if (
+                                    self.expr_depth + paren_hops
+                                    > self.options.max_expr_nesting_depth
+                                ):
+                                    var itok = self._frame_tok(
+                                        root_toks, tid, is_
+                                    )
+                                    var ctok = self._frame_tok(
+                                        root_toks, tid, close_i
+                                    )
+                                    self._expr_segs_used = saved_tmp_sp
+                                    self._emit_expr_too_deep(
+                                        itok.abs_start, itok.abs_end
+                                    )
+                                    res_val = _ExprVal.error_val(
+                                        a_s, ctok.abs_end
+                                    )
+                                    res_pos = close_i + 1
+                                    hit_paren_limit = True
+                                    break
+                                cur_idx = is_
+                                cur_end = ie_
+                                close_i = iclose
+                                continue
+                        break
+                    if hit_paren_limit:
+                        if res_pos < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=res_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                        continue
+                    self._expr_segs_used = saved_tmp_sp
+                    # Handle parser CST shape `[L_PAREN, expr, CALL_EXPR(R_PAREN, ARG_LIST)]` for `(expr)(args)`.
+                    if (
+                        outer_close < 0
+                        and e - 1 > idx
+                        and self._frame_tok(root_toks, tid, e - 1).kind
+                        == SyntaxKind.CALL_EXPR
+                    ):
+                        var last_t = self._frame_tok(root_toks, tid, e - 1)
+                        var saved_tp = self._expr_tok_used
+                        var ck_tid = self._alloc_tok_slot()
+                        _collect_non_trivia_into(
+                            arena,
+                            last_t.handle,
+                            last_t.abs_start,
+                            self._expr_tok_pool[ck_tid],
+                        )
+                        var ck_len = len(self._expr_tok_pool[ck_tid])
+                        if (
+                            ck_len >= 2
+                            and self._expr_tok_pool[ck_tid][0].kind
+                            == SyntaxKind.R_PAREN
+                            and self._expr_tok_pool[ck_tid][ck_len - 1].kind
+                            == SyntaxKind.ARG_LIST
+                        ):
+                            var arg_tok = self._expr_tok_pool[ck_tid][
+                                ck_len - 1
+                            ].copy()
+                            self._expr_tok_used = saved_tp
+                            var seg_slot = self._alloc_segs_slot()
+                            if tid < 0:
+                                _split_top_level_commas_into(
+                                    root_toks,
+                                    idx + 1,
+                                    e - 1,
+                                    self._expr_segs_pool[seg_slot],
+                                )
+                            else:
+                                _split_top_level_commas_into(
+                                    self._expr_tok_pool[tid],
+                                    idx + 1,
+                                    e - 1,
+                                    self._expr_segs_pool[seg_slot],
+                                )
+                            var inner_cnt = len(self._expr_segs_pool[seg_slot])
+                            var in_s = (
+                                self._expr_segs_pool[seg_slot][0][0]
+                                if inner_cnt == 1
+                                else 0
+                            )
+                            var in_e = (
+                                self._expr_segs_pool[seg_slot][0][1]
+                                if inner_cnt == 1
+                                else 0
+                            )
+                            self._expr_segs_used = seg_slot
+                            if inner_cnt == 1:
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POSTFIX_LOOP,
+                                        tok_id=tid,
+                                        end=e,
+                                        pos=e,
+                                        dest=cur_dest,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_PAREN_CALL_AFTER_BASE,
+                                        dest=cur_dest,
+                                        u0=arg_tok.abs_start,
+                                        u1=last_t.abs_end,
+                                        h0=arg_tok.handle,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_EXPR,
+                                        tok_id=tid,
+                                        start=in_s,
+                                        end=in_e,
+                                        dest=cur_dest,
+                                    )
+                                )
+                            else:
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POSTFIX_LOOP,
+                                        tok_id=tid,
+                                        end=e,
+                                        pos=e,
+                                        dest=cur_dest,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_CALL_START,
+                                        dest=cur_dest,
+                                        u0=arg_tok.abs_start,
+                                        u1=last_t.abs_end,
+                                        h0=arg_tok.handle,
+                                        val0=_ExprVal.indet_val(
+                                            IndeterminateReason.UNSUPPORTED_OP,
+                                            a_s,
+                                            last_t.abs_end,
+                                        ),
+                                    )
+                                )
+                            continue
+                        self._expr_tok_used = saved_tp
+                    var r_end = close_i if close_i >= 0 else cur_end
+                    var r_abs_end = (
+                        self._frame_tok(root_toks, tid, r_end).abs_end
+                        if close_i >= 0
+                        else self._frame_tok(root_toks, tid, cur_end - 1).abs_end
+                    )
+                    var segs_id = self._alloc_segs_slot()
+                    if tid < 0:
+                        _split_top_level_commas_into(
+                            root_toks,
+                            cur_idx + 1,
+                            r_end,
+                            self._expr_segs_pool[segs_id],
+                        )
+                    else:
+                        _split_top_level_commas_into(
+                            self._expr_tok_pool[tid],
+                            cur_idx + 1,
+                            r_end,
+                            self._expr_segs_pool[segs_id],
+                        )
+                    var n_segs = len(self._expr_segs_pool[segs_id])
+                    if n_segs == 1:
+                        var s0 = self._expr_segs_pool[segs_id][0][0]
+                        var e0 = self._expr_segs_pool[segs_id][0][1]
+                        self._expr_segs_used = segs_id
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=outer_close + 1 if outer_close >= 0 else e,
+                                dest=cur_dest,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=tid,
+                                start=s0,
+                                end=e0,
+                                dest=cur_dest,
+                            )
+                        )
+                        continue
+                    var tup_next_pos = r_end + 1 if close_i >= 0 else e
+                    if n_segs == 0:
+                        self._expr_segs_used = segs_id
+                        var empty_tys = List[TypeId]()
+                        var tup_ty = self.body.ir.types.tuple_type(empty_tys)
+                        var tup_nm = self.body.ir.types.format_type(
+                            tup_ty, self.body.ir.strings
+                        )
+                        _ = self.body.record_expr(
+                            a_s, r_abs_end - a_s, tup_ty, tup_nm
+                        )
+                        res_val = _ExprVal(
+                            type_id=tup_ty,
+                            type_name=tup_nm,
+                            abs_start=a_s,
+                            abs_end=r_abs_end,
+                        )
+                        res_pos = tup_next_pos
+                        if res_pos < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=res_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                        continue
+                    var typ_id = self._alloc_type_ids_slot()
+                    var f_s0 = self._expr_segs_pool[segs_id][0][0]
+                    var f_e0 = self._expr_segs_pool[segs_id][0][1]
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_POSTFIX_LOOP,
+                            tok_id=tid,
+                            end=e,
+                            pos=tup_next_pos,
+                            dest=cur_dest,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_TUPLE_SEG_NEXT,
+                            tok_id=tid,
+                            i0=1,
+                            pool_id=segs_id,
+                            aux_id=typ_id,
+                            s_sp=segs_id,
+                            s_typ=typ_id,
+                            u0=a_s,
+                            u1=r_abs_end,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=f_s0,
+                            end=f_e0,
+                            dest=ExprDest.null(ExprContext.TUPLE_ELEMENT),
+                        )
+                    )
+                    continue
+
+                # List literal / comprehension `[...]` (`SUBSCRIPT_LIST` in CST).
+                if k == SyntaxKind.SUBSCRIPT_LIST or k == SyntaxKind.L_BRACKET:
+                    if k == SyntaxKind.SUBSCRIPT_LIST:
+                        var saved_tp = self._expr_tok_used
+                        var sk_tid = self._alloc_tok_slot()
+                        _collect_non_trivia_into(
+                            arena, tok.handle, a_s, self._expr_tok_pool[sk_tid]
+                        )
+                        var sk_len = len(self._expr_tok_pool[sk_tid])
+                        if sk_len > 0:
+                            var lo = (
+                                1
+                                if self._expr_tok_pool[sk_tid][0].kind
+                                == SyntaxKind.L_BRACKET
+                                else 0
+                            )
+                            var hi = (
+                                sk_len - 1
+                                if self._expr_tok_pool[sk_tid][sk_len - 1].kind
+                                == SyntaxKind.R_BRACKET
+                                else sk_len
+                            )
+                            var for_i = _find_top_level_tok(
+                                self._expr_tok_pool[sk_tid],
+                                lo,
+                                hi,
+                                SyntaxKind.KW_FOR,
+                            )
+                            if for_i > lo:
+                                self._push_scope()
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POSTFIX_LOOP,
+                                        tok_id=tid,
+                                        end=e,
+                                        pos=idx + 1,
+                                        dest=cur_dest,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POP_SCOPE_RET_INDET,
+                                        flags=UInt8(3),
+                                        s_tp=saved_tp,
+                                        u0=a_s,
+                                        u1=a_e,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_COMP_STEP,
+                                        tok_id=sk_tid,
+                                        pos=lo,
+                                        i0=0,
+                                        i1=for_i,
+                                        i2=hi,
+                                        aux_id=for_i,
+                                    )
+                                )
+                                continue
+                            var segs_id = self._alloc_segs_slot()
+                            _split_top_level_commas_into(
+                                self._expr_tok_pool[sk_tid],
+                                lo,
+                                hi,
+                                self._expr_segs_pool[segs_id],
+                            )
+                            if len(self._expr_segs_pool[segs_id]) > 0:
+                                var ls0 = self._expr_segs_pool[segs_id][0][0]
+                                var le0 = self._expr_segs_pool[segs_id][0][1]
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POSTFIX_LOOP,
+                                        tok_id=tid,
+                                        end=e,
+                                        pos=idx + 1,
+                                        dest=cur_dest,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_LIST_SEG_NEXT,
+                                        tok_id=sk_tid,
+                                        pool_id=segs_id,
+                                        i0=1,
+                                        s_tp=saved_tp,
+                                        s_sp=segs_id,
+                                        u0=a_s,
+                                        u1=a_e,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_EXPR,
+                                        tok_id=sk_tid,
+                                        start=ls0,
+                                        end=le0,
+                                        dest=ExprDest.null(
+                                            ExprContext.COLLECTION_LITERAL
+                                        ),
+                                    )
+                                )
+                                continue
+                            self._expr_segs_used = segs_id
+                        self._expr_tok_used = saved_tp
+                        res_val = _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, a_s, a_e
+                        )
+                        res_pos = idx + 1
+                        if res_pos < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=res_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                        continue
+                    var b_close = (
+                        _find_matching_delim(root_toks, idx, e)
+                        if tid < 0
+                        else _find_matching_delim(
+                            self._expr_tok_pool[tid], idx, e
+                        )
+                    )
+                    var b_end = b_close if b_close >= 0 else e
+                    var b_abs_end = (
+                        self._frame_tok(root_toks, tid, b_end).abs_end
+                        if b_close >= 0
+                        else self._frame_tok(root_toks, tid, e - 1).abs_end
+                    )
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.UNSUPPORTED_OP, a_s, b_abs_end
+                    )
+                    res_pos = b_end + 1 if b_close >= 0 else e
+                    if res_pos < e:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=res_pos,
+                                dest=cur_dest,
+                            )
+                        )
+                    continue
+
+                # Dict / set / struct literal `{...}` (incl. `{field = val, ...}` and comprehensions).
+                if k == SyntaxKind.L_BRACE:
+                    var close_i = (
+                        _find_matching_delim(root_toks, idx, e)
+                        if tid < 0
+                        else _find_matching_delim(
+                            self._expr_tok_pool[tid], idx, e
+                        )
+                    )
+                    var r_end = close_i if close_i >= 0 else e
+                    var r_abs_end = (
+                        self._frame_tok(root_toks, tid, r_end).abs_end
+                        if close_i >= 0
+                        else self._frame_tok(root_toks, tid, e - 1).abs_end
+                    )
+                    var br_next_pos = r_end + 1 if close_i >= 0 else e
+                    var for_i = (
+                        _find_top_level_tok(
+                            root_toks, idx + 1, r_end, SyntaxKind.KW_FOR
+                        )
+                        if tid < 0
+                        else _find_top_level_tok(
+                            self._expr_tok_pool[tid],
+                            idx + 1,
+                            r_end,
+                            SyntaxKind.KW_FOR,
+                        )
+                    )
+                    if for_i > idx + 1:
+                        var in_i = (
+                            _find_top_level_tok(
+                                root_toks, for_i + 1, r_end, SyntaxKind.KW_IN
+                            )
+                            if tid < 0
+                            else _find_top_level_tok(
+                                self._expr_tok_pool[tid],
+                                for_i + 1,
+                                r_end,
+                                SyntaxKind.KW_IN,
+                            )
+                        )
+                        if in_i > for_i + 1:
+                            var if_i = (
+                                _find_top_level_tok(
+                                    root_toks, in_i + 1, r_end, SyntaxKind.KW_IF
+                                )
+                                if tid < 0
+                                else _find_top_level_tok(
+                                    self._expr_tok_pool[tid],
+                                    in_i + 1,
+                                    r_end,
+                                    SyntaxKind.KW_IF,
+                                )
+                            )
+                            var iter_e = if_i if if_i > in_i else r_end
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=br_next_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_BRACE_COMP_AFTER_ITER,
+                                    tok_id=tid,
+                                    start=idx,
+                                    end=r_end,
+                                    i0=for_i,
+                                    i1=in_i,
+                                    i2=if_i,
+                                    u0=a_s,
+                                    u1=r_abs_end,
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_EXPR,
+                                    tok_id=tid,
+                                    start=in_i + 1,
+                                    end=iter_e,
+                                    dest=ExprDest.null(ExprContext.FOR_ITERATOR),
+                                )
+                            )
+                            continue
+                        res_val = _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, a_s, r_abs_end
+                        )
+                        res_pos = br_next_pos
+                        if res_pos < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=res_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                        continue
+                    var segs_id = self._alloc_segs_slot()
+                    if tid < 0:
+                        _split_top_level_commas_into(
+                            root_toks,
+                            idx + 1,
+                            r_end,
+                            self._expr_segs_pool[segs_id],
+                        )
+                    else:
+                        _split_top_level_commas_into(
+                            self._expr_tok_pool[tid],
+                            idx + 1,
+                            r_end,
+                            self._expr_segs_pool[segs_id],
+                        )
+                    if len(self._expr_segs_pool[segs_id]) == 0:
+                        self._expr_segs_used = segs_id
+                        res_val = _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, a_s, r_abs_end
+                        )
+                        res_pos = br_next_pos
+                        if res_pos < e:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_POSTFIX_LOOP,
+                                    tok_id=tid,
+                                    end=e,
+                                    pos=res_pos,
+                                    dest=cur_dest,
+                                )
+                            )
+                        continue
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_POSTFIX_LOOP,
+                            tok_id=tid,
+                            end=e,
+                            pos=br_next_pos,
+                            dest=cur_dest,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_BRACE_SEG_NEXT,
+                            tok_id=tid,
+                            pool_id=segs_id,
+                            i0=0,
+                            i1=0,
+                            s_sp=segs_id,
+                            u0=a_s,
+                            u1=r_abs_end,
+                        )
+                    )
+                    continue
+
+                # Non-recursive leaf atom (literals, `.Variant`, identifiers, keywords).
+                var has_next = idx + 1 < e
+                var next_tok = (
+                    self._frame_tok(root_toks, tid, idx + 1)
+                    if has_next
+                    else dummy_tok.copy()
+                )
+                var pair = self._synth_leaf_atom(
+                    ctx, arena, tok, has_next, next_tok, idx, cur_dest
+                )
+                res_val = pair[0].copy()
+                res_pos = pair[1]
+                if res_pos < e:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_POSTFIX_LOOP,
+                            tok_id=tid,
+                            end=e,
+                            pos=res_pos,
+                            dest=cur_dest,
+                        )
+                    )
+                continue
+
+            if fk == _EF_UNARY_APPLY:
+                var uid = frame.pool_id
+                for ui in range(len(self._expr_unary_pool[uid]) - 1, -1, -1):
+                    var uentry = self._expr_unary_pool[uid][ui]
+                    if uentry[0]:
+                        var ty = self.body.ir.types.bool_type()
+                        res_val = _ExprVal(
+                            type_id=ty,
+                            type_name=String("Bool"),
+                            abs_start=uentry[1],
+                            abs_end=res_val.abs_end,
+                        )
+                    else:
+                        res_val.abs_start = uentry[1]
+                self._expr_unary_used = frame.aux_id
+                continue
+
+            if fk == _EF_POSTFIX_LOOP:
+                var tid = frame.tok_id
+                var pos = frame.pos
+                var e = frame.end
+                var cur = res_val.copy()
+                var pushed_child = False
+                while pos < e:
+                    var pt = self._frame_tok(root_toks, tid, pos)
+                    var pk = pt.kind
+                    if pk == SyntaxKind.DOT:
+                        # MLIR dialect/attribute/type literals.
+                        if _is_mlir_intrinsic_name(cur.type_name):
+                            var last_end = pt.abs_end
+                            pos += 1
+                            while pos < e:
+                                var nt = self._frame_tok(root_toks, tid, pos)
+                                var nk = nt.kind
+                                if _is_ident_token_kind(nk) or nk == SyntaxKind.DOT:
+                                    last_end = nt.abs_end
+                                    pos += 1
+                                    continue
+                                if (
+                                    nk == SyntaxKind.SUBSCRIPT_LIST
+                                    or nk == SyntaxKind.CALL_EXPR
+                                ):
+                                    last_end = nt.abs_end
+                                    pos += 1
+                                    break
+                                break
+                            cur = _ExprVal.indet_val(
+                                IndeterminateReason.UNSUPPORTED_OP,
+                                cur.abs_start,
+                                last_end,
+                            )
+                            continue
+                        if pos + 1 < e:
+                            var nt = self._frame_tok(root_toks, tid, pos + 1)
+                            if _is_ident_token_kind(nt.kind):
+                                var mname = _strip_backticks(
+                                    _node_text(arena, nt.handle)
+                                )
+                                cur = self._check_attr_on_type(
+                                    ctx, cur, mname, nt.abs_start, nt.abs_end
+                                )
+                                pos += 2
+                                continue
+                            if nt.kind == SyntaxKind.CALL_EXPR:
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_POSTFIX_LOOP,
+                                        tok_id=tid,
+                                        end=e,
+                                        pos=pos + 2,
+                                        dest=frame.dest,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_CALL_EXPR_ENTER,
+                                        dest=frame.dest,
+                                        flags=UInt8(1),
+                                        u0=nt.abs_start,
+                                        u1=nt.abs_end,
+                                        h0=nt.handle,
+                                        val0=cur,
+                                    )
+                                )
+                                pushed_child = True
+                                break
+                            if nt.kind == SyntaxKind.ATTR_EXPR:
+                                var akids = _collect_non_trivia(
+                                    arena, nt.handle, nt.abs_start
+                                )
+                                if len(akids) > 0 and _is_ident_token_kind(
+                                    akids[0].kind
+                                ):
+                                    var mname = _strip_backticks(
+                                        _node_text(arena, akids[0].handle)
+                                    )
+                                    cur = self._check_attr_on_type(
+                                        ctx,
+                                        cur,
+                                        mname,
+                                        akids[0].abs_start,
+                                        akids[0].abs_end,
+                                    )
+                                if case .some(cursor) = (
+                                    self.options.completion_cursor_offset
+                                ):
+                                    if cursor >= nt.abs_start:
+                                        self._snapshot_completion(
+                                            frame.dest,
+                                            member_prefix=String(""),
+                                            receiver_type_name=cur.type_name,
+                                        )
+                                pos += 2
+                                continue
+                        if case .some(cursor) = (
+                            self.options.completion_cursor_offset
+                        ):
+                            if cursor >= pt.abs_start:
+                                self._snapshot_completion(
+                                    frame.dest,
+                                    member_prefix=String(""),
+                                    receiver_type_name=cur.type_name,
+                                )
+                        pos += 1
+                        continue
+                    if pk == SyntaxKind.ARG_LIST:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=pos + 1,
+                                dest=frame.dest,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_CALL_START,
+                                dest=frame.dest,
+                                u0=pt.abs_start,
+                                u1=pt.abs_end,
+                                h0=pt.handle,
+                                val0=cur,
+                            )
+                        )
+                        pushed_child = True
+                        break
+                    if pk == SyntaxKind.CALL_EXPR:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=pos + 1,
+                                dest=frame.dest,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_CALL_EXPR_ENTER,
+                                dest=frame.dest,
+                                flags=UInt8(0),
+                                u0=pt.abs_start,
+                                u1=pt.abs_end,
+                                h0=pt.handle,
+                                val0=cur,
+                            )
+                        )
+                        pushed_child = True
+                        break
+                    if pk == SyntaxKind.SUBSCRIPT_LIST:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_POSTFIX_LOOP,
+                                tok_id=tid,
+                                end=e,
+                                pos=pos + 1,
+                                dest=frame.dest,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_SUBSCRIPT_START,
+                                u0=pt.abs_start,
+                                u1=pt.abs_end,
+                                h0=pt.handle,
+                                op_k=pt.kind,
+                                val0=cur,
+                            )
+                        )
+                        pushed_child = True
+                        break
+                    if pk == SyntaxKind.L_BRACKET and _is_mlir_intrinsic_name(
+                        cur.type_name
+                    ):
+                        var close_b = (
+                            _find_matching_delim(root_toks, pos, e)
+                            if tid < 0
+                            else _find_matching_delim(
+                                self._expr_tok_pool[tid], pos, e
+                            )
+                        )
+                        if close_b > pos:
+                            var cbt = self._frame_tok(root_toks, tid, close_b)
+                            cur = _ExprVal.indet_val(
+                                IndeterminateReason.UNSUPPORTED_OP,
+                                cur.abs_start,
+                                cbt.abs_end,
+                            )
+                            pos = close_b + 1
+                            continue
+                    if pk == SyntaxKind.CARET:
+                        var is_pf = (
+                            _is_postfix_caret(root_toks, pos, e)
+                            if tid < 0
+                            else _is_postfix_caret(
+                                self._expr_tok_pool[tid], pos, e
+                            )
+                        )
+                        if is_pf:
+                            cur.abs_end = pt.abs_end
+                            cur.is_transfer = True
+                            pos += 1
+                            continue
+                        break
+                    break
+                if not pushed_child:
+                    res_val = cur^
+                    res_pos = pos
+                continue
+
+            if fk == _EF_CALL_EXPR_ENTER:
+                var saved_tp = self._expr_tok_used
+                var ck_tid = self._alloc_tok_slot()
+                _collect_non_trivia_into(
+                    arena, frame.h0, frame.u0, self._expr_tok_pool[ck_tid]
+                )
+                var ck_len = len(self._expr_tok_pool[ck_tid])
+                if ck_len == 0:
+                    self._expr_tok_used = saved_tp
+                    res_val = frame.val0.copy()
+                    continue
+                var arg_idx = ck_len - 1
+                var has_args = (
+                    self._expr_tok_pool[ck_tid][arg_idx].kind
+                    == SyntaxKind.ARG_LIST
+                )
+                var prefix_end = arg_idx if has_args else ck_len
+                self._expr_frames.append(
+                    _ExprFrame(kind=_EF_RELEASE_TOK, s_tp=saved_tp)
+                )
+                res_val = frame.val0.copy()
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_CALL_EXPR_LOOP,
+                        tok_id=ck_tid,
+                        pos=0,
+                        end=prefix_end,
+                        i0=arg_idx,
+                        flags=frame.flags | (UInt8(2) if has_args else UInt8(0)),
+                        u1=frame.u1,
+                        dest=frame.dest,
+                    )
+                )
+                continue
+
+            if fk == _EF_CALL_EXPR_LOOP:
+                var ck_tid = frame.tok_id
+                var pi = frame.pos
+                var prefix_end = frame.end
+                var after_dot = (frame.flags & UInt8(1)) != UInt8(0)
+                var has_args = (frame.flags & UInt8(2)) != UInt8(0)
+                var cur = res_val.copy()
+                var pushed_child = False
+                if after_dot and pi < prefix_end:
+                    var c0 = self._expr_tok_pool[ck_tid][pi].copy()
+                    if _is_ident_token_kind(c0.kind):
+                        var mname = _strip_backticks(
+                            _node_text(arena, c0.handle)
+                        )
+                        cur = self._check_attr_on_type(
+                            ctx, cur, mname, c0.abs_start, c0.abs_end
+                        )
+                        pi += 1
+                    elif c0.kind == SyntaxKind.CALL_EXPR:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_CALL_EXPR_LOOP,
+                                tok_id=ck_tid,
+                                pos=pi + 1,
+                                end=prefix_end,
+                                i0=frame.i0,
+                                flags=frame.flags & UInt8(2),
+                                u1=frame.u1,
+                                dest=frame.dest,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_CALL_EXPR_ENTER,
+                                dest=frame.dest,
+                                flags=UInt8(1),
+                                u0=c0.abs_start,
+                                u1=c0.abs_end,
+                                h0=c0.handle,
+                                val0=cur,
+                            )
+                        )
+                        pushed_child = True
+                if not pushed_child:
+                    while pi < prefix_end:
+                        var cp = self._expr_tok_pool[ck_tid][pi].copy()
+                        var pk = cp.kind
+                        if pk == SyntaxKind.SUBSCRIPT_LIST:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_CALL_EXPR_LOOP,
+                                    tok_id=ck_tid,
+                                    pos=pi + 1,
+                                    end=prefix_end,
+                                    i0=frame.i0,
+                                    flags=frame.flags & UInt8(2),
+                                    u1=frame.u1,
+                                    dest=frame.dest,
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_SUBSCRIPT_START,
+                                    u0=cp.abs_start,
+                                    u1=cp.abs_end,
+                                    h0=cp.handle,
+                                    op_k=cp.kind,
+                                    val0=cur,
+                                )
+                            )
+                            pushed_child = True
+                            break
+                        elif pk == SyntaxKind.CALL_EXPR:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_CALL_EXPR_LOOP,
+                                    tok_id=ck_tid,
+                                    pos=pi + 1,
+                                    end=prefix_end,
+                                    i0=frame.i0,
+                                    flags=frame.flags & UInt8(2),
+                                    u1=frame.u1,
+                                    dest=frame.dest,
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_CALL_EXPR_ENTER,
+                                    dest=frame.dest,
+                                    flags=UInt8(0),
+                                    u0=cp.abs_start,
+                                    u1=cp.abs_end,
+                                    h0=cp.handle,
+                                    val0=cur,
+                                )
+                            )
+                            pushed_child = True
+                            break
+                        elif pk == SyntaxKind.DOT and pi + 1 < prefix_end:
+                            var np = self._expr_tok_pool[ck_tid][pi + 1].copy()
+                            if _is_ident_token_kind(np.kind):
+                                var mname = _strip_backticks(
+                                    _node_text(arena, np.handle)
+                                )
+                                cur = self._check_attr_on_type(
+                                    ctx, cur, mname, np.abs_start, np.abs_end
+                                )
+                                pi += 2
+                                continue
+                            elif np.kind == SyntaxKind.CALL_EXPR:
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_CALL_EXPR_LOOP,
+                                        tok_id=ck_tid,
+                                        pos=pi + 2,
+                                        end=prefix_end,
+                                        i0=frame.i0,
+                                        flags=frame.flags & UInt8(2),
+                                        u1=frame.u1,
+                                        dest=frame.dest,
+                                    )
+                                )
+                                self._expr_frames.append(
+                                    _ExprFrame(
+                                        kind=_EF_CALL_EXPR_ENTER,
+                                        dest=frame.dest,
+                                        flags=UInt8(1),
+                                        u0=np.abs_start,
+                                        u1=np.abs_end,
+                                        h0=np.handle,
+                                        val0=cur,
+                                    )
+                                )
+                                pushed_child = True
+                                break
+                        elif pk == SyntaxKind.ARG_LIST:
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_CALL_EXPR_LOOP,
+                                    tok_id=ck_tid,
+                                    pos=pi + 1,
+                                    end=prefix_end,
+                                    i0=frame.i0,
+                                    flags=frame.flags & UInt8(2),
+                                    u1=frame.u1,
+                                    dest=frame.dest,
+                                )
+                            )
+                            self._expr_frames.append(
+                                _ExprFrame(
+                                    kind=_EF_CALL_START,
+                                    dest=frame.dest,
+                                    u0=cp.abs_start,
+                                    u1=cp.abs_end,
+                                    h0=cp.handle,
+                                    val0=cur,
+                                )
+                            )
+                            pushed_child = True
+                            break
+                        elif pk == SyntaxKind.CARET:
+                            if _is_postfix_caret(
+                                self._expr_tok_pool[ck_tid], pi, prefix_end
+                            ):
+                                cur.abs_end = cp.abs_end
+                                cur.is_transfer = True
+                            else:
+                                break
+                        pi += 1
+                if not pushed_child:
+                    if has_args:
+                        var atok = self._expr_tok_pool[ck_tid][frame.i0].copy()
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_CALL_START,
+                                dest=frame.dest,
+                                u0=atok.abs_start,
+                                u1=frame.u1,
+                                h0=atok.handle,
+                                val0=cur,
+                            )
+                        )
+                    else:
+                        res_val = cur^
+                continue
+
+            if fk == _EF_CALL_START:
+                var s_tp = self._expr_tok_used
+                var s_sp = self._expr_segs_used
+                var s_cop = self._expr_call_ops_used
+                var s_iop = self._expr_ir_ops_used
+                var s_iap = self._expr_ir_arg_idxs_used
+                var s_itp = self._expr_ir_arg_xfers_used
+                var raw_tid = self._alloc_tok_slot()
+                _collect_non_trivia_into(
+                    arena, frame.h0, frame.u0, self._expr_tok_pool[raw_tid]
+                )
+                var raw_len = len(self._expr_tok_pool[raw_tid])
+                var inner_start = 0
+                var inner_end = raw_len
+                if (
+                    inner_start < inner_end
+                    and self._expr_tok_pool[raw_tid][inner_start].kind
+                    == SyntaxKind.L_PAREN
+                ):
+                    inner_start += 1
+                if (
+                    inner_end > inner_start
+                    and self._expr_tok_pool[raw_tid][inner_end - 1].kind
+                    == SyntaxKind.R_PAREN
+                ):
+                    inner_end -= 1
+                var segs_id = self._alloc_segs_slot()
+                _split_top_level_commas_into(
+                    self._expr_tok_pool[raw_tid],
+                    inner_start,
+                    inner_end,
+                    self._expr_segs_pool[segs_id],
+                )
+                var cop_id = self._alloc_call_ops_slot()
+                var iop_id = self._alloc_ir_ops_slot()
+                var iap_id = self._alloc_ir_arg_idxs_slot()
+                var itp_id = self._alloc_ir_arg_xfers_slot()
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_CALL_ARG_NEXT,
+                        tok_id=raw_tid,
+                        i0=0,
+                        i1=cop_id,
+                        i2=iop_id,
+                        pool_id=segs_id,
+                        aux_id=iap_id,
+                        aux2=itp_id,
+                        s_tp=s_tp,
+                        s_sp=s_sp,
+                        s_cop=s_cop,
+                        s_iop=s_iop,
+                        s_iap=s_iap,
+                        s_itp=s_itp,
+                        u1=frame.u1,
+                        flags=UInt8(0),
+                        val0=frame.val0,
+                    )
+                )
+                continue
+
+            if fk == _EF_CALL_ARG_NEXT:
+                var raw_tid = frame.tok_id
+                var segs_id = frame.pool_id
+                var cop_id = frame.i1
+                var iop_id = frame.i2
+                var iap_id = frame.aux_id
+                var itp_id = frame.aux2
+                var flags = frame.flags
+                var any_err = (flags & UInt8(8)) != UInt8(0)
+                var any_indet = (flags & UInt8(16)) != UInt8(0)
+                if (flags & UInt8(4)) != UInt8(0):
+                    var is_star = (flags & UInt8(1)) != UInt8(0)
+                    var is_dstar = (flags & UInt8(2)) != UInt8(0)
+                    var kw_name: Optional[SymId] = None
+                    if (flags & UInt8(32)) != UInt8(0):
+                        kw_name = Optional(SymId(frame.u2))
+                    if res_val.is_error or res_val.type_id == ERROR_TYPE_ID:
+                        any_err = True
+                    if res_val.is_indeterminate or (
+                        res_val.is_callable_fn and not res_val.type_id.is_valid()
+                    ):
+                        any_indet = True
+                    var op_idx = len(self._expr_call_ops_pool[cop_id])
+                    if res_val.value_id.is_valid():
+                        self._expr_ir_ops_pool[iop_id].append(res_val.value_id)
+                        self._expr_ir_arg_idxs_pool[iap_id].append(op_idx)
+                        self._expr_ir_arg_xfers_pool[itp_id].append(
+                            res_val.is_transfer
+                        )
+                    var a_pos = self.line_index_ptr[].line_col(res_val.abs_start)
+                    var node_id = NodeId(self.body.alloc_node_id())
+                    self._expr_call_ops_pool[cop_id].append(
+                        CallOperand(
+                            expr_node=node_id,
+                            name=kw_name,
+                            type_id=res_val.type_id,
+                            convention=ArgConvention.READ,
+                            is_variadic=False,
+                            is_starred=is_star,
+                            name_str=frame.s0,
+                            is_double_starred=is_dstar,
+                            is_rvalue=not res_val.is_mut,
+                            is_mutable=res_val.is_mut,
+                            span=TextSpan(
+                                self.file_path,
+                                res_val.abs_start,
+                                res_val.abs_end,
+                                a_pos[0],
+                                a_pos[1],
+                            ),
+                        )
+                    )
+                var ai = frame.i0
+                var n_segs = len(self._expr_segs_pool[segs_id])
+                var pushed_arg = False
+                while ai < n_segs:
+                    var s = self._expr_segs_pool[segs_id][ai][0]
+                    var e = self._expr_segs_pool[segs_id][ai][1]
+                    if s >= e:
+                        ai += 1
+                        continue
+                    var next_flags = UInt8(4)
+                    if any_err:
+                        next_flags |= UInt8(8)
+                    if any_indet:
+                        next_flags |= UInt8(16)
+                    var kw_str = String("")
+                    var kw_raw = UInt32(0)
+                    var val_s = s
+                    var t0 = self._expr_tok_pool[raw_tid][val_s].copy()
+                    if t0.kind == SyntaxKind.STAR_STAR:
+                        next_flags |= UInt8(2)
+                        val_s += 1
+                    elif t0.kind == SyntaxKind.STAR:
+                        next_flags |= UInt8(1)
+                        val_s += 1
+                    elif (
+                        val_s + 1 < e
+                        and _is_ident_token_kind(t0.kind)
+                        and self._expr_tok_pool[raw_tid][val_s + 1].kind
+                        == SyntaxKind.EQUAL
+                    ):
+                        kw_str = _node_text(arena, t0.handle)
+                        kw_raw = ctx.intern_sym(kw_str).raw
+                        next_flags |= UInt8(32)
+                        val_s += 2
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_CALL_ARG_NEXT,
+                            tok_id=raw_tid,
+                            i0=ai + 1,
+                            i1=cop_id,
+                            i2=iop_id,
+                            pool_id=segs_id,
+                            aux_id=iap_id,
+                            aux2=itp_id,
+                            s_tp=frame.s_tp,
+                            s_sp=frame.s_sp,
+                            s_cop=frame.s_cop,
+                            s_iop=frame.s_iop,
+                            s_iap=frame.s_iap,
+                            s_itp=frame.s_itp,
+                            u1=frame.u1,
+                            u2=kw_raw,
+                            flags=next_flags,
+                            val0=frame.val0,
+                            s0=kw_str,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=raw_tid,
+                            start=val_s,
+                            end=e,
+                            dest=ExprDest.null(ExprContext.CALL_ARG_VALUE),
+                        )
+                    )
+                    pushed_arg = True
+                    break
+                if not pushed_arg:
+                    var ops = List[CallOperand]()
+                    var iops = List[ValueId]()
+                    var iidxs = List[Int]()
+                    var ixfers = List[Bool]()
+                    swap(ops, self._expr_call_ops_pool[cop_id])
+                    swap(iops, self._expr_ir_ops_pool[iop_id])
+                    swap(iidxs, self._expr_ir_arg_idxs_pool[iap_id])
+                    swap(ixfers, self._expr_ir_arg_xfers_pool[itp_id])
+                    res_val = self._finish_check_call(
+                        ctx,
+                        arena,
+                        frame.val0,
+                        frame.u1,
+                        ops,
+                        iops,
+                        iidxs,
+                        ixfers,
+                        any_err,
+                        any_indet,
+                    )
+                    swap(ops, self._expr_call_ops_pool[cop_id])
+                    swap(iops, self._expr_ir_ops_pool[iop_id])
+                    swap(iidxs, self._expr_ir_arg_idxs_pool[iap_id])
+                    swap(ixfers, self._expr_ir_arg_xfers_pool[itp_id])
+                    self._expr_tok_used = frame.s_tp
+                    self._expr_segs_used = frame.s_sp
+                    self._expr_call_ops_used = frame.s_cop
+                    self._expr_ir_ops_used = frame.s_iop
+                    self._expr_ir_arg_idxs_used = frame.s_iap
+                    self._expr_ir_arg_xfers_used = frame.s_itp
+                continue
+
+            if fk == _EF_SUBSCRIPT_START:
+                if _is_mlir_intrinsic_name(frame.val0.type_name):
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.UNSUPPORTED_OP,
+                        frame.val0.abs_start,
+                        frame.u1,
+                    )
+                    continue
+                var s_tp = self._expr_tok_used
+                var s_sp = self._expr_segs_used
+                var sk_tid = self._alloc_tok_slot()
+                _collect_non_trivia_into(
+                    arena, frame.h0, frame.u0, self._expr_tok_pool[sk_tid]
+                )
+                var sk_len = len(self._expr_tok_pool[sk_tid])
+                var lo = (
+                    1
+                    if (
+                        sk_len > 0
+                        and self._expr_tok_pool[sk_tid][0].kind
+                        == SyntaxKind.L_BRACKET
+                    )
+                    else 0
+                )
+                var hi = (
+                    sk_len - 1
+                    if (
+                        sk_len > 0
+                        and self._expr_tok_pool[sk_tid][sk_len - 1].kind
+                        == SyntaxKind.R_BRACKET
+                    )
+                    else sk_len
+                )
+                var segs_id = self._alloc_segs_slot()
+                _split_top_level_commas_into(
+                    self._expr_tok_pool[sk_tid],
+                    lo,
+                    hi,
+                    self._expr_segs_pool[segs_id],
+                )
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_SUBSCRIPT_SEG_NEXT,
+                        tok_id=sk_tid,
+                        pool_id=segs_id,
+                        i0=0,
+                        i1=0,
+                        s_tp=s_tp,
+                        s_sp=s_sp,
+                        u0=frame.u0,
+                        u1=frame.u1,
+                        h0=frame.h0,
+                        op_k=frame.op_k,
+                        val0=frame.val0,
+                    )
+                )
+                continue
+
+            if fk == _EF_SUBSCRIPT_SEG_NEXT:
+                var sk_tid = frame.tok_id
+                var segs_id = frame.pool_id
+                var si = frame.i0
+                var pos_type_args = frame.i1
+                var n_segs = len(self._expr_segs_pool[segs_id])
+                var pushed_seg = False
+                while si < n_segs:
+                    var s = self._expr_segs_pool[segs_id][si][0]
+                    var e = self._expr_segs_pool[segs_id][si][1]
+                    if s >= e:
+                        si += 1
+                        continue
+                    var is_kw_param = False
+                    if (
+                        s + 1 < e
+                        and _is_ident_token_kind(
+                            self._expr_tok_pool[sk_tid][s].kind
+                        )
+                        and self._expr_tok_pool[sk_tid][s + 1].kind
+                        == SyntaxKind.EQUAL
+                    ):
+                        is_kw_param = True
+                        s += 2
+                    if not is_kw_param:
+                        pos_type_args += 1
+                    if s >= e:
+                        si += 1
+                        continue
+                    if e - s == 1 and _is_ident_token_kind(
+                        self._expr_tok_pool[sk_tid][s].kind
+                    ):
+                        if (
+                            _node_text(
+                                arena, self._expr_tok_pool[sk_tid][s].handle
+                            )
+                            == "_"
+                        ):
+                            si += 1
+                            continue
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_SUBSCRIPT_SEG_NEXT,
+                            tok_id=sk_tid,
+                            pool_id=segs_id,
+                            i0=si + 1,
+                            i1=pos_type_args,
+                            s_tp=frame.s_tp,
+                            s_sp=frame.s_sp,
+                            u0=frame.u0,
+                            u1=frame.u1,
+                            h0=frame.h0,
+                            op_k=frame.op_k,
+                            val0=frame.val0,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=sk_tid,
+                            start=s,
+                            end=e,
+                            dest=ExprDest.null(ExprContext.SUBSCRIPT),
+                        )
+                    )
+                    pushed_seg = True
+                    break
+                if not pushed_seg:
+                    var skids = List[_FlatTok]()
+                    var segs = List[Tuple[Int, Int]]()
+                    swap(skids, self._expr_tok_pool[sk_tid])
+                    swap(segs, self._expr_segs_pool[segs_id])
+                    var sub_tok = _FlatTok(
+                        frame.h0, frame.op_k, frame.u0, frame.u1
+                    )
+                    res_val = self._finish_apply_subscript_on_val(
+                        ctx,
+                        arena,
+                        frame.val0,
+                        sub_tok,
+                        skids,
+                        segs,
+                        pos_type_args,
+                    )
+                    swap(skids, self._expr_tok_pool[sk_tid])
+                    swap(segs, self._expr_segs_pool[segs_id])
+                    self._expr_tok_used = frame.s_tp
+                    self._expr_segs_used = frame.s_sp
+                continue
+
+            if fk == _EF_ATOM_CALL_AFTER_CALLEE:
+                self._expr_tok_used = frame.s_tp
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_CALL_START,
+                        dest=frame.dest,
+                        u0=frame.u0,
+                        u1=frame.u1,
+                        h0=frame.h0,
+                        val0=res_val,
+                    )
+                )
+                continue
+
+            if fk == _EF_ATOM_ATTR_AFTER_BASE:
+                var ak_tid = frame.tok_id
+                var dot_i = frame.i0
+                if dot_i + 1 < len(self._expr_tok_pool[ak_tid]):
+                    var mt = self._expr_tok_pool[ak_tid][dot_i + 1].copy()
+                    if _is_ident_token_kind(mt.kind):
+                        var mname = _strip_backticks(
+                            _node_text(arena, mt.handle)
+                        )
+                        res_val = self._check_attr_on_type(
+                            ctx, res_val, mname, mt.abs_start, mt.abs_end
+                        )
+                        self._expr_tok_used = frame.s_tp
+                        continue
+                self._expr_tok_used = frame.s_tp
+                res_val = _ExprVal.indet_val(
+                    IndeterminateReason.UPSTREAM_ERROR, frame.u0, frame.u1
+                )
+                continue
+
+            if fk == _EF_PAREN_CALL_AFTER_BASE:
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_CALL_START,
+                        dest=frame.dest,
+                        u0=frame.u0,
+                        u1=frame.u1,
+                        h0=frame.h0,
+                        val0=res_val,
+                    )
+                )
+                continue
+
+            if fk == _EF_TUPLE_SEG_NEXT:
+                var segs_id = frame.pool_id
+                var typ_id = frame.aux_id
+                self._expr_type_ids_pool[typ_id].append(res_val.type_id)
+                var si = frame.i0
+                if si < len(self._expr_segs_pool[segs_id]):
+                    var ts = self._expr_segs_pool[segs_id][si][0]
+                    var te = self._expr_segs_pool[segs_id][si][1]
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_TUPLE_SEG_NEXT,
+                            tok_id=frame.tok_id,
+                            i0=si + 1,
+                            pool_id=segs_id,
+                            aux_id=typ_id,
+                            s_sp=frame.s_sp,
+                            s_typ=frame.s_typ,
+                            u0=frame.u0,
+                            u1=frame.u1,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=frame.tok_id,
+                            start=ts,
+                            end=te,
+                            dest=ExprDest.null(ExprContext.TUPLE_ELEMENT),
+                        )
+                    )
+                    continue
+                var elem_tys = List[TypeId]()
+                swap(elem_tys, self._expr_type_ids_pool[typ_id])
+                var tup_ty = self.body.ir.types.tuple_type(elem_tys)
+                var tup_nm = self.body.ir.types.format_type(
+                    tup_ty, self.body.ir.strings
+                )
+                _ = self.body.record_expr(
+                    frame.u0, frame.u1 - frame.u0, tup_ty, tup_nm
+                )
+                swap(elem_tys, self._expr_type_ids_pool[typ_id])
+                self._expr_segs_used = frame.s_sp
+                self._expr_type_ids_used = frame.s_typ
+                res_val = _ExprVal(
+                    type_id=tup_ty,
+                    type_name=tup_nm,
+                    abs_start=frame.u0,
+                    abs_end=frame.u1,
+                )
+                continue
+
+            if fk == _EF_LIST_SEG_NEXT:
+                var segs_id = frame.pool_id
+                var si = frame.i0
+                if si < len(self._expr_segs_pool[segs_id]):
+                    var ls = self._expr_segs_pool[segs_id][si][0]
+                    var le = self._expr_segs_pool[segs_id][si][1]
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_LIST_SEG_NEXT,
+                            tok_id=frame.tok_id,
+                            pool_id=segs_id,
+                            i0=si + 1,
+                            s_tp=frame.s_tp,
+                            s_sp=frame.s_sp,
+                            u0=frame.u0,
+                            u1=frame.u1,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=frame.tok_id,
+                            start=ls,
+                            end=le,
+                            dest=ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                    )
+                    continue
+                self._expr_segs_used = frame.s_sp
+                self._expr_tok_used = frame.s_tp
+                res_val = _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP, frame.u0, frame.u1
+                )
+                continue
+
+            if fk == _EF_COMP_STEP:
+                var sk_tid = frame.tok_id
+                var lo = frame.pos
+                var for_i = frame.aux_id
+                var hi = frame.i2
+                if frame.i0 == 1:
+                    var cur_for = frame.i1
+                    var in_i = frame.aux2
+                    var if_i = frame.s_sp
+                    var clause_e = frame.s_tp
+                    var next_for = frame.s_cop
+                    var pat_toks = _copy_tok_slice(
+                        self._expr_tok_pool[sk_tid], cur_for + 1, in_i
+                    )
+                    self._bind_pattern_names(
+                        ctx,
+                        arena,
+                        pat_toks,
+                        0,
+                        len(pat_toks),
+                        TypeId.INVALID,
+                        String(""),
+                        DeclId.INVALID,
+                        is_mut=False,
+                        is_indet=True,
+                    )
+                    if next_for > cur_for:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_COMP_STEP,
+                                tok_id=sk_tid,
+                                pos=lo,
+                                i0=0,
+                                i1=next_for,
+                                i2=hi,
+                                aux_id=for_i,
+                            )
+                        )
+                    else:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=sk_tid,
+                                start=lo,
+                                end=for_i,
+                                dest=ExprDest.null(
+                                    ExprContext.COLLECTION_LITERAL
+                                ),
+                            )
+                        )
+                    if if_i > in_i and if_i + 1 < clause_e:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=sk_tid,
+                                start=if_i + 1,
+                                end=clause_e,
+                                dest=ExprDest.null(ExprContext.BOOL_CONDITION),
+                            )
+                        )
+                    continue
+                var cur_for = frame.i1
+                var queued = False
+                while cur_for >= lo and cur_for < hi:
+                    var next_for = _find_top_level_tok(
+                        self._expr_tok_pool[sk_tid],
+                        cur_for + 1,
+                        hi,
+                        SyntaxKind.KW_FOR,
+                    )
+                    var clause_e = next_for if next_for > cur_for else hi
+                    var in_i = _find_top_level_tok(
+                        self._expr_tok_pool[sk_tid],
+                        cur_for + 1,
+                        clause_e,
+                        SyntaxKind.KW_IN,
+                    )
+                    if in_i > cur_for + 1:
+                        var if_i = _find_top_level_tok(
+                            self._expr_tok_pool[sk_tid],
+                            in_i + 1,
+                            clause_e,
+                            SyntaxKind.KW_IF,
+                        )
+                        var iter_e = if_i if if_i > in_i else clause_e
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_COMP_STEP,
+                                tok_id=sk_tid,
+                                pos=lo,
+                                i0=1,
+                                i1=cur_for,
+                                i2=hi,
+                                aux_id=for_i,
+                                aux2=in_i,
+                                s_sp=if_i,
+                                s_tp=clause_e,
+                                s_cop=next_for,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=sk_tid,
+                                start=in_i + 1,
+                                end=iter_e,
+                                dest=ExprDest.null(ExprContext.FOR_ITERATOR),
+                            )
+                        )
+                        queued = True
+                        break
+                    if next_for <= cur_for:
+                        break
+                    cur_for = next_for
+                if not queued:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=sk_tid,
+                            start=lo,
+                            end=for_i,
+                            dest=ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                    )
+                continue
+
+            if fk == _EF_BRACE_COMP_AFTER_ITER:
+                var tid = frame.tok_id
+                var b_idx = frame.start
+                var r_end = frame.end
+                var for_i = frame.i0
+                var in_i = frame.i1
+                var if_i = frame.i2
+                self._push_scope()
+                if tid < 0:
+                    self._bind_pattern_names(
+                        ctx,
+                        arena,
+                        root_toks,
+                        for_i + 1,
+                        in_i,
+                        TypeId.INVALID,
+                        String(""),
+                        DeclId.INVALID,
+                        is_mut=False,
+                        is_indet=True,
+                    )
+                else:
+                    var pat_toks = _copy_tok_slice(
+                        self._expr_tok_pool[tid], for_i + 1, in_i
+                    )
+                    self._bind_pattern_names(
+                        ctx,
+                        arena,
+                        pat_toks,
+                        0,
+                        len(pat_toks),
+                        TypeId.INVALID,
+                        String(""),
+                        DeclId.INVALID,
+                        is_mut=False,
+                        is_indet=True,
+                    )
+                var col = (
+                    _find_top_level_tok(
+                        root_toks, b_idx + 1, for_i, SyntaxKind.COLON
+                    )
+                    if tid < 0
+                    else _find_top_level_tok(
+                        self._expr_tok_pool[tid],
+                        b_idx + 1,
+                        for_i,
+                        SyntaxKind.COLON,
+                    )
+                )
+                self._expr_frames.append(
+                    _ExprFrame(
+                        kind=_EF_POP_SCOPE_RET_INDET,
+                        flags=UInt8(1),
+                        u0=frame.u0,
+                        u1=frame.u1,
+                    )
+                )
+                if col >= 0:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=col + 1,
+                            end=for_i,
+                            dest=ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=b_idx + 1,
+                            end=col,
+                            dest=ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                    )
+                else:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=b_idx + 1,
+                            end=for_i,
+                            dest=ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                    )
+                if if_i > in_i and if_i + 1 < r_end:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=if_i + 1,
+                            end=r_end,
+                            dest=ExprDest.null(ExprContext.BOOL_CONDITION),
+                        )
+                    )
+                continue
+
+            if fk == _EF_BRACE_SEG_NEXT:
+                var tid = frame.tok_id
+                var segs_id = frame.pool_id
+                if frame.i1 == 1:
+                    if res_val.is_transfer and res_val.value_id.is_valid():
+                        var lops = List[ValueId]()
+                        lops.append(res_val.value_id)
+                        _ = self._emit_body_op(
+                            self.cur_block,
+                            CoreOp.make(
+                                CoreOpKind.LIT_LOAD,
+                                span_start=res_val.abs_start,
+                                span_end=res_val.abs_end,
+                                flags=LIFE_FLAG_CONSUME,
+                            ),
+                            lops,
+                        )
+                elif frame.i1 == 2:
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_BRACE_SEG_NEXT,
+                            tok_id=tid,
+                            pool_id=segs_id,
+                            i0=frame.i0,
+                            i1=0,
+                            s_sp=frame.s_sp,
+                            u0=frame.u0,
+                            u1=frame.u1,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_EXPR,
+                            tok_id=tid,
+                            start=frame.i2,
+                            end=frame.aux_id,
+                            dest=ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                    )
+                    continue
+                var si = frame.i0
+                var n_segs = len(self._expr_segs_pool[segs_id])
+                var pushed_b = False
+                while si < n_segs:
+                    var ss = self._expr_segs_pool[segs_id][si][0]
+                    var se = self._expr_segs_pool[segs_id][si][1]
+                    if ss >= se:
+                        si += 1
+                        continue
+                    var t0 = self._frame_tok(root_toks, tid, ss)
+                    if (
+                        ss + 1 < se
+                        and _is_ident_token_kind(t0.kind)
+                        and self._frame_tok(root_toks, tid, ss + 1).kind
+                        == SyntaxKind.EQUAL
+                    ):
+                        # Mojo struct literal `{field = expr, ...}` (checked before `:` so `lambda ():` works).
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_BRACE_SEG_NEXT,
+                                tok_id=tid,
+                                pool_id=segs_id,
+                                i0=si + 1,
+                                i1=1,
+                                s_sp=frame.s_sp,
+                                u0=frame.u0,
+                                u1=frame.u1,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=tid,
+                                start=ss + 2,
+                                end=se,
+                                dest=ExprDest.null(
+                                    ExprContext.COLLECTION_LITERAL
+                                ),
+                            )
+                        )
+                        pushed_b = True
+                        break
+                    var col = (
+                        _find_top_level_tok(
+                            root_toks, ss, se, SyntaxKind.COLON
+                        )
+                        if tid < 0
+                        else _find_top_level_tok(
+                            self._expr_tok_pool[tid], ss, se, SyntaxKind.COLON
+                        )
+                    )
+                    if col >= 0:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_BRACE_SEG_NEXT,
+                                tok_id=tid,
+                                pool_id=segs_id,
+                                i0=si + 1,
+                                i1=2,
+                                i2=col + 1,
+                                aux_id=se,
+                                s_sp=frame.s_sp,
+                                u0=frame.u0,
+                                u1=frame.u1,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=tid,
+                                start=ss,
+                                end=col,
+                                dest=ExprDest.null(
+                                    ExprContext.COLLECTION_LITERAL
+                                ),
+                            )
+                        )
+                    else:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_BRACE_SEG_NEXT,
+                                tok_id=tid,
+                                pool_id=segs_id,
+                                i0=si + 1,
+                                i1=0,
+                                s_sp=frame.s_sp,
+                                u0=frame.u0,
+                                u1=frame.u1,
+                            )
+                        )
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_EXPR,
+                                tok_id=tid,
+                                start=ss,
+                                end=se,
+                                dest=ExprDest.null(
+                                    ExprContext.COLLECTION_LITERAL
+                                ),
+                            )
+                        )
+                    pushed_b = True
+                    break
+                if not pushed_b:
+                    self._expr_segs_used = frame.s_sp
+                    res_val = _ExprVal.indet_val(
+                        IndeterminateReason.UNSUPPORTED_OP, frame.u0, frame.u1
+                    )
+                continue
+
+            if fk == _EF_POP_SCOPE_RET_INDET:
+                if (frame.flags & UInt8(1)) != UInt8(0):
+                    self._pop_scope()
+                if (frame.flags & UInt8(2)) != UInt8(0):
+                    self._expr_tok_used = frame.s_tp
+                res_val = _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP,
+                    frame.u0,
+                    frame.u1,
+                    frame.s0,
+                )
+                continue
+
+            if fk == _EF_RELEASE_TOK:
+                self._expr_tok_used = frame.s_tp
+                continue
+
+            if fk == _EF_BINOP_LOOP:
+                var tid = frame.tok_id
+                var e = frame.end
+                var min_prec = frame.i0
+                var lhs = res_val.copy()
+                var pos = res_pos
+                if (frame.flags & UInt8(1)) != UInt8(0):
+                    lhs = self._emit_binop(ctx, frame.op_k, frame.val0, res_val)
+                if (frame.flags & UInt8(2)) != UInt8(0):
+                    self.expr_depth -= 1
+                var pushed_rhs = False
+                while pos < e:
+                    var op_tok = self._frame_tok(root_toks, tid, pos)
+                    var op_k = op_tok.kind
+                    var is_not_in = (
+                        op_k == SyntaxKind.KW_NOT
+                        and pos + 1 < e
+                        and self._frame_tok(root_toks, tid, pos + 1).kind
+                        == SyntaxKind.KW_IN
+                    )
+                    var prec = (
+                        _binop_prec_static(SyntaxKind.KW_IN)
+                        if is_not_in
+                        else _binop_prec_static(op_k)
+                    )
+                    if prec < min_prec:
+                        break
+                    pos += 1
+                    # Handle compound `is not` and `not in`.
+                    if (
+                        op_k == SyntaxKind.KW_IS
+                        and pos < e
+                        and self._frame_tok(root_toks, tid, pos).kind
+                        == SyntaxKind.KW_NOT
+                    ):
+                        pos += 1
+                    elif is_not_in:
+                        op_k = SyntaxKind.KW_IN
+                        pos += 1
+                    var next_min = (
+                        prec if op_k == SyntaxKind.STAR_STAR else prec + 1
+                    )
+                    var rhs_flags = UInt8(1)
+                    if op_k == SyntaxKind.STAR_STAR:
+                        if (
+                            self.expr_depth
+                            >= self.options.max_expr_nesting_depth
+                        ):
+                            self._emit_expr_too_deep(
+                                op_tok.abs_start, op_tok.abs_end
+                            )
+                            var end_abs = self._frame_tok(
+                                root_toks, tid, e - 1
+                            ).abs_end
+                            lhs = _ExprVal.error_val(lhs.abs_start, end_abs)
+                            pos = e
+                            break
+                        self.expr_depth += 1
+                        rhs_flags |= UInt8(2)
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_BINOP_LOOP,
+                            tok_id=tid,
+                            end=e,
+                            dest=frame.dest,
+                            depth_delta=frame.depth_delta,
+                            flags=rhs_flags,
+                            i0=min_prec,
+                            op_k=op_k,
+                            val0=lhs,
+                        )
+                    )
+                    self._expr_frames.append(
+                        _ExprFrame(
+                            kind=_EF_BINOP_START,
+                            tok_id=tid,
+                            start=pos,
+                            end=e,
+                            dest=ExprDest.null(
+                                ExprContext.OPERATOR_OPERAND_VALUE
+                            ),
+                            depth_delta=UInt8(0),
+                            i0=next_min,
+                        )
+                    )
+                    pushed_rhs = True
+                    break
+                if not pushed_rhs:
+                    self.expr_depth -= Int(frame.depth_delta)
+                    res_val = lhs^
+                    res_pos = pos
+                continue
+
+        # Defensive unwind (normal exit leaves all cursors already restored).
+        while len(self._expr_frames) > base_fp:
+            var uf = self._expr_frames.pop()
+            if (
+                uf.kind == _EF_POP_SCOPE_RET_INDET
+                and (uf.flags & UInt8(1)) != UInt8(0)
+            ):
+                self._pop_scope()
+        self.expr_depth = base_dp
+        self._expr_tok_used = base_tp
+        self._expr_segs_used = base_sp
+        self._expr_call_ops_used = base_cop
+        self._expr_ir_ops_used = base_iop
+        self._expr_ir_arg_idxs_used = base_iap
+        self._expr_ir_arg_xfers_used = base_itp
+        self._expr_type_ids_used = base_typ
+        self._expr_unary_used = base_unp
+        return res_val^
 
     def _bind_pattern_names(
         mut self,

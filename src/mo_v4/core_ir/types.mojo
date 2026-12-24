@@ -382,9 +382,12 @@ struct CoreTypeStore(Copyable, Movable, Sized):
     # Typed constructors
     # ===-------------------------------------------------------------------===#
 
-    def _simple(mut self, kind: CoreTypeKind) -> TypeId:
+    def _simple(
+        mut self, kind: CoreTypeKind, decl_id: DeclId = DeclId.INVALID
+    ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = kind
+        r.decl_id = decl_id.raw
         return self.intern(r)
 
     def void_type(mut self) -> TypeId:
@@ -393,29 +396,42 @@ struct CoreTypeStore(Copyable, Movable, Sized):
     def never_type(mut self) -> TypeId:
         return self._simple(CoreTypeKind.NEVER)
 
-    def bool_type(mut self) -> TypeId:
-        return self._simple(CoreTypeKind.BOOL)
+    def bool_type(mut self, decl_id: DeclId = DeclId.INVALID) -> TypeId:
+        return self._simple(CoreTypeKind.BOOL, decl_id)
 
-    def int_literal_type(mut self) -> TypeId:
-        return self._simple(CoreTypeKind.INT_LITERAL)
+    def int_literal_type(mut self, decl_id: DeclId = DeclId.INVALID) -> TypeId:
+        return self._simple(CoreTypeKind.INT_LITERAL, decl_id)
 
-    def float_literal_type(mut self) -> TypeId:
-        return self._simple(CoreTypeKind.FLOAT_LITERAL)
+    def float_literal_type(
+        mut self, decl_id: DeclId = DeclId.INVALID
+    ) -> TypeId:
+        return self._simple(CoreTypeKind.FLOAT_LITERAL, decl_id)
 
-    def string_literal_type(mut self) -> TypeId:
-        return self._simple(CoreTypeKind.STRING_LITERAL)
+    def string_literal_type(
+        mut self, decl_id: DeclId = DeclId.INVALID
+    ) -> TypeId:
+        return self._simple(CoreTypeKind.STRING_LITERAL, decl_id)
 
-    def int_type(mut self, bitwidth: UInt32, unsigned: Bool = False) -> TypeId:
+    def int_type(
+        mut self,
+        bitwidth: UInt32,
+        unsigned: Bool = False,
+        decl_id: DeclId = DeclId.INVALID,
+    ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.INT
+        r.decl_id = decl_id.raw
         r.aux = bitwidth
         if unsigned:
             r.flags |= TYPE_FLAG_UNSIGNED
         return self.intern(r)
 
-    def float_type(mut self, bitwidth: UInt32) -> TypeId:
+    def float_type(
+        mut self, bitwidth: UInt32, decl_id: DeclId = DeclId.INVALID
+    ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.FLOAT
+        r.decl_id = decl_id.raw
         r.aux = bitwidth
         return self.intern(r)
 
@@ -431,9 +447,11 @@ struct CoreTypeStore(Copyable, Movable, Sized):
         elem_dtype: TypeId,
         width_expr: ParamExprId = ParamExprId.INVALID,
         name_sym: SymId = SymId.INVALID,
+        decl_id: DeclId = DeclId.INVALID,
     ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.SIMD
+        r.decl_id = decl_id.raw
         r.primary_type = elem_dtype.raw
         r.param_expr = width_expr.raw
         r.name_sym = name_sym.raw
@@ -583,24 +601,34 @@ struct CoreTypeStore(Copyable, Movable, Sized):
             r.flags |= TYPE_FLAG_MUT
         return self.intern(r)
 
-    def tuple_type(mut self, elems: Span[TypeId, _]) -> TypeId:
+    def tuple_type(
+        mut self, elems: Span[TypeId, _], decl_id: DeclId = DeclId.INVALID
+    ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.TUPLE
+        r.decl_id = decl_id.raw
         var no_params = List[ParamExprId]()
         return self.intern(r, elems, no_params)
 
     def array_type(
-        mut self, elem: TypeId, len_expr: ParamExprId = ParamExprId.INVALID
+        mut self,
+        elem: TypeId,
+        len_expr: ParamExprId = ParamExprId.INVALID,
+        decl_id: DeclId = DeclId.INVALID,
     ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.ARRAY
+        r.decl_id = decl_id.raw
         r.primary_type = elem.raw
         r.param_expr = len_expr.raw
         return self.intern(r)
 
-    def list_type(mut self, elem: TypeId) -> TypeId:
+    def list_type(
+        mut self, elem: TypeId, decl_id: DeclId = DeclId.INVALID
+    ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.LIST_TYPE
+        r.decl_id = decl_id.raw
         r.primary_type = elem.raw
         return self.intern(r)
 

@@ -1575,6 +1575,360 @@ def test_zero_copy_imports_and_owner_type_cache() raises:
     assert_equal(len(tables.owner_type_decl_cache), 0)
 
 
+def _count_diag_code(diags: List[Diagnostic], code: String) -> Int:
+    var n = 0
+    for i in range(len(diags)):
+        if diags[i].severity == Severity.ERROR and diags[i].code == code:
+            n += 1
+    return n
+
+
+def _assert_single_expr_too_deep_note(
+    diags: List[Diagnostic], limit: Int, label: String
+) raises:
+    var too_deep_count = _count_diag_code(diags, String("E_EXPR_TOO_DEEP"))
+    assert_equal(
+        too_deep_count,
+        1,
+        String(
+            t"{label}: expected exactly 1 E_EXPR_TOO_DEEP, got {too_deep_count} ({_dump_diags(diags)})"
+        ),
+    )
+    var expected_note = String(
+        "the nesting limit is ",
+        limit,
+        "; raise it with --max-expr-nesting-depth",
+    )
+    var found_note = False
+    for i in range(len(diags)):
+        if (
+            diags[i].severity == Severity.ERROR
+            and diags[i].code == "E_EXPR_TOO_DEEP"
+        ):
+            assert_equal(
+                diags[i].message,
+                String(
+                    "expression is nested too deeply; split it into smaller expressions"
+                ),
+                String(t"{label}: unexpected E_EXPR_TOO_DEEP message"),
+            )
+            for ni in range(len(diags[i].notes)):
+                if diags[i].notes[ni].message == expected_note:
+                    found_note = True
+                    break
+    assert_true(
+        found_note,
+        String(
+            t"{label}: expected note '{expected_note}', got: {_dump_diags(diags)}"
+        ),
+    )
+
+
+def _check_depth_snippet(
+    mut ctx: ResolverContext,
+    path: String,
+    src: String,
+    max_depth: Int = 1000,
+) raises -> List[Diagnostic]:
+    var fid = ctx.open_overlay(path, src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path=path, max_expr_nesting_depth=max_depth),
+    )
+    return res[1].copy()
+
+
+def _repeat_str(s: String, count: Int) -> String:
+    var out = String("")
+    for _ in range(count):
+        out += s
+    return out^
+
+
+def test_expr_nesting_gap_closure() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. Right-nested binary ops (depths 200 and 400, default limit 1000) surface E_UNKNOWN_DECL.
+    var rn_200 = (
+        String("def rn200(x: Int) -> Int:\n    return ")
+        + _repeat_str("x + (", 200)
+        + "no_such_var"
+        + _repeat_str(")", 200)
+        + "\n"
+    )
+    var d_rn200 = _check_depth_snippet(ctx, "/ws/rn200.mojo", rn_200, 1000)
+    assert_true(
+        _count_diag_code(d_rn200, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"rn_200 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_rn200)}"),
+    )
+    assert_equal(_count_diag_code(d_rn200, String("E_EXPR_TOO_DEEP")), 0)
+
+    var rn_400 = (
+        String("def rn400(x: Int) -> Int:\n    return ")
+        + _repeat_str("x + (", 400)
+        + "no_such_var"
+        + _repeat_str(")", 400)
+        + "\n"
+    )
+    var d_rn400 = _check_depth_snippet(ctx, "/ws/rn400.mojo", rn_400, 1000)
+    assert_true(
+        _count_diag_code(d_rn400, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"rn_400 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_rn400)}"),
+    )
+    assert_equal(_count_diag_code(d_rn400, String("E_EXPR_TOO_DEEP")), 0)
+
+    # 2. Nested calls (depth 900, default limit 1000) surface E_UNKNOWN_DECL.
+    var call_900 = (
+        String(
+            "def g(x: Int) -> Int:\n    return x\n"
+            "def c900() -> Int:\n    return "
+        )
+        + _repeat_str("g(", 900)
+        + "no_such_var"
+        + _repeat_str(")", 900)
+        + "\n"
+    )
+    var d_c900 = _check_depth_snippet(ctx, "/ws/c900.mojo", call_900, 1000)
+    assert_true(
+        _count_diag_code(d_c900, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"call_900 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_c900)}"),
+    )
+    assert_equal(_count_diag_code(d_c900, String("E_EXPR_TOO_DEEP")), 0)
+
+    # 3. Nested list / dict / subscript (depth 500, default limit 1000) surface E_UNKNOWN_DECL.
+    var list_500 = (
+        String("def l500():\n    _ = ")
+        + _repeat_str("[", 500)
+        + "no_such_var"
+        + _repeat_str("]", 500)
+        + "\n"
+    )
+    var d_l500 = _check_depth_snippet(ctx, "/ws/l500.mojo", list_500, 1000)
+    assert_true(
+        _count_diag_code(d_l500, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"list_500 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_l500)}"),
+    )
+
+    var dict_500 = (
+        String("def d500():\n    _ = ")
+        + _repeat_str("{0: ", 500)
+        + "no_such_var"
+        + _repeat_str("}", 500)
+        + "\n"
+    )
+    var d_d500 = _check_depth_snippet(ctx, "/ws/d500.mojo", dict_500, 1000)
+    assert_true(
+        _count_diag_code(d_d500, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"dict_500 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_d500)}"),
+    )
+
+    var sub_500 = (
+        String("def s500(a: List[Int]):\n    _ = ")
+        + _repeat_str("a[", 500)
+        + "no_such_var"
+        + _repeat_str("]", 500)
+        + "\n"
+    )
+    var d_s500 = _check_depth_snippet(ctx, "/ws/s500.mojo", sub_500, 1000)
+    assert_true(
+        _count_diag_code(d_s500, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"sub_500 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_s500)}"),
+    )
+
+    # 4. Inline conditional chains: depth 500 surfaces E_UNKNOWN_DECL; depth 1005 emits 1 E_EXPR_TOO_DEEP + note.
+    var if_500 = (
+        String("def if500(x: Int, c: Bool) -> Int:\n    return ")
+        + _repeat_str("x if c else ", 500)
+        + "no_such_var\n"
+    )
+    var d_if500 = _check_depth_snippet(ctx, "/ws/if500.mojo", if_500, 1000)
+    assert_true(
+        _count_diag_code(d_if500, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"if_500 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_if500)}"),
+    )
+    assert_equal(_count_diag_code(d_if500, String("E_EXPR_TOO_DEEP")), 0)
+
+    var if_1005 = (
+        String("def if1005(x: Int, c: Bool) -> Int:\n    return ")
+        + _repeat_str("x if c else ", 1005)
+        + "x\n"
+    )
+    var d_if1005 = _check_depth_snippet(ctx, "/ws/if1005.mojo", if_1005, 1000)
+    _assert_single_expr_too_deep_note(d_if1005, 1000, String("if_1005"))
+
+    # 5. Right-associative `**`: 1000 operands (999 `**`) valid; 25 operands at limit 20 emits E_EXPR_TOO_DEEP + note.
+    var pow_1000 = (
+        String("def p1000(x: Int) -> Int:\n    return ")
+        + _repeat_str("x ** ", 999)
+        + "x\n"
+    )
+    var d_p1000 = _check_depth_snippet(ctx, "/ws/p1000.mojo", pow_1000, 1000)
+    assert_equal(
+        _count_errors(d_p1000),
+        0,
+        String(t"pow_1000 expected 0 errors, got: {_dump_diags(d_p1000)}"),
+    )
+
+    var pow_25 = (
+        String("def p25(x: Int) -> Int:\n    return ")
+        + _repeat_str("x ** ", 24)
+        + "x\n"
+    )
+    var d_p25 = _check_depth_snippet(ctx, "/ws/p25.mojo", pow_25, 20)
+    _assert_single_expr_too_deep_note(d_p25, 20, String("pow_25@20"))
+
+    # 6. Deep unary prefix chain (2000 `-`): no crash, surfaces E_UNKNOWN_DECL.
+    var unary_2000 = (
+        String("def u2000() -> Int:\n    return ")
+        + _repeat_str("-", 2000)
+        + "no_such_var\n"
+    )
+    var d_u2000 = _check_depth_snippet(ctx, "/ws/u2000.mojo", unary_2000, 1000)
+    assert_true(
+        _count_diag_code(d_u2000, String("E_UNKNOWN_DECL")) >= 1,
+        String(t"unary_2000 must emit E_UNKNOWN_DECL, got: {_dump_diags(d_u2000)}"),
+    )
+    assert_equal(_count_diag_code(d_u2000, String("E_EXPR_TOO_DEEP")), 0)
+
+    # 7. Nested parens boundary: 1000 valid, 1001 emits exactly 1 E_EXPR_TOO_DEEP + note.
+    var parens_1000 = (
+        String("def par1000(x: Int) -> Int:\n    return ")
+        + _repeat_str("(", 1000)
+        + "x"
+        + _repeat_str(")", 1000)
+        + "\n"
+    )
+    var d_par1000 = _check_depth_snippet(
+        ctx, "/ws/par1000.mojo", parens_1000, 1000
+    )
+    assert_equal(
+        _count_errors(d_par1000),
+        0,
+        String(t"parens_1000 expected 0 errors, got: {_dump_diags(d_par1000)}"),
+    )
+
+    var parens_1001 = (
+        String("def par1001(x: Int) -> Int:\n    return ")
+        + _repeat_str("(", 1001)
+        + "x"
+        + _repeat_str(")", 1001)
+        + "\n"
+    )
+    var d_par1001 = _check_depth_snippet(
+        ctx, "/ws/par1001.mojo", parens_1001, 1000
+    )
+    _assert_single_expr_too_deep_note(d_par1001, 1000, String("parens_1001"))
+
+    # 8. Custom max_expr_nesting_depth=20 on if_25 and call_25.
+    var if_25 = (
+        String("def if25(x: Int, c: Bool) -> Int:\n    return ")
+        + _repeat_str("x if c else ", 25)
+        + "x\n"
+    )
+    var d_if25 = _check_depth_snippet(ctx, "/ws/if25.mojo", if_25, 20)
+    _assert_single_expr_too_deep_note(d_if25, 20, String("if_25@20"))
+
+    var call_25 = (
+        String(
+            "def g(x: Int) -> Int:\n    return x\n"
+            "def c25(x: Int) -> Int:\n    return "
+        )
+        + _repeat_str("g(", 25)
+        + "x"
+        + _repeat_str(")", 25)
+        + "\n"
+    )
+    var d_c25 = _check_depth_snippet(ctx, "/ws/c25.mojo", call_25, 20)
+    _assert_single_expr_too_deep_note(d_c25, 20, String("call_25@20"))
+
+
+def test_paren_call_res_pos_advances() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. Valid-syntax binop, nested-paren, unary, and tuple-call forms:
+    # must terminate cleanly with 0 bogus E_NO_MATCHING_CALL diagnostics.
+    var valid_src = String(
+        "def f1(foo: Int) -> Int:\n"
+        "    return 1 + (2 + 3 + foo)(1, 2, 3)\n"
+        "\n"
+        "def f2(foo: Int) -> Int:\n"
+        "    return ((2 + 3 + foo)(1, 2, 3))\n"
+        "\n"
+        "def f3(foo: Int) -> Int:\n"
+        "    return -(2 + 3 + foo)(1, 2, 3)\n"
+        "\n"
+        "def f4(a: Int, b: Int, c: Int) -> Int:\n"
+        "    return 1 + (a, b)(c)\n"
+        "\n"
+        "def f5(a: Int, b: Int, c: Int, x: Int) -> Int:\n"
+        "    return (a, b)(c) + x\n"
+    )
+    var d_valid = _check_depth_snippet(ctx, "/ws/paren_call_ok.mojo", valid_src)
+    assert_equal(
+        _count_diag_code(d_valid, String("E_NO_MATCHING_CALL")),
+        0,
+        String(t"unexpected E_NO_MATCHING_CALL: {_dump_diags(d_valid)}"),
+    )
+    assert_equal(
+        _count_errors(d_valid),
+        0,
+        String(t"expected 0 errors on paren-call forms, got: {_dump_diags(d_valid)}"),
+    )
+
+    # 2. Undefined inner/arg names must surface exactly 1 E_UNKNOWN_DECL each
+    # and 0 bogus E_NO_MATCHING_CALL diagnostics (also exercises `:9263` else branch
+    # via `1 + (a, b)(missing_qux)`).
+    var undef_src = String(
+        "def u1() -> Int:\n"
+        "    return 1 + (2 + 3 + missing_foo)(1, 2, 3)\n"
+        "\n"
+        "def u2() -> Int:\n"
+        "    return ((2 + 3 + missing_bar)(1, 2, 3))\n"
+        "\n"
+        "def u3() -> Int:\n"
+        "    return -(2 + 3 + missing_baz)(1, 2, 3)\n"
+        "\n"
+        "def u4(a: Int, b: Int) -> Int:\n"
+        "    return 1 + (a, b)(missing_qux)\n"
+    )
+    var d_undef = _check_depth_snippet(ctx, "/ws/paren_call_undef.mojo", undef_src)
+    assert_equal(
+        _count_diag_code(d_undef, String("E_NO_MATCHING_CALL")),
+        0,
+        String(t"unexpected E_NO_MATCHING_CALL on undef: {_dump_diags(d_undef)}"),
+    )
+    assert_equal(
+        _count_diag_code(d_undef, String("E_UNKNOWN_DECL")),
+        4,
+        String(t"expected exactly 4 E_UNKNOWN_DECL, got: {_dump_diags(d_undef)}"),
+    )
+    assert_true(_has_diag_substr(d_undef, "missing_foo"))
+    assert_true(_has_diag_substr(d_undef, "missing_bar"))
+    assert_true(_has_diag_substr(d_undef, "missing_baz"))
+    assert_true(_has_diag_substr(d_undef, "missing_qux"))
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -1649,6 +2003,14 @@ def main() raises:
     runner.run(
         "zero_copy_imports_and_owner_type_cache",
         test_zero_copy_imports_and_owner_type_cache,
+    )
+    runner.run(
+        "expr_nesting_gap_closure",
+        test_expr_nesting_gap_closure,
+    )
+    runner.run(
+        "paren_call_res_pos_advances",
+        test_paren_call_res_pos_advances,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

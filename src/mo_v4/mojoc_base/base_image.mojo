@@ -49,6 +49,7 @@ from mo_v4.core_ir import (
     FlatConstraintRecord,
     FlatDeclRecord,
     FlatFieldRecord,
+    FlatImportRecord,
     FlatModuleRecord,
     FlatNameIndexEntry,
     FlatOpRecord,
@@ -74,6 +75,7 @@ from mo_v4.core_ir import (
     SEC_CONSTRAINTS,
     SEC_DECLS,
     SEC_FIELDS,
+    SEC_IMPORTS,
     SEC_MODULES,
     SEC_NAME_INDEX,
     SEC_OPERANDS,
@@ -118,7 +120,7 @@ from mo_v4.mojoc_base.mmap import (
 comptime BASE_IMAGE_DURABILITY_HIGH: UInt8 = UInt8(2)
 
 # Total canonical section directory entries emitted by `BaseImageBuilder`.
-comptime BASE_IMAGE_SECTION_COUNT: Int = 29
+comptime BASE_IMAGE_SECTION_COUNT: Int = 30
 
 # Error categories for `BaseImageError`.
 comptime BASE_ERR_NONE: Int32 = Int32(0)
@@ -330,6 +332,53 @@ def _sort_conf_index(mut items: List[FlatConformanceIndexEntry]):
         items[0] = items[end]
         items[end] = tmp
         _sift_down_conf(items, 0, end)
+
+
+@inline(.always)
+def _import_entry_less(a: FlatImportRecord, b: FlatImportRecord) -> Bool:
+    if a.module_id != b.module_id:
+        return a.module_id < b.module_id
+    if a.export_name_sym != b.export_name_sym:
+        return a.export_name_sym < b.export_name_sym
+    if a.source_module_sym != b.source_module_sym:
+        return a.source_module_sym < b.source_module_sym
+    if a.source_name_sym != b.source_name_sym:
+        return a.source_name_sym < b.source_name_sym
+    if a.relative_level != b.relative_level:
+        return a.relative_level < b.relative_level
+    return a.flags < b.flags
+
+
+def _sift_down_import(
+    mut items: List[FlatImportRecord], start: Int, end: Int
+):
+    var root = start
+    while True:
+        var child = root * 2 + 1
+        if child >= end:
+            break
+        if child + 1 < end and _import_entry_less(items[child], items[child + 1]):
+            child += 1
+        if _import_entry_less(items[root], items[child]):
+            var tmp = items[root]
+            items[root] = items[child]
+            items[child] = tmp
+            root = child
+        else:
+            break
+
+
+def _sort_imports(mut items: List[FlatImportRecord]):
+    var n = len(items)
+    if n <= 1:
+        return
+    for start in range((n - 2) // 2, -1, -1):
+        _sift_down_import(items, start, n)
+    for end in range(n - 1, 0, -1):
+        var tmp = items[0]
+        items[0] = items[end]
+        items[end] = tmp
+        _sift_down_import(items, 0, end)
 
 
 @inline(.always)
@@ -729,6 +778,23 @@ struct BaseImageBuilder:
         for i in range(len(module.op_regions)):
             op_regs.append(module.op_regions[i].raw)
 
+        # 7b. Module-level import/re-export records sorted by (module_id, export_name_sym, ...).
+        var import_records = List[FlatImportRecord](capacity=len(module.imports))
+        for i in range(len(module.imports)):
+            var im = module.imports[i]
+            import_records.append(
+                FlatImportRecord(
+                    module_id=im.module_id.raw,
+                    source_module_sym=im.source_module.raw,
+                    source_name_sym=im.source_name.raw,
+                    export_name_sym=im.export_name.raw,
+                    relative_level=im.relative_level,
+                    flags=im.flags,
+                    reserved=im.reserved,
+                )
+            )
+        _sort_imports(import_records)
+
         # 8. Lay out 64B-aligned sections right after the directory.
         var dir_end = (
             FLAT_HEADER_SIZE
@@ -866,6 +932,13 @@ struct BaseImageBuilder:
         push_sec(descs, cursor, SEC_BLOCK_OPS, 4, len(blk_ops))
         push_sec(descs, cursor, SEC_REGION_BLOCKS, 4, len(reg_blocks))
         push_sec(descs, cursor, SEC_OP_REGIONS, 4, len(op_regs))
+        push_sec(
+            descs,
+            cursor,
+            SEC_IMPORTS,
+            size_of[FlatImportRecord](),
+            len(import_records),
+        )
 
         var total_bytes = align_up_64(cursor)
         var buf = List[UInt8](length=total_bytes, fill=UInt8(0))
@@ -902,6 +975,7 @@ struct BaseImageBuilder:
         _write_pod_list(base_addr, Int(descs[26].offset), blk_ops)
         _write_pod_list(base_addr, Int(descs[27].offset), reg_blocks)
         _write_pod_list(base_addr, Int(descs[28].offset), op_regs)
+        _write_pod_list(base_addr, Int(descs[29].offset), import_records)
 
         # 10. Write header and compute 4-lane stripe checksum.
         var hdr = BaseImageHeader()
@@ -1034,6 +1108,7 @@ struct _BaseImageState(Movable):
     var block_ops: _SecSlice
     var region_blocks: _SecSlice
     var op_regions: _SecSlice
+    var imports: _SecSlice
 
     def __init__(out self, var region: MmapRegion, header: BaseImageHeader):
         self.region = region^
@@ -1067,6 +1142,7 @@ struct _BaseImageState(Movable):
         self.block_ops = _SecSlice()
         self.region_blocks = _SecSlice()
         self.op_regions = _SecSlice()
+        self.imports = _SecSlice()
 
     def __init__(out self, *, deinit move: Self):
         self.region = move.region^
@@ -1100,6 +1176,7 @@ struct _BaseImageState(Movable):
         self.block_ops = move.block_ops
         self.region_blocks = move.region_blocks
         self.op_regions = move.op_regions
+        self.imports = move.imports
 
     def record_section(mut self, desc: FlatSectionDesc):
         var sl = _SecSlice(Int(desc.offset), Int(desc.count))
@@ -1162,6 +1239,8 @@ struct _BaseImageState(Movable):
             self.region_blocks = sl
         elif k == SEC_OP_REGIONS:
             self.op_regions = sl
+        elif k == SEC_IMPORTS:
+            self.imports = sl
 
 
 struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
@@ -1341,6 +1420,10 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def conformance_index_count(self) -> Int:
         return self._arc.get().conformance_index.count
 
+    @always_inline
+    def import_count(self) -> Int:
+        return self._arc.get().imports.count
+
     # -- Zero-copy section spans tied to ImmOrigin(o) --
 
     @always_inline
@@ -1486,6 +1569,11 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
 
     def op_regions[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().op_regions)
+
+    def imports[
+        o: Origin, //
+    ](ref[o] self) -> Span[FlatImportRecord, ImmOrigin(o)]:
+        return self._span[FlatImportRecord](self._arc.get().imports)
 
     # -- Zero-copy string & record lookups --
 
@@ -1837,6 +1925,39 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             + start * size_of[FlatConformanceIndexEntry]()
         )
         return Span[FlatConformanceIndexEntry, ImmOrigin(o)](
+            unsafe_ptr=ptr, length=end - start
+        )
+
+    def _lower_bound_import_module(self, module_id: UInt32) -> Int:
+        var imps = self.imports()
+        var lo = 0
+        var hi = len(imps)
+        while lo < hi:
+            var mid = lo + (hi - lo) // 2
+            if imps[mid].module_id < module_id:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def imports_for_module[
+        o: Origin, //
+    ](
+        ref[o] self, module_id: UInt32
+    ) -> Span[FlatImportRecord, ImmOrigin(o)]:
+        """Return contiguous zero-copy slice of all imports recorded for `module_id`."""
+        var imps = self.imports()
+        var start = self._lower_bound_import_module(module_id)
+        var end = start
+        while end < len(imps) and imps[end].module_id == module_id:
+            end += 1
+        if end == start:
+            return Span[FlatImportRecord, ImmOrigin(o)]()
+        var ptr = ImmPointer[FlatImportRecord, ImmOrigin(o)](
+            unsafe_from_address=Int(imps.unsafe_ptr())
+            + start * size_of[FlatImportRecord]()
+        )
+        return Span[FlatImportRecord, ImmOrigin(o)](
             unsafe_ptr=ptr, length=end - start
         )
 

@@ -1,12 +1,17 @@
 """Unit and real-stdlib integration tests for `mo_v4.resolve`."""
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import perf_counter_ns
 
 from _harness import TestRunner
-from mo_v4.base import CancelToken, IndeterminateReason
-from mo_v4.core_ir import CoreDeclKind
+from mo_v4.base import CancelToken, INVALID_RAW_ID, IndeterminateReason
+from mo_v4.core_ir import (
+    CoreDeclKind,
+    IMPORT_FLAG_NESTED,
+    IMPORT_FLAG_PRIVATE,
+    IMPORT_FLAG_WILDCARD,
+)
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
     FrozenBaseImage,
@@ -29,7 +34,6 @@ from mo_v4.resolve import (
     resolve_export_in_module,
     resolve_module_spec,
     resolve_path,
-    std_package_reexports,
 )
 from mo_v4.query_db import QueryKey
 from mo_v4.vfs import Durability, InMemoryFileSystem, VfsStore
@@ -100,6 +104,17 @@ def test_real_std_prelude_and_member_lookup() raises:
     var print_hits = resolve_path(ctx, prel, "print").unwrap()
     assert_true(len(print_hits) >= 1)
     assert_equal(Int(print_hits[0].decl_kind), Int(CoreDeclKind.FN.code))
+
+    # Deprecated local comptime aliases in std/prelude/__init__.mojo resolve,
+    # while their `_`-prefixed source imports must NOT leak into std.prelude.
+    assert_true(len(resolve_path(ctx, prel, "OpaquePointer").unwrap()) >= 1)
+    assert_true(len(resolve_path(ctx, prel, "MutOpaquePointer").unwrap()) >= 1)
+    assert_true(len(resolve_path(ctx, prel, "ImmOpaquePointer").unwrap()) >= 1)
+    assert_true(len(resolve_path(ctx, prel, "alloc").unwrap()) >= 1)
+    assert_equal(len(resolve_path(ctx, prel, "_OpaquePointer").unwrap()), 0)
+    assert_equal(len(resolve_path(ctx, prel, "_MutOpaquePointer").unwrap()), 0)
+    assert_equal(len(resolve_path(ctx, prel, "_ImmOpaquePointer").unwrap()), 0)
+    assert_equal(len(resolve_path(ctx, prel, "_alloc").unwrap()), 0)
 
     # Member lookup on real stdlib structs.
     var byte_len_hits = lookup_member(ctx, str_hits[0].decl_id, "byte_length").unwrap()
@@ -384,6 +399,9 @@ def test_std_package_reexports_and_internal_visibility() raises:
             "from std.collections.string.string_span import CodepointSliceIter, GraphemeIndicesIter\n"
             "from std.math.fast import exp_approx_f32\n"
             "from std.utils.index import StaticTuple\n"
+            "from std.ffi import stdPathLike as ffiPathLike\n"
+            "from std.sys._epoll import aarch64_epoll_event, x86_64_epoll_event\n"
+            "from std.testing.prop.strategy import *\n"
         ),
     )
     mem.write_file(
@@ -457,9 +475,12 @@ def test_std_package_reexports_and_internal_visibility() raises:
     names.append("GraphemeIndicesIter")
     names.append("exp_approx_f32")
     names.append("StaticTuple")
+    names.append("ffiPathLike")
+    names.append("aarch64_epoll_event")
+    names.append("x86_64_epoll_event")
     for i in range(len(names)):
         var hits = resolve_path(ctx, cs, names[i]).unwrap()
-        assert_true(len(hits) >= 1)
+        assert_true(len(hits) >= 1, String("expected resolved symbol: ", names[i]))
 
     # `std.reflection.reflect` must resolve to the alias, not the submodule stub.
     var refl_hits = resolve_path(ctx, cs, "reflect").unwrap()
@@ -607,7 +628,14 @@ def test_all_std_reexports_resolve_in_base_image() raises:
     pkgs.append("std.utils")
     pkgs.append("std.utils.index")
 
+    var mods_span = img.modules()
+    var mod_id_by_fq = Dict[String, UInt32]()
+    for mi in range(len(mods_span)):
+        var mq = String(img.get_str(mods_span[mi].qualified_name_sym))
+        mod_id_by_fq[mq] = mods_span[mi].module_id
+
     var checked = 0
+    var wildcards_checked = 0
     var missing = List[String]()
     for i in range(len(pkgs)):
         var pkg = pkgs[i]
@@ -616,15 +644,89 @@ def test_all_std_reexports_resolve_in_base_image() raises:
             missing.append(String("PKG:", pkg))
             continue
         var sc = sc_res.unwrap()
-        var entries = std_package_reexports(pkg)
-        for j in range(len(entries)):
-            if entries[j].source_name == "*":
+        var mids = List[UInt32]()
+        if case .some(mid) = mod_id_by_fq.find(pkg):
+            mids.append(mid)
+        if case .some(init_mid) = mod_id_by_fq.find(String(pkg, ".__init__")):
+            mids.append(init_mid)
+        for m_idx in range(len(mids)):
+            var imps = img.imports_for_module(mids[m_idx])
+            for j in range(len(imps)):
+                var irec = imps[j]
+                if (
+                    (irec.flags & IMPORT_FLAG_NESTED) != UInt16(0)
+                    or (irec.flags & IMPORT_FLAG_PRIVATE) != UInt16(0)
+                ):
+                    continue
+                var src_mod = String(img.get_str(irec.source_module_sym))
+                var src_name = String(img.get_str(irec.source_name_sym))
+                var exp = String(img.get_str(irec.export_name_sym))
+                if src_mod == "std" and exp == "std":
+                    continue
+                if (irec.flags & IMPORT_FLAG_WILDCARD) != UInt16(0) or src_name == "*":
+                    wildcards_checked += 1
+                    var wc_res = lookup_module_wildcard_exports(ctx, pkg)
+                    assert_true(wc_res.is_known(), String("wildcard known for ", pkg))
+                    var wc_syms = wc_res.unwrap()
+                    assert_true(len(wc_syms) > 0, String("non-empty wildcard for ", pkg))
+                    for wi in range(len(wc_syms)):
+                        var wnm = ctx.state.sym_interner.resolve(wc_syms[wi].name)
+                        assert_false(
+                            is_internal_name(wnm),
+                            String("wildcard leaked internal symbol ", pkg, ".", wnm),
+                        )
+                    continue
+                if exp.byte_length() == 0:
+                    continue
+                checked += 1
+                var exp_res = resolve_export_in_module(ctx, pkg, exp)
+                var hits_res = resolve_path(ctx, sc, exp)
+                if (
+                    (not exp_res.is_known() or len(exp_res.unwrap()) == 0)
+                    or (not hits_res.is_known() or len(hits_res.unwrap()) == 0)
+                ):
+                    missing.append(String(pkg, ".", exp))
+    assert_true(
+        checked >= 500,
+        String("expected >= 500 lowered imports on 54 std modules, got ", checked),
+    )
+    assert_true(
+        wildcards_checked >= 3,
+        String("expected >= 3 wildcard imports, got ", wildcards_checked),
+    )
+
+    # Also verify imports across ALL modules recorded in std.mojoc.
+    var checked_all = 0
+    var missing_all = List[String]()
+    for mi in range(len(mods_span)):
+        var m = mods_span[mi]
+        var mq = String(img.get_str(m.qualified_name_sym))
+        var target_fq = mq
+        if mq.endswith(".__init__"):
+            target_fq = String(mq[byte = 0 : mq.byte_length() - 9])
+        var imps = img.imports_for_module(m.module_id)
+        for j in range(len(imps)):
+            var irec = imps[j]
+            if (
+                (irec.flags & IMPORT_FLAG_NESTED) != UInt16(0)
+                or (irec.flags & IMPORT_FLAG_PRIVATE) != UInt16(0)
+                or (irec.flags & IMPORT_FLAG_WILDCARD) != UInt16(0)
+            ):
                 continue
-            checked += 1
-            var exp = String(entries[j].export_name)
-            var hits_res = resolve_path(ctx, sc, exp)
-            if not hits_res.is_known() or len(hits_res.unwrap()) == 0:
-                missing.append(String(pkg, ".", exp))
+            var src_mod = String(img.get_str(irec.source_module_sym))
+            var src_name = String(img.get_str(irec.source_name_sym))
+            var exp = String(img.get_str(irec.export_name_sym))
+            if src_name == "*" or (src_mod == "std" and exp == "std"):
+                continue
+            if exp.byte_length() == 0:
+                continue
+            if target_fq == String(PRELUDE_MODULE_NAME) and is_internal_name(exp):
+                continue
+            checked_all += 1
+            var exp_res = resolve_export_in_module(ctx, target_fq, exp)
+            if not exp_res.is_known() or len(exp_res.unwrap()) == 0:
+                missing_all.append(String(target_fq, ".", exp))
+
     if len(missing) > 0:
         var msg = String("Unresolved std re-exports (")
         msg.write(len(missing), "): ")
@@ -633,8 +735,31 @@ def test_all_std_reexports_resolve_in_base_image() raises:
                 msg.write(", ")
             msg.write(missing[k])
         print("  ", msg)
+    if len(missing_all) > 0:
+        var msg_all = String("Unresolved all-module std imports (")
+        msg_all.write(len(missing_all), "): ")
+        var cap = len(missing_all) if len(missing_all) < 25 else 25
+        for k in range(cap):
+            if k > 0:
+                msg_all.write(", ")
+            msg_all.write(missing_all[k])
+        print("  ", msg_all)
     assert_equal(len(missing), 0)
-    print("  std_reexports checked=", checked, " packages=", len(pkgs))
+    assert_equal(len(missing_all), 0)
+    print(
+        "  std_image_imports checked_54=",
+        checked,
+        " wildcards=",
+        wildcards_checked,
+        " packages=",
+        len(pkgs),
+        " checked_all=",
+        checked_all,
+        " missing_all=",
+        len(missing_all),
+        " total_img_imports=",
+        img.import_count(),
+    )
 
 
 def test_vfs_change_epoch_and_fast_cache_invalidation() raises:

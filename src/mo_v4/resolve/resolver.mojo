@@ -35,6 +35,10 @@ from mo_v4.base import (
 from mo_v4.core_ir import (
     CoreDeclKind,
     CoreTypeKind,
+    IMPORT_FLAG_MODULE,
+    IMPORT_FLAG_NESTED,
+    IMPORT_FLAG_PRIVATE,
+    IMPORT_FLAG_WILDCARD,
     VIS_INTERNAL,
     VIS_PRIVATE,
     VIS_PUBLIC,
@@ -65,15 +69,16 @@ from mo_v4.syntax import (
 from mo_v4.vfs import Durability as VfsDurability, VfsStore
 
 from .module_loader import (
+    ImportPath,
     ModuleSpec,
     ParsedImport,
+    ParsedImportItem,
     base_module_synthetic_file_id,
     list_module_files_impl,
     list_package_children,
     parse_imports_from_cst,
     resolve_module_spec,
     resolve_relative_module_name,
-    std_prelude_manifest,
 )
 from .scope import (
     ModuleScope,
@@ -87,7 +92,6 @@ from .scope import (
     is_internal_name,
     is_visible_in_scope,
 )
-from .std_reexports import std_package_reexports
 
 
 # Query kinds assigned above `QUERY_KIND_USER_BASE` (100).
@@ -844,57 +848,248 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 else:
                     scope.insert_binding(sym.copy())
 
-    def _lookup_base_prelude_symbol(
+    def _append_base_imports_for_id(
         mut self,
-        source_mod: String,
-        source_name: String,
-        export_name: String,
-        mut scope: ModuleScope,
+        base_mod_id: UInt32,
+        filter_internal: Bool,
+        mut out: List[ParsedImport],
     ):
-        if not self.base_image:
+        if not self.base_image or base_mod_id == INVALID_RAW_ID:
             return
-        self._ensure_base_index()
         var base = self.base_image.value()
-        var mod_opt = self._base_mod_name_to_id.find(source_mod)
-        if not mod_opt:
-            return
-        var root_mod_id = mod_opt.value()
-        var export_sym = self.sym_interner.intern(export_name)
-        var queue = List[UInt32]()
-        queue.append(root_mod_id)
-        var qhead = 0
-        var matched_any = False
-        while qhead < len(queue):
-            var mid = queue[qhead]
-            qhead += 1
-            var cands = base.lookup_decls_by_name(mid, source_name)
-            for i in range(len(cands)):
-                var did = cands[i].raw
-                if case .some(drec) = base.decl_record(did):
+        var imps = base.imports_for_module(base_mod_id)
+        for i in range(len(imps)):
+            var rec = imps[i]
+            # Skip nested `lit.import` chain children (e.g. `import std.memory`
+            # binds `std`, not top-level `memory`) and private imports.
+            if (
+                (rec.flags & IMPORT_FLAG_NESTED) != UInt16(0)
+                or (rec.flags & IMPORT_FLAG_PRIVATE) != UInt16(0)
+            ):
+                continue
+            var src_mod = String(base.get_str(rec.source_module_sym))
+            var src_name = String(base.get_str(rec.source_name_sym))
+            var exp_name = String(base.get_str(rec.export_name_sym))
+            var rel = Int(rec.relative_level)
+            var comps = _split_segments(src_mod)
+            if (rec.flags & IMPORT_FLAG_MODULE) != UInt16(0):
+                # Skip synthetic root self-import `lit.import 'std'`.
+                if src_mod == "std" and exp_name == "std":
+                    continue
+                if exp_name.byte_length() == 0 or src_mod.byte_length() == 0:
+                    continue
+                if filter_internal and is_internal_name(exp_name):
+                    continue
+                var items = List[ParsedImportItem]()
+                # has_alias=True makes `stub_target = target_mod` (`src_mod`).
+                items.append(ParsedImportItem(exp_name, exp_name, has_alias=True))
+                out.append(
+                    ParsedImport(
+                        ImportPath(rel, comps^),
+                        is_from=False,
+                        is_wildcard=False,
+                        items=items^,
+                    )
+                )
+            elif (rec.flags & IMPORT_FLAG_WILDCARD) != UInt16(0) or src_name == "*":
+                out.append(
+                    ParsedImport(
+                        ImportPath(rel, comps^),
+                        is_from=True,
+                        is_wildcard=True,
+                        items=List[ParsedImportItem](),
+                    )
+                )
+            else:
+                if exp_name.byte_length() == 0:
+                    continue
+                if filter_internal and is_internal_name(exp_name):
+                    continue
+                var eff_src = src_name if src_name.byte_length() > 0 else exp_name
+                var items = List[ParsedImportItem]()
+                items.append(
+                    ParsedImportItem(
+                        eff_src, exp_name, has_alias=(exp_name != eff_src)
+                    )
+                )
+                out.append(
+                    ParsedImport(
+                        ImportPath(rel, comps^),
+                        is_from=True,
+                        is_wildcard=False,
+                        items=items^,
+                    )
+                )
+
+    def _base_imports_to_parsed_imports(
+        mut self,
+        base_mod_id: UInt32,
+        init_mod_id: UInt32,
+        filter_internal: Bool = False,
+    ) -> List[ParsedImport]:
+        var out = List[ParsedImport]()
+        self._append_base_imports_for_id(base_mod_id, filter_internal, out)
+        if init_mod_id != INVALID_RAW_ID and init_mod_id != base_mod_id:
+            self._append_base_imports_for_id(init_mod_id, filter_internal, out)
+        return out^
+
+    def _insert_base_resolved_sym(
+        self,
+        mut scope: ModuleScope,
+        var sym: ResolvedSymbol,
+        is_package: Bool,
+        is_prelude: Bool,
+        prefer_over_auto_stub: Bool,
+    ):
+        if prefer_over_auto_stub:
+            if case .some(existing) = scope.bindings.find(sym.name):
+                if self._is_pure_auto_module_stub(existing):
+                    try:
+                        # Key was just confirmed present via `find`.
+                        _ = scope.bindings.pop(sym.name)
+                    except:
+                        pass
+        if is_prelude:
+            scope.insert_reexport(sym^)
+        elif is_package:
+            scope.insert_reexport(sym.copy())
+            scope.insert_binding(sym^)
+        else:
+            scope.insert_binding(sym^)
+
+    def _resolve_base_scope_imports(
+        mut self,
+        mut db: QueryDb,
+        mod_name: String,
+        is_package: Bool,
+        is_prelude: Bool,
+        imports: List[ParsedImport],
+        mut scope: ModuleScope,
+    ) -> IndeterminateReason:
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            var target_mod: String
+            try:
+                target_mod = resolve_relative_module_name(
+                    mod_name, is_package, imp.module_path
+                )
+            except:
+                continue
+
+            if not imp.is_from:
+                if len(imp.items) > 0:
+                    var item = imp.items[0].copy()
+                    var stub_target = (
+                        target_mod if item.has_alias else item.source_name
+                    )
+                    if self._module_exists_anywhere(stub_target):
+                        var stub = self._register_module_stub(
+                            stub_target, item.alias_name
+                        )
+                        var is_child_sub = is_package and stub_target == String(
+                            mod_name, ".", item.alias_name
+                        )
+                        if is_child_sub:
+                            self._insert_base_resolved_sym(
+                                scope, stub^, True, is_prelude, False
+                            )
+                        elif not is_prelude:
+                            scope.insert_binding(stub^)
+                continue
+
+            if imp.is_wildcard:
+                if target_mod == mod_name:
+                    continue
+                scope.add_import_edge(target_mod)
+                var visited = Set[String]()
+                visited.add(mod_name)
+                var w_syms = List[ResolvedSymbol]()
+                var w_exts = List[DeclId]()
+                var wr = self._collect_wildcard_exports(
+                    db, target_mod, visited, w_syms, w_exts, True
+                )
+                if (
+                    wr == IndeterminateReason.CANCELLED
+                    or wr == IndeterminateReason.FUEL_EXHAUSTED
+                ):
+                    return wr
+                if wr != IndeterminateReason.NONE:
+                    continue
+                for si in range(len(w_syms)):
+                    var s = w_syms[si].copy()
+                    s.is_wildcard_import = True
+                    if is_prelude and is_internal_name(
+                        self.sym_interner.resolve(s.name)
+                    ):
+                        continue
+                    self._insert_base_resolved_sym(
+                        scope, s^, is_package, is_prelude, False
+                    )
+                for ex in range(len(w_exts)):
+                    scope.add_extension_decl(w_exts[ex])
+                continue
+
+            var target_id = self._intern_mod_name(target_mod)
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                if is_prelude and is_internal_name(item.alias_name):
+                    continue
+                var child_mod = String(target_mod, ".", item.source_name)
+                if target_mod == mod_name or (
+                    mod_name.startswith(String(target_mod, "."))
+                    and imp.module_path.relative_level > 0
+                    and len(imp.module_path.components) == 0
+                ):
+                    if self._module_exists_anywhere(child_mod):
+                        scope.add_import_edge(child_mod)
+                        var stub = self._register_module_stub(
+                            child_mod, item.alias_name
+                        )
+                        self._insert_base_resolved_sym(
+                            scope, stub^, is_package, is_prelude, False
+                        )
+                        continue
+                    if target_mod == mod_name:
+                        continue
+
+                var src_sym = self.sym_interner.intern(item.source_name)
+                var dst_sym = self.sym_interner.intern(item.alias_name)
+                var ek = _resolve_export_key(target_id, src_sym)
+                var e_res = db.fetch(ek, self)
+                if e_res.is_indeterminate():
                     if (
-                        drec.kind == CoreDeclKind.MODULE.code
-                        or drec.kind == CoreDeclKind.PACKAGE.code
+                        e_res.reason == IndeterminateReason.CANCELLED
+                        or e_res.reason == IndeterminateReason.FUEL_EXHAUSTED
                     ):
-                        continue
-                    if not self._is_base_module_level_decl(
-                        base, drec.parent_decl
-                    ):
-                        continue
-                    if case .some(sym) = self._register_base_decl(did):
-                        var s = sym.copy()
-                        s.name = export_sym
-                        scope.insert_reexport(s^)
-                        matched_any = True
-            if matched_any and mid == root_mod_id:
-                break
-            if case .some(children) = self._base_mod_children.find(mid):
-                for c in range(len(children)):
-                    queue.append(children[c])
+                        return e_res.reason
+                    continue
+
+                var found_any = False
+                if case .some(cached) = self._export_cache.find(ek):
+                    if len(cached) > 0:
+                        found_any = True
+                        for ei in range(len(cached)):
+                            var s = cached[ei].copy()
+                            s.name = dst_sym
+                            s.is_wildcard_import = False
+                            self._insert_base_resolved_sym(
+                                scope, s^, is_package, is_prelude, True
+                            )
+                if not found_any and self._module_exists_anywhere(child_mod):
+                    var stub = self._register_module_stub(
+                        child_mod, item.alias_name
+                    )
+                    self._insert_base_resolved_sym(
+                        scope, stub^, is_package, is_prelude, False
+                    )
+        return IndeterminateReason.NONE
 
     # upstream: Mojo/lib/MojoParser/SharedState.cpp:1184 (importBuiltinModules)
-    def _eval_prelude_scope(
+    # Tier 1 query: strictly acyclic direct public decls + raw SEC_IMPORTS.
+    def _eval_prelude_decls(
         mut self, mut db: QueryDb
     ) -> AnalysisResult[QueryPayload]:
+        var mod_name_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
         if not self.base_image:
             var empty_scope = ModuleScope(
                 ScopeKind.PRELUDE,
@@ -902,9 +1097,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 has_prelude_fallback=False,
             )
             empty_scope.finalize_hash()
-            var mid = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
-            self._module_decls[mid] = empty_scope.copy()
-            self._module_scopes[mid] = empty_scope^
+            self._module_imports[mod_name_id] = List[ParsedImport]()
+            self._module_decls[mod_name_id] = empty_scope^
             return AnalysisResult[QueryPayload].known(
                 QueryPayload.from_u64(FNV1A_64_OFFSET_BASIS)
             )
@@ -921,37 +1115,67 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             has_prelude_fallback=False,
         )
 
-        # 1. Include any direct decls placed in `std.prelude`, `std.prelude.__init__`,
-        #    `std.builtin`, or `std.builtin.__init__`.
+        # 1. Collect direct public decls in `std.prelude`, `std.prelude.__init__`,
+        #    `std.builtin`, and `std.builtin.__init__` (preserves deprecated local
+        #    aliases `OpaquePointer`, `MutOpaquePointer`, `ImmOpaquePointer`, `alloc`).
         var direct_roots = List[String]()
         direct_roots.append(String("std.prelude"))
         direct_roots.append(String("std.prelude.__init__"))
         direct_roots.append(String("std.builtin"))
         direct_roots.append(String("std.builtin.__init__"))
+        var prel_mod_id = INVALID_RAW_ID
+        var prel_init_mod_id = INVALID_RAW_ID
         for r in range(len(direct_roots)):
             if case .some(m_id) = self._base_mod_name_to_id.find(
                 direct_roots[r]
             ):
                 if r == 0:
                     scope.base_module_id = m_id
+                    prel_mod_id = m_id
+                elif r == 1:
+                    prel_init_mod_id = m_id
                 self._collect_base_module_decls(m_id, scope, True, True)
 
-        # 2. Populate the Mojo 1.3.0 `std/prelude/__init__.mojo` re-export manifest
-        #    directly from `FrozenBaseImage` (preserves overloads and alias refs).
-        var manifest = std_prelude_manifest()
-        for i in range(len(manifest)):
-            var ent = manifest[i]
-            self._lookup_base_prelude_symbol(
-                String(ent.source_module),
-                String(ent.source_name),
-                String(ent.export_name),
-                scope,
+        # 2. Extract non-internal `SEC_IMPORTS` from `std.prelude` / `std.prelude.__init__`
+        #    (filters `_alloc`, `_*OpaquePointer` private aliases).
+        var base_imps = self._base_imports_to_parsed_imports(
+            prel_mod_id, prel_init_mod_id, filter_internal=True
+        )
+        scope.finalize_hash()
+        var h = scope.scope_hash ^ _hash_parsed_imports(base_imps)
+        self._module_imports[mod_name_id] = base_imps^
+        self._module_decls[mod_name_id] = scope^
+        return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    # Tier 2 query: materialize `std.prelude` re-exports from Tier-1 decls + `_resolve_export`.
+    def _eval_prelude_scope(
+        mut self, mut db: QueryDb
+    ) -> AnalysisResult[QueryPayload]:
+        var mod_name_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
+        var md_res = db.fetch(_module_decls_key(mod_name_id), self)
+        if md_res.is_indeterminate():
+            return AnalysisResult[QueryPayload].indeterminate(md_res.reason)
+        if md_res.is_failed():
+            return AnalysisResult[QueryPayload].failed(md_res.diag_id)
+
+        var scope_opt = self._module_decls.find(mod_name_id)
+        if not scope_opt:
+            return AnalysisResult[QueryPayload].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
             )
+        var scope = scope_opt.value().copy()
+        var imports = List[ParsedImport]()
+        if case .some(raw_imps) = self._module_imports.find(mod_name_id):
+            imports = raw_imps.copy()
+
+        var err_r = self._resolve_base_scope_imports(
+            db, String(PRELUDE_MODULE_NAME), True, True, imports, scope
+        )
+        if err_r != IndeterminateReason.NONE:
+            return AnalysisResult[QueryPayload].indeterminate(err_r)
 
         scope.finalize_hash()
         var h = scope.scope_hash
-        var mod_name_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
-        self._module_decls[mod_name_id] = scope.copy()
         self._module_scopes[mod_name_id] = scope^
         return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
@@ -1033,30 +1257,6 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         var spec = self._resolve_module_spec_cached(mod_name)
         return spec.__bool__()
 
-    def _apply_std_package_reexports(
-        mut self, mod_name: String, mut scope: ModuleScope
-    ):
-        var entries = std_package_reexports(mod_name)
-        if len(entries) == 0:
-            return
-        self._ensure_base_index()
-        for i in range(len(entries)):
-            var ent = entries[i]
-            var src_mod = String(ent.source_module)
-            var src_name = String(ent.source_name)
-            var exp_name = String(ent.export_name)
-            if src_name == "*":
-                if case .some(src_mid) = self._base_mod_name_to_id.find(src_mod):
-                    self._collect_base_module_decls(src_mid, scope, True, True)
-                continue
-            # Submodule re-export (e.g., `from . import path` in `std.os`).
-            var child_fq = String(src_mod, ".", src_name)
-            if self._has_base_module(child_fq):
-                var stub = self._register_module_stub(child_fq, exp_name)
-                scope.insert_reexport(stub^)
-                continue
-            self._lookup_base_prelude_symbol(src_mod, src_name, exp_name, scope)
-
     def _populate_source_file_decls(
         mut self,
         mut db: QueryDb,
@@ -1108,9 +1308,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             )
         var mod_name = mod_opt.value()
 
-        # 1. Special handling for `std.prelude`.
+        # 1. Special handling for `std.prelude` (Tier 1 only — acyclic).
         if mod_name == PRELUDE_MODULE_NAME:
-            return self._eval_prelude_scope(db)
+            return self._eval_prelude_decls(db)
 
         # 2. Check `FrozenBaseImage` (PRECOMPILED takes precedence over source).
         if not self.disable_prebuilt and self._has_base_module(mod_name):
@@ -1135,6 +1335,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             self._collect_base_module_decls(base_mod_id, scope, False, False)
             # Collect package `__init__` decls (including `_foo` like `std.ffi._Global`;
             # wildcard imports still filter leading-`_` via `is_visible_in_scope`).
+            var init_mod_id = INVALID_RAW_ID
             var child_stubs = List[ResolvedSymbol]()
             if case .some(children) = self._base_mod_children.find(base_mod_id):
                 for c in range(len(children)):
@@ -1143,6 +1344,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         var cname = String(base.get_str(cm.name_sym))
                         var cfq = String(base.get_str(cm.qualified_name_sym))
                         if cname == "__init__":
+                            init_mod_id = cmid
                             self._collect_base_module_decls(
                                 cmid, scope, True, False
                             )
@@ -1150,10 +1352,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                             child_stubs.append(
                                 self._register_module_stub(cfq, cname)
                             )
-            # Populate Mojo 1.3.0 `__init__.mojo` re-exports from `FrozenBaseImage`
-            # before inserting auto child stubs so re-exported symbols (e.g.
-            # `std.reflection.reflect`) win over same-named submodule stubs.
-            self._apply_std_package_reexports(mod_name, scope)
+            var base_imps = self._base_imports_to_parsed_imports(
+                base_mod_id, init_mod_id, filter_internal=False
+            )
             for si in range(len(child_stubs)):
                 var stub = child_stubs[si].copy()
                 if not (stub.name in scope.reexports) and not (
@@ -1161,8 +1362,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 ):
                     scope.insert_binding(stub^)
             scope.finalize_hash()
-            var h = scope.scope_hash
-            self._module_imports[mod_name_id] = List[ParsedImport]()
+            var h = scope.scope_hash ^ _hash_parsed_imports(base_imps)
+            self._module_imports[mod_name_id] = base_imps^
             self._module_decls[mod_name_id] = scope^
             return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
@@ -1614,6 +1815,17 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             )
         var scope = scope_opt.value().copy()
         if scope.kind == ScopeKind.BASE_MODULE:
+            var base_imports = List[ParsedImport]()
+            if case .some(raw_base_imps) = self._module_imports.find(
+                mod_name_id
+            ):
+                base_imports = raw_base_imps.copy()
+            var err_b = self._resolve_base_scope_imports(
+                db, mod_name, scope.is_package, False, base_imports, scope
+            )
+            if err_b != IndeterminateReason.NONE:
+                return AnalysisResult[QueryPayload].indeterminate(err_b)
+            scope.finalize_hash()
             var h_base = scope.scope_hash
             self._module_scopes[mod_name_id] = scope^
             return AnalysisResult[QueryPayload].known(

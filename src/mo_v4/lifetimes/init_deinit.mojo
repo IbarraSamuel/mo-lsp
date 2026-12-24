@@ -661,10 +661,17 @@ def _build_place_map_and_write_only_refs(
                 var p = _PlaceRef(-1, -1)
                 if len(operands) > 0:
                     var base = _resolve_value_place(operands[0], val_to_place)
-                    if base.is_valid() and op_ref.name_sym.is_valid():
-                        var fnm = body.ir.resolve_str(op_ref.name_sym)
-                        var fidx = slots[base.slot_idx].find_field(fnm)
-                        p = _PlaceRef(base.slot_idx, fidx)
+                    if base.is_valid():
+                        if base.field_idx >= 0:
+                            # Nested projection (e.g. `self._table._len` or `self.b.a`):
+                            # preserve the enclosing field place instead of searching
+                            # the root slot's field table (which widens to whole-slot
+                            # on miss or aliases a sibling field on name collision).
+                            p = base
+                        elif op_ref.name_sym.is_valid():
+                            var fnm = body.ir.resolve_str(op_ref.name_sym)
+                            var fidx = slots[base.slot_idx].find_field(fnm)
+                            p = _PlaceRef(base.slot_idx, fidx)
                 else:
                     p = _resolve_dotted_sym_place(
                         op_ref.name_sym, body, slots, name_to_slot

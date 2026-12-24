@@ -3898,7 +3898,9 @@
       "defines": [],
       "target": null,
       "experimental_flags": [],
-      "compiler_flags": [],
+      "compiler_flags": [
+        "--max-expr-nesting-depth=20"
+      ],
       "filecheck_prefixes": [],
       "implicit_check_not": [],
       "runs": [
@@ -3923,7 +3925,9 @@
           "defines": [],
           "target": null,
           "experimental_flags": [],
-          "compiler_flags": []
+          "compiler_flags": [
+            "--max-expr-nesting-depth=20"
+          ]
         }
       ],
       "expected_diagnostics": [

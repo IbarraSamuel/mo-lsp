@@ -57,6 +57,7 @@ comptime SEC_BLOCK_ARGS: UInt32 = UInt32(26)
 comptime SEC_BLOCK_OPS: UInt32 = UInt32(27)
 comptime SEC_REGION_BLOCKS: UInt32 = UInt32(28)
 comptime SEC_OP_REGIONS: UInt32 = UInt32(29)
+comptime SEC_IMPORTS: UInt32 = UInt32(30)
 
 
 @always_inline
@@ -652,6 +653,28 @@ struct FlatBlockRecord(Defaultable, Equatable, TrivialRegisterPassable):
         self.op_count = UInt32(0)
 
 
+@fieldwise_init
+struct FlatImportRecord(Defaultable, Equatable, TrivialRegisterPassable):
+    """24-byte sorted module import/re-export record (1:1 with `CoreImportRecord`)."""
+
+    var module_id: UInt32  # @0
+    var source_module_sym: UInt32  # @4
+    var source_name_sym: UInt32  # @8
+    var export_name_sym: UInt32  # @12
+    var relative_level: UInt16  # @16
+    var flags: UInt16  # @18
+    var reserved: UInt32  # @20
+
+    def __init__(out self):
+        self.module_id = INVALID_RAW_ID
+        self.source_module_sym = INVALID_RAW_ID
+        self.source_name_sym = INVALID_RAW_ID
+        self.export_name_sym = INVALID_RAW_ID
+        self.relative_level = UInt16(0)
+        self.flags = UInt16(0)
+        self.reserved = UInt32(0)
+
+
 def expected_section_elem_size(kind: UInt32) -> Int:
     """Return canonical element byte size for `kind`, or 0 if unknown."""
     if kind == SEC_STRINGS:
@@ -703,6 +726,8 @@ def expected_section_elem_size(kind: UInt32) -> Int:
         return size_of[FlatRegionRecord]()
     if kind == SEC_BLOCKS:
         return size_of[FlatBlockRecord]()
+    if kind == SEC_IMPORTS:
+        return size_of[FlatImportRecord]()
     return 0
 
 

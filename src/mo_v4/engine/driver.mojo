@@ -91,7 +91,7 @@ from perno.sched import ComputePool, compute_pool_config
 
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v2"
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v3"
 comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
 comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
 comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
@@ -534,7 +534,7 @@ def load_or_build_base_image(
             error_message="",
         )
 
-    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v2) write -> mmap.
+    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v3) write -> mmap.
     var t_build0 = perf_counter_ns()
     var built_path: String
     try:
@@ -1254,6 +1254,7 @@ def _check_parsed_file_with_context(
             enable_lints=False,
             file_path=file_path,
             lint_config=LintConfig(enable_lints=False),
+            max_expr_nesting_depth=effective_max_depth,
             interp_config=interp_cfg,
         )
         var tables = prepare_file_sema_tables(
@@ -1898,11 +1899,17 @@ struct CheckerEngine(Deinitable, not Movable):
                 self.resolver.set_working_dir(fdir)
                 changed_wd = True
 
+        var effective_max_depth = (
+            self.config.max_expr_nesting_depth
+            if self.config.max_expr_nesting_depth > 0
+            else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        )
         var interp_cfg = self.config.to_interp_config(cancel)
         var body_opts = CheckBodyOptions(
             enable_lints=False,
             file_path=resolved_path,
             lint_config=LintConfig(enable_lints=False),
+            max_expr_nesting_depth=effective_max_depth,
             interp_config=interp_cfg,
         )
         var tables = prepare_file_sema_tables(
@@ -2027,6 +2034,7 @@ struct CheckerEngine(Deinitable, not Movable):
                 enable_lints=False,
                 file_path=resolved_path,
                 lint_config=LintConfig(enable_lints=False),
+                max_expr_nesting_depth=effective_max_depth,
                 interp_config=interp_cfg,
             )
             _run_bodies_and_lifetimes(

@@ -303,9 +303,13 @@ def run_one_test(
         cmd.extend(["-D", d])
     if entry.get("target"):
         cmd.extend(["--target", entry["target"]])
-    flags = set(entry.get("compiler_flags", []))
+    raw_flags = entry.get("compiler_flags", [])
+    flags = set(raw_flags)
     if "-Werror" in flags and "-Wno-error" not in flags:
         cmd.append("--warnings-as-errors")
+    for flag in raw_flags:
+        if flag.startswith("--max-expr-nesting-depth="):
+            cmd.append(flag)
     cmd.extend(args.checker_flag)
     cmd.append(str(test_path))
 

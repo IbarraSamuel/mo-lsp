@@ -224,6 +224,11 @@ def analyze_run(raw: str, test_dir: Path) -> dict[str, Any]:
             i += 1
         elif tok.startswith("--target=") or tok.startswith("-target="):
             target = tok.split("=", 1)[1]
+        elif tok in ("--max-expr-nesting-depth", "-max-expr-nesting-depth") and i + 1 < len(tokens):
+            compiler_flags.append(f"--max-expr-nesting-depth={tokens[i + 1]}")
+            i += 1
+        elif tok.startswith(("--max-expr-nesting-depth=", "-max-expr-nesting-depth=")):
+            compiler_flags.append("--max-expr-nesting-depth=" + tok.split("=", 1)[1])
         elif tok.startswith("--experimental-") or tok.startswith("-experimental-"):
             experimental_flags.append(tok)
         elif tok in (

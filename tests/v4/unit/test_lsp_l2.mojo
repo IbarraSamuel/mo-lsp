@@ -48,7 +48,11 @@ from mo_v4.lsp.semantic_features import (
     prepare_rename,
 )
 from mo_v4.lsp.server import LspServerV4, LspV4CliConfig
-from mo_v4.mojoc_base import FrozenBaseImage, default_cache_dir
+from mo_v4.mojoc_base import (
+    BASE_IMAGE_SECTION_COUNT,
+    FrozenBaseImage,
+    default_cache_dir,
+)
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
 from mo_v4.vfs import InMemoryFileSystem, OsFileSystem, VfsStore
 
@@ -68,6 +72,8 @@ def _load_cached_base_image() -> Optional[FrozenBaseImage]:
             if nm.startswith("base_") and nm.endswith(".moimg"):
                 var full = join(dir, nm)
                 var img = FrozenBaseImage.open(full)
+                if img.header().section_count < UInt32(BASE_IMAGE_SECTION_COUNT):
+                    continue
                 return Optional(img)
     except:
         pass

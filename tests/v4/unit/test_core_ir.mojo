@@ -15,8 +15,10 @@ from mo_v4.base.ids import (
     DeclId,
     DiagId,
     FileId,
+    ModuleId,
     NodeId,
     OriginId,
+    SymId,
     TypeId,
 )
 from mo_v4.base.interner import StringInterner
@@ -34,6 +36,7 @@ from mo_v4.core_ir import (
     CoreDecl,
     CoreDeclKind,
     CoreDialect,
+    CoreImportRecord,
     CoreModule,
     CoreOp,
     CoreOpKind,
@@ -75,6 +78,7 @@ from mo_v4.core_ir import (
     FlatConstraintRecord,
     FlatDeclRecord,
     FlatFieldRecord,
+    FlatImportRecord,
     FlatModuleRecord,
     FlatNameIndexEntry,
     FlatOpRecord,
@@ -86,6 +90,9 @@ from mo_v4.core_ir import (
     FlatStringEntry,
     FlatTypeRecord,
     FlatValidationError,
+    IMPORT_FLAG_MODULE,
+    IMPORT_FLAG_NONE,
+    IMPORT_FLAG_RESOLVED,
     OriginKind,
     OriginMutability,
     OriginRecord,
@@ -100,6 +107,7 @@ from mo_v4.core_ir import (
     ParamSpec,
     RegionId,
     SEC_DECLS,
+    SEC_IMPORTS,
     SEC_OPS,
     SEC_STRINGS,
     SEC_TYPES,
@@ -583,6 +591,23 @@ def test_core_module_ir_construction() raises:
     assert_equal(len(m.get_region_blocks(body)), 1)
     assert_equal(len(m.get_op_operands(if_op)), 1)
     assert_equal(m.types.format_type(m.get_decl(fn_id).return_type, m.strings), "Int")
+    var imp_rec = CoreImportRecord(
+        module_id=mod_id,
+        source_module=s_mod,
+        source_name=SymId.INVALID,
+        export_name=s_pkg,
+        relative_level=UInt16(0),
+        flags=IMPORT_FLAG_RESOLVED | IMPORT_FLAG_MODULE,
+        reserved=UInt32(0),
+    )
+    assert_equal(m.import_count(), 0)
+    assert_equal(m.add_import(imp_rec), UInt32(0))
+    assert_equal(m.import_count(), 1)
+    assert_equal(m.imports[0].flags, IMPORT_FLAG_RESOLVED | IMPORT_FLAG_MODULE)
+    assert_equal(m.imports[0].module_id, mod_id)
+    var empty_imp = CoreImportRecord()
+    assert_equal(empty_imp.module_id, ModuleId.INVALID)
+    assert_equal(empty_imp.flags, IMPORT_FLAG_NONE)
 
 
 def _build_valid_image(
@@ -691,8 +716,11 @@ def test_flat_format_sizes_checksum_and_validation() raises:
     assert_equal(size_of[FlatConformanceIndexEntry](), 24)
     assert_equal(size_of[FlatRegionRecord](), 16)
     assert_equal(size_of[FlatBlockRecord](), 16)
+    assert_equal(size_of[CoreImportRecord](), 24)
+    assert_equal(size_of[FlatImportRecord](), 24)
     assert_equal(expected_section_elem_size(SEC_DECLS), 104)
     assert_equal(expected_section_elem_size(SEC_OPS), 64)
+    assert_equal(expected_section_elem_size(SEC_IMPORTS), 24)
     assert_equal(expected_section_elem_size(UInt32(999)), 0)
     assert_equal(align_up_64(0), 0)
     assert_equal(align_up_64(1), 64)

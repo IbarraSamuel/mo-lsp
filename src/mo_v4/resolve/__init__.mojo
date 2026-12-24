@@ -6,7 +6,6 @@ from mo_v4.resolve.module_loader import (
     ModuleSpec,
     ParsedImport,
     ParsedImportItem,
-    PreludeReexport,
     base_module_synthetic_file_id,
     classify_module_path,
     collect_namespace_portions,
@@ -18,9 +17,7 @@ from mo_v4.resolve.module_loader import (
     resolve_child_in_dir,
     resolve_module_spec,
     resolve_relative_module_name,
-    std_prelude_manifest,
 )
-from mo_v4.resolve.std_reexports import std_package_reexports
 from mo_v4.resolve.resolver import (
     PRELUDE_MODULE_NAME,
     QUERY_KIND_LOOKUP_MEMBER,
