@@ -2,12 +2,17 @@
 
 from mo_v4.sig.builder import (
     QUERY_KIND_STRUCT_LAYOUT,
+    SigMemoCache,
     build_decl_signature_from_base_image,
     build_decl_signature_from_cst,
     build_struct_layout_from_base_image,
     build_struct_layout_from_cst,
     decl_signature,
+    decl_signature_cached,
+    decl_signature_cached_idx,
     struct_layout,
+    struct_layout_cached,
+    struct_layout_cached_idx,
     synthesize_struct_methods,
 )
 from mo_v4.sig.model import (

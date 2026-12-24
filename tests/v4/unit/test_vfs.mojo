@@ -554,6 +554,94 @@ def test_vfs_concurrent_mt_reads_writes() raises:
         assert_true(vfs.version(fids[i]) >= UInt64(1))
 
 
+def _symlink(target: String, link_path: String) raises:
+    var t = target
+    var l = link_path
+    var rc = external_call["symlink", c_int](
+        t.as_c_string_span(), l.as_c_string_span()
+    )
+    _ = t.byte_length()
+    _ = l.byte_length()
+    assert_equal(Int(rc), 0)
+
+
+def test_vfs_stat_kind_and_normalize_path_cache() raises:
+    var tmp = _make_temp_dir("statnorm")
+    var real_dir = join(tmp, "real_dir")
+    mkdir(real_dir)
+    var link_dir = join(tmp, "link_dir")
+    var f_real = join(real_dir, "real.mojo")
+    var f_link = join(real_dir, "alias.mojo")
+    var f_swap = join(real_dir, "swap.mojo")
+    var f_missing = join(real_dir, "missing.mojo")
+
+    var files = List[String]()
+    files.append(f_swap.copy())
+    files.append(f_link.copy())
+    files.append(f_real.copy())
+    files.append(link_dir.copy())
+    var subdirs = List[String]()
+    subdirs.append(real_dir.copy())
+
+    try:
+        _write_os_file(f_real, "def real_fn(): pass\n")
+        _write_os_file(f_swap, "def swap_v1(): pass\n")
+        _symlink(f_real, f_link)
+        _symlink(real_dir, link_dir)
+
+        var vfs = VfsStore(OsFileSystem())
+        # `stat_kind` across absent / file / dir / symlink / overlay.
+        assert_equal(vfs.stat_kind(String("")), UInt8(0))
+        assert_equal(vfs.stat_kind(f_missing), UInt8(0))
+        assert_equal(vfs.stat_kind(f_real), UInt8(1))
+        assert_equal(vfs.stat_kind(real_dir), UInt8(2))
+        assert_equal(vfs.stat_kind(f_link), UInt8(1))
+        assert_equal(vfs.stat_kind(link_dir), UInt8(2))
+
+        # Overlay creates virtual file and virtual parent dir in `overlay_indices`.
+        var virt_file = join(tmp, "virt_pkg/mod.mojo")
+        var virt_dir = join(tmp, "virt_pkg")
+        var fid_virt = vfs.open_overlay(virt_file, "def v(): pass\n")
+        assert_equal(vfs.stat_kind(virt_file), UInt8(1))
+        assert_equal(vfs.stat_kind(virt_dir), UInt8(2))
+        assert_true(vfs.exists(virt_file))
+        assert_false(vfs.is_dir(virt_file))
+        assert_true(vfs.is_dir(virt_dir))
+        var vlist = vfs.list_dir(virt_dir)
+        assert_equal(len(vlist), 1)
+        assert_equal(vlist[0], "mod.mojo")
+        vfs.close_overlay(fid_virt)
+        assert_equal(vfs.stat_kind(virt_file), UInt8(0))
+        assert_equal(vfs.stat_kind(virt_dir), UInt8(0))
+
+        # `normalize_path` cache resolves symlinks and non-existent probes consistently.
+        var canon_real = vfs.normalize_path(f_real)
+        var canon_link = vfs.normalize_path(f_link)
+        var canon_via_link_dir = vfs.normalize_path(join(link_dir, "real.mojo"))
+        var canon_missing_via_link = vfs.normalize_path(
+            join(link_dir, "missing.mojo")
+        )
+        assert_equal(canon_link, canon_real)
+        assert_equal(canon_via_link_dir, canon_real)
+        assert_equal(canon_missing_via_link, vfs.normalize_path(f_missing))
+
+        # Repeated cache hit stays identical.
+        var canon_real_dir = vfs.normalize_path(real_dir)
+        assert_equal(vfs.normalize_path(f_swap), join(canon_real_dir, "swap.mojo"))
+
+        # Replacing `swap.mojo` with a symlink becomes visible after `reload_from_disk`.
+        var fid_swap = vfs.file_id_for_path(f_swap)
+        remove(f_swap)
+        _symlink(f_real, f_swap)
+        # Cached pre-reload value remains until explicit reload_from_disk.
+        assert_equal(vfs.normalize_path(f_swap), join(canon_real_dir, "swap.mojo"))
+        _ = vfs.reload_from_disk(fid_swap)
+        assert_equal(vfs.normalize_path(f_swap), canon_real)
+        assert_equal(vfs.stat_kind(f_swap), UInt8(1))
+    finally:
+        _cleanup_temp_dir(tmp, files, subdirs)
+
+
 def main() raises:
     var runner = TestRunner("mo_v4.vfs")
     runner.run("durability_constants_and_ordering", test_durability_constants_and_ordering)
@@ -574,4 +662,8 @@ def main() raises:
         test_vfs_durability_transitions_and_file_id_stability,
     )
     runner.run("vfs_concurrent_mt_reads_writes", test_vfs_concurrent_mt_reads_writes)
+    runner.run(
+        "vfs_stat_kind_and_normalize_path_cache",
+        test_vfs_stat_kind_and_normalize_path_cache,
+    )
     runner.finish()

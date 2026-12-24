@@ -10,11 +10,12 @@ Builds unified `DeclSignature` and `StructLayout` models from either:
 # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:StructDecorators
 """
 
-from std.collections import List
+from std.collections import Dict, List
 
 from mo_v4.base import (
     AnalysisResult,
     DeclId,
+    FileId,
     INVALID_RAW_ID,
     IndeterminateReason,
     StringInterner,
@@ -56,6 +57,7 @@ from mo_v4.core_ir import (
 )
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.query_db import (
+    QUERY_KIND_ITEM_TREE,
     QUERY_KIND_SIGNATURE,
     QUERY_KIND_USER_BASE,
     QueryKey,
@@ -65,7 +67,6 @@ from mo_v4.resolve import (
     SYMBOL_ORIGIN_BASE,
     SYMBOL_ORIGIN_MODULE,
     SYMBOL_ORIGIN_SOURCE,
-    load_module_item_tree,
 )
 from mo_v4.sig.model import (
     ACCESS_IMMUTABLE,
@@ -1578,6 +1579,27 @@ def _build_base_field_sig(
     )
 
 
+def _ensure_source_item_tree(
+    mut ctx: ResolverContext, file_id: FileId
+) -> AnalysisResult[Bool]:
+    """Ensure `file_id` is parsed and memoized in `ctx.state._item_trees` without copying."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    ctx.state._sync_single_file_input(ctx.db, file_id)
+    var qres = ctx.db.fetch(
+        QueryKey.make(QUERY_KIND_ITEM_TREE, UInt64(file_id.raw), UInt64(0)),
+        ctx.state,
+    )
+    if qres.is_indeterminate():
+        return AnalysisResult[Bool].indeterminate(qres.reason, qres.diag_id)
+    if qres.is_failed():
+        return AnalysisResult[Bool].failed(qres.diag_id)
+    if file_id not in ctx.state._item_trees:
+        return AnalysisResult[Bool].indeterminate(
+            IndeterminateReason.UPSTREAM_ERROR
+        )
+    return AnalysisResult[Bool].known(True)
+
+
 # upstream: Mojo/lib/MojoParser/DeclSignaturePrinter.cpp:synthesizeDeclSignature
 # upstream: Mojo/lib/MojoParser/Signatures.cpp
 def decl_signature(
@@ -1632,40 +1654,55 @@ def decl_signature(
                 DeclSignature(mod_nm, CoreDeclKind.MODULE, decl_id, mod_nm)
             )
     elif bind.source_kind == SYMBOL_ORIGIN_SOURCE:
-        var it_res = load_module_item_tree(ctx, bind.file_id)
-        if it_res.is_indeterminate():
+        var ensure_res = _ensure_source_item_tree(ctx, bind.file_id)
+        if ensure_res.is_indeterminate():
             ctx.db.abort_query()
             return AnalysisResult[DeclSignature].indeterminate(
-                it_res.reason, it_res.diag_id
+                ensure_res.reason, ensure_res.diag_id
             )
-        if it_res.is_failed():
+        if ensure_res.is_failed():
             ctx.db.abort_query()
-            return AnalysisResult[DeclSignature].failed(it_res.diag_id)
-        var it = it_res.value.value().copy()
-        var gt_opt = ctx.state._green_trees.find(bind.file_id)
+            return AnalysisResult[DeclSignature].failed(ensure_res.diag_id)
         var idx = Int(bind.item_idx)
-        if not gt_opt or idx < 0 or idx >= len(it.items):
+        if (
+            bind.file_id not in ctx.state._item_trees
+            or bind.file_id not in ctx.state._green_trees
+        ):
             res = AnalysisResult[DeclSignature].indeterminate(
                 IndeterminateReason.UPSTREAM_ERROR
             )
         else:
-            var owner_nm = String("")
-            var is_method = False
-            if bind.owner_decl_id.is_valid():
-                if case .some(ob) = ctx.state._decl_bindings.find(
-                    bind.owner_decl_id
-                ):
-                    owner_nm = ctx.state.sym_interner.resolve(ob.name_sym)
-                    is_method = True
-            var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
-            res = _build_decl_signature_from_cst_named(
-                gt_opt.value().arena[],
-                it.items[idx],
-                nm,
-                decl_id,
-                owner_nm,
-                is_method,
-            )
+            try:
+                ref it = ctx.state._item_trees[bind.file_id]
+                ref gt = ctx.state._green_trees[bind.file_id]
+                if idx < 0 or idx >= len(it.items):
+                    res = AnalysisResult[DeclSignature].indeterminate(
+                        IndeterminateReason.UPSTREAM_ERROR
+                    )
+                else:
+                    var owner_nm = String("")
+                    var is_method = False
+                    if (
+                        bind.owner_decl_id.is_valid()
+                        and bind.owner_decl_id in ctx.state._decl_bindings
+                    ):
+                        ref ob = ctx.state._decl_bindings[bind.owner_decl_id]
+                        owner_nm = ctx.state.sym_interner.resolve(ob.name_sym)
+                        is_method = True
+                    var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
+                    res = _build_decl_signature_from_cst_named(
+                        gt.arena[],
+                        it.items[idx],
+                        nm,
+                        decl_id,
+                        owner_nm,
+                        is_method,
+                    )
+            except err:
+                _ = err
+                res = AnalysisResult[DeclSignature].indeterminate(
+                    IndeterminateReason.UPSTREAM_ERROR
+                )
     else:
         res = AnalysisResult[DeclSignature].indeterminate(
             IndeterminateReason.UNRESOLVED_IMPORT
@@ -1707,30 +1744,44 @@ def struct_layout(
                 lay.decl_id = decl_id
                 res = AnalysisResult[StructLayout].known(lay^)
     elif bind.source_kind == SYMBOL_ORIGIN_SOURCE:
-        var it_res = load_module_item_tree(ctx, bind.file_id)
-        if it_res.is_indeterminate():
+        var ensure_res = _ensure_source_item_tree(ctx, bind.file_id)
+        if ensure_res.is_indeterminate():
             ctx.db.abort_query()
             return AnalysisResult[StructLayout].indeterminate(
-                it_res.reason, it_res.diag_id
+                ensure_res.reason, ensure_res.diag_id
             )
-        if it_res.is_failed():
+        if ensure_res.is_failed():
             ctx.db.abort_query()
-            return AnalysisResult[StructLayout].failed(it_res.diag_id)
-        var it = it_res.value.value().copy()
-        var gt_opt = ctx.state._green_trees.find(bind.file_id)
+            return AnalysisResult[StructLayout].failed(ensure_res.diag_id)
         var idx = Int(bind.item_idx)
-        if not gt_opt or idx < 0 or idx >= len(it.items):
+        if (
+            bind.file_id not in ctx.state._item_trees
+            or bind.file_id not in ctx.state._green_trees
+        ):
             res = AnalysisResult[StructLayout].indeterminate(
                 IndeterminateReason.UPSTREAM_ERROR
             )
         else:
-            var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
-            res = _build_struct_layout_from_cst_named(
-                gt_opt.value().arena[],
-                it.items[idx],
-                nm,
-                decl_id,
-            )
+            try:
+                ref it = ctx.state._item_trees[bind.file_id]
+                ref gt = ctx.state._green_trees[bind.file_id]
+                if idx < 0 or idx >= len(it.items):
+                    res = AnalysisResult[StructLayout].indeterminate(
+                        IndeterminateReason.UPSTREAM_ERROR
+                    )
+                else:
+                    var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
+                    res = _build_struct_layout_from_cst_named(
+                        gt.arena[],
+                        it.items[idx],
+                        nm,
+                        decl_id,
+                    )
+            except err:
+                _ = err
+                res = AnalysisResult[StructLayout].indeterminate(
+                    IndeterminateReason.UPSTREAM_ERROR
+                )
     else:
         res = AnalysisResult[StructLayout].indeterminate(
             IndeterminateReason.UNSUPPORTED_OP
@@ -1738,3 +1789,146 @@ def struct_layout(
 
     ctx.db.abort_query()
     return res^
+
+
+# ===-----------------------------------------------------------------------===#
+# Revision-scoped memo cache for zero-copy signature & layout queries
+# ===-----------------------------------------------------------------------===#
+
+
+def _is_transient_indeterminate(reason: IndeterminateReason) -> Bool:
+    return (
+        reason == IndeterminateReason.CANCELLED
+        or reason == IndeterminateReason.FUEL_EXHAUSTED
+        or reason == IndeterminateReason.CYCLE
+    )
+
+
+struct SigMemoCache(Copyable, Movable):
+    """Per-revision cache storing `DeclSignature` and `StructLayout` results by `DeclId`."""
+
+    var synced_rev: UInt64
+    var sig_entries: List[AnalysisResult[DeclSignature]]
+    var sig_idx: Dict[UInt32, Int]
+    var layout_entries: List[AnalysisResult[StructLayout]]
+    var layout_idx: Dict[UInt32, Int]
+
+    def __init__(out self):
+        self.synced_rev = UInt64(0)
+        self.sig_entries = List[AnalysisResult[DeclSignature]]()
+        self.sig_idx = Dict[UInt32, Int]()
+        self.layout_entries = List[AnalysisResult[StructLayout]]()
+        self.layout_idx = Dict[UInt32, Int]()
+
+    def clear(mut self):
+        self.sig_entries.clear()
+        self.sig_idx.clear()
+        self.layout_entries.clear()
+        self.layout_idx.clear()
+
+    def sync_revision(mut self, rev: UInt64):
+        """Invalidate cached entries when `rev` changes or capacity caps are exceeded."""
+        if (
+            rev != self.synced_rev
+            or len(self.sig_entries) > 8192
+            or len(self.layout_entries) > 4096
+        ):
+            self.clear()
+            self.synced_rev = rev
+
+
+def decl_signature_cached_idx(
+    mut ctx: ResolverContext,
+    mut cache: SigMemoCache,
+    decl_id: DeclId,
+) -> Int:
+    """Return index into `cache.sig_entries` for `decl_id` (zero-copy `ref` read).
+
+    Note: callers should borrow `cache.sig_entries[idx]` immediately before the
+    next `*_cached_idx` call, since `sync_revision` clears when over capacity or
+    on revision change. Bypasses cache hits under `debug_reverify`/`bypass_memo`.
+    """
+    ctx.state._sync_all_tracked_files(ctx.db)
+    cache.sync_revision(ctx.db.revision.value)
+    var can_use_cache = (
+        not ctx.db.debug_reverify
+        and not ctx.db.bypass_memo
+        and ctx.db.fuel.check_cancel() == IndeterminateReason.NONE
+    )
+    if can_use_cache:
+        if case .some(existing_idx) = cache.sig_idx.find(decl_id.raw):
+            if existing_idx >= 0 and existing_idx < len(cache.sig_entries):
+                return existing_idx
+
+    var res = decl_signature(ctx, decl_id)
+    var cacheable = (
+        can_use_cache
+        and ctx.db.revision.value == cache.synced_rev
+        and not (
+            res.is_indeterminate() and _is_transient_indeterminate(res.reason)
+        )
+    )
+    var new_idx = len(cache.sig_entries)
+    cache.sig_entries.append(res^)
+    if cacheable:
+        cache.sig_idx[decl_id.raw] = new_idx
+    return new_idx
+
+
+def decl_signature_cached(
+    mut ctx: ResolverContext,
+    mut cache: SigMemoCache,
+    decl_id: DeclId,
+) -> AnalysisResult[DeclSignature]:
+    """Return a cached (revision-validated) `DeclSignature` result for `decl_id`."""
+    var idx = decl_signature_cached_idx(ctx, cache, decl_id)
+    return cache.sig_entries[idx].copy()
+
+
+def struct_layout_cached_idx(
+    mut ctx: ResolverContext,
+    mut cache: SigMemoCache,
+    decl_id: DeclId,
+) -> Int:
+    """Return index into `cache.layout_entries` for `decl_id` (zero-copy `ref` read).
+
+    Note: callers should borrow `cache.layout_entries[idx]` immediately before
+    the next `*_cached_idx` call, since `sync_revision` clears when over
+    capacity or on revision change. Bypasses cache hits under
+    `debug_reverify`/`bypass_memo`.
+    """
+    ctx.state._sync_all_tracked_files(ctx.db)
+    cache.sync_revision(ctx.db.revision.value)
+    var can_use_cache = (
+        not ctx.db.debug_reverify
+        and not ctx.db.bypass_memo
+        and ctx.db.fuel.check_cancel() == IndeterminateReason.NONE
+    )
+    if can_use_cache:
+        if case .some(existing_idx) = cache.layout_idx.find(decl_id.raw):
+            if existing_idx >= 0 and existing_idx < len(cache.layout_entries):
+                return existing_idx
+
+    var res = struct_layout(ctx, decl_id)
+    var cacheable = (
+        can_use_cache
+        and ctx.db.revision.value == cache.synced_rev
+        and not (
+            res.is_indeterminate() and _is_transient_indeterminate(res.reason)
+        )
+    )
+    var new_idx = len(cache.layout_entries)
+    cache.layout_entries.append(res^)
+    if cacheable:
+        cache.layout_idx[decl_id.raw] = new_idx
+    return new_idx
+
+
+def struct_layout_cached(
+    mut ctx: ResolverContext,
+    mut cache: SigMemoCache,
+    decl_id: DeclId,
+) -> AnalysisResult[StructLayout]:
+    """Return a cached (revision-validated) `StructLayout` result for `decl_id`."""
+    var idx = struct_layout_cached_idx(ctx, cache, decl_id)
+    return cache.layout_entries[idx].copy()

@@ -42,6 +42,9 @@ comptime _O_CLOEXEC: c_int = (
 comptime _SEEK_SET: c_int = 0
 comptime _SEEK_END: c_int = 2
 comptime _EINTR: Int32 = 4
+comptime _ENOENT: Int32 = 2
+comptime _ENOTDIR: Int32 = 20
+comptime _EINVAL: Int32 = 22
 comptime _ESPIPE: Int32 = 29
 comptime _CHUNK_BYTES: Int = 65536
 
@@ -98,6 +101,31 @@ def _posix_read(
         return Int(external_call["read", c_ssize_t](fd, buf, c_size_t(length)))
     else:
         return -1
+
+
+@inline(.always)
+def _posix_readlink_is_symlink(path: String) -> Int8:
+    """Return 1 if `path` is a symlink, 0 if non-symlink or absent, -1 on other errors."""
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var p = path
+        var buf = Array[UInt8, 64](fill=UInt8(0))
+        var n = external_call["readlink", c_ssize_t](
+            p.as_c_string_span(),
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](
+                unsafe_from_address=Int(buf.unsafe_ptr())
+            ),
+            c_size_t(64),
+        )
+        _ = buf[0]
+        _ = p.byte_length()
+        if n >= 0:
+            return Int8(1)
+        var err = _posix_errno()
+        if err == _ENOENT or err == _ENOTDIR or err == _EINVAL:
+            return Int8(0)
+        return Int8(-1)
+    else:
+        return Int8(-1)
 
 
 def _posix_read_all_bytes(path: String) raises -> List[UInt8]:
@@ -728,6 +756,13 @@ union AnyFileSystem(Copyable, FileSystem, Movable):
             case .memory(mem):
                 return mem.fallback_to_os
 
+    def is_pure_os(self) -> Bool:
+        match self:
+            case .os(_):
+                return True
+            case .memory(_):
+                return False
+
 
 # ===-----------------------------------------------------------------------===#
 # `VfsStore`: thread-safe overlay store with monotonic `FileId`s and dedup
@@ -764,12 +799,43 @@ struct _VfsState(Deinitable, not Movable):
     var base_fs: AnyFileSystem
     var path_to_id: Dict[String, FileId]
     var entries: List[_VfsEntry]
+    var overlay_indices: List[Int]
+    var dir_realpath_cache: Dict[String, String]
+    var path_norm_cache: Dict[String, String]
+    var change_epoch: UInt64
 
     def __init__(out self, var base_fs: AnyFileSystem):
         self.lock = SpinLock()
         self.base_fs = base_fs^
         self.path_to_id = Dict[String, FileId]()
         self.entries = List[_VfsEntry]()
+        self.overlay_indices = List[Int]()
+        self.dir_realpath_cache = Dict[String, String]()
+        self.path_norm_cache = Dict[String, String]()
+        self.change_epoch = UInt64(0)
+
+
+def _add_overlay_index_locked(
+    st: MutPointer[_VfsState, MutUnsafeUntrackedOrigin], idx: Int
+):
+    if not st[].entries[idx].is_overlay:
+        st[].entries[idx].is_overlay = True
+        st[].overlay_indices.append(idx)
+
+
+def _remove_overlay_index_locked(
+    st: MutPointer[_VfsState, MutUnsafeUntrackedOrigin], idx: Int
+):
+    if st[].entries[idx].is_overlay:
+        st[].entries[idx].is_overlay = False
+        var n = len(st[].overlay_indices)
+        for i in range(n):
+            if st[].overlay_indices[i] == idx:
+                var last = n - 1
+                if i != last:
+                    st[].overlay_indices[i] = st[].overlay_indices[last]
+                _ = st[].overlay_indices.pop()
+                break
 
 
 def _set_entry_text_locked(
@@ -903,10 +969,57 @@ struct VfsStore(Deinitable, Movable, Sync):
         var abs_p = path.copy()
         if not is_absolute(abs_p):
             abs_p = join(st[].base_fs.cwd(), abs_p)
-        var stripped = _strip_trailing_slash(abs_p)
-        if st[].base_fs.is_os_backed():
-            return _os_realpath_with_ancestor(stripped)
-        return st[].base_fs.realpath(stripped)
+        var abs_norm = _strip_trailing_slash(abs_p)
+        if not st[].base_fs.is_pure_os():
+            if st[].base_fs.is_os_backed():
+                return _os_realpath_with_ancestor(abs_norm)
+            return st[].base_fs.realpath(abs_norm)
+
+        st[].lock.lock()
+        if case .some(cached) = st[].path_norm_cache.find(abs_norm):
+            var hit = cached.copy()
+            st[].lock.unlock()
+            return hit^
+        var parent = dirname(abs_norm)
+        var has_parent_cache = False
+        var canon_parent = String("")
+        if case .some(cp) = st[].dir_realpath_cache.find(parent):
+            has_parent_cache = True
+            canon_parent = cp.copy()
+        st[].lock.unlock()
+
+        if (
+            not has_parent_cache
+            and parent != abs_norm
+            and parent.byte_length() > 0
+        ):
+            if os_isdir(parent):
+                canon_parent = _os_realpath_with_ancestor(parent)
+                has_parent_cache = True
+                st[].lock.lock()
+                if len(st[].dir_realpath_cache) > 4096:
+                    st[].dir_realpath_cache.clear()
+                st[].dir_realpath_cache[parent] = canon_parent.copy()
+                st[].lock.unlock()
+
+        var canon: String
+        if has_parent_cache:
+            var cand = _strip_trailing_slash(
+                join(canon_parent, basename(abs_norm))
+            )
+            if _posix_readlink_is_symlink(cand) == Int8(0):
+                canon = cand^
+            else:
+                canon = _os_realpath_with_ancestor(abs_norm)
+        else:
+            canon = _os_realpath_with_ancestor(abs_norm)
+
+        st[].lock.lock()
+        if len(st[].path_norm_cache) > 16384:
+            st[].path_norm_cache.clear()
+        st[].path_norm_cache[abs_norm] = canon.copy()
+        st[].lock.unlock()
+        return canon^
 
     def _get_or_alloc_id_locked(
         self, st: MutPointer[_VfsState, MutUnsafeUntrackedOrigin], canon: String
@@ -921,6 +1034,7 @@ struct VfsStore(Deinitable, Movable, Sync):
         var fid = FileId(UInt32(raw_idx))
         st[].entries.append(_VfsEntry(canon.copy()))
         st[].path_to_id[canon] = fid
+        st[].change_epoch += UInt64(1)
         return fid
 
     def file_id_for_path(self, path: String) -> FileId:
@@ -962,6 +1076,14 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.unlock()
         return n
 
+    def change_epoch(self) -> UInt64:
+        """Return the monotonic epoch incremented on every VFS state mutation."""
+        var st = self._ptr()
+        st[].lock.lock()
+        var ep = st[].change_epoch
+        st[].lock.unlock()
+        return ep
+
     def open_overlay(self, path: String, text: String) -> FileId:
         """Open (or replace) an editor overlay for `path` at `Durability.LOW`.
 
@@ -976,9 +1098,10 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.lock()
         var fid = self._get_or_alloc_id_locked(st, canon)
         var idx = Int(fid.raw)
-        st[].entries[idx].is_overlay = True
+        _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
         st[].entries[idx].state_epoch += UInt64(1)
+        st[].change_epoch += UInt64(1)
         _ = _set_entry_text_locked(st[].entries[idx], text, h[0], h[1], byte_len)
         st[].lock.unlock()
         return fid
@@ -996,9 +1119,10 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.lock()
         var fid = self._get_or_alloc_id_locked(st, canon)
         var idx = Int(fid.raw)
-        st[].entries[idx].is_overlay = True
+        _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
         st[].entries[idx].state_epoch += UInt64(1)
+        st[].change_epoch += UInt64(1)
         var changed = _set_entry_text_locked(
             st[].entries[idx], text, h[0], h[1], byte_len
         )
@@ -1021,9 +1145,10 @@ struct VfsStore(Deinitable, Movable, Sync):
         if idx >= len(st[].entries):
             st[].lock.unlock()
             return False
-        st[].entries[idx].is_overlay = True
+        _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
         st[].entries[idx].state_epoch += UInt64(1)
+        st[].change_epoch += UInt64(1)
         var changed = _set_entry_text_locked(
             st[].entries[idx], text, h[0], h[1], byte_len
         )
@@ -1089,6 +1214,8 @@ struct VfsStore(Deinitable, Movable, Sync):
             )
         else:
             changed = _clear_entry_content_locked(st[].entries[idx])
+        if changed:
+            st[].change_epoch += UInt64(1)
         var out = st[].entries[idx].text
         st[].lock.unlock()
         return (out, changed, False)
@@ -1107,10 +1234,11 @@ struct VfsStore(Deinitable, Movable, Sync):
             st[].lock.unlock()
             return
         var idx = Int(found.value().raw)
-        st[].entries[idx].is_overlay = False
+        _remove_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.MEDIUM
         st[].entries[idx].text = None
         st[].entries[idx].state_epoch += UInt64(1)
+        st[].change_epoch += UInt64(1)
         var epoch = st[].entries[idx].state_epoch
         var entry_path = st[].entries[idx].path.copy()
         st[].lock.unlock()
@@ -1127,10 +1255,11 @@ struct VfsStore(Deinitable, Movable, Sync):
         if idx >= len(st[].entries):
             st[].lock.unlock()
             return
-        st[].entries[idx].is_overlay = False
+        _remove_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.MEDIUM
         st[].entries[idx].text = None
         st[].entries[idx].state_epoch += UInt64(1)
+        st[].change_epoch += UInt64(1)
         var epoch = st[].entries[idx].state_epoch
         var entry_path = st[].entries[idx].path.copy()
         st[].lock.unlock()
@@ -1151,6 +1280,7 @@ struct VfsStore(Deinitable, Movable, Sync):
         if idx < len(st[].entries) and not st[].entries[idx].is_overlay:
             st[].entries[idx].text = None
             st[].entries[idx].state_epoch += UInt64(1)
+            st[].change_epoch += UInt64(1)
         st[].lock.unlock()
 
     def reload_from_disk(self, file_id: FileId) -> Bool:
@@ -1166,6 +1296,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         if idx >= len(st[].entries) or st[].entries[idx].is_overlay:
             st[].lock.unlock()
             return False
+        st[].path_norm_cache.clear()
+        st[].dir_realpath_cache.clear()
         st[].entries[idx].state_epoch += UInt64(1)
         var epoch = st[].entries[idx].state_epoch
         var entry_path = st[].entries[idx].path.copy()
@@ -1183,6 +1315,7 @@ struct VfsStore(Deinitable, Movable, Sync):
         var idx = Int(file_id.raw)
         if idx < len(st[].entries):
             st[].entries[idx].durability = durability
+            st[].change_epoch += UInt64(1)
         st[].lock.unlock()
 
     def set_durability(self, path: String, durability: Durability) -> FileId:
@@ -1192,6 +1325,7 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.lock()
         var fid = self._get_or_alloc_id_locked(st, canon)
         st[].entries[Int(fid.raw)].durability = durability
+        st[].change_epoch += UInt64(1)
         st[].lock.unlock()
         return fid
 
@@ -1275,20 +1409,45 @@ struct VfsStore(Deinitable, Movable, Sync):
         """Register `path` if unseen and return its immutable `FrozenArc[FileText]`."""
         return self.read(self.file_id_for_path(path))
 
+    def stat_kind(self, path: String) -> UInt8:
+        """Return `0` = absent, `1` = regular file/non-dir, `2` = directory."""
+        if path.byte_length() == 0:
+            return UInt8(0)
+        var canon = self.normalize_path(path)
+        var st = self._ptr()
+        st[].lock.lock()
+        var n_ov = len(st[].overlay_indices)
+        if n_ov > 0:
+            var prefix = String("/") if canon == "/" else String(canon, "/")
+            for k in range(n_ov):
+                var idx = st[].overlay_indices[k]
+                ref p = st[].entries[idx].path
+                if p == canon:
+                    st[].lock.unlock()
+                    return UInt8(1)
+                if p.startswith(prefix):
+                    st[].lock.unlock()
+                    return UInt8(2)
+        st[].lock.unlock()
+        if not st[].base_fs.exists(canon):
+            return UInt8(0)
+        return UInt8(2) if st[].base_fs.is_dir(canon) else UInt8(1)
+
     def exists(self, path: String) -> Bool:
         if path.byte_length() == 0:
             return False
         var canon = self.normalize_path(path)
-        var prefix = String("/") if canon == "/" else String(canon, "/")
         var st = self._ptr()
         st[].lock.lock()
-        for i in range(len(st[].entries)):
-            if not st[].entries[i].is_overlay:
-                continue
-            ref p = st[].entries[i].path
-            if p == canon or p.startswith(prefix):
-                st[].lock.unlock()
-                return True
+        var n_ov = len(st[].overlay_indices)
+        if n_ov > 0:
+            var prefix = String("/") if canon == "/" else String(canon, "/")
+            for k in range(n_ov):
+                var idx = st[].overlay_indices[k]
+                ref p = st[].entries[idx].path
+                if p == canon or p.startswith(prefix):
+                    st[].lock.unlock()
+                    return True
         st[].lock.unlock()
         return st[].base_fs.exists(canon)
 
@@ -1296,46 +1455,48 @@ struct VfsStore(Deinitable, Movable, Sync):
         if path.byte_length() == 0:
             return False
         var canon = self.normalize_path(path)
-        var prefix = String("/") if canon == "/" else String(canon, "/")
         var st = self._ptr()
         st[].lock.lock()
-        for i in range(len(st[].entries)):
-            if not st[].entries[i].is_overlay:
-                continue
-            ref p = st[].entries[i].path
-            if p == canon:
-                st[].lock.unlock()
-                return False
-            if p.startswith(prefix):
-                st[].lock.unlock()
-                return True
+        var n_ov = len(st[].overlay_indices)
+        if n_ov > 0:
+            var prefix = String("/") if canon == "/" else String(canon, "/")
+            for k in range(n_ov):
+                var idx = st[].overlay_indices[k]
+                ref p = st[].entries[idx].path
+                if p == canon:
+                    st[].lock.unlock()
+                    return False
+                if p.startswith(prefix):
+                    st[].lock.unlock()
+                    return True
         st[].lock.unlock()
         return st[].base_fs.is_dir(canon)
 
     def list_dir(self, path: String) raises -> List[String]:
         var canon = self.normalize_path(path)
-        var prefix = String("/") if canon == "/" else String(canon, "/")
         var overlay_children = List[String]()
         var has_ov = False
         var st = self._ptr()
         st[].lock.lock()
-        for i in range(len(st[].entries)):
-            if not st[].entries[i].is_overlay:
-                continue
-            ref p = st[].entries[i].path
-            if not p.startswith(prefix):
-                continue
-            var rest = String(p[byte = prefix.byte_length() :])
-            if rest.byte_length() == 0:
-                continue
-            has_ov = True
-            var child = rest.copy()
-            if case .some(slash_idx) = rest.find("/"):
-                if slash_idx == 0:
+        var n_ov = len(st[].overlay_indices)
+        if n_ov > 0:
+            var prefix = String("/") if canon == "/" else String(canon, "/")
+            for k in range(n_ov):
+                var idx = st[].overlay_indices[k]
+                ref p = st[].entries[idx].path
+                if not p.startswith(prefix):
                     continue
-                child = String(rest[byte=0:slash_idx])
-            if child.byte_length() > 0:
-                overlay_children.append(child^)
+                var rest = String(p[byte = prefix.byte_length() :])
+                if rest.byte_length() == 0:
+                    continue
+                has_ov = True
+                var child = rest.copy()
+                if case .some(slash_idx) = rest.find("/"):
+                    if slash_idx == 0:
+                        continue
+                    child = String(rest[byte=0:slash_idx])
+                if child.byte_length() > 0:
+                    overlay_children.append(child^)
         st[].lock.unlock()
 
         var base_is_dir = st[].base_fs.is_dir(canon)

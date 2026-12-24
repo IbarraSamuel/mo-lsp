@@ -33,6 +33,7 @@ from mo_v4.sig import (
     FieldSig,
     ParamSig,
     PassingKind,
+    SigMemoCache,
     StructConvention,
     StructLayout,
     SynthesizedMethodKind,
@@ -42,10 +43,14 @@ from mo_v4.sig import (
     build_decl_signature_from_cst,
     build_struct_layout_from_cst,
     decl_signature,
+    decl_signature_cached,
+    decl_signature_cached_idx,
     print_decl_signature,
     print_struct_summary,
     print_type_name,
     struct_layout,
+    struct_layout_cached,
+    struct_layout_cached_idx,
     synthesize_struct_methods,
 )
 from mo_v4.syntax import (
@@ -54,7 +59,7 @@ from mo_v4.syntax import (
     extract_item_tree_from_tree,
     parse_source,
 )
-from mo_v4.vfs import VfsStore
+from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
 
 def _contains(haystack: String, needle: StaticString) -> Bool:
@@ -431,10 +436,113 @@ def test_real_std_mojoc_signatures_and_resolver_integration() raises:
     assert_true(cancelled_res.is_indeterminate())
 
 
+def test_sig_memo_cache_and_invalidation() raises:
+    var mem = InMemoryFileSystem(working_dir="/sc")
+    var src_v1 = (
+        "struct Box:\n"
+        "    var a: Int\n\n"
+        "def compute(x: Int) -> Int:\n"
+        "    return x\n"
+    )
+    var src_v2 = (
+        "struct Box:\n"
+        "    var b: Int\n\n"
+        "def compute(x: Int, y: Int) -> Int:\n"
+        "    return x + y\n"
+    )
+    mem.write_file("/sc/m.mojo", src_v1)
+    var roots = List[String]()
+    roots.append("/sc")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/sc",
+    )
+    var fid = ctx.open_overlay("/sc/m.mojo", src_v1)
+    var sc1 = module_scope(ctx, "m").unwrap()
+    var comp1 = resolve_path(ctx, sc1, "compute").unwrap()
+    var box1 = resolve_path(ctx, sc1, "Box").unwrap()
+    assert_equal(len(comp1), 1)
+    assert_equal(len(box1), 1)
+
+    var cache = SigMemoCache()
+    var idx1 = decl_signature_cached_idx(ctx, cache, comp1[0].decl_id)
+    assert_true(cache.sig_entries[idx1].is_known())
+    assert_equal(
+        print_decl_signature(cache.sig_entries[idx1].value.value()),
+        "def compute(x: Int) -> Int",
+    )
+    # Warm hit returns the same slot without appending.
+    var idx2 = decl_signature_cached_idx(ctx, cache, comp1[0].decl_id)
+    assert_equal(idx2, idx1)
+    assert_equal(len(cache.sig_entries), 1)
+    assert_equal(
+        print_decl_signature(
+            decl_signature_cached(ctx, cache, comp1[0].decl_id).unwrap()
+        ),
+        "def compute(x: Int) -> Int",
+    )
+
+    var lidx1 = struct_layout_cached_idx(ctx, cache, box1[0].decl_id)
+    assert_true(cache.layout_entries[lidx1].is_known())
+    assert_equal(len(cache.layout_entries[lidx1].value.value().fields), 1)
+    assert_equal(cache.layout_entries[lidx1].value.value().fields[0].name, "a")
+    var lidx2 = struct_layout_cached_idx(ctx, cache, box1[0].decl_id)
+    assert_equal(lidx2, lidx1)
+    assert_equal(len(cache.layout_entries), 1)
+    var lay_copy = struct_layout_cached(ctx, cache, box1[0].decl_id).unwrap()
+    assert_equal(lay_copy.fields[0].name, "a")
+
+    # debug_reverify bypasses SigMemoCache hit shortcut.
+    ctx.db.debug_reverify = True
+    var idx_rv = decl_signature_cached_idx(ctx, cache, comp1[0].decl_id)
+    assert_equal(idx_rv, 1)
+    assert_equal(len(cache.sig_entries), 2)
+    ctx.db.debug_reverify = False
+
+    # Revision bump via direct VFS mutation automatically clears SigMemoCache.
+    var prev_rev = ctx.db.revision.value
+    assert_true(ctx.state.vfs.update_overlay(fid, src_v2))
+    var sc2 = module_scope(ctx, "m").unwrap()
+    assert_true(ctx.db.revision.value > prev_rev)
+    var comp2 = resolve_path(ctx, sc2, "compute").unwrap()
+    var box2 = resolve_path(ctx, sc2, "Box").unwrap()
+    assert_equal(len(comp2), 1)
+    assert_equal(len(box2), 1)
+
+    var idx3 = decl_signature_cached_idx(ctx, cache, comp2[0].decl_id)
+    assert_equal(cache.synced_rev, ctx.db.revision.value)
+    assert_equal(idx3, 0)
+    assert_equal(len(cache.sig_entries), 1)
+    assert_equal(
+        print_decl_signature(cache.sig_entries[idx3].value.value()),
+        "def compute(x: Int, y: Int) -> Int",
+    )
+    var lidx3 = struct_layout_cached_idx(ctx, cache, box2[0].decl_id)
+    assert_equal(lidx3, 0)
+    assert_equal(len(cache.layout_entries), 1)
+    assert_equal(cache.layout_entries[lidx3].value.value().fields[0].name, "b")
+
+    # Cancelled query must not poison SigMemoCache (test on cold cache).
+    cache.clear()
+    var tok = CancelToken.new()
+    tok.cancel()
+    ctx.set_cancel_token(tok)
+    var cidx = decl_signature_cached_idx(ctx, cache, comp2[0].decl_id)
+    assert_true(cache.sig_entries[cidx].is_indeterminate())
+    assert_equal(len(cache.sig_idx), 0)
+    ctx.set_cancel_token(CancelToken.none())
+    ctx.db.reset_fuel()
+    var ok_idx = decl_signature_cached_idx(ctx, cache, comp2[0].decl_id)
+    assert_true(cache.sig_entries[ok_idx].is_known())
+    assert_equal(len(cache.sig_idx), 1)
+
+
 def main() raises:
     test_alias_and_string_literal_preservation()
     test_fn_signature_formatting_rules()
     test_hidden_param_and_abi_elision()
     test_cst_struct_layout_and_synthesis()
     test_real_std_mojoc_signatures_and_resolver_integration()
-    print("test_sig.mojo: all 5 tests passed")
+    test_sig_memo_cache_and_invalidation()
+    print("test_sig.mojo: all 6 tests passed")

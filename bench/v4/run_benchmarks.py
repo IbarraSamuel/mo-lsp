@@ -552,13 +552,16 @@ def bench_2_open_10k(
     line_count = len(text.splitlines())
 
     init_ms: list[float] = []
+    visible_first_pub_ms: list[float] = []
     full_diag_ms: list[float] = []
     diag_pull_first_ms: list[float] = []
     diag_pull_unchanged_ms: list[float] = []
     sem_range_ms: list[float] = []
     sem_full_ms: list[float] = []
     rss_vals: list[float] = []
+    visible_diag_counts: list[int] = []
     diag_counts: list[int] = []
+    pub_counts: list[int] = []
 
     for _ in range(runs):
         client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
@@ -575,9 +578,32 @@ def bench_2_open_10k(
                     }
                 },
             )
+            # Phase A: first publishDiagnostics (visible-range-first on large files).
             t_pub, pub_msg = client.wait_publish(uri, min_version=1, timeout_s=60.0)
-            full_diag_ms.append(t_pub - t0)
-            diag_counts.append(len(pub_msg.get("params", {}).get("diagnostics", [])))
+            visible_first_pub_ms.append(t_pub - t0)
+            visible_diag_counts.append(len(pub_msg.get("params", {}).get("diagnostics", [])))
+            pubs_seen = 1
+
+            # Phase B barrier: wait for full-file diagnostics completion before issuing
+            # extra requests so did_open_full_diag_ms reflects pure open->full latency.
+            rid, t_dp = client.send_request(
+                "textDocument/diagnostic",
+                {"textDocument": {"uri": uri}},
+            )
+            t_dp_done, dp_resp = client.wait_response(rid, timeout_s=60.0)
+            full_diag_ms.append(t_dp_done - t0)
+            diag_pull_first_ms.append(t_dp_done - t_dp)
+            dp_res = dp_resp.get("result", {})
+            diag_counts.append(len(dp_res.get("items", [])))
+            prev_rid = dp_res.get("resultId")
+
+            # Drain any Phase-B publishDiagnostics already delivered before the barrier returned.
+            while True:
+                t_extra, _ = drain_publish_for_version(client, uri, 1)
+                if t_extra is None:
+                    break
+                pubs_seen += 1
+            pub_counts.append(pubs_seen)
 
             # Visible-range semantic tokens (first 80 lines).
             rid, t_sr = client.send_request(
@@ -593,15 +619,7 @@ def bench_2_open_10k(
             t_sr_done, _ = client.wait_response(rid, timeout_s=30.0)
             sem_range_ms.append(t_sr_done - t_sr)
 
-            # Pull diagnostic (first & unchanged).
-            rid, t_dp = client.send_request(
-                "textDocument/diagnostic",
-                {"textDocument": {"uri": uri}},
-            )
-            t_dp_done, dp_resp = client.wait_response(rid, timeout_s=30.0)
-            diag_pull_first_ms.append(t_dp_done - t_dp)
-            prev_rid = dp_resp.get("result", {}).get("resultId")
-
+            # Pull diagnostic (unchanged).
             rid, t_du = client.send_request(
                 "textDocument/diagnostic",
                 {"textDocument": {"uri": uri}, "previousResultId": prev_rid},
@@ -624,35 +642,34 @@ def bench_2_open_10k(
             if rss_vals:
                 rss_vals[-1] = max(rss_vals[-1], max_rss)
 
+    vis_stats = summarize_ms(visible_first_pub_ms)
     full_stats = summarize_ms(full_diag_ms)
     sr_stats = summarize_ms(sem_range_ms)
     dp_stats = summarize_ms(diag_pull_first_ms)
     full_pass = full_stats["p50"] <= 300.0
-    # mo-lsp-v4 currently computes full-file diagnostics synchronously on didOpen
-    # (no dedicated visible-range-only publishDiagnostics split yet); evaluate the
-    # <= 100 ms target honestly against both didOpen->publishDiagnostics and the
-    # visible-range semanticTokens/range + pull-diagnostic queries.
-    vis_diag_pass = full_stats["p50"] <= 100.0
+    vis_diag_pass = vis_stats["p50"] <= 100.0
     return {
         "id": 2,
         "name": f"Open 10K-line file ({target_file.relative_to(REPO_ROOT)}, {line_count} LOC)",
         "target": "full <= 300 ms, visible-range <= 100 ms",
         "lines": line_count,
         "init_ms": summarize_ms(init_ms),
+        "visible_first_pub_ms": vis_stats,
         "did_open_full_diag_ms": full_stats,
         "semantic_tokens_range_ms": sr_stats,
         "semantic_tokens_full_ms": summarize_ms(sem_full_ms),
         "pull_diag_first_ms": dp_stats,
         "pull_diag_unchanged_ms": summarize_ms(diag_pull_unchanged_ms),
+        "visible_diag_counts": visible_diag_counts,
         "diag_counts": diag_counts,
+        "publish_counts": pub_counts,
         "peak_rss_mib": summarize_ms(rss_vals),
         "full_status": "PASS" if full_pass else "MISS",
         "visible_status": "PASS" if vis_diag_pass else "MISS",
         "status": "PASS" if (full_pass and vis_diag_pass) else "MISS",
         "note": (
-            "mo-lsp-v4 publishes full diagnostics on didOpen without a separate "
-            "visible-range-only diagnostics pass; semanticTokens/range (L0-80) and "
-            "pull textDocument/diagnostic are measured separately"
+            "visible_first_pub_ms times didOpen -> first publishDiagnostics (Phase A, <= 100 ms); "
+            "did_open_full_diag_ms times didOpen -> full Phase-B completion via textDocument/diagnostic barrier (<= 300 ms)"
         ),
     }
 
@@ -1324,13 +1341,15 @@ def print_summary(report: dict[str, Any]) -> None:
             print(f"      hello.mojo:      p50={h['p50']}ms p95={h['p95']}ms p99={h['p99']}ms max={h['max']}ms  rss_p50={b['hello_ok']['peak_rss_mib']['p50']}MiB")
             print(f"      hello_diag.mojo: p50={d['p50']}ms p95={d['p95']}ms p99={d['p99']}ms max={d['max']}ms  diags_ok={b['hello_first_diag']['runs_with_diag']}/{d['n']}")
         elif bid == 2:
+            v = b["visible_first_pub_ms"]
             f = b["did_open_full_diag_ms"]
             sr = b["semantic_tokens_range_ms"]
             dp = b["pull_diag_first_ms"]
-            print(f"      didOpen->pub:    p50={f['p50']}ms p95={f['p95']}ms p99={f['p99']}ms max={f['max']}ms  [{b['full_status']}]")
+            print(f"      didOpen->visPub: p50={v['p50']}ms p95={v['p95']}ms p99={v['p99']}ms max={v['max']}ms  [{b['visible_status']}]")
+            print(f"      didOpen->full:   p50={f['p50']}ms p95={f['p95']}ms p99={f['p99']}ms max={f['max']}ms  [{b['full_status']}]")
             print(f"      semTokens/range: p50={sr['p50']}ms p95={sr['p95']}ms p99={sr['p99']}ms max={sr['max']}ms")
-            print(f"      pull diag first: p50={dp['p50']}ms  unchanged p50={b['pull_diag_unchanged_ms']['p50']}ms  visible_diag=[{b['visible_status']}]")
-            print(f"      peak RSS:        p50={b['peak_rss_mib']['p50']}MiB max={b['peak_rss_mib']['max']}MiB  diags={b['diag_counts']}")
+            print(f"      pull barrier:    p50={dp['p50']}ms  unchanged p50={b['pull_diag_unchanged_ms']['p50']}ms  pubs={b.get('publish_counts', [])}")
+            print(f"      peak RSS:        p50={b['peak_rss_mib']['p50']}MiB max={b['peak_rss_mib']['max']}MiB  vis_diags={b.get('visible_diag_counts', [])} full_diags={b['diag_counts']}")
         elif bid == 3:
             a = b["all_ms"]
             print(f"      all edits ({a['n']}):  p50={a['p50']}ms p95={a['p95']}ms p99={a['p99']}ms max={a['max']}ms")

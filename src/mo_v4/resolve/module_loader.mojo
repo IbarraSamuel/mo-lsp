@@ -104,10 +104,10 @@ struct ModuleSpec(Copyable, Movable):
     def init_file_path(self, vfs: VfsStore) -> String:
         """Return the `__init__.mojo` (or `__init__.🔥`) path inside a source package."""
         var mojo_init = join(self.path, "__init__.mojo")
-        if vfs.exists(mojo_init) and not vfs.is_dir(mojo_init):
+        if vfs.stat_kind(mojo_init) == UInt8(1):
             return mojo_init^
         var fire_init = join(self.path, "__init__.🔥")
-        if vfs.exists(fire_init) and not vfs.is_dir(fire_init):
+        if vfs.stat_kind(fire_init) == UInt8(1):
             return fire_init^
         return mojo_init^
 
@@ -130,16 +130,20 @@ def _strip_ext(filename: String) -> String:
     return filename.copy()
 
 
-def _is_source_package_dir(vfs: VfsStore, dir_path: String) -> Bool:
-    if not vfs.is_dir(dir_path):
-        return False
+def _has_package_init(vfs: VfsStore, dir_path: String) -> Bool:
     var p1 = join(dir_path, "__init__.mojo")
-    if vfs.exists(p1) and not vfs.is_dir(p1):
+    if vfs.stat_kind(p1) == UInt8(1):
         return True
     var p2 = join(dir_path, "__init__.🔥")
-    if vfs.exists(p2) and not vfs.is_dir(p2):
+    if vfs.stat_kind(p2) == UInt8(1):
         return True
     return False
+
+
+def _is_source_package_dir(vfs: VfsStore, dir_path: String) -> Bool:
+    if vfs.stat_kind(dir_path) != UInt8(2):
+        return False
+    return _has_package_init(vfs, dir_path)
 
 
 # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:47 (ModuleSpec::classify)
@@ -147,15 +151,20 @@ def classify_module_path(
     vfs: VfsStore, path: String, module_name: String = ""
 ) -> Optional[ModuleSpec]:
     """Classify a file or directory path into a `ModuleSpec` if importable."""
-    if not vfs.exists(path):
-        return None
     var leaf = basename(path)
     if leaf.byte_length() == 0:
         return None
+    if module_name.byte_length() > 0:
+        if leaf != module_name and _strip_ext(leaf) != module_name:
+            return None
 
-    if vfs.is_dir(path):
+    var kind = vfs.stat_kind(path)
+    if kind == UInt8(0):
+        return None
+
+    if kind == UInt8(2):
         if module_name.byte_length() == 0 or leaf == module_name:
-            if _is_source_package_dir(vfs, path):
+            if _has_package_init(vfs, path):
                 return Optional(
                     ModuleSpec(leaf, path, ModuleKind.SOURCE_PACKAGE)
                 )
@@ -203,27 +212,40 @@ def resolve_child_in_dir(
     is_inside_source_package: Bool = False,
 ) -> Optional[ModuleSpec]:
     """Find the highest-precedence importable child named `module_name` in `include_dir`."""
-    if not vfs.is_dir(include_dir):
+    if vfs.stat_kind(include_dir) != UInt8(2):
         return None
-    var entries: List[String]
-    try:
-        entries = vfs.list_dir(include_dir)
-    except:
+    if module_name.byte_length() == 0:
         return None
 
-    var best: Optional[ModuleSpec] = None
-    for i in range(len(entries)):
-        var full = join(include_dir, entries[i])
-        if case .some(spec) = classify_module_path(vfs, full, module_name):
-            if spec.is_precompiled() and (
-                ignore_prebuilt or is_inside_source_package
-            ):
-                continue
-            if not best:
-                best = Optional(spec.copy())
-            elif spec.takes_import_precedence(best.value()):
-                best = Optional(spec.copy())
-    return best^
+    if not ignore_prebuilt and not is_inside_source_package:
+        var p_mojoc = join(include_dir, String(module_name, ".mojoc"))
+        if vfs.stat_kind(p_mojoc) == UInt8(1):
+            return Optional(
+                ModuleSpec(module_name, p_mojoc, ModuleKind.PRECOMPILED)
+            )
+
+    var p_dir = join(include_dir, module_name)
+    var dir_is_dir = vfs.stat_kind(p_dir) == UInt8(2)
+    if dir_is_dir and _has_package_init(vfs, p_dir):
+        return Optional(
+            ModuleSpec(module_name, p_dir, ModuleKind.SOURCE_PACKAGE)
+        )
+
+    var p_mojo = join(include_dir, String(module_name, ".mojo"))
+    if vfs.stat_kind(p_mojo) == UInt8(1):
+        return Optional(
+            ModuleSpec(module_name, p_mojo, ModuleKind.SOURCE_MODULE)
+        )
+
+    var p_fire = join(include_dir, String(module_name, ".🔥"))
+    if vfs.stat_kind(p_fire) == UInt8(1):
+        return Optional(
+            ModuleSpec(module_name, p_fire, ModuleKind.SOURCE_MODULE)
+        )
+
+    if dir_is_dir:
+        return Optional(ModuleSpec(module_name, p_dir, ModuleKind.SOURCE_DIR))
+    return None
 
 
 def _split_dotted(raw: String) -> List[String]:
@@ -266,24 +288,14 @@ def collect_namespace_portions(
         var matched = True
         for c in range(len(components)):
             var comp = components[c]
-            var next_dir = String("")
-            var found = False
-            try:
-                var entries = vfs.list_dir(cur)
-                for e in range(len(entries)):
-                    var full = join(cur, entries[e])
-                    if case .some(spec) = classify_module_path(vfs, full, comp):
-                        if spec.kind == ModuleKind.SOURCE_DIR:
-                            next_dir = spec.path.copy()
-                            found = True
-                            break
-            except:
+            if comp.byte_length() == 0:
                 matched = False
                 break
-            if not found:
+            var cand = join(cur, comp)
+            if vfs.stat_kind(cand) != UInt8(2) or _has_package_init(vfs, cand):
                 matched = False
                 break
-            cur = next_dir^
+            cur = cand^
         if matched:
             var norm = vfs.normalize_path(cur)
             if not (norm in seen):
@@ -413,7 +425,10 @@ def list_package_children(
         except:
             continue
         for e in range(len(entries)):
-            var full = join(dirs[d], entries[e])
+            var ent_name = entries[e]
+            if ent_name == "__init__.mojo" or ent_name == "__init__.🔥":
+                continue
+            var full = join(dirs[d], ent_name)
             if case .some(child) = classify_module_path(vfs, full):
                 if child.name == "__init__":
                     continue

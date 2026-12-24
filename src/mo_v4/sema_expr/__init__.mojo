@@ -2,9 +2,12 @@
 
 from mo_v4.sema_expr.check_body import (
     CheckBodyOptions,
+    FileSemaTables,
     check_body,
     check_file_bodies,
     check_file_bodies_from_tree,
+    check_file_bodies_with_tables,
+    prepare_file_sema_tables,
 )
 from mo_v4.sema_expr.conversions import (
     ConversionKind,

@@ -4,6 +4,7 @@ Layer: `mo_v4.engine` (depends on `base`, `syntax`, `vfs`, `query_db`, `core_ir`
 `mojoc_base`, `resolve`, `sig`, `interp`, `sema_expr`, and `perno`).
 """
 
+from std.atomic import Atomic, Ordering
 from std.collections import Dict, ImmSpan, List, Optional
 from std.memory import Pointer
 from std.os.path import dirname, isfile
@@ -14,6 +15,7 @@ from mo_v4.base import (
     CancelToken,
     DeclId,
     DiagNote,
+    Diagnostic,
     DiagnosticEngine,
     FNV1A_64_OFFSET_BASIS,
     FileId,
@@ -65,10 +67,13 @@ from mo_v4.sema_expr import (
     BodyMatchInfo,
     BodyVarMeta,
     CheckBodyOptions,
+    FileSemaTables,
     LintConfig,
-    check_file_bodies_from_tree,
+    check_file_bodies_with_tables,
+    prepare_file_sema_tables,
 )
 from mo_v4.sig import (
+    SigMemoCache,
     build_decl_signature_from_cst,
     build_struct_layout_from_cst,
 )
@@ -91,6 +96,8 @@ comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
 comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
 comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
 comptime _MAX_ENGINE_CACHED_MEMOS: Int = 16384
+comptime _WORK_CHUNK_SIZE: Int = 4
+comptime _LPT_HEAVY_PER_THREAD: Int = 3
 
 
 # ===-----------------------------------------------------------------------===#
@@ -667,7 +674,7 @@ def _has_sibling_import_conflict(
     """
     if fdir.byte_length() == 0:
         return False
-    if not _is_under_any_root(file_path, resolved_roots):
+    if not _is_under_any_root(fdir, resolved_roots):
         return True
     for i in range(len(resolved_roots)):
         if fdir == resolved_roots[i]:
@@ -759,72 +766,141 @@ def _sort_indices_by_path(paths: List[String]) -> List[Int]:
     return order^
 
 
-def _build_byte_balanced_buckets(
+def _pos_size_comes_before(
+    pos_a: Int,
+    pos_b: Int,
     sorted_indices: List[Int],
     file_texts: List[String],
-    num_buckets: Int,
-) -> List[List[Int]]:
-    """Partition path-sorted file indices into contiguous byte-balanced buckets."""
+) -> Bool:
+    var len_a = file_texts[sorted_indices[pos_a]].byte_length()
+    var len_b = file_texts[sorted_indices[pos_b]].byte_length()
+    if len_a != len_b:
+        return len_a > len_b
+    return pos_a < pos_b
+
+
+def _sort_positions_desc_by_bytes(
+    sorted_indices: List[Int],
+    file_texts: List[String],
+) -> List[Int]:
+    """Sort positions `[0, n)` into `sorted_indices` by descending byte length."""
     var n = len(sorted_indices)
-    var buckets = List[List[Int]]()
-    if n == 0:
-        return buckets^
-    var k = num_buckets if num_buckets > 0 else 1
-    if k > n:
-        k = n
-    var total_bytes: Int = 0
+    var order = List[Int](capacity=n)
     for i in range(n):
-        total_bytes += file_texts[sorted_indices[i]].byte_length()
-    var target = total_bytes // k if k > 0 else total_bytes
-    var idx = 0
-    for b in range(k):
-        var bucket = List[Int]()
-        var rem_buckets = k - b - 1
-        var acc: Int = 0
-        while idx < n:
-            if rem_buckets > 0 and len(bucket) > 0 and acc >= target:
-                break
-            var orig = sorted_indices[idx]
-            bucket.append(orig)
-            acc += file_texts[orig].byte_length()
-            idx += 1
-            if rem_buckets > 0 and (n - idx) <= rem_buckets:
-                break
-        if len(bucket) > 0:
-            buckets.append(bucket^)
-    return buckets^
+        order.append(i)
+    if n <= 1:
+        return order^
+    var stack_lo = List[Int]()
+    var stack_hi = List[Int]()
+    stack_lo.append(0)
+    stack_hi.append(n - 1)
+    while len(stack_lo) > 0:
+        var lo = stack_lo.pop()
+        var hi = stack_hi.pop()
+        if hi - lo <= 16:
+            for i in range(lo + 1, hi + 1):
+                var key = order[i]
+                var j = i - 1
+                while j >= lo and _pos_size_comes_before(
+                    key, order[j], sorted_indices, file_texts
+                ):
+                    order[j + 1] = order[j]
+                    j -= 1
+                order[j + 1] = key
+            continue
+        var mid = lo + (hi - lo) // 2
+        var pivot = order[mid]
+        var i = lo
+        var j = hi
+        while i <= j:
+            while _pos_size_comes_before(
+                order[i], pivot, sorted_indices, file_texts
+            ):
+                i += 1
+            while _pos_size_comes_before(
+                pivot, order[j], sorted_indices, file_texts
+            ):
+                j -= 1
+            if i <= j:
+                var tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+                i += 1
+                j -= 1
+        if lo < j:
+            stack_lo.append(lo)
+            stack_hi.append(j)
+        if i < hi:
+            stack_lo.append(i)
+            stack_hi.append(hi)
+    return order^
 
 
-def _check_parsed_file_with_context(
-    mut ctx: ResolverContext,
-    file_id: FileId,
-    file_path: String,
-    source_text: String,
+def _build_lpt_chunked_tasks(
+    sorted_indices: List[Int],
+    file_texts: List[String],
+    eff_threads: Int,
+) -> Tuple[List[Int], List[Int], List[Int]]:
+    """Build LPT single-file heavy tasks followed by path-contiguous chunks of 4.
+
+    Returns `(task_order, task_starts, task_ends)` where each task `t` covers
+    `task_order[task_starts[t]:task_ends[t]]`.
+    """
+    var n = len(sorted_indices)
+    var task_order = List[Int](capacity=n)
+    var task_starts = List[Int]()
+    var task_ends = List[Int]()
+    if n == 0:
+        return (task_order^, task_starts^, task_ends^)
+
+    var heavy_count = eff_threads * _LPT_HEAVY_PER_THREAD
+    if heavy_count < 0:
+        heavy_count = 0
+    if heavy_count > n:
+        heavy_count = n
+
+    var by_size_pos = _sort_positions_desc_by_bytes(sorted_indices, file_texts)
+    var is_heavy = List[Bool](length=n, fill=False)
+
+    for h in range(heavy_count):
+        var pos_si = by_size_pos[h]
+        is_heavy[pos_si] = True
+        var s = len(task_order)
+        task_order.append(sorted_indices[pos_si])
+        task_starts.append(s)
+        task_ends.append(s + 1)
+
+    for si in range(n):
+        if not is_heavy[si]:
+            task_order.append(sorted_indices[si])
+
+    var c_start = heavy_count
+    while c_start < n:
+        var c_end = c_start + _WORK_CHUNK_SIZE
+        if c_end > n:
+            c_end = n
+        task_starts.append(c_start)
+        task_ends.append(c_end)
+        c_start = c_end
+
+    return (task_order^, task_starts^, task_ends^)
+
+
+def _tree_has_expr_too_deep(tree: GreenTree) -> Bool:
+    ref syntax_diags = tree.diagnostics[]
+    for i in range(len(syntax_diags)):
+        if syntax_diags[i].code == "E_EXPR_TOO_DEEP":
+            return True
+    return False
+
+
+def _emit_syntax_diags(
     tree: GreenTree,
     line_idx: FileLineIndex,
-    item_tree: ItemTree,
-    local_interner: StringInterner,
-    imports: List[ParsedImport],
-    revision: UInt64,
-    config: CheckerConfig,
-    cancel: CancelToken,
-    t0_ns: Int,
-    use_file_working_dir: Bool = True,
-) -> FileDiagnostics:
-    """Resolve imports, validate signatures, check bodies & lifetimes from a parsed CST."""
-    var out = FileDiagnostics(file_id, file_path, revision)
-    if cancel.is_cancelled():
-        out.cancelled = True
-        out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
-        return out^
-
-    _reset_resolver_for_file(ctx, cancel)
-
-    var effective_max_depth = (
-        config.max_expr_nesting_depth
-        if config.max_expr_nesting_depth > 0
-        else DEFAULT_MAX_EXPR_NESTING_DEPTH
-    )
+    file_path: String,
+    effective_max_depth: Int,
+    mut out: FileDiagnostics,
+) -> Bool:
     var has_expr_too_deep = False
     ref syntax_diags = tree.diagnostics[]
     for i in range(len(syntax_diags)):
@@ -850,29 +926,17 @@ def _check_parsed_file_with_context(
                 )
             )
         _ = out.diags.emit_error(sd.code, sd.message, span, notes)
+    return has_expr_too_deep
 
-    if cancel.is_cancelled():
-        out.cancelled = True
-        _drain_resolver_diags(ctx, out)
-        out.refresh_counts()
-        if len(out.diags.records) > 0:
-            out.source_text = source_text.copy()
-        out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
-        return out^
 
-    out.item_count = len(item_tree.items)
-
-    # Set canonical sibling directory before top-level import checks when using
-    # a per-file/isolated context so sibling modules resolve consistently.
-    var prev_wd = ctx.state.working_dir
-    var changed_wd = False
-    if use_file_working_dir and prev_wd.byte_length() == 0:
-        var fdir = _resolve_file_working_dir(ctx.state.vfs, file_path)
-        if fdir.byte_length() > 0:
-            ctx.set_working_dir(fdir)
-            changed_wd = True
-
-    # Resolve top-level non-relative imports using mo_v4.resolve's CST import parser.
+def _check_imports_with_context(
+    mut ctx: ResolverContext,
+    imports: List[ParsedImport],
+    file_path: String,
+    line_idx: FileLineIndex,
+    cancel: CancelToken,
+    mut out: FileDiagnostics,
+):
     for ii in range(len(imports)):
         if (ii & 15) == 0 and cancel.is_cancelled():
             out.cancelled = True
@@ -916,34 +980,269 @@ def _check_parsed_file_with_context(
                 ),
             )
 
-    # Validate declaration signatures and struct layouts via mo_v4.sig.
-    if not out.cancelled:
-        for idx in range(len(item_tree.items)):
-            if (idx & 31) == 0 and cancel.is_cancelled():
-                out.cancelled = True
-                break
-            ref entry = item_tree.items[idx]
+
+def _validate_signatures_from_item_tree(
+    tree: GreenTree,
+    item_tree: ItemTree,
+    local_interner: StringInterner,
+    cancel: CancelToken,
+    mut out: FileDiagnostics,
+):
+    for idx in range(len(item_tree.items)):
+        if (idx & 31) == 0 and cancel.is_cancelled():
+            out.cancelled = True
+            break
+        ref entry = item_tree.items[idx]
+        if (
+            entry.kind == ItemKind.FUNC
+            or entry.kind == ItemKind.STRUCT
+            or entry.kind == ItemKind.TRAIT
+            or entry.kind == ItemKind.ENUM
+            or entry.kind == ItemKind.UNION
+            or entry.kind == ItemKind.ALIAS
+        ):
+            var sig_res = build_decl_signature_from_cst(
+                tree.arena[], entry, local_interner, DeclId.INVALID
+            )
+            if sig_res.is_known():
+                out.sigs_validated += 1
             if (
-                entry.kind == ItemKind.FUNC
-                or entry.kind == ItemKind.STRUCT
-                or entry.kind == ItemKind.TRAIT
+                entry.kind == ItemKind.STRUCT
                 or entry.kind == ItemKind.ENUM
                 or entry.kind == ItemKind.UNION
-                or entry.kind == ItemKind.ALIAS
             ):
-                var sig_res = build_decl_signature_from_cst(
+                _ = build_struct_layout_from_cst(
                     tree.arena[], entry, local_interner, DeclId.INVALID
                 )
-                if sig_res.is_known():
-                    out.sigs_validated += 1
-                if (
-                    entry.kind == ItemKind.STRUCT
-                    or entry.kind == ItemKind.ENUM
-                    or entry.kind == ItemKind.UNION
-                ):
-                    _ = build_struct_layout_from_cst(
-                        tree.arena[], entry, local_interner, DeclId.INVALID
+
+
+def _run_bodies_and_lifetimes(
+    mut ctx: ResolverContext,
+    mut tables: FileSemaTables,
+    mut sig_cache: SigMemoCache,
+    tree: GreenTree,
+    line_idx: FileLineIndex,
+    file_path: String,
+    config: CheckerConfig,
+    cancel: CancelToken,
+    body_opts: CheckBodyOptions,
+    mut out: FileDiagnostics,
+    min_byte: UInt32 = UInt32(0),
+    max_byte: UInt32 = UInt32.max,
+    only_child_indices: Optional[List[Int]] = None,
+):
+    """Run Pass-2 body checking with `tables` + `sig_cache` and lifetimes on returned bodies."""
+    var body_res = check_file_bodies_with_tables(
+        ctx,
+        tables,
+        sig_cache,
+        tree,
+        line_idx,
+        cancel,
+        body_opts,
+        min_byte=min_byte,
+        max_byte=max_byte,
+        only_child_indices=only_child_indices,
+    )
+    if cancel.is_cancelled():
+        out.cancelled = True
+        return
+
+    ref bodies = body_res[0]
+    ref body_diags = body_res[1]
+    # Collect spans of empty matches so `check_match_exhaustiveness` emits the
+    # single verbatim upstream `E_EMPTY_MATCH` without duplicating `check_body`'s.
+    var empty_match_starts = List[UInt32]()
+    for bdi in range(len(bodies)):
+        ref b_m = bodies[bdi]
+        for mi in range(len(b_m.match_infos)):
+            if len(b_m.match_infos[mi].cases) == 0:
+                empty_match_starts.append(b_m.match_infos[mi].abs_start)
+    for bi in range(len(body_diags)):
+        ref bd = body_diags[bi]
+        var skip_dup_empty = False
+        if bd.code == "E_EMPTY_MATCH":
+            for emi in range(len(empty_match_starts)):
+                if bd.span.start_byte == empty_match_starts[emi]:
+                    skip_dup_empty = True
+                    break
+        if not skip_dup_empty:
+            _ = out.diags.emit(bd.copy())
+
+    # Run Wave 7 lifetimes, init/deinit, linear, and match-exhaustiveness checks
+    # directly on each returned body's CoreIR using zero-copy base origin views.
+    # Note: `BodyOriginArena(base_origins)` forks `TIER_BASE` from
+    # `FrozenBaseImage.as_origin_table_view()` (NOT `body.ir.origins`,
+    # whose `TIER_BODY_LOCAL` refs would miss in `base_origins` and
+    # cause `exclusivity.mojo` to skip checks on `table.get() == None`).
+    var base_origins: OriginTable
+    if case .some(ref bimg) = ctx.state.base_image:
+        base_origins = bimg.as_origin_table_view()
+    else:
+        base_origins = OriginTable()
+        base_origins.freeze_base()
+    var life_opts = LifetimeOptions(
+        strict_origins=config.strict_origins,
+        strict_generic_exclusivity=config.strict_generic_exclusivity,
+    )
+    var opt_line_idx = Optional(line_idx.copy())
+    for bidx in range(len(bodies)):
+        if cancel.is_cancelled():
+            out.cancelled = True
+            break
+        ref body = bodies[bidx]
+        var var_metas = _convert_body_var_metas(
+            body.var_metas, body.anchor_offset, file_path, line_idx
+        )
+        var match_results = List[MatchExhaustivenessResult]()
+        for mi in range(len(body.match_infos)):
+            ref minfo = body.match_infos[mi]
+            if minfo.is_indeterminate and len(minfo.cases) > 0:
+                continue
+            var space = _convert_body_pattern_space(minfo)
+            var cases = List[MatchCaseInput](capacity=len(minfo.cases))
+            for ci in range(len(minfo.cases)):
+                ref mc = minfo.cases[ci]
+                var c_lc = line_idx.line_col(mc.abs_start)
+                cases.append(
+                    MatchCaseInput.from_text(
+                        mc.pattern_text,
+                        has_guard=mc.has_guard,
+                        span=TextSpan(
+                            file_path,
+                            mc.abs_start,
+                            mc.abs_end,
+                            c_lc[0],
+                            c_lc[1],
+                        ),
+                        case_indent=mc.case_indent,
+                        body_indent=mc.body_indent,
+                        is_same_line_body=mc.is_same_line_body,
                     )
+                )
+            var m_lc = line_idx.line_col(minfo.abs_start)
+            var m_span = TextSpan(
+                file_path,
+                minfo.abs_start,
+                minfo.abs_end,
+                m_lc[0],
+                m_lc[1],
+            )
+            match_results.append(
+                check_match_exhaustiveness(
+                    space,
+                    cases,
+                    match_span=m_span,
+                    match_indent=minfo.match_indent,
+                    emit_diagnostics=True,
+                )
+            )
+        var fn_contract = AccessContract()
+        if body.access_contract_text.byte_length() > 0:
+            var a_lc = line_idx.line_col(body.anchor_offset)
+            fn_contract = parse_accesses_contract(
+                body.access_contract_text,
+                TextSpan(
+                    file_path,
+                    body.anchor_offset,
+                    body.anchor_offset,
+                    a_lc[0],
+                    a_lc[1],
+                ),
+            )
+        var life_res = check_body_lifetimes(
+            body,
+            base_origins,
+            life_opts,
+            cancel,
+            var_metas,
+            match_results,
+            opt_line_idx,
+            fn_contract,
+        )
+        if life_res.is_indeterminate():
+            if life_res.reason == IndeterminateReason.CANCELLED:
+                out.cancelled = True
+                break
+            # Still emit non-indeterminate match diagnostics (e.g. E_EMPTY_MATCH
+            # whose check_body copy was deduplicated above) when a body had 0 ops.
+            for mi in range(len(match_results)):
+                ref mres = match_results[mi]
+                for mdi in range(len(mres.diagnostics)):
+                    if not mres.diagnostics[mdi].depends_on_indeterminate:
+                        _ = out.diags.emit(mres.diagnostics[mdi].copy())
+            continue
+        if life_res.is_known():
+            ref lval = life_res.value.value()
+            for ldi in range(len(lval.diagnostics)):
+                _ = out.diags.emit(lval.diagnostics[ldi].copy())
+            # `lval.cfg.dead_code_sites` tracks post-terminator ops rather
+            # than upstream `dead_code_warning.mojo`'s constant-condition /
+            # unreachable-match warnings; leave unemitted to avoid corpus FPs.
+
+
+def _check_parsed_file_with_context(
+    mut ctx: ResolverContext,
+    mut sig_cache: SigMemoCache,
+    file_id: FileId,
+    file_path: String,
+    source_text: String,
+    tree: GreenTree,
+    line_idx: FileLineIndex,
+    item_tree: ItemTree,
+    local_interner: StringInterner,
+    imports: List[ParsedImport],
+    revision: UInt64,
+    config: CheckerConfig,
+    cancel: CancelToken,
+    t0_ns: Int,
+    use_file_working_dir: Bool = True,
+) -> FileDiagnostics:
+    """Resolve imports, validate signatures, check bodies & lifetimes from a parsed CST."""
+    var out = FileDiagnostics(file_id, file_path, revision)
+    if cancel.is_cancelled():
+        out.cancelled = True
+        out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
+        return out^
+
+    _reset_resolver_for_file(ctx, cancel)
+
+    var effective_max_depth = (
+        config.max_expr_nesting_depth
+        if config.max_expr_nesting_depth > 0
+        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
+    var has_expr_too_deep = _emit_syntax_diags(
+        tree, line_idx, file_path, effective_max_depth, out
+    )
+
+    if cancel.is_cancelled():
+        out.cancelled = True
+        _drain_resolver_diags(ctx, out)
+        out.refresh_counts()
+        if len(out.diags.records) > 0:
+            out.source_text = source_text.copy()
+        out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
+        return out^
+
+    out.item_count = len(item_tree.items)
+
+    # Set canonical sibling directory before top-level import checks when using
+    # a per-file/isolated context so sibling modules resolve consistently.
+    var prev_wd = ctx.state.working_dir
+    var changed_wd = False
+    if use_file_working_dir and prev_wd.byte_length() == 0:
+        var fdir = _resolve_file_working_dir(ctx.state.vfs, file_path)
+        if fdir.byte_length() > 0:
+            ctx.set_working_dir(fdir)
+            changed_wd = True
+
+    _check_imports_with_context(ctx, imports, file_path, line_idx, cancel, out)
+
+    if not out.cancelled:
+        _validate_signatures_from_item_tree(
+            tree, item_tree, local_interner, cancel, out
+        )
 
     # Bidirectional body checking & CoreIR emission via `mo_v4.sema_expr`.
     # Lints remain opt-in (`enable_lints=False`) to preserve the CLI contract.
@@ -957,143 +1256,24 @@ def _check_parsed_file_with_context(
             lint_config=LintConfig(enable_lints=False),
             interp_config=interp_cfg,
         )
-        var body_res = check_file_bodies_from_tree(
-            ctx, file_id, tree, line_idx, cancel, body_opts
+        var tables = prepare_file_sema_tables(
+            ctx, file_id, tree, line_idx, cancel, body_opts, sig_cache
         )
         if cancel.is_cancelled():
             out.cancelled = True
         else:
-            ref bodies = body_res[0]
-            ref body_diags = body_res[1]
-            # Collect spans of empty matches so `check_match_exhaustiveness` emits the
-            # single verbatim upstream `E_EMPTY_MATCH` without duplicating `check_body`'s.
-            var empty_match_starts = List[UInt32]()
-            for bdi in range(len(bodies)):
-                ref b_m = bodies[bdi]
-                for mi in range(len(b_m.match_infos)):
-                    if len(b_m.match_infos[mi].cases) == 0:
-                        empty_match_starts.append(b_m.match_infos[mi].abs_start)
-            for bi in range(len(body_diags)):
-                ref bd = body_diags[bi]
-                var skip_dup_empty = False
-                if bd.code == "E_EMPTY_MATCH":
-                    for emi in range(len(empty_match_starts)):
-                        if bd.span.start_byte == empty_match_starts[emi]:
-                            skip_dup_empty = True
-                            break
-                if not skip_dup_empty:
-                    _ = out.diags.emit(bd.copy())
-
-            # Run Wave 7 lifetimes, init/deinit, linear, and match-exhaustiveness checks
-            # directly on each body's CoreIR using zero-copy base origin views.
-            # Note: `BodyOriginArena(base_origins)` forks `TIER_BASE` from
-            # `FrozenBaseImage.as_origin_table_view()` (NOT `body.ir.origins`,
-            # whose `TIER_BODY_LOCAL` refs would miss in `base_origins` and
-            # cause `exclusivity.mojo` to skip checks on `table.get() == None`).
-            var base_origins: OriginTable
-            if case .some(ref bimg) = ctx.state.base_image:
-                base_origins = bimg.as_origin_table_view()
-            else:
-                base_origins = OriginTable()
-                base_origins.freeze_base()
-            var life_opts = LifetimeOptions(
-                strict_origins=config.strict_origins,
-                strict_generic_exclusivity=config.strict_generic_exclusivity,
+            _run_bodies_and_lifetimes(
+                ctx,
+                tables,
+                sig_cache,
+                tree,
+                line_idx,
+                file_path,
+                config,
+                cancel,
+                body_opts,
+                out,
             )
-            var opt_line_idx = Optional(line_idx.copy())
-            for bidx in range(len(bodies)):
-                if cancel.is_cancelled():
-                    out.cancelled = True
-                    break
-                ref body = bodies[bidx]
-                var var_metas = _convert_body_var_metas(
-                    body.var_metas, body.anchor_offset, file_path, line_idx
-                )
-                var match_results = List[MatchExhaustivenessResult]()
-                for mi in range(len(body.match_infos)):
-                    ref minfo = body.match_infos[mi]
-                    if minfo.is_indeterminate and len(minfo.cases) > 0:
-                        continue
-                    var space = _convert_body_pattern_space(minfo)
-                    var cases = List[MatchCaseInput](capacity=len(minfo.cases))
-                    for ci in range(len(minfo.cases)):
-                        ref mc = minfo.cases[ci]
-                        var c_lc = line_idx.line_col(mc.abs_start)
-                        cases.append(
-                            MatchCaseInput.from_text(
-                                mc.pattern_text,
-                                has_guard=mc.has_guard,
-                                span=TextSpan(
-                                    file_path,
-                                    mc.abs_start,
-                                    mc.abs_end,
-                                    c_lc[0],
-                                    c_lc[1],
-                                ),
-                                case_indent=mc.case_indent,
-                                body_indent=mc.body_indent,
-                                is_same_line_body=mc.is_same_line_body,
-                            )
-                        )
-                    var m_lc = line_idx.line_col(minfo.abs_start)
-                    var m_span = TextSpan(
-                        file_path,
-                        minfo.abs_start,
-                        minfo.abs_end,
-                        m_lc[0],
-                        m_lc[1],
-                    )
-                    match_results.append(
-                        check_match_exhaustiveness(
-                            space,
-                            cases,
-                            match_span=m_span,
-                            match_indent=minfo.match_indent,
-                            emit_diagnostics=True,
-                        )
-                    )
-                var fn_contract = AccessContract()
-                if body.access_contract_text.byte_length() > 0:
-                    var a_lc = line_idx.line_col(body.anchor_offset)
-                    fn_contract = parse_accesses_contract(
-                        body.access_contract_text,
-                        TextSpan(
-                            file_path,
-                            body.anchor_offset,
-                            body.anchor_offset,
-                            a_lc[0],
-                            a_lc[1],
-                        ),
-                    )
-                var life_res = check_body_lifetimes(
-                    body,
-                    base_origins,
-                    life_opts,
-                    cancel,
-                    var_metas,
-                    match_results,
-                    opt_line_idx,
-                    fn_contract,
-                )
-                if life_res.is_indeterminate():
-                    if life_res.reason == IndeterminateReason.CANCELLED:
-                        out.cancelled = True
-                        break
-                    # Still emit non-indeterminate match diagnostics (e.g. E_EMPTY_MATCH
-                    # whose check_body copy was deduplicated above) when a body had 0 ops.
-                    for mi in range(len(match_results)):
-                        ref mres = match_results[mi]
-                        for mdi in range(len(mres.diagnostics)):
-                            if not mres.diagnostics[mdi].depends_on_indeterminate:
-                                _ = out.diags.emit(mres.diagnostics[mdi].copy())
-                    continue
-                if life_res.is_known():
-                    ref lval = life_res.value.value()
-                    for ldi in range(len(lval.diagnostics)):
-                        _ = out.diags.emit(lval.diagnostics[ldi].copy())
-                    # `lval.cfg.dead_code_sites` tracks post-terminator ops rather
-                    # than upstream `dead_code_warning.mojo`'s constant-condition /
-                    # unreachable-match warnings; leave unemitted to avoid corpus FPs.
 
     if changed_wd:
         ctx.set_working_dir(prev_wd)
@@ -1113,6 +1293,7 @@ def _check_parsed_file_with_context(
 
 def _check_file_with_context(
     mut ctx: ResolverContext,
+    mut sig_cache: SigMemoCache,
     file_id: FileId,
     file_path: String,
     source_text: String,
@@ -1141,6 +1322,7 @@ def _check_file_with_context(
     var imports = parse_imports_from_cst(tree.arena[], tree.root)
     return _check_parsed_file_with_context(
         ctx,
+        sig_cache,
         file_id,
         file_path,
         source_text,
@@ -1157,6 +1339,93 @@ def _check_file_with_context(
     )
 
 
+def _check_batch_file_with_worker(
+    mut worker_ctx: ResolverContext,
+    mut worker_sig_cache: SigMemoCache,
+    idx: Int,
+    paths: List[String],
+    file_texts: List[String],
+    results_ptr: MutPointer[FileDiagnostics, MutUnsafeUntrackedOrigin],
+    base_image: Optional[FrozenBaseImage],
+    resolved_roots: List[String],
+    config: CheckerConfig,
+    cancel: CancelToken,
+    effective_max_depth: Int,
+) -> Bool:
+    """Check one batch file, isolating sibling-import conflicts. Returns True if worker cache hit cap."""
+    var t0 = perf_counter_ns()
+    ref file_path = paths[idx]
+    ref source_text = file_texts[idx]
+    var line_idx = FileLineIndex(source_text)
+    var tree = parse_source(source_text, PARSE_FULL, effective_max_depth)
+    var imports = parse_imports_from_cst(tree.arena[], tree.root)
+    var fdir = _resolve_file_working_dir(worker_ctx.state.vfs, file_path)
+    if _has_sibling_import_conflict(
+        worker_ctx.state.vfs,
+        file_path,
+        fdir,
+        resolved_roots,
+        imports,
+    ):
+        var iso_ctx = ResolverContext(
+            VfsStore(OsFileSystem()),
+            base_image,
+            resolved_roots.copy(),
+            working_dir=fdir,
+            disable_prebuilt=config.disable_prebuilt_packages,
+            cancel_token=cancel,
+        )
+        var iso_sig_cache = SigMemoCache()
+        var iso_fid = iso_ctx.open_overlay(file_path, source_text)
+        var local_interner = StringInterner()
+        var item_tree = extract_item_tree_from_tree(
+            iso_fid, tree, local_interner
+        )
+        results_ptr[unsafe_offset=idx] = _check_parsed_file_with_context(
+            iso_ctx,
+            iso_sig_cache,
+            iso_fid,
+            file_path,
+            source_text,
+            tree,
+            line_idx,
+            item_tree,
+            local_interner,
+            imports,
+            UInt64(1),
+            config,
+            cancel,
+            t0,
+            use_file_working_dir=False,
+        )
+        return False
+
+    var local_fid = worker_ctx.open_overlay(file_path, source_text)
+    var local_interner = StringInterner()
+    var item_tree = extract_item_tree_from_tree(local_fid, tree, local_interner)
+    results_ptr[unsafe_offset=idx] = _check_parsed_file_with_context(
+        worker_ctx,
+        worker_sig_cache,
+        local_fid,
+        file_path,
+        source_text,
+        tree,
+        line_idx,
+        item_tree,
+        local_interner,
+        imports,
+        UInt64(1),
+        config,
+        cancel,
+        t0,
+        use_file_working_dir=False,
+    )
+    return (
+        len(worker_ctx.state._green_trees) > _MAX_WORKER_CACHED_GREEN_TREES
+        or len(worker_ctx.db.memos) > _MAX_WORKER_CACHED_MEMOS
+    )
+
+
 def _run_batch_bucket(
     bucket: List[Int],
     paths: List[String],
@@ -1167,13 +1436,9 @@ def _run_batch_bucket(
     resolved_roots: List[String],
     config: CheckerConfig,
     cancel: CancelToken,
+    mut sig_cache: SigMemoCache,
 ):
-    """Check one path-sorted bucket reusing a bounded worker `ResolverContext`.
-
-    Recreates `worker_ctx` cleanly via lexical scope whenever its cache exceeds
-    `_MAX_WORKER_CACHED_GREEN_TREES` or `_MAX_WORKER_CACHED_MEMOS`, and isolates
-    any file with bare sibling-import sensitivity into a per-file `iso_ctx`.
-    """
+    """Check one path-sorted sequence reusing a bounded worker `ResolverContext` + `sig_cache`."""
     var effective_max_depth = (
         config.max_expr_nesting_depth
         if config.max_expr_nesting_depth > 0
@@ -1184,6 +1449,7 @@ def _run_batch_bucket(
     while pos < blen:
         if cancel.is_cancelled():
             break
+        sig_cache.clear()
         var worker_ctx = ResolverContext(
             VfsStore(OsFileSystem()),
             base_image,
@@ -1199,84 +1465,111 @@ def _run_batch_bucket(
             pos += 1
             if not read_ok[idx]:
                 continue
-            var t0 = perf_counter_ns()
-            ref file_path = paths[idx]
-            ref source_text = file_texts[idx]
-            var line_idx = FileLineIndex(source_text)
-            var tree = parse_source(
-                source_text, PARSE_FULL, effective_max_depth
-            )
-            var imports = parse_imports_from_cst(tree.arena[], tree.root)
-            var fdir = _resolve_file_working_dir(
-                worker_ctx.state.vfs, file_path
-            )
-            if _has_sibling_import_conflict(
-                worker_ctx.state.vfs,
-                file_path,
-                fdir,
-                resolved_roots,
-                imports,
-            ):
-                var iso_ctx = ResolverContext(
-                    VfsStore(OsFileSystem()),
-                    base_image,
-                    resolved_roots.copy(),
-                    working_dir=fdir,
-                    disable_prebuilt=config.disable_prebuilt_packages,
-                    cancel_token=cancel,
-                )
-                var iso_fid = iso_ctx.open_overlay(file_path, source_text)
-                var local_interner = StringInterner()
-                var item_tree = extract_item_tree_from_tree(
-                    iso_fid, tree, local_interner
-                )
-                results_ptr[unsafe_offset=idx] = (
-                    _check_parsed_file_with_context(
-                        iso_ctx,
-                        iso_fid,
-                        file_path,
-                        source_text,
-                        tree,
-                        line_idx,
-                        item_tree,
-                        local_interner,
-                        imports,
-                        UInt64(1),
-                        config,
-                        cancel,
-                        t0,
-                        use_file_working_dir=False,
-                    )
-                )
-                continue
-
-            var local_fid = worker_ctx.open_overlay(file_path, source_text)
-            var local_interner = StringInterner()
-            var item_tree = extract_item_tree_from_tree(
-                local_fid, tree, local_interner
-            )
-            results_ptr[unsafe_offset=idx] = _check_parsed_file_with_context(
+            if _check_batch_file_with_worker(
                 worker_ctx,
-                local_fid,
-                file_path,
-                source_text,
-                tree,
-                line_idx,
-                item_tree,
-                local_interner,
-                imports,
-                UInt64(1),
+                sig_cache,
+                idx,
+                paths,
+                file_texts,
+                results_ptr,
+                base_image,
+                resolved_roots,
                 config,
                 cancel,
-                t0,
-                use_file_working_dir=False,
-            )
-            if (
-                len(worker_ctx.state._green_trees)
-                > _MAX_WORKER_CACHED_GREEN_TREES
-                or len(worker_ctx.db.memos) > _MAX_WORKER_CACHED_MEMOS
+                effective_max_depth,
             ):
                 break
+    sig_cache.clear()
+
+
+def _run_batch_work_stealing(
+    cursor_ptr: MutPointer[Atomic[Int64], MutUnsafeUntrackedOrigin],
+    task_order: List[Int],
+    task_starts: List[Int],
+    task_ends: List[Int],
+    paths: List[String],
+    file_texts: List[String],
+    read_ok: List[Bool],
+    results_ptr: MutPointer[FileDiagnostics, MutUnsafeUntrackedOrigin],
+    base_image: Optional[FrozenBaseImage],
+    resolved_roots: List[String],
+    config: CheckerConfig,
+    cancel: CancelToken,
+):
+    """Long-lived worker pulling LPT + chunk-4 tasks via an atomic cursor.
+
+    Owns one bounded `ResolverContext` and one `SigMemoCache` across claimed
+    tasks, dropping the old context and clearing `SigMemoCache` via lexical
+    scope whenever the cache cap is exceeded.
+    """
+    var effective_max_depth = (
+        config.max_expr_nesting_depth
+        if config.max_expr_nesting_depth > 0
+        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
+    var num_tasks = len(task_starts)
+    var worker_sig_cache = SigMemoCache()
+    var done = False
+    var pending_tp = 0
+    var pending_te = 0
+    while not done:
+        if cancel.is_cancelled():
+            break
+        worker_sig_cache.clear()
+        var worker_ctx = ResolverContext(
+            VfsStore(OsFileSystem()),
+            base_image,
+            resolved_roots.copy(),
+            working_dir="",
+            disable_prebuilt=config.disable_prebuilt_packages,
+            cancel_token=cancel,
+        )
+        var reset_ctx = False
+        while not reset_ctx:
+            if cancel.is_cancelled():
+                done = True
+                break
+            var ts = pending_tp
+            var te = pending_te
+            if ts >= te:
+                var tidx = Int(
+                    cursor_ptr[].fetch_add[ordering=Ordering.acquire_release](
+                        Int64(1)
+                    )
+                )
+                if tidx >= num_tasks:
+                    done = True
+                    break
+                ts = task_starts[tidx]
+                te = task_ends[tidx]
+            else:
+                pending_tp = 0
+                pending_te = 0
+            for tp in range(ts, te):
+                if cancel.is_cancelled():
+                    done = True
+                    break
+                var idx = task_order[tp]
+                if not read_ok[idx]:
+                    continue
+                if _check_batch_file_with_worker(
+                    worker_ctx,
+                    worker_sig_cache,
+                    idx,
+                    paths,
+                    file_texts,
+                    results_ptr,
+                    base_image,
+                    resolved_roots,
+                    config,
+                    cancel,
+                    effective_max_depth,
+                ):
+                    pending_tp = tp + 1
+                    pending_te = te
+                    reset_ctx = True
+                    break
+    worker_sig_cache.clear()
 
 
 
@@ -1501,15 +1794,17 @@ def _pin_alive[T: AnyType](ref x: T):
 
 
 struct CheckerEngine(Deinitable, not Movable):
-    """Reusable checking engine owning mmap `FrozenBaseImage` and `ResolverContext`."""
+    """Reusable checking engine owning mmap `FrozenBaseImage`, `ResolverContext`, and `SigMemoCache`."""
 
     var config: CheckerConfig
     var interp_config: InterpConfig
     var base_image_info: BaseImageLoadInfo
     var resolver: ResolverContext
+    var sig_cache: SigMemoCache
     var diags: DiagnosticEngine
     var _uses_os_vfs: Bool
     var _resolved_roots: List[String]
+    var _pass1_resolve_diags: Dict[FileId, List[Diagnostic]]
 
     def __init__(out self, var config: CheckerConfig):
         var info = load_or_build_base_image(
@@ -1534,9 +1829,11 @@ struct CheckerEngine(Deinitable, not Movable):
             working_dir="",
             disable_prebuilt=disable_pre,
         )
+        self.sig_cache = SigMemoCache()
         self.diags = DiagnosticEngine()
         self._uses_os_vfs = True
         self._resolved_roots = roots_copy^
+        self._pass1_resolve_diags = Dict[FileId, List[Diagnostic]]()
 
     def __init__(
         out self,
@@ -1558,9 +1855,11 @@ struct CheckerEngine(Deinitable, not Movable):
             working_dir="",
             disable_prebuilt=disable_pre,
         )
+        self.sig_cache = SigMemoCache()
         self.diags = DiagnosticEngine()
         self._uses_os_vfs = False
         self._resolved_roots = roots_copy^
+        self._pass1_resolve_diags = Dict[FileId, List[Diagnostic]]()
 
     def base_image(self) -> Optional[FrozenBaseImage]:
         return self.base_image_info.image
@@ -1574,6 +1873,195 @@ struct CheckerEngine(Deinitable, not Movable):
         if case .some(p) = self.resolver.state.vfs.path_for_file_id(file_id):
             return p.copy()
         return String("<memory:", file_id.raw, ">")
+
+    def prepare_file_tables(
+        mut self,
+        file_id: FileId,
+        file_path: String,
+        source_text: String,
+        tree: GreenTree,
+        line_index: FileLineIndex,
+        cancel: CancelToken = CancelToken.none(),
+    ) -> FileSemaTables:
+        """Build Pass-1 `FileSemaTables` bound to `self.resolver` and `self.sig_cache`."""
+        var resolved_path = self._resolve_memory_path(file_id, file_path)
+        _reset_resolver_for_file(self.resolver, cancel)
+        _ = self.resolver.update_overlay(file_id, source_text)
+
+        var prev_wd = self.resolver.state.working_dir
+        var changed_wd = False
+        if prev_wd.byte_length() == 0:
+            var fdir = _resolve_file_working_dir(
+                self.resolver.state.vfs, resolved_path
+            )
+            if fdir.byte_length() > 0:
+                self.resolver.set_working_dir(fdir)
+                changed_wd = True
+
+        var interp_cfg = self.config.to_interp_config(cancel)
+        var body_opts = CheckBodyOptions(
+            enable_lints=False,
+            file_path=resolved_path,
+            lint_config=LintConfig(enable_lints=False),
+            interp_config=interp_cfg,
+        )
+        var tables = prepare_file_sema_tables(
+            self.resolver,
+            file_id,
+            tree,
+            line_index,
+            cancel,
+            body_opts,
+            self.sig_cache,
+        )
+
+        if changed_wd:
+            self.resolver.set_working_dir(prev_wd)
+        # Preserve Pass-1 resolve diagnostics (e.g. invalid relative imports)
+        # keyed by `file_id` so `check_file_with_tables` replays them without
+        # leaking into unrelated files checked via `self.resolver`.
+        var saved_pass1 = List[Diagnostic]()
+        if not cancel.is_cancelled():
+            for di in range(len(self.resolver.db.diagnostics.records)):
+                saved_pass1.append(self.resolver.db.diagnostics.records[di].copy())
+        self._pass1_resolve_diags[file_id] = saved_pass1^
+        self.resolver.db.diagnostics.records.clear()
+        self.resolver.set_cancel_token(CancelToken.none())
+        return tables^
+
+    def check_file_with_tables(
+        mut self,
+        file_id: FileId,
+        file_path: String,
+        source_text: String,
+        tree: GreenTree,
+        line_index: FileLineIndex,
+        item_tree: ItemTree,
+        local_interner: StringInterner,
+        mut tables: FileSemaTables,
+        rev: UInt64,
+        cancel: CancelToken = CancelToken.none(),
+        min_byte: UInt32 = UInt32(0),
+        max_byte: UInt32 = UInt32.max,
+        only_child_indices: Optional[List[Int]] = None,
+    ) -> FileDiagnostics:
+        """Check a file (or filtered top-level items) reusing `tables`, `self.resolver`, and `self.sig_cache`.
+
+        Contract:
+        - Full pass (`only_child_indices=None`, `min_byte=0`, `max_byte=UInt32.max`):
+          emits syntax, import, signature validation, body, lifetime/match, saved
+          Pass-1 resolve diagnostics (from `prepare_file_tables`), and Pass-2
+          resolver diagnostics identically to `check_parsed_file`.
+        - Filtered pass (`only_child_indices` is set or `min_byte > 0` or
+          `max_byte < UInt32.max`): skips import resolution, signature validation,
+          saved Pass-1 resolve diagnostics, and file-wide syntax diagnostics (still
+          guards `E_EXPR_TOO_DEEP` against stack overflow), runs
+          `check_file_bodies_with_tables` on matching items without mutating Pass-1
+          `tables`, runs `check_body_lifetimes` and match exhaustiveness ONLY on
+          returned `TypedBody`s, and drains Pass-2 resolver diags.
+        """
+        var t0 = perf_counter_ns()
+        var resolved_path = self._resolve_memory_path(file_id, file_path)
+        var out = FileDiagnostics(file_id, resolved_path, rev)
+        if cancel.is_cancelled():
+            out.cancelled = True
+            out.elapsed_ns = UInt64(perf_counter_ns() - t0)
+            return out^
+
+        _reset_resolver_for_file(self.resolver, cancel)
+        _ = self.resolver.update_overlay(file_id, source_text)
+
+        var is_filtered = (
+            Bool(only_child_indices)
+            or min_byte > UInt32(0)
+            or max_byte < UInt32.max
+        )
+        var effective_max_depth = (
+            self.config.max_expr_nesting_depth
+            if self.config.max_expr_nesting_depth > 0
+            else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        )
+        out.item_count = len(item_tree.items)
+
+        var has_expr_too_deep: Bool
+        if not is_filtered:
+            has_expr_too_deep = _emit_syntax_diags(
+                tree, line_index, resolved_path, effective_max_depth, out
+            )
+        else:
+            has_expr_too_deep = _tree_has_expr_too_deep(tree)
+
+        if cancel.is_cancelled():
+            out.cancelled = True
+            _drain_resolver_diags(self.resolver, out)
+            self.resolver.set_cancel_token(CancelToken.none())
+            out.refresh_counts()
+            if len(out.diags.records) > 0:
+                out.source_text = source_text.copy()
+            out.elapsed_ns = UInt64(perf_counter_ns() - t0)
+            return out^
+
+        var prev_wd = self.resolver.state.working_dir
+        var changed_wd = False
+        if prev_wd.byte_length() == 0:
+            var fdir = _resolve_file_working_dir(
+                self.resolver.state.vfs, resolved_path
+            )
+            if fdir.byte_length() > 0:
+                self.resolver.set_working_dir(fdir)
+                changed_wd = True
+
+        if not is_filtered:
+            var imports = parse_imports_from_cst(tree.arena[], tree.root)
+            _check_imports_with_context(
+                self.resolver, imports, resolved_path, line_index, cancel, out
+            )
+            if not out.cancelled:
+                _validate_signatures_from_item_tree(
+                    tree, item_tree, local_interner, cancel, out
+                )
+
+        if not out.cancelled and not has_expr_too_deep:
+            var interp_cfg = self.config.to_interp_config(cancel)
+            var body_opts = CheckBodyOptions(
+                enable_lints=False,
+                file_path=resolved_path,
+                lint_config=LintConfig(enable_lints=False),
+                interp_config=interp_cfg,
+            )
+            _run_bodies_and_lifetimes(
+                self.resolver,
+                tables,
+                self.sig_cache,
+                tree,
+                line_index,
+                resolved_path,
+                self.config,
+                cancel,
+                body_opts,
+                out,
+                min_byte=min_byte,
+                max_byte=max_byte,
+                only_child_indices=only_child_indices,
+            )
+
+        if changed_wd:
+            self.resolver.set_working_dir(prev_wd)
+
+        if not is_filtered:
+            if case .some(ref p1_diags) = self._pass1_resolve_diags.find(
+                file_id
+            ):
+                for p1i in range(len(p1_diags)):
+                    _ = out.diags.emit(p1_diags[p1i].copy())
+        _drain_resolver_diags(self.resolver, out)
+        self.resolver.set_cancel_token(CancelToken.none())
+
+        out.refresh_counts()
+        if len(out.diags.records) > 0:
+            out.source_text = source_text.copy()
+        out.elapsed_ns = UInt64(perf_counter_ns() - t0)
+        return out^
 
     def check_file_with_fresh_context(
         self,
@@ -1601,9 +2089,11 @@ struct CheckerEngine(Deinitable, not Movable):
             disable_prebuilt=self.config.disable_prebuilt_packages,
             cancel_token=cancel,
         )
+        var fresh_sig_cache = SigMemoCache()
         var fresh_fid = fresh_ctx.open_overlay(file_path, source_text)
         return _check_file_with_context(
             fresh_ctx,
+            fresh_sig_cache,
             fresh_fid,
             file_path,
             source_text,
@@ -1643,10 +2133,12 @@ struct CheckerEngine(Deinitable, not Movable):
             disable_prebuilt=self.config.disable_prebuilt_packages,
             cancel_token=cancel,
         )
+        var fresh_sig_cache = SigMemoCache()
         var fresh_fid = fresh_ctx.open_overlay(file_path, source_text)
         var imports = parse_imports_from_cst(tree.arena[], tree.root)
         return _check_parsed_file_with_context(
             fresh_ctx,
+            fresh_sig_cache,
             fresh_fid,
             file_path,
             source_text,
@@ -1700,6 +2192,7 @@ struct CheckerEngine(Deinitable, not Movable):
                     imports,
                 )
             ):
+                self.sig_cache.clear()
                 var iso_ctx = ResolverContext(
                     VfsStore(OsFileSystem()),
                     self.base_image_info.image,
@@ -1708,9 +2201,11 @@ struct CheckerEngine(Deinitable, not Movable):
                     disable_prebuilt=self.config.disable_prebuilt_packages,
                     cancel_token=cancel,
                 )
+                var iso_sig_cache = SigMemoCache()
                 var iso_fid = iso_ctx.open_overlay(resolved_path, source_text)
                 return _check_parsed_file_with_context(
                     iso_ctx,
+                    iso_sig_cache,
                     iso_fid,
                     resolved_path,
                     source_text,
@@ -1730,6 +2225,7 @@ struct CheckerEngine(Deinitable, not Movable):
         _ = self.resolver.update_overlay(file_id, source_text)
         var res = _check_parsed_file_with_context(
             self.resolver,
+            self.sig_cache,
             file_id,
             resolved_path,
             source_text,
@@ -1892,6 +2388,7 @@ struct CheckerEngine(Deinitable, not Movable):
                 if read_ok[i]:
                     per_file[i] = _check_file_with_context(
                         self.resolver,
+                        self.sig_cache,
                         file_ids[i],
                         paths[i],
                         file_texts[i],
@@ -1904,7 +2401,8 @@ struct CheckerEngine(Deinitable, not Movable):
             self.resolver.set_cancel_token(CancelToken.none())
         elif n == 1 or eff_threads == 1:
             # Single-threaded path: isolated bounded `ResolverContext` (no leak
-            # into `self.resolver`, zero fuel exhaustion, zero stale diagnostics).
+            # into `self.resolver`, zero fuel exhaustion, zero stale diagnostics),
+            # reusing `self.sig_cache` storage and clearing it before/after.
             _run_batch_bucket(
                 sorted_indices,
                 paths,
@@ -1915,19 +2413,33 @@ struct CheckerEngine(Deinitable, not Movable):
                 resolved_roots,
                 config,
                 cancel,
+                self.sig_cache,
             )
             if cancel.is_cancelled():
                 summary.cancelled = True
         else:
-            # Parallel batch execution across `perno` `ComputePool` worker threads.
-            # Files are sorted by path and split into contiguous byte-balanced
-            # buckets so each worker reuses one bounded `ResolverContext` across
-            # its subsystem, maximizing cache hits while keeping RSS low.
-            var buckets = _build_byte_balanced_buckets(
+            # Dynamic work-stealing batch execution across `eff_threads` long-lived
+            # `perno` `ComputePool` worker threads: top `eff_threads * 3` heaviest
+            # files scheduled LPT (1 file/claim), followed by path-contiguous chunks
+            # of 4 via a shared atomic cursor. Each worker holds one bounded
+            # `ResolverContext` and one `SigMemoCache` across claimed tasks.
+            var plan = _build_lpt_chunked_tasks(
                 sorted_indices, file_texts, eff_threads
             )
-            var num_buckets = len(buckets)
-            var buckets_ptr = Pointer(to=buckets).unsafe_origin_cast[
+            ref task_order = plan[0]
+            ref task_starts = plan[1]
+            ref task_ends = plan[2]
+            var cursor = Atomic[Int64](0)
+            var cursor_ptr = Pointer(to=cursor).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            var order_ptr = Pointer(to=task_order).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            var starts_ptr = Pointer(to=task_starts).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            var ends_ptr = Pointer(to=task_ends).unsafe_origin_cast[
                 MutUnsafeUntrackedOrigin
             ]()
             var paths_ptr = Pointer(to=paths).unsafe_origin_cast[
@@ -1952,15 +2464,17 @@ struct CheckerEngine(Deinitable, not Movable):
                 MutUnsafeUntrackedOrigin
             ]()
 
-            var num_threads = config.jobs if config.jobs > 0 else 0
             var ran_parallel = True
             try:
                 with ComputePool(
-                    compute_pool_config(num_threads=num_threads)
+                    compute_pool_config(num_threads=eff_threads)
                 ) as pool:
 
-                    def _worker(bidx: Int) {
-                        imm buckets_ptr,
+                    def _worker(_widx: Int) {
+                        imm cursor_ptr,
+                        imm order_ptr,
+                        imm starts_ptr,
+                        imm ends_ptr,
                         imm results_ptr,
                         imm paths_ptr,
                         imm texts_ptr,
@@ -1970,8 +2484,11 @@ struct CheckerEngine(Deinitable, not Movable):
                         imm img_ptr,
                         imm roots_ptr,
                     }:
-                        _run_batch_bucket(
-                            buckets_ptr[][bidx],
+                        _run_batch_work_stealing(
+                            cursor_ptr,
+                            order_ptr[],
+                            starts_ptr[],
+                            ends_ptr[],
                             paths_ptr[],
                             texts_ptr[],
                             ok_ptr[],
@@ -1982,11 +2499,12 @@ struct CheckerEngine(Deinitable, not Movable):
                             cancel_ptr[],
                         )
 
-                    pool[].parallel_for(0, num_buckets, _worker, min_chunk=1)
+                    pool[].parallel_for(0, eff_threads, _worker, min_chunk=1)
             except:
                 ran_parallel = False
 
-            _pin_alive(buckets)
+            _pin_alive(cursor)
+            _pin_alive(plan)
             _pin_alive(per_file)
             _pin_alive(paths)
             _pin_alive(file_texts)
@@ -2007,6 +2525,7 @@ struct CheckerEngine(Deinitable, not Movable):
                     resolved_roots,
                     config,
                     cancel,
+                    self.sig_cache,
                 )
             if cancel.is_cancelled():
                 summary.cancelled = True

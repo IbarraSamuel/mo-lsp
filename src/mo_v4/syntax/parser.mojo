@@ -22,19 +22,25 @@ from std.collections import List
 from .green import GreenArena, GreenHandle, GreenTree, SyntaxDiagnostic
 from .lexer import (
     find_body_end,
+    is_col0_top_level_decl_starter,
     peek_next_code_indent,
     scan_logical_line,
     skip_indented_body,
     tokenize_range,
 )
 from .syntax_kind import (
+    FLAG_COL0_RECOVERY,
     FLAG_EOF_NO_NL,
     FLAG_HAS_ERROR,
     FLAG_HAS_LEX_ERROR,
     FLAG_IS_MISSING,
+    FLAG_MISMATCH_DELIM,
     FLAG_MIXED_INDENT,
     FLAG_TRAILING_CONTINUATION,
+    FLAG_UNCLOSED_BACKTICK,
     FLAG_UNCLOSED_DELIM,
+    FLAG_UNCLOSED_STR,
+    FLAG_UNCLOSED_TRIPLE,
     HDR_COMPOUND,
     HDR_DECL_ALIAS,
     HDR_DECL_COMPTIME,
@@ -1415,18 +1421,204 @@ def _apply_local_edit(
     return _build_edited_source(old_text, local_start, local_end, replacement)
 
 
-def _validate_block_text(
+comptime _FLAG_UNRECOVERABLE_LEX_ERROR: UInt16 = (
+    FLAG_UNCLOSED_STR
+    | FLAG_UNCLOSED_TRIPLE
+    | FLAG_UNCLOSED_BACKTICK
+    | FLAG_MISMATCH_DELIM
+)
+comptime _FLAG_DELIM_IMBALANCE: UInt16 = (
+    FLAG_UNCLOSED_DELIM | FLAG_COL0_RECOVERY
+)
+comptime _DECL_STARTER_LOOKAHEAD_BYTES: Int = 16
+
+
+@always_inline
+def _is_eol_byte(b: UInt8) -> Bool:
+    return b == UInt8(ord("\n")) or b == UInt8(ord("\r"))
+
+
+def _has_col0_code_in_logical_line(
+    bytes: Span[UInt8, _], start: Int, end: Int
+) -> Bool:
+    """Return True if any continuation physical line starts at col 0 with non-comment code."""
+    var p = start
+    var at_line_start = False
+    var in_quote: UInt8 = 0
+    var is_triple = False
+    var is_raw = False
+    var is_interp = False
+
+    while p < end:
+        var b = bytes[p]
+        if in_quote != 0:
+            if is_interp and b == UInt8(ord("{")):
+                # Conservatively fall back for interpolated expressions inside unclosed delimiters.
+                return True
+            if b == UInt8(ord("\\")):
+                if is_raw:
+                    if p + 1 < end and (
+                        bytes[p + 1] == in_quote
+                        or bytes[p + 1] == UInt8(ord("\\"))
+                    ):
+                        p += 2
+                    elif not is_triple and p + 1 < end and _is_eol_byte(
+                        bytes[p + 1]
+                    ):
+                        var adv = 2 if (
+                            bytes[p + 1] == UInt8(ord("\r"))
+                            and p + 2 < end
+                            and bytes[p + 2] == UInt8(ord("\n"))
+                        ) else 1
+                        p += 1 + adv
+                    else:
+                        p += 1
+                else:
+                    if p + 1 < end and _is_eol_byte(bytes[p + 1]):
+                        var adv = 2 if (
+                            bytes[p + 1] == UInt8(ord("\r"))
+                            and p + 2 < end
+                            and bytes[p + 2] == UInt8(ord("\n"))
+                        ) else 1
+                        p += 1 + adv
+                    elif p + 1 < end:
+                        p += 2
+                    else:
+                        p += 1
+                continue
+            if is_triple:
+                if (
+                    p + 2 < end
+                    and bytes[p] == in_quote
+                    and bytes[p + 1] == in_quote
+                    and bytes[p + 2] == in_quote
+                ):
+                    in_quote = 0
+                    is_triple = False
+                    is_raw = False
+                    is_interp = False
+                    p += 3
+                    continue
+                p += 1
+                continue
+            if b == in_quote:
+                in_quote = 0
+                is_raw = False
+                is_interp = False
+            p += 1
+            continue
+
+        if b == UInt8(ord("\n")):
+            at_line_start = True
+            p += 1
+            continue
+        if b == UInt8(ord("\r")):
+            at_line_start = True
+            if p + 1 < end and bytes[p + 1] == UInt8(ord("\n")):
+                p += 2
+            else:
+                p += 1
+            continue
+        if at_line_start:
+            if b == UInt8(ord(" ")) or b == UInt8(ord("\t")):
+                at_line_start = False
+                p += 1
+                continue
+            if b == UInt8(ord("#")):
+                at_line_start = False
+                while p < end and not _is_eol_byte(bytes[p]):
+                    p += 1
+                continue
+            return True
+        if b == UInt8(ord("#")):
+            while p < end and not _is_eol_byte(bytes[p]):
+                p += 1
+            continue
+        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+            var raw_here = False
+            var interp_here = False
+            if p > start:
+                var prev = bytes[p - 1]
+                if (
+                    (prev == UInt8(ord("r")) or prev == UInt8(ord("R")))
+                    and (p == start + 1 or not _is_ident_byte(bytes[p - 2]))
+                ):
+                    raw_here = True
+                elif (
+                    (
+                        prev == UInt8(ord("f"))
+                        or prev == UInt8(ord("F"))
+                        or prev == UInt8(ord("t"))
+                        or prev == UInt8(ord("T"))
+                    )
+                    and (p == start + 1 or not _is_ident_byte(bytes[p - 2]))
+                ):
+                    interp_here = True
+                if p > start + 1 and (
+                    p == start + 2 or not _is_ident_byte(bytes[p - 3])
+                ):
+                    var p2 = bytes[p - 2]
+                    if (
+                        (p2 == UInt8(ord("r")) or p2 == UInt8(ord("R")))
+                        and (
+                            prev == UInt8(ord("b"))
+                            or prev == UInt8(ord("B"))
+                            or prev == UInt8(ord("f"))
+                            or prev == UInt8(ord("F"))
+                            or prev == UInt8(ord("t"))
+                            or prev == UInt8(ord("T"))
+                        )
+                    ):
+                        raw_here = True
+                        if (
+                            prev == UInt8(ord("f"))
+                            or prev == UInt8(ord("F"))
+                            or prev == UInt8(ord("t"))
+                            or prev == UInt8(ord("T"))
+                        ):
+                            interp_here = True
+                    elif (
+                        (
+                            p2 == UInt8(ord("f"))
+                            or p2 == UInt8(ord("F"))
+                            or p2 == UInt8(ord("t"))
+                            or p2 == UInt8(ord("T"))
+                        )
+                        and (
+                            prev == UInt8(ord("r"))
+                            or prev == UInt8(ord("R"))
+                        )
+                    ):
+                        raw_here = True
+                        interp_here = True
+            in_quote = b
+            is_raw = raw_here
+            is_interp = interp_here
+            if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
+                is_triple = True
+                p += 3
+            else:
+                is_triple = False
+                p += 1
+            continue
+        p += 1
+    return False
+
+
+def _validate_region_text(
     bytes: Span[UInt8, _],
     expected_indent: Int,
-) -> Tuple[Bool, UInt16, String]:
-    """Validate all 6 block-isolation invariants plus trailing-colon safety.
+    allow_unbalanced: Bool,
+    allow_trailing_trivia: Bool,
+) -> Tuple[Bool, UInt16, Bool, String]:
+    """Validate block-isolation invariants, optionally allowing contained unbalanced delimiters.
 
-    Returns `(ok, combined_flags, reason)`. Matches `skip_indented_body` flag
-    accumulation by deferring blank-line flags until a subsequent in-block line.
+    Returns `(ok, combined_flags, saw_unbalanced, reason)`. Matches `skip_indented_body`
+    flag accumulation by deferring blank-line flags until a subsequent in-block line.
     """
     var end = len(bytes)
     if end == 0:
-        return (False, 0, "empty_block")
+        return (False, 0, False, "empty_block")
     var p = 0
     var saw_code = False
     var first_code_indent = -1
@@ -1434,22 +1626,45 @@ def _validate_block_text(
     var last_has_block_colon = False
     var flags: UInt16 = 0
     var pending_blank_flags: UInt16 = 0
+    var saw_unbalanced = False
+    var in_trailing_trivia = False
 
     while p < end:
         var line = scan_logical_line(bytes, p, end)
-        if (line.flags & FLAG_HAS_LEX_ERROR) != 0:
-            return (False, flags | line.flags, "lex_or_bracket_crossing")
+        if (line.flags & _FLAG_UNRECOVERABLE_LEX_ERROR) != 0:
+            return (False, flags | line.flags, saw_unbalanced, "lex_or_bracket_crossing")
+        if (line.flags & _FLAG_DELIM_IMBALANCE) != 0:
+            if not allow_unbalanced:
+                return (False, flags | line.flags, saw_unbalanced, "lex_or_bracket_crossing")
+            if _has_col0_code_in_logical_line(bytes, line.start, line.end):
+                return (False, flags | line.flags, True, "col0_line_in_unclosed")
+            saw_unbalanced = True
         if (line.flags & FLAG_TRAILING_CONTINUATION) != 0:
-            return (False, flags | line.flags, "trailing_continuation")
+            return (False, flags | line.flags, saw_unbalanced, "trailing_continuation")
         if line.kind == LINE_BLANK:
             pending_blank_flags |= line.flags
             last_kind = LINE_BLANK
             p = line.end
             continue
         if line.indent_cols < expected_indent:
-            return (False, flags | line.flags, "dedent_below_block")
+            if (
+                allow_trailing_trivia
+                and line.kind == LINE_COMMENT
+                and not saw_unbalanced
+            ):
+                in_trailing_trivia = True
+                last_kind = LINE_COMMENT
+                p = line.end
+                continue
+            return (False, flags | line.flags, saw_unbalanced, "dedent_below_block")
+        if in_trailing_trivia:
+            if line.kind == LINE_COMMENT:
+                last_kind = LINE_COMMENT
+                p = line.end
+                continue
+            return (False, flags | line.flags, saw_unbalanced, "dedent_below_block")
         if (line.flags & FLAG_MIXED_INDENT) != 0:
-            return (False, flags | line.flags, "mixed_indent")
+            return (False, flags | line.flags, saw_unbalanced, "mixed_indent")
         flags |= pending_blank_flags | line.flags
         pending_blank_flags = 0
         if line.kind == LINE_CODE:
@@ -1464,18 +1679,36 @@ def _validate_block_text(
         p = line.end
 
     if not saw_code:
-        return (False, flags, "no_code_lines")
+        return (False, flags, saw_unbalanced, "no_code_lines")
     if first_code_indent != expected_indent:
-        return (False, flags, "first_line_indent_changed")
-    if last_kind == LINE_BLANK:
-        return (False, flags, "trailing_blank_line")
-    if (flags & FLAG_EOF_NO_NL) != 0 or (
+        return (False, flags, saw_unbalanced, "first_line_indent_changed")
+    if not allow_trailing_trivia and last_kind == LINE_BLANK:
+        return (False, flags, saw_unbalanced, "trailing_blank_line")
+    if saw_unbalanced:
+        # `scan_logical_line` sets FLAG_EOF_NO_NL whenever an unclosed delimiter
+        # reaches the end of the slice, even if the slice ends in a line break.
+        if not _is_eol_byte(bytes[end - 1]):
+            return (False, flags, saw_unbalanced, "missing_trailing_newline")
+    elif (flags & FLAG_EOF_NO_NL) != 0 or (
         pending_blank_flags & FLAG_EOF_NO_NL
     ) != 0:
-        return (False, flags, "missing_trailing_newline")
+        return (False, flags, saw_unbalanced, "missing_trailing_newline")
     if last_has_block_colon:
-        return (False, flags, "trailing_block_colon")
-    return (True, flags, "ok")
+        return (False, flags, saw_unbalanced, "trailing_block_colon")
+    return (True, flags, saw_unbalanced, "ok")
+
+
+def _validate_block_text(
+    bytes: Span[UInt8, _],
+    expected_indent: Int,
+) -> Tuple[Bool, UInt16, String]:
+    """Validate all 6 block-isolation invariants plus trailing-colon safety.
+
+    Returns `(ok, combined_flags, reason)`. Matches `skip_indented_body` flag
+    accumulation by deferring blank-line flags until a subsequent in-block line.
+    """
+    var v = _validate_region_text(bytes, expected_indent, False, False)
+    return (v[0], v[1], v[3])
 
 
 def _collect_block_candidates(
@@ -1559,18 +1792,175 @@ def _splice_path(
     return cur
 
 
+def _build_trailing_trivia_node(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    mut diags: List[SyntaxDiagnostic],
+) -> GreenHandle:
+    var first = scan_logical_line(bytes, start, end)
+    var t_ind = first.indent_cols
+    var t_flags = first.flags
+    var pos = first.end
+    while pos < end:
+        var nxt = scan_logical_line(bytes, pos, end)
+        t_flags |= nxt.flags
+        pos = nxt.end
+    return _build_trivia_group(
+        arena, bytes, start, end, Int16(t_ind), t_flags, diags
+    )
+
+
+def _splice_module_region(
+    mut arena: GreenArena,
+    mod_node: GreenHandle,
+    decl_idx: Int,
+    end_child_idx: Int,
+    new_blk: GreenHandle,
+    trailing_trivia: Optional[GreenHandle],
+) -> GreenHandle:
+    var decl_node = arena.node_child_at(mod_node, decl_idx)
+    var nd = arena.node_child_count(decl_node)
+    var new_decl_kids = List[GreenHandle](capacity=nd)
+    for i in range(nd - 1):
+        new_decl_kids.append(arena.node_child_at(decl_node, i))
+    new_decl_kids.append(new_blk)
+    var new_decl = arena.intern_node(
+        arena.child_kind(decl_node),
+        arena.node_indent_cols(decl_node),
+        new_decl_kids,
+    )
+
+    var nm = arena.node_child_count(mod_node)
+    var extra = 2 if trailing_trivia else 1
+    var new_mod_kids = List[GreenHandle](
+        capacity=nm - (end_child_idx - decl_idx) + extra
+    )
+    for i in range(decl_idx):
+        new_mod_kids.append(arena.node_child_at(mod_node, i))
+    new_mod_kids.append(new_decl)
+    if case .some(tr) = trailing_trivia:
+        new_mod_kids.append(tr)
+    for i in range(end_child_idx, nm):
+        new_mod_kids.append(arena.node_child_at(mod_node, i))
+    return arena.intern_node(
+        arena.child_kind(mod_node),
+        arena.node_indent_cols(mod_node),
+        new_mod_kids,
+    )
+
+
+def _splice_diagnostics(
+    old_diags: List[SyntaxDiagnostic],
+    new_blk_diags: List[SyntaxDiagnostic],
+    old_blk_start: Int,
+    old_region_end: Int,
+    delta_bytes: Int,
+) -> List[SyntaxDiagnostic]:
+    """Splice diagnostics for a replaced `[old_blk_start, old_region_end)` range.
+
+    `parse_source` passes `base_line = 0` per node, so `SyntaxDiagnostic.line` and
+    `col` are already node-relative; only byte offsets shift by `old_blk_start` /
+    `delta_bytes` to match `parse_source(full_src, mode)` byte-for-byte.
+    """
+    var out = List[SyntaxDiagnostic](capacity=len(old_diags) + len(new_blk_diags))
+    var inserted = False
+    for i in range(len(old_diags)):
+        ref d = old_diags[i]
+        if Int(d.end_byte) <= old_blk_start:
+            out.append(d.copy())
+        elif Int(d.end_byte) > old_region_end:
+            if not inserted:
+                for j in range(len(new_blk_diags)):
+                    ref nd = new_blk_diags[j]
+                    out.append(
+                        SyntaxDiagnostic(
+                            nd.code,
+                            nd.message,
+                            nd.start_byte + UInt32(old_blk_start),
+                            nd.end_byte + UInt32(old_blk_start),
+                            nd.line,
+                            nd.col,
+                        )
+                    )
+                inserted = True
+            out.append(
+                SyntaxDiagnostic(
+                    d.code,
+                    d.message,
+                    UInt32(Int(d.start_byte) + delta_bytes),
+                    UInt32(Int(d.end_byte) + delta_bytes),
+                    d.line,
+                    d.col,
+                )
+            )
+    if not inserted:
+        for j in range(len(new_blk_diags)):
+            ref nd = new_blk_diags[j]
+            out.append(
+                SyntaxDiagnostic(
+                    nd.code,
+                    nd.message,
+                    nd.start_byte + UInt32(old_blk_start),
+                    nd.end_byte + UInt32(old_blk_start),
+                    nd.line,
+                    nd.col,
+                )
+            )
+    return out^
+
+
+struct _CandidateInfo(Copyable, Movable):
+    var found: Bool
+    var escalated: Bool
+    var splice_depth: Int
+    var validated_flags: UInt16
+    var is_region_splice: Bool
+    var mod_decl_idx: Int
+    var mod_end_child_idx: Int
+    var old_blk_start: Int
+    var old_region_end: Int
+    var new_region_src: String
+    var reason: String
+
+    def __init__(
+        out self,
+        found: Bool,
+        escalated: Bool,
+        splice_depth: Int,
+        validated_flags: UInt16,
+        is_region_splice: Bool,
+        mod_decl_idx: Int,
+        mod_end_child_idx: Int,
+        old_blk_start: Int,
+        old_region_end: Int,
+        var new_region_src: String,
+        var reason: String,
+    ):
+        self.found = found
+        self.escalated = escalated
+        self.splice_depth = splice_depth
+        self.validated_flags = validated_flags
+        self.is_region_splice = is_region_splice
+        self.mod_decl_idx = mod_decl_idx
+        self.mod_end_child_idx = mod_end_child_idx
+        self.old_blk_start = old_blk_start
+        self.old_region_end = old_region_end
+        self.new_region_src = new_region_src^
+        self.reason = reason^
+
+
 def _find_valid_candidate(
     arena: GreenArena,
     old_root: GreenHandle,
+    old_source: String,
     edit_start: Int,
     edit_end: Int,
     replacement: String,
     mut path: List[_PathFrame],
-) -> Tuple[Bool, Int, Int, UInt16, String, String]:
-    """Validate candidate enclosing blocks without mutating `arena`.
-
-    Returns `(found, cand_index, splice_depth, validated_flags, new_blk_src, reason)`.
-    """
+) -> _CandidateInfo:
+    """Validate candidate enclosing blocks without mutating `arena`."""
     var candidates = List[Int]()
     var leaf_cur = old_root
     var leaf_off: UInt32 = 0
@@ -1584,6 +1974,10 @@ def _find_valid_candidate(
         leaf_cur,
         leaf_off,
     )
+
+    var old_bs = old_source.as_bytes()
+    var old_total = len(old_bs)
+    var root_len_ok = old_total == Int(arena.child_text_len(old_root))
 
     var last_reason = String("no_enclosing_block")
     for ci in range(len(candidates)):
@@ -1603,34 +1997,157 @@ def _find_valid_candidate(
         if splice_depth < 0:
             continue
 
+        var exp_ind = Int(arena.node_indent_cols(cand_node))
+        var old_blk_start = Int(cand_off)
+        var old_blk_len = Int(arena.child_text_len(cand_node))
+        var old_blk_end = old_blk_start + old_blk_len
+
+        # Contained unbalanced-delimiter recovery is only sound for indented
+        # top-level `DECL_FUNC` bodies followed by EOF or a col-0 top-level decl starter.
+        var can_unbalanced = False
+        var mod_decl_idx = -1
+        var mod_end_child_idx = -1
+        var old_region_end = old_blk_end
+        if root_len_ok and exp_ind > 0 and splice_depth >= 1:
+            var parent_frame = path[splice_depth]
+            var gp_frame = path[splice_depth - 1]
+            var parent_node = parent_frame.node
+            var gp_node = gp_frame.node
+            if (
+                arena.child_kind(parent_node) == SyntaxKind.DECL_FUNC
+                and arena.child_kind(gp_node) == SyntaxKind.MODULE
+                and parent_frame.child_idx
+                == arena.node_child_count(parent_node) - 1
+            ):
+                mod_decl_idx = gp_frame.child_idx
+                var n_mod_kids = arena.node_child_count(gp_node)
+                mod_end_child_idx = mod_decl_idx + 1
+                if (
+                    mod_end_child_idx < n_mod_kids
+                    and arena.child_kind(
+                        arena.node_child_at(gp_node, mod_end_child_idx)
+                    )
+                    == SyntaxKind.TRIVIA_GROUP
+                ):
+                    old_region_end += Int(
+                        arena.child_text_len(
+                            arena.node_child_at(gp_node, mod_end_child_idx)
+                        )
+                    )
+                    mod_end_child_idx += 1
+                if old_region_end <= old_total and (
+                    mod_end_child_idx == n_mod_kids
+                    or is_col0_top_level_decl_starter(
+                        old_bs, old_region_end, old_total
+                    )
+                ):
+                    can_unbalanced = True
+
         var cand_flags = arena.child_flags(cand_node)
-        if (cand_flags & FLAG_HAS_LEX_ERROR) != 0:
+        if (cand_flags & _FLAG_UNRECOVERABLE_LEX_ERROR) != 0:
             last_reason = "old_block_has_lex_error"
-            continue
-        if (cand_flags & FLAG_EOF_NO_NL) != 0:
-            last_reason = "old_block_no_trailing_nl"
             continue
         if (cand_flags & FLAG_MIXED_INDENT) != 0:
             last_reason = "old_block_mixed_indent"
             continue
+        var old_had_unclosed = (cand_flags & _FLAG_DELIM_IMBALANCE) != 0
+        if old_had_unclosed:
+            if not can_unbalanced:
+                last_reason = "old_block_has_lex_error"
+                continue
+            if old_blk_len == 0 or not _is_eol_byte(old_bs[old_blk_end - 1]):
+                last_reason = "old_block_no_trailing_nl"
+                continue
+        elif (cand_flags & FLAG_EOF_NO_NL) != 0:
+            last_reason = "old_block_no_trailing_nl"
+            continue
 
-        var local_start = edit_start - Int(cand_off)
-        var local_end = edit_end - Int(cand_off)
-        if local_start < 0 or local_end > Int(arena.child_text_len(cand_node)):
+        var local_start = edit_start - old_blk_start
+        var local_end = edit_end - old_blk_start
+        if local_start < 0 or local_end > old_blk_len:
             last_reason = "edit_at_block_boundary"
             continue
 
         var new_blk_src = _apply_local_edit(
             arena, cand_node, local_start, local_end, replacement
         )
-        var exp_ind = Int(arena.node_indent_cols(cand_node))
-        var v = _validate_block_text(new_blk_src.as_bytes(), exp_ind)
-        if not v[0]:
-            last_reason = v[2]
-            continue
-        return (True, ci, splice_depth, v[1], new_blk_src^, "ok_escalated" if ci > 0 else "ok_block_splice")
+        if not old_had_unclosed:
+            var v = _validate_block_text(new_blk_src.as_bytes(), exp_ind)
+            if v[0]:
+                return _CandidateInfo(
+                    True,
+                    ci > 0,
+                    splice_depth,
+                    v[1],
+                    False,
+                    -1,
+                    -1,
+                    old_blk_start,
+                    old_blk_end,
+                    new_blk_src^,
+                    "ok_escalated" if ci > 0 else "ok_block_splice",
+                )
+            if (
+                not can_unbalanced
+                or (v[1] & _FLAG_DELIM_IMBALANCE) == 0
+                or (v[1] & _FLAG_UNRECOVERABLE_LEX_ERROR) != 0
+            ):
+                last_reason = v[2]
+                continue
 
-    return (False, -1, -1, 0, String(""), last_reason^)
+        # Region path: include optional trailing MODULE TRIVIA_GROUP so
+        # col-0 recovery absorbing/releasing trailing blank or comment lines
+        # matches full `parse_source` byte-for-byte.
+        var new_region_src: String
+        if old_region_end > old_blk_end:
+            var nb = new_blk_src.as_bytes()
+            var out_bs = List[UInt8](
+                capacity=len(nb) + (old_region_end - old_blk_end)
+            )
+            for bi in range(len(nb)):
+                out_bs.append(nb[bi])
+            for bi in range(old_blk_end, old_region_end):
+                out_bs.append(old_bs[bi])
+            new_region_src = String(unsafe_from_utf8=out_bs)
+        else:
+            new_region_src = new_blk_src^
+
+        var rv = _validate_region_text(
+            new_region_src.as_bytes(),
+            exp_ind,
+            True,
+            old_had_unclosed,
+        )
+        if not rv[0]:
+            last_reason = rv[3]
+            continue
+        return _CandidateInfo(
+            True,
+            ci > 0,
+            splice_depth,
+            rv[1],
+            True,
+            mod_decl_idx,
+            mod_end_child_idx,
+            old_blk_start,
+            old_region_end,
+            new_region_src^,
+            "ok_unbalanced_escalated" if ci > 0 else "ok_unbalanced_block_splice",
+        )
+
+    return _CandidateInfo(
+        False,
+        False,
+        -1,
+        0,
+        False,
+        -1,
+        -1,
+        0,
+        0,
+        String(""),
+        last_reason^,
+    )
 
 
 def _block_is_single_skip(arena: GreenArena, blk: GreenHandle) -> Bool:
@@ -1640,6 +2157,104 @@ def _block_is_single_skip(arena: GreenArena, blk: GreenHandle) -> Bool:
         and arena.child_kind(arena.node_child_at(blk, 0))
         == SyntaxKind.TOK_SKIPPED_BODY
     )
+
+
+def _apply_candidate_in_arena(
+    mut arena: GreenArena,
+    old_source: String,
+    path: List[_PathFrame],
+    cand: _CandidateInfo,
+    mode: UInt8,
+    mut blk_diags: List[SyntaxDiagnostic],
+) -> Tuple[Bool, GreenHandle]:
+    var splice_depth = cand.splice_depth
+    var cand_node = arena.node_child_at(
+        path[splice_depth].node, path[splice_depth].child_idx
+    )
+    var exp_ind = arena.node_indent_cols(cand_node)
+    var is_skip = _block_is_single_skip(arena, cand_node) and mode != PARSE_FULL
+
+    if not cand.is_region_splice:
+        var new_blk_bs = cand.new_region_src.as_bytes()
+        var new_blk: GreenHandle
+        if is_skip:
+            new_blk = _build_skipped_block(
+                arena, new_blk_bs, 0, len(new_blk_bs), exp_ind, cand.validated_flags
+            )
+        else:
+            new_blk = _parse_block_contents(
+                arena,
+                new_blk_bs,
+                0,
+                len(new_blk_bs),
+                SyntaxKind.BLOCK,
+                exp_ind,
+                mode,
+                blk_diags,
+            )
+        return (True, _splice_path(arena, path, splice_depth, new_blk))
+
+    var new_reg_bs = cand.new_region_src.as_bytes()
+    var reg_len = len(new_reg_bs)
+    var old_bs = old_source.as_bytes()
+    var look_end = cand.old_region_end + _DECL_STARTER_LOOKAHEAD_BYTES
+    if look_end > len(old_bs):
+        look_end = len(old_bs)
+    var look_len = look_end - cand.old_region_end
+
+    var combined = List[UInt8](capacity=reg_len + look_len)
+    for i in range(reg_len):
+        combined.append(new_reg_bs[i])
+    for i in range(cand.old_region_end, look_end):
+        combined.append(old_bs[i])
+
+    var rel_body_end: Int
+    var skip_flags: UInt16 = 0
+    if is_skip:
+        var sk = skip_indented_body(
+            combined, 0, len(combined), Int(exp_ind)
+        )
+        rel_body_end = sk[0]
+        skip_flags = sk[1]
+    else:
+        rel_body_end = find_body_end(combined, 0, len(combined), Int(exp_ind))
+
+    if rel_body_end <= 0 or rel_body_end > reg_len:
+        return (False, GreenHandle.INVALID)
+
+    var new_blk: GreenHandle
+    if is_skip:
+        new_blk = _build_skipped_block(
+            arena, combined, 0, rel_body_end, exp_ind, skip_flags
+        )
+    else:
+        new_blk = _parse_block_contents(
+            arena,
+            combined,
+            0,
+            rel_body_end,
+            SyntaxKind.BLOCK,
+            exp_ind,
+            mode,
+            blk_diags,
+        )
+
+    var trailing_trivia: Optional[GreenHandle] = None
+    if rel_body_end < reg_len:
+        trailing_trivia = _build_trailing_trivia_node(
+            arena, new_reg_bs, rel_body_end, reg_len, blk_diags
+        )
+
+    var mod_node = path[splice_depth - 1].node
+    var new_root = _splice_module_region(
+        arena,
+        mod_node,
+        cand.mod_decl_idx,
+        cand.mod_end_child_idx,
+        new_blk,
+        trailing_trivia,
+    )
+    return (True, new_root)
 
 
 def reparse_edit_in_place(
@@ -1664,44 +2279,35 @@ def reparse_edit_in_place(
         )
 
     var path = List[_PathFrame]()
-    var found = _find_valid_candidate(
-        arena, old_root, edit_start, edit_end, replacement, path
+    var cand = _find_valid_candidate(
+        arena, old_root, old_source, edit_start, edit_end, replacement, path
     )
-    if not found[0]:
+    if not cand.found:
         var full_src = _build_edited_source(
             old_source, edit_start, edit_end, replacement
         )
         var root = parse_into_arena(full_src, arena, mode, diags)
         return InPlaceIncrementalResult(
-            root, True, False, full_src.byte_length(), found[5]
+            root, True, False, full_src.byte_length(), cand.reason
         )
 
-    var splice_depth = found[2]
-    var cand_node = arena.node_child_at(
-        path[splice_depth].node, path[splice_depth].child_idx
+    var applied = _apply_candidate_in_arena(
+        arena, old_source, path, cand, mode, diags
     )
-    var exp_ind = arena.node_indent_cols(cand_node)
-    var new_blk_src = found[4]
-    var new_blk_bs = new_blk_src.as_bytes()
-    var new_blk: GreenHandle
-    if _block_is_single_skip(arena, cand_node) and mode != PARSE_FULL:
-        new_blk = _build_skipped_block(
-            arena, new_blk_bs, 0, len(new_blk_bs), exp_ind, found[3]
+    if not applied[0]:
+        var full_src = _build_edited_source(
+            old_source, edit_start, edit_end, replacement
         )
-    else:
-        new_blk = _parse_block_contents(
-            arena,
-            new_blk_bs,
-            0,
-            len(new_blk_bs),
-            SyntaxKind.BLOCK,
-            exp_ind,
-            mode,
-            diags,
+        var root = parse_into_arena(full_src, arena, mode, diags)
+        return InPlaceIncrementalResult(
+            root, True, False, full_src.byte_length(), "region_boundary_changed"
         )
-    var new_root = _splice_path(arena, path, splice_depth, new_blk)
     return InPlaceIncrementalResult(
-        new_root, False, found[1] > 0, new_blk_src.byte_length(), found[5]
+        applied[1],
+        False,
+        cand.escalated,
+        cand.new_region_src.byte_length(),
+        cand.reason,
     )
 
 
@@ -1728,10 +2334,16 @@ def reparse_edit(
         )
 
     var path = List[_PathFrame]()
-    var found = _find_valid_candidate(
-        old_tree.arena[], old_tree.root, edit_start, edit_end, replacement, path
+    var cand = _find_valid_candidate(
+        old_tree.arena[],
+        old_tree.root,
+        old_source,
+        edit_start,
+        edit_end,
+        replacement,
+        path,
     )
-    if not found[0]:
+    if not cand.found:
         # Fallback builds a brand new arena so stale nodes are reclaimed immediately.
         var full_src = _build_edited_source(
             old_source, edit_start, edit_end, replacement
@@ -1741,39 +2353,40 @@ def reparse_edit(
             True,
             False,
             full_src.byte_length(),
-            found[5],
+            cand.reason,
         )
 
     var new_arena = old_tree.arena[].copy()
-    var splice_depth = found[2]
-    var cand_node = new_arena.node_child_at(
-        path[splice_depth].node, path[splice_depth].child_idx
+    var blk_diags = List[SyntaxDiagnostic]()
+    var applied = _apply_candidate_in_arena(
+        new_arena, old_source, path, cand, mode, blk_diags
     )
-    var exp_ind = new_arena.node_indent_cols(cand_node)
-    var new_blk_src = found[4]
-    var new_blk_bs = new_blk_src.as_bytes()
-    var diags = List[SyntaxDiagnostic]()
-    var new_blk: GreenHandle
-    if _block_is_single_skip(new_arena, cand_node) and mode != PARSE_FULL:
-        new_blk = _build_skipped_block(
-            new_arena, new_blk_bs, 0, len(new_blk_bs), exp_ind, found[3]
+    if not applied[0]:
+        var full_src = _build_edited_source(
+            old_source, edit_start, edit_end, replacement
         )
-    else:
-        new_blk = _parse_block_contents(
-            new_arena,
-            new_blk_bs,
-            0,
-            len(new_blk_bs),
-            SyntaxKind.BLOCK,
-            exp_ind,
-            mode,
-            diags,
+        return IncrementalResult(
+            parse_source(full_src, mode),
+            True,
+            False,
+            full_src.byte_length(),
+            "region_boundary_changed",
         )
-    var new_root = _splice_path(new_arena, path, splice_depth, new_blk)
+
+    var new_reg_len = cand.new_region_src.byte_length()
+    var old_reg_len = cand.old_region_end - cand.old_blk_start
+    var delta_bytes = new_reg_len - old_reg_len
+    var merged_diags = _splice_diagnostics(
+        old_tree.diagnostics[],
+        blk_diags,
+        cand.old_blk_start,
+        cand.old_region_end,
+        delta_bytes,
+    )
     return IncrementalResult(
-        GreenTree(new_arena^, new_root, mode, diags^),
+        GreenTree(new_arena^, applied[1], mode, merged_diags^),
         False,
-        found[1] > 0,
-        new_blk_src.byte_length(),
-        found[5],
+        cand.escalated,
+        new_reg_len,
+        cand.reason,
     )

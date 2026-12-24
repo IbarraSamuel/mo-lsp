@@ -39,6 +39,7 @@ from mo_v4.syntax import (
     UnionDef,
     VarDef,
     collect_stats,
+    green_equals,
     lex_source,
     line_col_at,
     lookup_keyword,
@@ -103,6 +104,23 @@ def _assert_roundtrip_all_modes(src: String, label: String) raises:
     assert_true(t_top.render_bytes_eq(src), label + " TOP_SKIP roundtrip")
 
 
+def _assert_diags_equal(
+    got: List[SyntaxDiagnostic],
+    exp: List[SyntaxDiagnostic],
+    label: String,
+) raises:
+    assert_equal(len(got), len(exp), label + " diag count")
+    for i in range(len(got)):
+        assert_equal(got[i].code, exp[i].code, label + " diag code")
+        assert_equal(got[i].message, exp[i].message, label + " diag message")
+        assert_equal(
+            got[i].start_byte, exp[i].start_byte, label + " diag start_byte"
+        )
+        assert_equal(got[i].end_byte, exp[i].end_byte, label + " diag end_byte")
+        assert_equal(got[i].line, exp[i].line, label + " diag line")
+        assert_equal(got[i].col, exp[i].col, label + " diag col")
+
+
 def _assert_inc_matches(
     src: String,
     edit_start: Int,
@@ -122,6 +140,9 @@ def _assert_inc_matches(
     assert_true(
         trees_equal(res.tree, full_t),
         label + " inc != full (reason=" + res.reason + ")",
+    )
+    _assert_diags_equal(
+        res.tree.diagnostics[], full_t.diagnostics[], label
     )
     assert_equal(res.did_fallback, expect_fallback, label + " fallback flag")
     if not expect_fallback:
@@ -502,7 +523,14 @@ def test_incremental_reparse_invariants() raises:
         s_fb, p_x1, p_x1, '        var s = """\n', True, "unclosed_triple"
     )
     _assert_inc_matches(
-        s_fb, p_x1, p_x1, "        var s = (\n", True, "unclosed_paren"
+        s_fb,
+        p_x1,
+        p_x1,
+        "        var s = (\n",
+        False,
+        "unclosed_paren",
+        PARSE_FULL,
+        True,
     )
     _assert_inc_matches(
         s_fb, p_x1, p_x1, "def injected():\n    pass\n", True, "dedent_col0"
@@ -789,6 +817,267 @@ def test_trailing_where_headers() raises:
     )
 
 
+def _assert_inc_in_place_matches(
+    src: String,
+    edit_start: Int,
+    edit_end: Int,
+    replacement: String,
+    expect_fallback: Bool,
+    label: String,
+    mode: UInt8 = PARSE_FULL,
+) raises:
+    var arena = GreenArena()
+    var d0 = List[SyntaxDiagnostic]()
+    var root0 = parse_into_arena(src, arena, mode, d0)
+    var r_ip = reparse_edit_in_place(
+        arena, root0, src, edit_start, edit_end, replacement, mode
+    )
+    var new_src = _apply_edit(src, edit_start, edit_end, replacement)
+    var full_t = parse_source(new_src, mode)
+    assert_true(
+        arena.render_bytes_eq(r_ip.root, new_src.as_bytes()),
+        label + " in-place render mismatch",
+    )
+    assert_true(
+        green_equals(arena, r_ip.root, full_t.arena[], full_t.root),
+        label + " in-place != full (reason=" + r_ip.reason + ")",
+    )
+    assert_equal(r_ip.did_fallback, expect_fallback, label + " in-place fallback")
+
+
+def test_incremental_unbalanced_delim_reparse() raises:
+    # 1. Clean -> `var _broken_0 = (` -> `# clean` inside multi-function file (blank line between fns).
+    var src = (
+        "def first():\n"
+        "    return 0\n"
+        "\n"
+        "def alpha():\n"
+        "    var x = 1\n"
+        "    # clean\n"
+        "    var y = 2\n"
+        "    return y\n"
+        "\n"
+        "def beta():\n"
+        "    return 2\n"
+    )
+    var p_clean = _find_sub(src, "# clean")
+    var broken_tok = "var _broken_0 = ("
+    var broken_src = _apply_edit(src, p_clean, p_clean + 7, broken_tok)
+    var old_t = parse_source(src, PARSE_FULL)
+    var r_break = reparse_edit(old_t, src, p_clean, p_clean + 7, broken_tok)
+    var full_broken = parse_source(broken_src, PARSE_FULL)
+    assert_false(r_break.did_fallback, "introduce broken paren must not fallback")
+    assert_true(r_break.tree.render_bytes_eq(broken_src), "broken roundtrip")
+    assert_true(
+        trees_equal(r_break.tree, full_broken),
+        "broken inc != full (reason=" + r_break.reason + ")",
+    )
+    _assert_diags_equal(
+        r_break.tree.diagnostics[], full_broken.diagnostics[], "broken diags"
+    )
+    assert_true(len(r_break.tree.diagnostics[]) > 0, "expected parse diagnostic")
+
+    # Fix `var _broken_0 = (` back to `# clean` -> did_fallback == False, 0 diags.
+    var r_fix = reparse_edit(
+        r_break.tree,
+        broken_src,
+        p_clean,
+        p_clean + broken_tok.byte_length(),
+        "# clean",
+    )
+    assert_false(r_fix.did_fallback, "fix broken paren must not fallback")
+    assert_true(r_fix.tree.render_bytes_eq(src), "fixed roundtrip")
+    assert_true(
+        trees_equal(r_fix.tree, old_t),
+        "fixed inc != full (reason=" + r_fix.reason + ")",
+    )
+    _assert_diags_equal(
+        r_fix.tree.diagnostics[], old_t.diagnostics[], "fixed diags"
+    )
+    assert_equal(len(r_fix.tree.diagnostics[]), 0, "expected 0 diags after fix")
+
+    # Verify in-place API in both PARSE_FULL and PARSE_LAZY_DECL modes.
+    _assert_inc_in_place_matches(
+        src, p_clean, p_clean + 7, broken_tok, False, "ip_break_full", PARSE_FULL
+    )
+    _assert_inc_in_place_matches(
+        broken_src,
+        p_clean,
+        p_clean + broken_tok.byte_length(),
+        "# clean",
+        False,
+        "ip_fix_full",
+        PARSE_FULL,
+    )
+    _assert_inc_in_place_matches(
+        src,
+        p_clean,
+        p_clean + 7,
+        broken_tok,
+        False,
+        "ip_break_lazy",
+        PARSE_LAZY_DECL,
+    )
+    _assert_inc_in_place_matches(
+        broken_src,
+        p_clean,
+        p_clean + broken_tok.byte_length(),
+        "# clean",
+        False,
+        "ip_fix_lazy",
+        PARSE_LAZY_DECL,
+    )
+
+    # 2. No blank line before next def, col-0 comment in trailing trivia, and EOF fn.
+    var s_tight = (
+        "def alpha():\n"
+        "    var x = 1\n"
+        "    # clean\n"
+        "def beta():\n"
+        "    return 2\n"
+    )
+    var pt = _find_sub(s_tight, "# clean")
+    _assert_inc_matches(s_tight, pt, pt + 7, broken_tok, False, "tight_break")
+    var s_tight_b = _apply_edit(s_tight, pt, pt + 7, broken_tok)
+    _assert_inc_matches(
+        s_tight_b, pt, pt + broken_tok.byte_length(), "# clean", False, "tight_fix"
+    )
+
+    var s_cmt = (
+        "def alpha():\n"
+        "    var x = 1\n"
+        "    # clean\n"
+        "\n"
+        "# col-0 doc for beta\n"
+        "def beta():\n"
+        "    return 2\n"
+    )
+    var pc = _find_sub(s_cmt, "# clean")
+    _assert_inc_matches(s_cmt, pc, pc + 7, broken_tok, False, "cmt_break")
+    var s_cmt_b = _apply_edit(s_cmt, pc, pc + 7, broken_tok)
+    _assert_inc_matches(
+        s_cmt_b, pc, pc + broken_tok.byte_length(), "# clean", False, "cmt_fix"
+    )
+
+    var s_eof = "def last():\n    var x = 1\n    # clean\n"
+    var pe = _find_sub(s_eof, "# clean")
+    _assert_inc_matches(s_eof, pe, pe + 7, broken_tok, False, "eof_break")
+    var s_eof_b = _apply_edit(s_eof, pe, pe + 7, broken_tok)
+    _assert_inc_matches(
+        s_eof_b, pe, pe + broken_tok.byte_length(), "# clean", False, "eof_fix"
+    )
+
+    # 3. Multi-line edit changing line counts inside error block shifts trailing diags identically.
+    var s_diags = (
+        "def pre():\n"
+        "    var p = a.\n"
+        "\n"
+        "def alpha():\n"
+        "    var x = 1\n"
+        "    # clean\n"
+        "    return x\n"
+        "\n"
+        "def beta():\n"
+        "    var q = b.\n"
+        "    return 2\n"
+    )
+    var pd = _find_sub(s_diags, "# clean")
+    var multi_broken = "var _broken_0 = (\n    var extra1 = 10\n    var extra2 = 20"
+    var old_td = parse_source(s_diags, PARSE_FULL)
+    var r_md = reparse_edit(old_td, s_diags, pd, pd + 7, multi_broken)
+    var s_md = _apply_edit(s_diags, pd, pd + 7, multi_broken)
+    var full_md = parse_source(s_md, PARSE_FULL)
+    assert_false(r_md.did_fallback, "multiline broken must not fallback")
+    assert_true(r_md.tree.render_bytes_eq(s_md), "multiline broken roundtrip")
+    assert_true(trees_equal(r_md.tree, full_md), "multiline broken inc != full")
+    _assert_diags_equal(
+        r_md.tree.diagnostics[], full_md.diagnostics[], "multiline broken diags"
+    )
+    var delta = multi_broken.byte_length() - 7
+    var old_beta_d = old_td.diagnostics[][len(old_td.diagnostics[]) - 1].copy()
+    var new_beta_d = r_md.tree.diagnostics[][len(r_md.tree.diagnostics[]) - 1].copy()
+    assert_equal(
+        new_beta_d.start_byte,
+        old_beta_d.start_byte + UInt32(delta),
+        "trailing diag byte shifted by delta",
+    )
+    var old_beta_lc = line_col_at(
+        old_td.arena[], old_td.root, old_beta_d.start_byte
+    )
+    var new_beta_lc = line_col_at(
+        r_md.tree.arena[], r_md.tree.root, new_beta_d.start_byte
+    )
+    assert_equal(
+        new_beta_lc.line,
+        old_beta_lc.line + UInt32(2),
+        "trailing diag line shifted by +2",
+    )
+
+    # Fix multi-line error block back to single-line `# clean` -> shifts back by -delta.
+    var r_md_fix = reparse_edit(
+        r_md.tree, s_md, pd, pd + multi_broken.byte_length(), "# clean"
+    )
+    assert_false(r_md_fix.did_fallback, "multiline fix must not fallback")
+    assert_true(r_md_fix.tree.render_bytes_eq(s_diags), "multiline fix roundtrip")
+    assert_true(trees_equal(r_md_fix.tree, old_td), "multiline fix inc != full")
+    _assert_diags_equal(
+        r_md_fix.tree.diagnostics[], old_td.diagnostics[], "multiline fix diags"
+    )
+
+    # 4. Unsafe edits must still fall back cleanly (`did_fallback == True`).
+    _assert_inc_matches(
+        src, p_clean, p_clean + 7, 'var s = """', True, "fb_unclosed_triple"
+    )
+    _assert_inc_matches(
+        src, p_clean, p_clean + 7, 'var s = "unterm', True, "fb_unclosed_str"
+    )
+    _assert_inc_matches(
+        src,
+        p_clean,
+        p_clean + 7,
+        "var _broken_0 = (\ndef injected():\n    pass",
+        True,
+        "fb_col0_def_in_block",
+    )
+    _assert_inc_matches(
+        src,
+        p_clean,
+        p_clean + 7,
+        "var _broken_0 = (\nvar leaked = 1",
+        True,
+        "fb_col0_var_in_block",
+    )
+    var s_non_decl_next = (
+        "def alpha():\n"
+        "    var x = 1\n"
+        "    # clean\n"
+        "\n"
+        "var top_g = 2\n"
+    )
+    var pnd = _find_sub(s_non_decl_next, "# clean")
+    _assert_inc_matches(
+        s_non_decl_next,
+        pnd,
+        pnd + 7,
+        broken_tok,
+        True,
+        "fb_non_decl_next_sibling",
+    )
+    var s_method = (
+        "struct Box:\n"
+        "    var v: Int\n"
+        "    def m1(self):\n"
+        "        # clean\n"
+        "        var a = 1\n"
+        "    def m2(self):\n"
+        "        pass\n"
+    )
+    var pm = _find_sub(s_method, "# clean")
+    _assert_inc_matches(
+        s_method, pm, pm + 7, broken_tok, True, "fb_struct_method"
+    )
+
+
 def main() raises:
     var runner = TestRunner("test_cst")
     runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
@@ -799,6 +1088,10 @@ def main() raises:
     runner.run("parser_recovery_semantics", test_parser_recovery_semantics)
     runner.run("lazy_modes", test_lazy_modes)
     runner.run("incremental_reparse_invariants", test_incremental_reparse_invariants)
+    runner.run(
+        "incremental_unbalanced_delim_reparse",
+        test_incremental_unbalanced_delim_reparse,
+    )
     runner.run("ast_views", test_ast_views)
     runner.run("expr_nesting_limit", test_expr_nesting_limit)
     runner.run("trailing_where_headers", test_trailing_where_headers)

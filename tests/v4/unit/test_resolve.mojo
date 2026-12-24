@@ -22,14 +22,17 @@ from mo_v4.resolve import (
     is_internal_name,
     list_module_files,
     load_module_item_tree,
+    lookup_in_module_scope,
     lookup_member,
+    lookup_module_wildcard_exports,
     module_scope,
+    resolve_export_in_module,
     resolve_module_spec,
     resolve_path,
     std_package_reexports,
 )
 from mo_v4.query_db import QueryKey
-from mo_v4.vfs import InMemoryFileSystem, VfsStore
+from mo_v4.vfs import Durability, InMemoryFileSystem, VfsStore
 
 
 def _build_std_base_image() raises -> FrozenBaseImage:
@@ -634,6 +637,189 @@ def test_all_std_reexports_resolve_in_base_image() raises:
     print("  std_reexports checked=", checked, " packages=", len(pkgs))
 
 
+def test_vfs_change_epoch_and_fast_cache_invalidation() raises:
+    var mem = InMemoryFileSystem(working_dir="/ep")
+    var v1 = (
+        "struct Box:\n"
+        "    var x: Int\n\n"
+        "def foo() -> Int:\n"
+        "    return 1\n"
+    )
+    var v2 = (
+        "struct Box:\n"
+        "    var y: Int\n\n"
+        "def foo() -> Int:\n"
+        "    return 1\n\n"
+        "def bar() -> Int:\n"
+        "    return 2\n"
+    )
+    mem.write_file("/ep/mod.mojo", v1)
+    var vfs = VfsStore.in_memory(mem^)
+    var e0 = vfs.change_epoch()
+    var fid = vfs.file_id_for_path("/ep/mod.mojo")
+    var e1 = vfs.change_epoch()
+    assert_true(e1 > e0)
+    # Existing path lookup does not allocate or bump change_epoch.
+    assert_equal(vfs.file_id_for_path("/ep/mod.mojo"), fid)
+    assert_equal(vfs.change_epoch(), e1)
+    # Every mutating VFS operation advances change_epoch monotonically.
+    _ = vfs.open_overlay("/ep/mod.mojo", v1)
+    var e2 = vfs.change_epoch()
+    assert_true(e2 > e1)
+    assert_true(vfs.update_overlay(fid, v2))
+    var e3 = vfs.change_epoch()
+    assert_true(e3 > e2)
+    vfs.set_durability(fid, Durability.MEDIUM)
+    var e4 = vfs.change_epoch()
+    assert_true(e4 > e3)
+    vfs.close_overlay(fid)
+    var e5 = vfs.change_epoch()
+    assert_true(e5 > e4)
+    vfs.invalidate(fid)
+    var e6 = vfs.change_epoch()
+    assert_true(e6 > e5)
+
+    # Verify _sync_all_tracked_files watermark + fast warm-hit invalidation
+    # when mutating directly via `ctx.state.vfs.update_overlay`.
+    var mem2 = InMemoryFileSystem(working_dir="/ep2")
+    mem2.write_file("/ep2/mod.mojo", v1)
+    var roots = List[String]()
+    roots.append("/ep2")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem2^),
+        include_roots=roots^,
+        working_dir="/ep2",
+    )
+    var fid2 = ctx.open_overlay("/ep2/mod.mojo", v1)
+    var sc1 = module_scope(ctx, "mod").unwrap()
+    var foo1 = resolve_path(ctx, sc1, "foo").unwrap()
+    var foo1_warm = resolve_path(ctx, sc1, "foo").unwrap()
+    assert_equal(len(foo1), 1)
+    assert_equal(len(foo1_warm), 1)
+    assert_equal(foo1[0].decl_id, foo1_warm[0].decl_id)
+    assert_equal(len(resolve_path(ctx, sc1, "bar").unwrap()), 0)
+
+    var box1 = resolve_path(ctx, sc1, "Box").unwrap()
+    assert_equal(len(box1), 1)
+    assert_equal(len(lookup_member(ctx, box1[0].decl_id, "x").unwrap()), 1)
+    assert_equal(len(lookup_member(ctx, box1[0].decl_id, "x").unwrap()), 1)
+    assert_equal(ctx.state._last_synced_vfs_epoch, ctx.state.vfs.change_epoch())
+    assert_true(len(ctx.state._fast_resolve_keys) >= 2)
+    assert_true(len(ctx.state._fast_member_keys) >= 1)
+
+    var prev_epoch = ctx.state.vfs.change_epoch()
+    var prev_rev = ctx.db.revision.value
+    assert_true(ctx.state.vfs.update_overlay(fid2, v2))
+    assert_true(ctx.state.vfs.change_epoch() > prev_epoch)
+
+    var sc2 = module_scope(ctx, "mod").unwrap()
+    assert_true(ctx.db.revision.value > prev_rev)
+    assert_equal(len(resolve_path(ctx, sc2, "bar").unwrap()), 1)
+    var box2 = resolve_path(ctx, sc2, "Box").unwrap()
+    assert_equal(len(box2), 1)
+    assert_equal(len(lookup_member(ctx, box2[0].decl_id, "x").unwrap()), 0)
+    assert_equal(len(lookup_member(ctx, box2[0].decl_id, "y").unwrap()), 1)
+
+    # debug_reverify bypasses fast warm-hit shortcut cleanly.
+    ctx.db.debug_reverify = True
+    assert_equal(len(resolve_path(ctx, sc2, "bar").unwrap()), 1)
+    assert_equal(len(lookup_member(ctx, box2[0].decl_id, "y").unwrap()), 1)
+    ctx.db.debug_reverify = False
+
+
+def test_zero_copy_lookup_apis() raises:
+    var mem = InMemoryFileSystem(working_dir="/zc")
+    mem.write_file(
+        "/zc/lib.mojo",
+        (
+            "struct Widget:\n"
+            "    var v: Int\n\n"
+            "def pub_fn(x: Int) -> Int:\n"
+            "    return x\n\n"
+            "def pub_fn(x: Int, y: Int) -> Int:\n"
+            "    return x + y\n\n"
+            "def _priv_fn() -> Int:\n"
+            "    return 9\n"
+        ),
+    )
+    mem.write_file(
+        "/zc/pkg/__init__.mojo",
+        "from lib import Widget, pub_fn\nfrom lib import _priv_fn\ndef pkg_local() -> Int:\n    return 1\ndef _pkg_priv() -> Int:\n    return 2\n",
+    )
+    var roots = List[String]()
+    roots.append("/zc")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/zc",
+    )
+
+    # Tier-2 `resolve_export_in_module`: cold miss then fast warm hit, without building full ModuleScope.
+    var exp_w1 = resolve_export_in_module(ctx, "lib", "Widget").unwrap()
+    assert_equal(len(exp_w1), 1)
+    assert_equal(Int(exp_w1[0].decl_kind), Int(CoreDeclKind.STRUCT.code))
+    var exp_fn = resolve_export_in_module(ctx, "lib", "pub_fn").unwrap()
+    assert_equal(len(exp_fn), 2)
+    assert_equal(len(resolve_export_in_module(ctx, "lib", "no_such").unwrap()), 0)
+    assert_true(resolve_export_in_module(ctx, "missing_mod", "X").is_indeterminate())
+    assert_true(len(ctx.state._fast_export_keys) >= 2)
+    var lib_id = ctx.state._intern_mod_name("lib")
+    assert_false(lib_id in ctx.state._module_scopes)
+
+    # `resolve_export_in_module` matches warm hit and `debug_reverify=True`.
+    var exp_w2 = resolve_export_in_module(ctx, "lib", "Widget").unwrap()
+    assert_equal(len(exp_w2), 1)
+    assert_equal(exp_w2[0].decl_id, exp_w1[0].decl_id)
+    ctx.db.debug_reverify = True
+    var exp_w3 = resolve_export_in_module(ctx, "lib", "Widget").unwrap()
+    assert_equal(len(exp_w3), 1)
+    assert_equal(exp_w3[0].decl_id, exp_w1[0].decl_id)
+    ctx.db.debug_reverify = False
+
+    # `lookup_in_module_scope` checks exported/wildcard/include_local without copying ModuleScope.
+    var sc_w = lookup_in_module_scope(ctx, "pkg", "Widget").unwrap()
+    assert_equal(len(sc_w), 1)
+    assert_equal(sc_w[0].decl_id, exp_w1[0].decl_id)
+    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "_pkg_priv", include_local=False, is_wildcard=True).unwrap()), 0)
+    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "_pkg_priv", include_local=False, is_wildcard=False).unwrap()), 1)
+    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "_pkg_priv", include_local=True, is_wildcard=True).unwrap()), 1)
+    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "pkg_local", include_local=False, is_wildcard=True).unwrap()), 1)
+    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "no_such").unwrap()), 0)
+    assert_true(lookup_in_module_scope(ctx, "missing_mod", "X").is_indeterminate())
+    assert_true(len(ctx.state._fast_scope_ids) >= 1)
+
+    # `lookup_module_wildcard_exports` returns non-`_` public bindings[0] and reexports[0].
+    var wc = lookup_module_wildcard_exports(ctx, "pkg").unwrap()
+    var saw_widget = False
+    var saw_pub_fn = False
+    var saw_pkg_local = False
+    var saw_priv = False
+    for i in range(len(wc)):
+        var nm = ctx.sym_name(wc[i].name)
+        if nm == "Widget":
+            saw_widget = True
+        elif nm == "pub_fn":
+            saw_pub_fn = True
+        elif nm == "pkg_local":
+            saw_pkg_local = True
+        elif nm == "_pkg_priv" or nm == "_priv_fn":
+            saw_priv = True
+    assert_true(saw_widget)
+    assert_true(saw_pub_fn)
+    assert_true(saw_pkg_local)
+    assert_false(saw_priv)
+    assert_true(lookup_module_wildcard_exports(ctx, "missing_mod").is_indeterminate())
+
+    # `debug_reverify=True` parity for all new APIs + fast cache bypass.
+    ctx.db.debug_reverify = True
+    var sc_w_rv = lookup_in_module_scope(ctx, "pkg", "Widget").unwrap()
+    assert_equal(len(sc_w_rv), 1)
+    assert_equal(sc_w_rv[0].decl_id, exp_w1[0].decl_id)
+    var wc_rv = lookup_module_wildcard_exports(ctx, "pkg").unwrap()
+    assert_equal(len(wc_rv), len(wc))
+    ctx.db.debug_reverify = False
+
+
 def main() raises:
     var runner = TestRunner("resolve")
     runner.run(
@@ -663,5 +849,13 @@ def main() raises:
     runner.run(
         "test_import_cycle_detection_and_cancellation",
         test_import_cycle_detection_and_cancellation,
+    )
+    runner.run(
+        "test_vfs_change_epoch_and_fast_cache_invalidation",
+        test_vfs_change_epoch_and_fast_cache_invalidation,
+    )
+    runner.run(
+        "test_zero_copy_lookup_apis",
+        test_zero_copy_lookup_apis,
     )
     runner.finish()

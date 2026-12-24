@@ -250,6 +250,14 @@ def _strip_ext_name(name: String) -> String:
     return name.copy()
 
 
+def _has_dot(raw: String) -> Bool:
+    var bs = raw.as_bytes()
+    for i in range(len(bs)):
+        if bs[i] == UInt8(ord(".")):
+            return True
+    return False
+
+
 def _split_segments(raw: String) -> List[String]:
     var out = List[String]()
     var bs = raw.as_bytes()
@@ -259,7 +267,9 @@ def _split_segments(raw: String) -> List[String]:
             if i > start:
                 out.append(String(raw[byte=start:i]))
             start = i + 1
-    if start < len(bs):
+    if start == 0 and len(bs) > 0:
+        out.append(raw.copy())
+    elif start < len(bs):
         out.append(String(raw[byte = start : len(bs)]))
     return out^
 
@@ -344,6 +354,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     var _tracked_files: List[FileId]
     var _synced_versions: Dict[FileId, UInt64]
     var _synced_durabilities: Dict[FileId, UInt8]
+    var _last_synced_vfs_epoch: UInt64
+    var _last_synced_tracked_count: Int
+    var _base_input_synced: Bool
 
     # Collision-free module name table for `QueryKey` encoding.
     var _mod_name_to_id: Dict[String, UInt32]
@@ -364,6 +377,18 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     var _export_cache: Dict[QueryKey, List[ResolvedSymbol]]
     var _resolve_cache: Dict[QueryKey, List[ResolvedSymbol]]
     var _member_cache: Dict[QueryKey, List[ResolvedSymbol]]
+
+    # Fast warm-hit cache validated against `QueryDb.revision.value`.
+    var _fast_cache_rev: UInt64
+    var _fast_resolve_keys: Set[QueryKey]
+    var _fast_member_keys: Set[QueryKey]
+    var _fast_export_keys: Set[QueryKey]
+    var _fast_scope_ids: Set[UInt32]
+
+    # Cached `resolve_module_spec` lookups invalidated on VFS epoch / wd change.
+    var _module_spec_cache: Dict[String, Optional[ModuleSpec]]
+    var _spec_cache_epoch: UInt64
+    var _spec_cache_wd: String
 
     # Unified declaration table keyed by `DeclId`.
     var _decl_bindings: Dict[DeclId, _DeclBinding]
@@ -388,6 +413,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._tracked_files = List[FileId]()
         self._synced_versions = Dict[FileId, UInt64]()
         self._synced_durabilities = Dict[FileId, UInt8]()
+        self._last_synced_vfs_epoch = UInt64(0xFFFF_FFFF_FFFF_FFFF)
+        self._last_synced_tracked_count = -1
+        self._base_input_synced = False
         self._mod_name_to_id = Dict[String, UInt32]()
         self._mod_id_to_name = List[String]()
         self._file_to_mod_name = Dict[FileId, String]()
@@ -402,6 +430,14 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._export_cache = Dict[QueryKey, List[ResolvedSymbol]]()
         self._resolve_cache = Dict[QueryKey, List[ResolvedSymbol]]()
         self._member_cache = Dict[QueryKey, List[ResolvedSymbol]]()
+        self._fast_cache_rev = UInt64(0)
+        self._fast_resolve_keys = Set[QueryKey]()
+        self._fast_member_keys = Set[QueryKey]()
+        self._fast_export_keys = Set[QueryKey]()
+        self._fast_scope_ids = Set[UInt32]()
+        self._module_spec_cache = Dict[String, Optional[ModuleSpec]]()
+        self._spec_cache_epoch = UInt64(0xFFFF_FFFF_FFFF_FFFF)
+        self._spec_cache_wd = String("")
         self._decl_bindings = Dict[DeclId, _DeclBinding]()
         self._base_decl_to_id = Dict[UInt32, DeclId]()
         self._next_diag_id = UInt32(100_000)
@@ -676,10 +712,27 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._synced_versions[file_id] = next_ver
         self._synced_durabilities[file_id] = qdur.value
 
+    def _sync_fast_cache_rev(mut self, rev: UInt64):
+        if self._fast_cache_rev != rev:
+            self._fast_cache_rev = rev
+            self._fast_resolve_keys.clear()
+            self._fast_member_keys.clear()
+            self._fast_export_keys.clear()
+            self._fast_scope_ids.clear()
+
     def _sync_all_tracked_files(mut self, mut db: QueryDb):
         if len(db.active_stack) > 0:
             return
-        if self.base_image:
+        var vfs_epoch = self.vfs.change_epoch()
+        var tracked_count = len(self._tracked_files)
+        var base_ready = self._base_input_synced or not self.base_image
+        if (
+            base_ready
+            and vfs_epoch == self._last_synced_vfs_epoch
+            and tracked_count == self._last_synced_tracked_count
+        ):
+            return
+        if self.base_image and not self._base_input_synced:
             var bkey = _base_image_input_key()
             if not db.peek_input_untracked(bkey):
                 var base = self.base_image.value()
@@ -690,9 +743,12 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 _ = db.set_input(
                     bkey, bh, QueryDurability.HIGH, QueryPayload.empty()
                 )
+            self._base_input_synced = True
         for i in range(len(self._tracked_files)):
             var fid = self._tracked_files[i]
             self._sync_single_file_input(db, fid)
+        self._last_synced_vfs_epoch = vfs_epoch
+        self._last_synced_tracked_count = len(self._tracked_files)
 
     def _derive_module_name_for_file(self, file_id: FileId) -> String:
         if case .some(existing) = self._file_to_mod_name.find(file_id):
@@ -939,18 +995,42 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._item_trees[file_id] = tree^
         return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
-    def _module_exists_anywhere(mut self, mod_name: String) -> Bool:
-        if mod_name == PRELUDE_MODULE_NAME:
-            return True
-        if not self.disable_prebuilt and self._has_base_module(mod_name):
-            return True
-        var spec = resolve_module_spec(
+    def _resolve_module_spec_cached(
+        mut self, mod_name: String
+    ) -> Optional[ModuleSpec]:
+        var ep = self.vfs.change_epoch()
+        if (
+            ep != self._spec_cache_epoch
+            or self.working_dir != self._spec_cache_wd
+            or len(self._module_spec_cache) > 4096
+        ):
+            self._module_spec_cache.clear()
+            self._spec_cache_epoch = ep
+            self._spec_cache_wd = self.working_dir.copy()
+        if case .some(cached) = self._module_spec_cache.find(mod_name):
+            if cached:
+                return Optional(cached.value().copy())
+            return None
+        var res = resolve_module_spec(
             self.vfs,
             mod_name,
             self.include_roots,
             self.working_dir,
             self.disable_prebuilt,
         )
+        if res:
+            var out = res.value().copy()
+            self._module_spec_cache[mod_name] = Optional(res.value().copy())
+            return Optional(out^)
+        self._module_spec_cache[mod_name] = None
+        return None
+
+    def _module_exists_anywhere(mut self, mod_name: String) -> Bool:
+        if mod_name == PRELUDE_MODULE_NAME:
+            return True
+        if not self.disable_prebuilt and self._has_base_module(mod_name):
+            return True
+        var spec = self._resolve_module_spec_cached(mod_name)
         return spec.__bool__()
 
     def _apply_std_package_reexports(
@@ -1087,13 +1167,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
 
         # 3. Resolve source module / source package / namespace dir via `VfsStore`.
-        var spec_opt = resolve_module_spec(
-            self.vfs,
-            mod_name,
-            self.include_roots,
-            self.working_dir,
-            self.disable_prebuilt,
-        )
+        var spec_opt = self._resolve_module_spec_cached(mod_name)
         if not spec_opt:
             return AnalysisResult[QueryPayload].indeterminate(
                 IndeterminateReason.UNRESOLVED_IMPORT
@@ -2045,6 +2119,7 @@ struct ResolverContext(Deinitable, not Movable):
     def add_include_root(mut self, root: String):
         if root.byte_length() > 0:
             self.state.include_roots.append(root)
+            self.state._module_spec_cache.clear()
 
     def set_working_dir(mut self, dir_path: String):
         self.state.working_dir = dir_path
@@ -2057,6 +2132,7 @@ struct ResolverContext(Deinitable, not Movable):
         self.state._module_decls.clear()
         self.state._module_imports.clear()
         self.state._export_cache.clear()
+        self.state._module_spec_cache.clear()
         var bkey = _base_image_input_key()
         var bh = ValueHash.from_pair(
             image.header().payload_checksum, image.header().source_checksum
@@ -2064,6 +2140,12 @@ struct ResolverContext(Deinitable, not Movable):
         _ = self.db.set_input(
             bkey, bh, QueryDurability.HIGH, QueryPayload.empty()
         )
+        self.state._base_input_synced = True
+        self.state._fast_cache_rev = UInt64(0)
+        self.state._fast_resolve_keys.clear()
+        self.state._fast_member_keys.clear()
+        self.state._fast_export_keys.clear()
+        self.state._fast_scope_ids.clear()
 
     def set_cancel_token(mut self, token: CancelToken):
         self.db.set_cancel_token(token)
@@ -2142,6 +2224,191 @@ def module_scope(
     )
 
 
+def resolve_export_in_module(
+    mut ctx: ResolverContext, module_name: String, name: String
+) -> AnalysisResult[List[ResolvedSymbol]]:
+    """Resolve a single exported symbol from `module_name` via Tier-2 `_resolve_export`.
+
+    Avoids evaluating or copying the full `ModuleScope`.
+    """
+    ctx.state._sync_all_tracked_files(ctx.db)
+    if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
+        ctx.db.stats.cancel_count += UInt64(1)
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            IndeterminateReason.CANCELLED
+        )
+    if module_name.byte_length() == 0 or name.byte_length() == 0:
+        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+    var mod_id = ctx.state._intern_mod_name(module_name)
+    var name_sym = ctx.state.sym_interner.intern(name)
+    var ek = _resolve_export_key(mod_id, name_sym)
+    var can_fast = (
+        len(ctx.db.active_stack) == 0
+        and not ctx.db.debug_reverify
+        and not ctx.db.bypass_memo
+    )
+    if can_fast:
+        ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+        if ek in ctx.state._fast_export_keys and ek in ctx.state._export_cache:
+            try:
+                ref cached = ctx.state._export_cache[ek]
+                return AnalysisResult[List[ResolvedSymbol]].known(cached.copy())
+            except:
+                pass
+    var qres = ctx.db.fetch(ek, ctx.state)
+    if qres.is_indeterminate():
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            qres.reason, qres.diag_id
+        )
+    if qres.is_failed():
+        return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+    if can_fast and qres.is_known():
+        ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+        if len(ctx.state._fast_export_keys) > 16384:
+            ctx.state._fast_export_keys.clear()
+        ctx.state._fast_export_keys.add(ek)
+    if ek in ctx.state._export_cache:
+        try:
+            ref cached = ctx.state._export_cache[ek]
+            return AnalysisResult[List[ResolvedSymbol]].known(cached.copy())
+        except:
+            pass
+    return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+
+
+def lookup_in_module_scope(
+    mut ctx: ResolverContext,
+    module_name: String,
+    name: String,
+    include_local: Bool = False,
+    is_wildcard: Bool = False,
+) -> AnalysisResult[List[ResolvedSymbol]]:
+    """Look up `name` in `module_name`'s memoized `ModuleScope` without copying the scope."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
+        ctx.db.stats.cancel_count += UInt64(1)
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            IndeterminateReason.CANCELLED
+        )
+    if module_name.byte_length() == 0 or name.byte_length() == 0:
+        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+    var mod_id = ctx.state._intern_mod_name(module_name)
+    var can_fast = (
+        len(ctx.db.active_stack) == 0
+        and not ctx.db.debug_reverify
+        and not ctx.db.bypass_memo
+    )
+    var scope_ready = False
+    if can_fast:
+        ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+        if (
+            mod_id in ctx.state._fast_scope_ids
+            and mod_id in ctx.state._module_scopes
+        ):
+            scope_ready = True
+    if not scope_ready:
+        var qres = ctx.db.fetch(_module_scope_key(mod_id), ctx.state)
+        if qres.is_indeterminate():
+            return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                qres.reason, qres.diag_id
+            )
+        if qres.is_failed():
+            return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+        if can_fast and qres.is_known():
+            ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+            if len(ctx.state._fast_scope_ids) > 4096:
+                ctx.state._fast_scope_ids.clear()
+            ctx.state._fast_scope_ids.add(mod_id)
+    var name_sym = ctx.state.sym_interner.intern(name)
+    if mod_id in ctx.state._module_scopes:
+        try:
+            ref ms = ctx.state._module_scopes[mod_id]
+            if case .some(exps) = ms.lookup_exported(
+                name_sym, is_wildcard, name
+            ):
+                return AnalysisResult[List[ResolvedSymbol]].known(exps.copy())
+            if include_local:
+                if case .some(locals) = ms.lookup_local(name_sym):
+                    return AnalysisResult[List[ResolvedSymbol]].known(
+                        locals.copy()
+                    )
+            return AnalysisResult[List[ResolvedSymbol]].known(
+                List[ResolvedSymbol]()
+            )
+        except:
+            pass
+    return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+        IndeterminateReason.UNRESOLVED_IMPORT
+    )
+
+
+def lookup_module_wildcard_exports(
+    mut ctx: ResolverContext, module_name: String
+) -> AnalysisResult[List[ResolvedSymbol]]:
+    """Return non-`_` public `bindings[0]` and `reexports[0]` without copying `ModuleScope`."""
+    ctx.state._sync_all_tracked_files(ctx.db)
+    if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
+        ctx.db.stats.cancel_count += UInt64(1)
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            IndeterminateReason.CANCELLED
+        )
+    if module_name.byte_length() == 0:
+        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+    var mod_id = ctx.state._intern_mod_name(module_name)
+    var can_fast = (
+        len(ctx.db.active_stack) == 0
+        and not ctx.db.debug_reverify
+        and not ctx.db.bypass_memo
+    )
+    var scope_ready = False
+    if can_fast:
+        ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+        if (
+            mod_id in ctx.state._fast_scope_ids
+            and mod_id in ctx.state._module_scopes
+        ):
+            scope_ready = True
+    if not scope_ready:
+        var qres = ctx.db.fetch(_module_scope_key(mod_id), ctx.state)
+        if qres.is_indeterminate():
+            return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                qres.reason, qres.diag_id
+            )
+        if qres.is_failed():
+            return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+        if can_fast and qres.is_known():
+            ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+            if len(ctx.state._fast_scope_ids) > 4096:
+                ctx.state._fast_scope_ids.clear()
+            ctx.state._fast_scope_ids.add(mod_id)
+    if mod_id in ctx.state._module_scopes:
+        try:
+            ref ms = ctx.state._module_scopes[mod_id]
+            var out = List[ResolvedSymbol](
+                capacity=len(ms.bindings) + len(ms.reexports)
+            )
+            for entry in ms.bindings.items():
+                var nm = ctx.state.sym_interner.resolve(entry.key)
+                if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
+                    continue
+                if len(entry.value) == 0:
+                    continue
+                out.append(entry.value[0].copy())
+            for entry in ms.reexports.items():
+                var nm = ctx.state.sym_interner.resolve(entry.key)
+                if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
+                    continue
+                if len(entry.value) == 0:
+                    continue
+                out.append(entry.value[0].copy())
+            return AnalysisResult[List[ResolvedSymbol]].known(out^)
+        except:
+            pass
+    return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+        IndeterminateReason.UNRESOLVED_IMPORT
+    )
+
+
 # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:331 (attachDeclToParentNameTable)
 # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1357 (importDeclFromModule)
 def resolve_path(
@@ -2153,6 +2420,63 @@ def resolve_path(
         ctx.db.stats.cancel_count += UInt64(1)
         return AnalysisResult[List[ResolvedSymbol]].indeterminate(
             IndeterminateReason.CANCELLED
+        )
+
+    if name.byte_length() == 0:
+        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+
+    # Fast dot-free path avoiding `List[String]` allocation and slice copies.
+    if not _has_dot(name):
+        var head_sym = ctx.state.sym_interner.intern(name)
+        if (
+            scope.kind == ScopeKind.SOURCE_MODULE
+            or scope.kind == ScopeKind.BASE_MODULE
+            or scope.kind == ScopeKind.PRELUDE
+        ) and scope.name.byte_length() > 0:
+            var mod_id = ctx.state._intern_mod_name(scope.name)
+            var qk = _resolve_path_key(mod_id, head_sym)
+            var can_fast = (
+                len(ctx.db.active_stack) == 0
+                and not ctx.db.debug_reverify
+                and not ctx.db.bypass_memo
+            )
+            if can_fast:
+                ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+                if qk in ctx.state._fast_resolve_keys:
+                    if case .some(cached) = ctx.state._resolve_cache.find(qk):
+                        return AnalysisResult[List[ResolvedSymbol]].known(
+                            cached.copy()
+                        )
+            var qres = ctx.db.fetch(qk, ctx.state)
+            if qres.is_indeterminate():
+                return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                    qres.reason, qres.diag_id
+                )
+            if qres.is_failed():
+                return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+            if can_fast and qres.is_known():
+                ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+                if len(ctx.state._fast_resolve_keys) > 16384:
+                    ctx.state._fast_resolve_keys.clear()
+                ctx.state._fast_resolve_keys.add(qk)
+            if case .some(cached) = ctx.state._resolve_cache.find(qk):
+                return AnalysisResult[List[ResolvedSymbol]].known(cached.copy())
+            return AnalysisResult[List[ResolvedSymbol]].known(
+                List[ResolvedSymbol]()
+            )
+
+        if case .some(hits) = scope.lookup_local(head_sym):
+            return AnalysisResult[List[ResolvedSymbol]].known(hits.copy())
+        if scope.has_prelude_fallback:
+            return lookup_in_module_scope(
+                ctx,
+                String(PRELUDE_MODULE_NAME),
+                name,
+                include_local=False,
+                is_wildcard=True,
+            )
+        return AnalysisResult[List[ResolvedSymbol]].known(
+            List[ResolvedSymbol]()
         )
 
     var segs = _split_segments(name)
@@ -2171,33 +2495,55 @@ def resolve_path(
     ) and scope.name.byte_length() > 0:
         var mod_id = ctx.state._intern_mod_name(scope.name)
         var qk = _resolve_path_key(mod_id, head_sym)
-        var qres = ctx.db.fetch(qk, ctx.state)
-        if qres.is_indeterminate():
-            return AnalysisResult[List[ResolvedSymbol]].indeterminate(
-                qres.reason, qres.diag_id
-            )
-        if qres.is_failed():
-            return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
-        if case .some(cached) = ctx.state._resolve_cache.find(qk):
-            current = cached.copy()
-        else:
-            current = List[ResolvedSymbol]()
+        var can_fast = (
+            len(ctx.db.active_stack) == 0
+            and not ctx.db.debug_reverify
+            and not ctx.db.bypass_memo
+        )
+        var hit_fast = False
+        current = List[ResolvedSymbol]()
+        if can_fast:
+            ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+            if qk in ctx.state._fast_resolve_keys:
+                if case .some(cached) = ctx.state._resolve_cache.find(qk):
+                    current = cached.copy()
+                    hit_fast = True
+        if not hit_fast:
+            var qres = ctx.db.fetch(qk, ctx.state)
+            if qres.is_indeterminate():
+                return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+                    qres.reason, qres.diag_id
+                )
+            if qres.is_failed():
+                return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+            if can_fast and qres.is_known():
+                ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+                if len(ctx.state._fast_resolve_keys) > 16384:
+                    ctx.state._fast_resolve_keys.clear()
+                ctx.state._fast_resolve_keys.add(qk)
+            if case .some(cached) = ctx.state._resolve_cache.find(qk):
+                current = cached.copy()
     else:
         if case .some(hits) = scope.lookup_local(head_sym):
             current = hits.copy()
         elif scope.has_prelude_fallback:
-            var prel_res = module_scope(ctx, String(PRELUDE_MODULE_NAME))
+            var prel_res = lookup_in_module_scope(
+                ctx,
+                String(PRELUDE_MODULE_NAME),
+                head,
+                include_local=False,
+                is_wildcard=True,
+            )
             if prel_res.is_indeterminate():
                 return AnalysisResult[List[ResolvedSymbol]].indeterminate(
                     prel_res.reason, prel_res.diag_id
                 )
+            if prel_res.is_failed():
+                return AnalysisResult[List[ResolvedSymbol]].failed(
+                    prel_res.diag_id
+                )
             if prel_res.is_known():
-                if case .some(phits) = prel_res.value.value().lookup_exported(
-                    head_sym, True, head
-                ):
-                    current = phits.copy()
-                else:
-                    current = List[ResolvedSymbol]()
+                current = prel_res.value.value().copy()
             else:
                 current = List[ResolvedSymbol]()
         else:
@@ -2246,8 +2592,23 @@ def lookup_member(
 ) -> AnalysisResult[List[ResolvedSymbol]]:
     """Look up `member_name` (methods, fields, nested decls, extensions) on `owner_decl_id`."""
     ctx.state._sync_all_tracked_files(ctx.db)
+    if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
+        ctx.db.stats.cancel_count += UInt64(1)
+        return AnalysisResult[List[ResolvedSymbol]].indeterminate(
+            IndeterminateReason.CANCELLED
+        )
     var mem_sym = ctx.state.sym_interner.intern(member_name)
     var qk = _lookup_member_key(owner_decl_id, mem_sym)
+    var can_fast = (
+        len(ctx.db.active_stack) == 0
+        and not ctx.db.debug_reverify
+        and not ctx.db.bypass_memo
+    )
+    if can_fast:
+        ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+        if qk in ctx.state._fast_member_keys:
+            if case .some(cached) = ctx.state._member_cache.find(qk):
+                return AnalysisResult[List[ResolvedSymbol]].known(cached.copy())
     var qres = ctx.db.fetch(qk, ctx.state)
     if qres.is_indeterminate():
         return AnalysisResult[List[ResolvedSymbol]].indeterminate(
@@ -2255,6 +2616,11 @@ def lookup_member(
         )
     if qres.is_failed():
         return AnalysisResult[List[ResolvedSymbol]].failed(qres.diag_id)
+    if can_fast and qres.is_known():
+        ctx.state._sync_fast_cache_rev(ctx.db.revision.value)
+        if len(ctx.state._fast_member_keys) > 16384:
+            ctx.state._fast_member_keys.clear()
+        ctx.state._fast_member_keys.add(qk)
     if case .some(cached) = ctx.state._member_cache.find(qk):
         return AnalysisResult[List[ResolvedSymbol]].known(cached.copy())
     return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())

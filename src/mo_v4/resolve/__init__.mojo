@@ -31,8 +31,11 @@ from mo_v4.resolve.resolver import (
     ResolverContext,
     list_module_files,
     load_module_item_tree,
+    lookup_in_module_scope,
     lookup_member,
+    lookup_module_wildcard_exports,
     module_scope,
+    resolve_export_in_module,
     resolve_path,
 )
 from mo_v4.resolve.scope import (

@@ -1376,6 +1376,174 @@ def test_isolated_per_file_diagnostics_and_edits() raises:
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
+def _assert_diags_match_fresh(
+    srv: LspServerV4,
+    uri: String,
+    text: String,
+    bimg: Optional[FrozenBaseImage],
+) raises:
+    var cfg_f = LspV4CliConfig()
+    if not bimg:
+        cfg_f.disable_prebuilt_packages = True
+    var fresh = LspServerV4(cfg_f^, bimg)
+    _ = fresh.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    _ = fresh.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            uri,
+            '","languageId":"mojo","version":1,"text":"',
+            escaped,
+            '"}}}'
+        )
+    )
+    var inc_doc = srv.docs[uri].copy()
+    var fr_doc = fresh.docs[uri].copy()
+    var inc_diags = inc_doc.last_diag_result.diagnostics.copy()
+    var fr_diags = fr_doc.last_diag_result.diagnostics.copy()
+    assert_equal(
+        len(inc_diags),
+        len(fr_diags),
+        String("diag count mismatch for text:\n", text),
+    )
+    for i in range(len(fr_diags)):
+        assert_equal(
+            inc_diags[i].range.start.line,
+            fr_diags[i].range.start.line,
+            String("line mismatch at diag ", i, ": ", inc_diags[i].message),
+        )
+        assert_equal(
+            inc_diags[i].range.start.col,
+            fr_diags[i].range.start.col,
+            String("col mismatch at diag ", i, ": ", inc_diags[i].message),
+        )
+        assert_equal(
+            inc_diags[i].code,
+            fr_diags[i].code,
+            String("code mismatch at diag ", i),
+        )
+        assert_equal(
+            inc_diags[i].message,
+            fr_diags[i].message,
+            String("message mismatch at diag ", i),
+        )
+    _ = fresh.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = fresh.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
+def test_incremental_sema_tables_parity() raises:
+    var bimg = _load_cached_base_image()
+    var cfg = LspV4CliConfig()
+    if not bimg:
+        cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var uri = String("test:///inc_tables/parity.mojo")
+    var initial = String(
+        "def lead(x: Int) -> Int:\n"
+        "    return x\n"
+        "\n"
+        "struct Box:\n"
+        "    var v: Int\n"
+        "    def __init__(out self, v: Int):\n"
+        "        self.v = v\n"
+        "    def get(self) -> Int:\n"
+        "        var bad: Int = \"oops\"\n"
+        "        return self.v\n"
+        "\n"
+        "def edit_me(a: Int) -> Int:\n"
+        "    # clean start\n"
+        "    return a\n"
+        "\n"
+        "def tail(z: Int) -> Int:\n"
+        "    var t: Int = \"tail_err\"\n"
+        "    return z\n"
+    )
+    var esc = initial.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            uri,
+            '","languageId":"mojo","version":1,"text":"',
+            esc,
+            '"}}}'
+        )
+    )
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+
+    # 1. Transient unbalanced delimiter inside edit_me (line 12).
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+            '{"textDocument":{"uri":"',
+            uri,
+            '","version":2},"contentChanges":[{"range":{"start":{"line":12,"character":0},'
+            '"end":{"line":12,"character":17}},"text":"    var _broken_0 = ("}]}}'
+        )
+    )
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+
+    # 2. Recover to multi-line clean body (shifts tail() downward by +2 lines).
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+            '{"textDocument":{"uri":"',
+            uri,
+            '","version":3},"contentChanges":[{"range":{"start":{"line":12,"character":0},'
+            '"end":{"line":12,"character":21}},"text":"    # clean line 1\\n    var ok_v = 1\\n    _ = ok_v"}]}}'
+        )
+    )
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+
+    # 3. Edit tail() AFTER edit_me shifted tail's abs_off (tests offset-shift guard).
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+            '{"textDocument":{"uri":"',
+            uri,
+            '","version":4},"contentChanges":[{"range":{"start":{"line":18,"character":0},'
+            '"end":{"line":18,"character":28}},"text":"    var t: Int = z"}]}}'
+        )
+    )
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+
+    # 4. Edit struct method Box.get() body (tests container root_child_idx & item_tree patch).
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+            '{"textDocument":{"uri":"',
+            uri,
+            '","version":5},"contentChanges":[{"range":{"start":{"line":8,"character":0},'
+            '"end":{"line":8,"character":30}},"text":"        var bad: Int = self.v"}]}}'
+        )
+    )
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+
+    # Verify documentSymbol remains accurate after in-place ItemTree handle patching.
+    var dsym = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol",'
+            '"params":{"textDocument":{"uri":"',
+            uri,
+            '"}}}'
+        )
+    )
+    assert_equal(len(dsym), 1)
+    assert_true('"name":"Box"' in dsym[0], dsym[0])
+    assert_true('"name":"get"' in dsym[0], dsym[0])
+    assert_true('"name":"edit_me"' in dsym[0], dsym[0])
+    assert_true('"name":"tail"' in dsym[0], dsym[0])
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -1395,4 +1563,5 @@ def main() raises:
     r.run("server_l2_dispatch", test_server_l2_dispatch)
     r.run("prebuilt_packages_enabled_by_default", test_prebuilt_packages_enabled_by_default)
     r.run("isolated_per_file_diagnostics_and_edits", test_isolated_per_file_diagnostics_and_edits)
+    r.run("incremental_sema_tables_parity", test_incremental_sema_tables_parity)
     r.finish()

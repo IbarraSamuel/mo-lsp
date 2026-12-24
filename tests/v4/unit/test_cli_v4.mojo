@@ -33,7 +33,13 @@ from mo_v4.engine import (
     DEFAULT_MAX_EXPR_NESTING_DEPTH,
     load_or_build_base_image,
 )
+from mo_v4.engine.driver import (
+    _has_sibling_import_conflict,
+    _resolve_file_working_dir,
+    _resolve_include_roots,
+)
 from mo_v4.mojoc_base import posix_getpid
+from mo_v4.resolve import parse_imports_from_cst
 from mo_v4.syntax import (
     PARSE_FULL,
     extract_item_tree_from_tree,
@@ -1037,6 +1043,416 @@ def test_check_parsed_file_and_fresh_context() raises:
     assert_true(pf_can.cancelled)
 
 
+def test_prepare_and_check_file_with_tables() raises:
+    var cfg = CheckerConfig()
+    cfg.disable_prebuilt_packages = True
+    var engine = CheckerEngine(cfg^)
+
+    var path = String("/mem/tables_multi.mojo")
+    var src = String(
+        "def f_bad1() -> Int:\n"
+        "    return \"nope\"\n"
+        "\n"
+        "def f_ok(x: Int) -> Int:\n"
+        "    return x + 1\n"
+        "\n"
+        "def f_bad2() -> Bool:\n"
+        "    return 123\n"
+    )
+    var fid = engine.file_id_for_path(path)
+    var lidx = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL, DEFAULT_MAX_EXPR_NESTING_DEPTH)
+    var intern = StringInterner()
+    var it = extract_item_tree_from_tree(fid, tree, intern)
+
+    var baseline = engine.check_parsed_file(
+        fid, path, src, tree, lidx, it, intern, UInt64(1)
+    )
+    var tables = engine.prepare_file_tables(fid, path, src, tree, lidx)
+    var full = engine.check_file_with_tables(
+        fid, path, src, tree, lidx, it, intern, tables, UInt64(1)
+    )
+
+    assert_equal(full.errors, baseline.errors, _dump_diags(full.diags.records))
+    assert_equal(
+        full.warnings, baseline.warnings, _dump_diags(full.diags.records)
+    )
+    assert_equal(full.notes, baseline.notes)
+    assert_equal(full.item_count, baseline.item_count)
+    assert_equal(full.imports_checked, baseline.imports_checked)
+    assert_equal(full.sigs_validated, baseline.sigs_validated)
+    assert_equal(len(full.diags.records), len(baseline.diags.records))
+    for i in range(len(baseline.diags.records)):
+        assert_equal(full.diags.records[i].code, baseline.diags.records[i].code)
+        assert_equal(
+            full.diags.records[i].message, baseline.diags.records[i].message
+        )
+        assert_equal(
+            full.diags.records[i].span.line, baseline.diags.records[i].span.line
+        )
+        assert_equal(
+            full.diags.records[i].span.col, baseline.diags.records[i].span.col
+        )
+
+    # Locate top-level child indices for f_bad1, f_ok, f_bad2.
+    var off = UInt32(0)
+    var child_count = tree.arena[].node_child_count(tree.root)
+    var idx_bad1 = -1
+    var idx_ok = -1
+    var idx_bad2 = -1
+    var ok_start = UInt32(0)
+    var ok_end = UInt32(0)
+    var bad2_start = UInt32(0)
+    var bad2_end = UInt32(0)
+    var pos_bad1 = UInt32(src.find("def f_bad1").value())
+    var pos_ok = UInt32(src.find("def f_ok").value())
+    var pos_bad2 = UInt32(src.find("def f_bad2").value())
+    for ci in range(child_count):
+        var ch = tree.arena[].node_child_at(tree.root, ci)
+        var tlen = tree.arena[].child_text_len(ch)
+        if off == pos_bad1:
+            idx_bad1 = ci
+        elif off == pos_ok:
+            idx_ok = ci
+            ok_start = off
+            ok_end = off + tlen
+        elif off == pos_bad2:
+            idx_bad2 = ci
+            bad2_start = off
+            bad2_end = off + tlen
+        off += tlen
+    assert_true(idx_bad1 >= 0 and idx_ok >= 0 and idx_bad2 >= 0)
+
+    # Filtered by `only_child_indices`: clean function emits 0 errors and skips imports/sigs.
+    var only_ok = List[Int]()
+    only_ok.append(idx_ok)
+    var res_ok = engine.check_file_with_tables(
+        fid,
+        path,
+        src,
+        tree,
+        lidx,
+        it,
+        intern,
+        tables,
+        UInt64(2),
+        only_child_indices=Optional(only_ok^),
+    )
+    assert_equal(res_ok.errors, 0, _dump_diags(res_ok.diags.records))
+    assert_equal(res_ok.imports_checked, 0)
+    assert_equal(res_ok.sigs_validated, 0)
+
+    # Filtered by `only_child_indices`: f_bad1 emits only f_bad1's error.
+    var only_b1 = List[Int]()
+    only_b1.append(idx_bad1)
+    var res_b1 = engine.check_file_with_tables(
+        fid,
+        path,
+        src,
+        tree,
+        lidx,
+        it,
+        intern,
+        tables,
+        UInt64(3),
+        only_child_indices=Optional(only_b1^),
+    )
+    assert_true(res_b1.errors >= 1)
+    assert_equal(res_b1.imports_checked, 0)
+    assert_equal(res_b1.sigs_validated, 0)
+    for di in range(len(res_b1.diags.records)):
+        assert_true(res_b1.diags.records[di].span.start_byte < pos_ok)
+
+    # Filtered by byte range covering f_ok only vs f_bad2 only.
+    var res_ok_rng = engine.check_file_with_tables(
+        fid,
+        path,
+        src,
+        tree,
+        lidx,
+        it,
+        intern,
+        tables,
+        UInt64(4),
+        min_byte=ok_start,
+        max_byte=ok_end - UInt32(1),
+    )
+    assert_equal(res_ok_rng.errors, 0, _dump_diags(res_ok_rng.diags.records))
+
+    var res_b2_rng = engine.check_file_with_tables(
+        fid,
+        path,
+        src,
+        tree,
+        lidx,
+        it,
+        intern,
+        tables,
+        UInt64(5),
+        min_byte=bad2_start,
+        max_byte=bad2_end - UInt32(1),
+    )
+    assert_true(res_b2_rng.errors >= 1)
+    for di in range(len(res_b2_rng.diags.records)):
+        assert_true(res_b2_rng.diags.records[di].span.start_byte >= pos_bad2)
+
+    # Subsequent full pass still matches baseline identically (Pass-1 tables intact).
+    var full_after = engine.check_file_with_tables(
+        fid, path, src, tree, lidx, it, intern, tables, UInt64(6)
+    )
+    assert_equal(full_after.errors, baseline.errors)
+    assert_equal(len(full_after.diags.records), len(baseline.diags.records))
+
+    # Cancellation honored.
+    var tok = CancelToken.new(UInt64(11))
+    tok.cancel()
+    var can = engine.check_file_with_tables(
+        fid, path, src, tree, lidx, it, intern, tables, UInt64(7), cancel=tok
+    )
+    assert_true(can.cancelled)
+
+    # Pass-1 resolve diagnostics (e.g. invalid relative import) are preserved
+    # for full passes of `check_file_with_tables` without leaking to other files.
+    var rel_path = String("/mem/rel_err.mojo")
+    var rel_src = String("from . import missing_sib\ndef f():\n    pass\n")
+    var rel_fid = engine.file_id_for_path(rel_path)
+    var rel_lidx = FileLineIndex(rel_src)
+    var rel_tree = parse_source(
+        rel_src, PARSE_FULL, DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
+    var rel_intern = StringInterner()
+    var rel_it = extract_item_tree_from_tree(rel_fid, rel_tree, rel_intern)
+    var rel_base = engine.check_parsed_file(
+        rel_fid, rel_path, rel_src, rel_tree, rel_lidx, rel_it, rel_intern, UInt64(1)
+    )
+    assert_true(rel_base.errors >= 1, "expected relative-import error")
+    var rel_tables = engine.prepare_file_tables(
+        rel_fid, rel_path, rel_src, rel_tree, rel_lidx
+    )
+    assert_equal(len(engine.resolver.db.diagnostics.records), 0)
+    var rel_full = engine.check_file_with_tables(
+        rel_fid,
+        rel_path,
+        rel_src,
+        rel_tree,
+        rel_lidx,
+        rel_it,
+        rel_intern,
+        rel_tables,
+        UInt64(1),
+    )
+    assert_equal(
+        rel_full.errors, rel_base.errors, _dump_diags(rel_full.diags.records)
+    )
+    assert_equal(len(rel_full.diags.records), len(rel_base.diags.records))
+    var rel_full_2 = engine.check_file_with_tables(
+        rel_fid,
+        rel_path,
+        rel_src,
+        rel_tree,
+        rel_lidx,
+        rel_it,
+        rel_intern,
+        rel_tables,
+        UInt64(2),
+    )
+    assert_equal(rel_full_2.errors, rel_base.errors)
+    # Other file must not inherit `rel_err`'s Pass-1 diagnostic.
+    var other_full = engine.check_file_with_tables(
+        fid, path, src, tree, lidx, it, intern, tables, UInt64(8)
+    )
+    assert_equal(other_full.errors, baseline.errors)
+
+
+def test_work_stealing_batch_determinism() raises:
+    var root = _tmp_root("ws_batch")
+    _rm_tree_shallow(root)
+    _mkdir_p(root)
+    try:
+        # 20 files with skewed sizes (triggers both LPT single-file tasks and
+        # path-contiguous chunk-4 tasks under `-j 4`, where heavy_count = 12).
+        for i in range(20):
+            var body = String("")
+            var repeat_n = 25 if (i % 5 == 0) else 2
+            for f in range(repeat_n):
+                body.write(
+                    "def fn_",
+                    i,
+                    "_",
+                    f,
+                    "(x: Int) -> Int:\n    return x + ",
+                    f,
+                    "\n",
+                )
+            if i == 7 or i == 18:
+                body.write("def bad_", i, "() -> Int:\n    return \"oops\"\n")
+            _write_text(join(root, String("m_", i, ".mojo")), body)
+
+        var seq_args = List[String]()
+        seq_args.append("--disable-prebuilt-packages")
+        seq_args.append("--output-format=json")
+        seq_args.append("-I")
+        seq_args.append(root)
+        seq_args.append("-j")
+        seq_args.append("1")
+        seq_args.append(root)
+        var seq_out = run_cli_with_args(seq_args)
+
+        var par_args = List[String]()
+        par_args.append("--disable-prebuilt-packages")
+        par_args.append("--output-format=json")
+        par_args.append("-I")
+        par_args.append(root)
+        par_args.append("-j")
+        par_args.append("4")
+        par_args.append(root)
+        var par_out = run_cli_with_args(par_args)
+
+        assert_equal(seq_out.exit_code, 1, seq_out.stdout_text)
+        assert_equal(par_out.exit_code, 1, par_out.stdout_text)
+        assert_equal(
+            par_out.stdout_text,
+            seq_out.stdout_text,
+            "work-stealing -j 4 JSON must match -j 1 byte-for-byte",
+        )
+    finally:
+        _rm_tree_shallow(root)
+
+
+def test_sibling_isolation_relative_paths() raises:
+    var mem = InMemoryFileSystem(working_dir="/ws", fallback_to_os=False)
+    mem.write_file(
+        String("/ws/pkg/top.mojo"),
+        String("import other_mod\ndef top_fn() -> Int:\n    return 1\n"),
+    )
+    mem.write_file(
+        String("/ws/pkg/sub/clean.mojo"),
+        String("import other_mod\ndef ok() -> Int:\n    return 2\n"),
+    )
+    mem.write_file(
+        String("/ws/pkg/sub/conflict.mojo"),
+        String("import helper\ndef bad() -> Int:\n    return helper.val()\n"),
+    )
+    mem.write_file(
+        String("/ws/pkg/sub/rel.mojo"),
+        String("from .helper import val\ndef ok() -> Int:\n    return val()\n"),
+    )
+    mem.write_file(
+        String("/ws/pkg/sub/helper.mojo"),
+        String("def val() -> Int:\n    return 3\n"),
+    )
+    mem.write_file(
+        String("/ws/outside/alone.mojo"),
+        String("def alone() -> Int:\n    return 4\n"),
+    )
+    var vfs = VfsStore.in_memory(mem^)
+    var raw_roots = List[String]()
+    raw_roots.append(String("./pkg"))
+    var resolved_roots = _resolve_include_roots(vfs, raw_roots)
+    assert_equal(resolved_roots[0], String("/ws/pkg"))
+
+    # 1. Relative path directly in canonicalized `-I` root must NOT isolate.
+    var p_top = String("pkg/top.mojo")
+    var t_top = parse_source(
+        String("import other_mod\ndef top_fn() -> Int:\n    return 1\n"),
+        PARSE_FULL,
+    )
+    var i_top = parse_imports_from_cst(t_top.arena[], t_top.root)
+    assert_false(
+        _has_sibling_import_conflict(
+            vfs,
+            p_top,
+            _resolve_file_working_dir(vfs, p_top),
+            resolved_roots,
+            i_top,
+        ),
+        "relative file at -I root must not trigger sibling isolation",
+    )
+
+    # 2. Relative nested path with non-sibling import must NOT isolate.
+    var p_clean = String("pkg/sub/clean.mojo")
+    var t_clean = parse_source(
+        String("import other_mod\ndef ok() -> Int:\n    return 2\n"),
+        PARSE_FULL,
+    )
+    var i_clean = parse_imports_from_cst(t_clean.arena[], t_clean.root)
+    assert_false(
+        _has_sibling_import_conflict(
+            vfs,
+            p_clean,
+            _resolve_file_working_dir(vfs, p_clean),
+            resolved_roots,
+            i_clean,
+        ),
+        "relative nested file without sibling conflict must not isolate",
+    )
+
+    # 3. Relative nested path with genuine sibling import MUST still isolate.
+    var p_conf = String("pkg/sub/conflict.mojo")
+    var t_conf = parse_source(
+        String("import helper\ndef bad() -> Int:\n    return helper.val()\n"),
+        PARSE_FULL,
+    )
+    var i_conf = parse_imports_from_cst(t_conf.arena[], t_conf.root)
+    assert_true(
+        _has_sibling_import_conflict(
+            vfs,
+            p_conf,
+            _resolve_file_working_dir(vfs, p_conf),
+            resolved_roots,
+            i_conf,
+        ),
+        "genuine sibling import conflict must still isolate",
+    )
+
+    # 4. Relative import (`relative_level > 0`) must NOT trigger sibling isolation.
+    var p_rel = String("pkg/sub/rel.mojo")
+    var t_rel = parse_source(
+        String("from .helper import val\ndef ok() -> Int:\n    return val()\n"),
+        PARSE_FULL,
+    )
+    var i_rel = parse_imports_from_cst(t_rel.arena[], t_rel.root)
+    assert_false(
+        _has_sibling_import_conflict(
+            vfs,
+            p_rel,
+            _resolve_file_working_dir(vfs, p_rel),
+            resolved_roots,
+            i_rel,
+        ),
+        "relative import under -I root must not trigger sibling isolation",
+    )
+
+    # 5. File outside all `-I` roots (even with zero imports) MUST isolate.
+    var p_out = String("outside/alone.mojo")
+    var t_out = parse_source(
+        String("def alone() -> Int:\n    return 4\n"),
+        PARSE_FULL,
+    )
+    var i_out = parse_imports_from_cst(t_out.arena[], t_out.root)
+    assert_true(
+        _has_sibling_import_conflict(
+            vfs,
+            p_out,
+            _resolve_file_working_dir(vfs, p_out),
+            resolved_roots,
+            i_out,
+        ),
+        "file outside all -I roots must still isolate",
+    )
+    var p_abs_out = String("/ws/outside/alone.mojo")
+    assert_true(
+        _has_sibling_import_conflict(
+            vfs,
+            p_abs_out,
+            _resolve_file_working_dir(vfs, p_abs_out),
+            resolved_roots,
+            i_out,
+        ),
+        "absolute file outside all -I roots must still isolate",
+    )
+
+
 def main() raises:
     var runner = TestRunner("cli_v4")
     runner.run("test_cli_flag_parsing", test_cli_flag_parsing)
@@ -1072,5 +1488,17 @@ def main() raises:
     runner.run(
         "test_check_parsed_file_and_fresh_context",
         test_check_parsed_file_and_fresh_context,
+    )
+    runner.run(
+        "test_prepare_and_check_file_with_tables",
+        test_prepare_and_check_file_with_tables,
+    )
+    runner.run(
+        "test_work_stealing_batch_determinism",
+        test_work_stealing_batch_determinism,
+    )
+    runner.run(
+        "test_sibling_isolation_relative_paths",
+        test_sibling_isolation_relative_paths,
     )
     runner.finish()

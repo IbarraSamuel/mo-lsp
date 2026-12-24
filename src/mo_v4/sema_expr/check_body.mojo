@@ -23,6 +23,7 @@ Core guarantees:
 """
 
 from std.collections import Dict, List, Optional, Set
+from std.memory import Pointer
 
 from mo_v4.base import (
     AnalysisResult,
@@ -66,8 +67,11 @@ from mo_v4.resolve import (
     ResolverContext,
     ResolvedSymbol,
     ScopeKind,
+    lookup_in_module_scope,
     lookup_member,
+    lookup_module_wildcard_exports,
     module_scope,
+    resolve_export_in_module,
     resolve_path,
 )
 from mo_v4.interp import (
@@ -93,10 +97,11 @@ from mo_v4.sig import (
     DeclSignature,
     ParamSig,
     PassingKind,
+    SigMemoCache,
     StructLayout,
     build_decl_signature_from_cst,
-    decl_signature,
-    struct_layout,
+    decl_signature_cached_idx,
+    struct_layout_cached_idx,
 )
 from mo_v4.syntax import (
     FnDef,
@@ -1234,13 +1239,13 @@ def _extract_alias_target_head(raw_expr: String) -> String:
 
 
 def _resolve_alias_target_step_decl(
-    mut ctx: ResolverContext, decl_id: DeclId
+    mut ctx: ResolverContext, mut sig_cache: SigMemoCache, decl_id: DeclId
 ) -> Tuple[String, DeclId]:
     """Resolve one alias hop returning `(full_target_type_str, target_decl_id)`.
 
     Follows `FrozenBaseImage` `FlatTypeRecord` links (`METATYPE` / `ALIAS_REF` ->
     target `STRUCT`/`TRAIT`/`ENUM`/`UNION`/`SIMD`/`ALIAS_REF`) with zero name maps,
-    and falls back to `decl_signature` (`alias_value` / `alias_type`) for source decls.
+    and falls back to `decl_signature_cached_idx` (`alias_value` / `alias_type`) for source decls.
     """
     if not decl_id.is_valid():
         return (String(""), DeclId.INVALID)
@@ -1306,11 +1311,11 @@ def _resolve_alias_target_step_decl(
                         return (aval, DeclId.INVALID)
                 return (String(""), DeclId.INVALID)
 
-    # 2. Source declaration fallback via `decl_signature`.
-    var sig_o = decl_signature(ctx, decl_id)
-    if not sig_o.is_known():
+    # 2. Source declaration fallback via `decl_signature_cached_idx`.
+    var s_idx_cache = decl_signature_cached_idx(ctx, sig_cache, decl_id)
+    if not sig_cache.sig_entries[s_idx_cache].is_known():
         return (String(""), DeclId.INVALID)
-    var so = sig_o.value.value().copy()
+    ref so = sig_cache.sig_entries[s_idx_cache].value.value()
     if so.kind != CoreDeclKind.ALIAS:
         return (String(""), DeclId.INVALID)
     if so.alias_value.byte_length() > 0:
@@ -1353,9 +1358,11 @@ def _resolve_alias_target_step_decl(
     return (String(""), DeclId.INVALID)
 
 
-def _resolve_alias_target_once(mut ctx: ResolverContext, decl_id: DeclId) -> String:
+def _resolve_alias_target_once(
+    mut ctx: ResolverContext, mut sig_cache: SigMemoCache, decl_id: DeclId
+) -> String:
     """Read the direct target expression of a `CoreDeclKind.ALIAS` declaration."""
-    return _resolve_alias_target_step_decl(ctx, decl_id)[0]
+    return _resolve_alias_target_step_decl(ctx, sig_cache, decl_id)[0]
 
 
 def _base_alias_declared_type(mut ctx: ResolverContext, decl_id: DeclId) -> String:
@@ -2435,6 +2442,132 @@ def _block_may_fall_through(
 
 
 # ===-----------------------------------------------------------------------===#
+# FileSemaTables (shared read-mostly Pass-1 tables & per-file lookup caches)
+# ===-----------------------------------------------------------------------===#
+
+
+def _pin_alive[T: AnyType](ref x: T):
+    """Extend `x`'s lexical lifetime past `unsafe_origin_cast` borrows."""
+    from std.sys import inlined_assembly
+
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](Pointer(to=x))
+
+
+struct _TopLevelTypeInfo(Copyable, Movable):
+    var tname: String
+    var decl_id: DeclId
+    var is_enum_or_union: Bool
+    var gparams: List[Tuple[String, String, UInt32, UInt32]]
+    var deferred_diags: List[Tuple[String, String, UInt32, UInt32]]
+
+    def __init__(
+        out self,
+        tname: String = "",
+        decl_id: DeclId = DeclId.INVALID,
+        is_enum_or_union: Bool = False,
+        gparams: List[Tuple[String, String, UInt32, UInt32]] = List[
+            Tuple[String, String, UInt32, UInt32]
+        ](),
+        deferred_diags: List[Tuple[String, String, UInt32, UInt32]] = List[
+            Tuple[String, String, UInt32, UInt32]
+        ](),
+    ):
+        self.tname = tname
+        self.decl_id = decl_id
+        self.is_enum_or_union = is_enum_or_union
+        self.gparams = gparams.copy()
+        self.deferred_diags = deferred_diags.copy()
+
+
+struct FileSemaTables(Copyable, Movable):
+    """Reusable Pass-1 per-file semantic tables & resolver caches.
+
+    Built once by `prepare_file_sema_tables` and shared via non-owning pointer
+    inside `_BodyChecker` across all top-level functions and method bodies in
+    `check_file_bodies_with_tables`, avoiding O(N_funcs^2) deep copies and
+    per-function `StringInterner` allocations.
+    """
+
+    var file_id: FileId
+    var file_path: String
+    var mod_name: String
+    var has_base_image: Bool
+    var scope: ModuleScope
+    var prelude_scope: Optional[ModuleScope]
+    var local_fn_sigs: Dict[String, List[DeclSignature]]
+    var local_decorators: Dict[String, DecoratorInfo]
+    var local_struct_members: Dict[String, Dict[String, _MemberInfo]]
+    var local_struct_life_infos: Dict[String, _StructLifeInfo]
+    var local_alias_targets: Dict[String, String]
+    var local_struct_traits: Dict[String, List[String]]
+    var file_scope_symbols: Dict[String, LocalBinding]
+    var enum_infos: Dict[String, _EnumOrUnionInfo]
+    var top_level_fn_sigs: Dict[UInt32, DeclSignature]
+    var top_level_type_infos: Dict[UInt32, _TopLevelTypeInfo]
+    var interner: StringInterner
+    var synced_rev: UInt64
+    var resolved_sym_cache: Dict[
+        String, Tuple[List[ResolvedSymbol], IndeterminateReason]
+    ]
+    var member_entries: List[AnalysisResult[List[ResolvedSymbol]]]
+    var member_cache: Dict[String, Int]
+    var alias_step_cache: Dict[UInt32, Tuple[String, DeclId]]
+    var trait_member_cache: Dict[String, Bool]
+    var owner_type_decl_cache: Dict[String, DeclId]
+
+    def __init__(
+        out self,
+        file_id: FileId,
+        file_path: String,
+        mod_name: String,
+        has_base_image: Bool,
+        scope: ModuleScope,
+        prelude_scope: Optional[ModuleScope] = None,
+    ):
+        self.file_id = file_id
+        self.file_path = file_path
+        self.mod_name = mod_name
+        self.has_base_image = has_base_image
+        self.scope = scope.copy()
+        self.prelude_scope = prelude_scope.copy()
+        self.local_fn_sigs = Dict[String, List[DeclSignature]]()
+        self.local_decorators = Dict[String, DecoratorInfo]()
+        self.local_struct_members = Dict[String, Dict[String, _MemberInfo]]()
+        self.local_struct_life_infos = Dict[String, _StructLifeInfo]()
+        self.local_alias_targets = Dict[String, String]()
+        self.local_struct_traits = Dict[String, List[String]]()
+        self.file_scope_symbols = Dict[String, LocalBinding]()
+        self.enum_infos = Dict[String, _EnumOrUnionInfo]()
+        self.top_level_fn_sigs = Dict[UInt32, DeclSignature]()
+        self.top_level_type_infos = Dict[UInt32, _TopLevelTypeInfo]()
+        self.interner = StringInterner()
+        self.synced_rev = UInt64(0)
+        self.resolved_sym_cache = Dict[
+            String, Tuple[List[ResolvedSymbol], IndeterminateReason]
+        ]()
+        self.member_entries = List[AnalysisResult[List[ResolvedSymbol]]]()
+        self.member_cache = Dict[String, Int]()
+        self.alias_step_cache = Dict[UInt32, Tuple[String, DeclId]]()
+        self.trait_member_cache = Dict[String, Bool]()
+        self.owner_type_decl_cache = Dict[String, DeclId]()
+
+    def clear_lookup_caches(mut self):
+        self.resolved_sym_cache.clear()
+        self.member_entries.clear()
+        self.member_cache.clear()
+        self.alias_step_cache.clear()
+        self.trait_member_cache.clear()
+        self.owner_type_decl_cache.clear()
+
+    def sync_revision(mut self, rev: UInt64):
+        if rev != self.synced_rev:
+            self.clear_lookup_caches()
+            self.synced_rev = rev
+
+
+# ===-----------------------------------------------------------------------===#
 # _BodyChecker (stateful per-body checker owning local scopes & IR cursor)
 # ===-----------------------------------------------------------------------===#
 
@@ -2442,9 +2575,9 @@ def _block_may_fall_through(
 struct _BodyChecker(Deinitable, not Movable):
     var file_id: FileId
     var file_path: String
-    var line_index: FileLineIndex
-    var scope: ModuleScope
-    var prelude_scope: Optional[ModuleScope]
+    var line_index_ptr: MutPointer[FileLineIndex, MutUnsafeUntrackedOrigin]
+    var tables_ptr: MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin]
+    var sig_cache_ptr: MutPointer[SigMemoCache, MutUnsafeUntrackedOrigin]
     var options: CheckBodyOptions
     var cancel: CancelToken
     var body: TypedBody
@@ -2455,14 +2588,16 @@ struct _BodyChecker(Deinitable, not Movable):
     var cur_region: RegionId
     var fuel: UInt32
     var expr_depth: Int
-    var enum_infos: Dict[String, _EnumOrUnionInfo]
-    var local_decorators: Dict[String, DecoratorInfo]
-    var local_fn_sigs: Dict[String, List[DeclSignature]]
-    var local_struct_members: Dict[String, Dict[String, _MemberInfo]]
-    var local_struct_life_infos: Dict[String, _StructLifeInfo]
-    var local_alias_targets: Dict[String, String]
-    var local_struct_traits: Dict[String, List[String]]
-    var file_scope_symbols: Dict[String, LocalBinding]
+    var _overlay_enum_infos: Dict[String, _EnumOrUnionInfo]
+    var _overlay_decorators: Dict[String, DecoratorInfo]
+    var _overlay_fn_sigs: Dict[String, List[DeclSignature]]
+    var _overlay_struct_members: Dict[String, Dict[String, _MemberInfo]]
+    var _overlay_struct_life_infos: Dict[String, _StructLifeInfo]
+    var _overlay_alias_targets: Dict[String, String]
+    var _overlay_struct_traits: Dict[String, List[String]]
+    var _overlay_file_scope_symbols: Dict[String, LocalBinding]
+    var _mutate_tables: Bool
+    var _collect_deferred_type_diags: Bool
     var _lowered_callee_decls: Dict[String, DeclId]
     var _blk_ops_buf: List[List[OpId]]
     var _has_mlir_op: Bool
@@ -2484,23 +2619,25 @@ struct _BodyChecker(Deinitable, not Movable):
         out self,
         file_id: FileId,
         file_path: String,
-        line_index: FileLineIndex,
-        scope: ModuleScope,
+        line_index_ptr: MutPointer[FileLineIndex, MutUnsafeUntrackedOrigin],
+        tables_ptr: MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin],
+        sig_cache_ptr: MutPointer[SigMemoCache, MutUnsafeUntrackedOrigin],
         options: CheckBodyOptions,
         cancel: CancelToken,
         anchor_offset: UInt32,
         body_name: String,
         fn_decl_id: DeclId,
         has_base_image: Bool,
-        prelude_scope: Optional[ModuleScope] = None,
+        mutate_tables: Bool = False,
+        collect_deferred_type_diags: Bool = False,
     ):
         self.file_id = file_id
         self.file_path = file_path
-        self.line_index = line_index.copy()
+        self.line_index_ptr = line_index_ptr
+        self.tables_ptr = tables_ptr
+        self.sig_cache_ptr = sig_cache_ptr
         self.options = options.copy()
         self.cancel = cancel.copy()
-        self.scope = scope.copy()
-        self.prelude_scope = prelude_scope.copy()
         self.body = TypedBody(
             file_id=file_id,
             file_path=file_path,
@@ -2516,14 +2653,16 @@ struct _BodyChecker(Deinitable, not Movable):
         self.type_stack = List[_TypeCtxFrame]()
         self.fuel = options.fuel_limit
         self.expr_depth = 0
-        self.enum_infos = Dict[String, _EnumOrUnionInfo]()
-        self.local_decorators = Dict[String, DecoratorInfo]()
-        self.local_fn_sigs = Dict[String, List[DeclSignature]]()
-        self.local_struct_members = Dict[String, Dict[String, _MemberInfo]]()
-        self.local_struct_life_infos = Dict[String, _StructLifeInfo]()
-        self.local_alias_targets = Dict[String, String]()
-        self.local_struct_traits = Dict[String, List[String]]()
-        self.file_scope_symbols = Dict[String, LocalBinding]()
+        self._overlay_enum_infos = Dict[String, _EnumOrUnionInfo]()
+        self._overlay_decorators = Dict[String, DecoratorInfo]()
+        self._overlay_fn_sigs = Dict[String, List[DeclSignature]]()
+        self._overlay_struct_members = Dict[String, Dict[String, _MemberInfo]]()
+        self._overlay_struct_life_infos = Dict[String, _StructLifeInfo]()
+        self._overlay_alias_targets = Dict[String, String]()
+        self._overlay_struct_traits = Dict[String, List[String]]()
+        self._overlay_file_scope_symbols = Dict[String, LocalBinding]()
+        self._mutate_tables = mutate_tables
+        self._collect_deferred_type_diags = collect_deferred_type_diags
         self._lowered_callee_decls = Dict[String, DeclId]()
         self._blk_ops_buf = List[List[OpId]]()
         self._has_mlir_op = False
@@ -2592,6 +2731,28 @@ struct _BodyChecker(Deinitable, not Movable):
                 self.body.ir.blocks[bi].op_count = UInt32(0)
         self.body.ir.block_ops = new_block_ops^
 
+    def into_body(deinit self) -> TypedBody:
+        return self.body^
+
+    def drain_bodies_into(deinit self, mut out_bodies: List[TypedBody]):
+        out_bodies.append(self.body^)
+        for eb in self.extra_bodies^:
+            out_bodies.append(eb^)
+
+    def drain_into(
+        deinit self,
+        mut out_bodies: List[TypedBody],
+        mut out_diags: List[Diagnostic],
+    ):
+        for di in range(len(self.body.diagnostics)):
+            out_diags.append(self.body.diagnostics[di].copy())
+        for ebi in range(len(self.extra_bodies)):
+            for edi in range(len(self.extra_bodies[ebi].diagnostics)):
+                out_diags.append(self.extra_bodies[ebi].diagnostics[edi].copy())
+        out_bodies.append(self.body^)
+        for eb in self.extra_bodies^:
+            out_bodies.append(eb^)
+
     def _lower_callee_decl(
         mut self,
         callee_name: String,
@@ -2633,7 +2794,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 String("analysis fuel exhausted while checking body"),
                 abs_start,
                 abs_end,
-                self.line_index,
+                self.line_index_ptr[],
             )
             return False
         self.fuel -= UInt32(1)
@@ -2687,13 +2848,125 @@ struct _BodyChecker(Deinitable, not Movable):
         var idx = self.body.record_binding(b^)
         self.scopes[len(self.scopes) - 1].names[name] = idx
 
-    def _lookup_local(self, name: String) -> Optional[LocalBinding]:
+    def _lookup_local_idx(self, name: String) -> Int:
         var i = len(self.scopes) - 1
         while i >= 0:
             if case .some(idx) = self.scopes[i].names.find(name):
-                return Optional(self.body.bindings[idx].copy())
+                return idx
             i -= 1
+        return -1
+
+    def _lookup_local(self, name: String) -> Optional[LocalBinding]:
+        var idx = self._lookup_local_idx(name)
+        if idx >= 0:
+            return Optional(self.body.bindings[idx].copy())
         return None
+
+    def _has_local_alias(self, name: String) -> Bool:
+        if len(self._overlay_alias_targets) > 0 and name in self._overlay_alias_targets:
+            return True
+        return name in self.tables_ptr[].local_alias_targets
+
+    def _lookup_local_alias(self, name: String) -> Optional[String]:
+        if len(self._overlay_alias_targets) > 0:
+            if case .some(v) = self._overlay_alias_targets.find(name):
+                return Optional(v)
+        if case .some(v) = self.tables_ptr[].local_alias_targets.find(name):
+            return Optional(v)
+        return None
+
+    def _set_local_alias(mut self, name: String, val: String):
+        if self._mutate_tables:
+            self.tables_ptr[].local_alias_targets[name] = val
+        else:
+            self._overlay_alias_targets[name] = val
+
+    def _has_enum_info(self, name: String) -> Bool:
+        if len(self._overlay_enum_infos) > 0 and name in self._overlay_enum_infos:
+            return True
+        return name in self.tables_ptr[].enum_infos
+
+    def _has_local_struct(self, name: String) -> Bool:
+        if len(self._overlay_struct_members) > 0 and name in self._overlay_struct_members:
+            return True
+        return name in self.tables_ptr[].local_struct_members
+
+    def _has_local_fn_sig(self, name: String) -> Bool:
+        if len(self._overlay_fn_sigs) > 0 and name in self._overlay_fn_sigs:
+            return True
+        return name in self.tables_ptr[].local_fn_sigs
+
+    def _lookup_file_sym(self, name: String) -> Optional[LocalBinding]:
+        if len(self._overlay_file_scope_symbols) > 0:
+            if case .some(ref fb) = self._overlay_file_scope_symbols.find(name):
+                return Optional(fb.copy())
+        if case .some(ref fb) = self.tables_ptr[].file_scope_symbols.find(name):
+            return Optional(fb.copy())
+        return None
+
+    def _set_file_sym(mut self, name: String, owned_binding: LocalBinding):
+        if self._mutate_tables:
+            self.tables_ptr[].file_scope_symbols[name] = owned_binding.copy()
+        else:
+            self._overlay_file_scope_symbols[name] = owned_binding.copy()
+
+    def _lookup_member_cached_idx(
+        mut self,
+        mut ctx: ResolverContext,
+        owner_decl: DeclId,
+        member_name: String,
+    ) -> Int:
+        self.tables_ptr[].sync_revision(ctx.db.revision.value)
+        var key = String(t"{owner_decl.raw}:{member_name}")
+        var bypass = (
+            ctx.db.debug_reverify
+            or len(ctx.db.active_stack) > 0
+            or ctx.db.bypass_memo
+        )
+        if not bypass:
+            if case .some(idx) = self.tables_ptr[].member_cache.find(key):
+                return idx
+        if len(self.tables_ptr[].member_entries) > 8192:
+            self.tables_ptr[].member_entries.clear()
+            self.tables_ptr[].member_cache.clear()
+        var mr = lookup_member(ctx, owner_decl, member_name)
+        if bypass:
+            if case .some(idx) = self.tables_ptr[].member_cache.find(key):
+                self.tables_ptr[].member_entries[idx] = mr^
+                return idx
+        var idx = len(self.tables_ptr[].member_entries)
+        self.tables_ptr[].member_entries.append(mr^)
+        self.tables_ptr[].member_cache[key] = idx
+        return idx
+
+    def _resolve_alias_target_step_decl_cached(
+        mut self, mut ctx: ResolverContext, decl_id: DeclId
+    ) -> Tuple[String, DeclId]:
+        if not decl_id.is_valid():
+            return (String(""), DeclId.INVALID)
+        self.tables_ptr[].sync_revision(ctx.db.revision.value)
+        var bypass = (
+            ctx.db.debug_reverify
+            or len(ctx.db.active_stack) > 0
+            or ctx.db.bypass_memo
+        )
+        if not bypass:
+            if case .some(ref cached) = self.tables_ptr[].alias_step_cache.find(
+                decl_id.raw
+            ):
+                return (cached[0], cached[1])
+        var res = _resolve_alias_target_step_decl(
+            ctx, self.sig_cache_ptr[], decl_id
+        )
+        if not bypass and len(self.tables_ptr[].alias_step_cache) < 4096:
+            self.tables_ptr[].alias_step_cache[decl_id.raw] = res
+        return res
+
+    def _sig_idx(mut self, mut ctx: ResolverContext, decl_id: DeclId) -> Int:
+        return decl_signature_cached_idx(ctx, self.sig_cache_ptr[], decl_id)
+
+    def _layout_idx(mut self, mut ctx: ResolverContext, decl_id: DeclId) -> Int:
+        return struct_layout_cached_idx(ctx, self.sig_cache_ptr[], decl_id)
 
     def _snapshot_completion(
         mut self,
@@ -2734,38 +3007,54 @@ struct _BodyChecker(Deinitable, not Movable):
     ) -> DiagId:
         var dep = depends_on_indeterminate or self.in_comptime_branch
         return self.body.emit_error(
-            code, message, abs_start, abs_end, self.line_index, notes, dep
+            code, message, abs_start, abs_end, self.line_index_ptr[], notes, dep
         )
 
     def _resolve_symbol_in_scope(
         mut self, mut ctx: ResolverContext, name: String
     ) -> Tuple[List[ResolvedSymbol], IndeterminateReason]:
-        var res = resolve_path(ctx, self.scope, name)
+        self.tables_ptr[].sync_revision(ctx.db.revision.value)
+        var can_cache = (
+            not ctx.db.debug_reverify
+            and len(ctx.db.active_stack) == 0
+            and not ctx.db.bypass_memo
+        )
+        if can_cache:
+            if case .some(ref cached) = self.tables_ptr[].resolved_sym_cache.find(
+                name
+            ):
+                return (cached[0].copy(), cached[1])
+        var out_hits = List[ResolvedSymbol]()
+        var out_reason = IndeterminateReason.NONE
+        var res = resolve_path(ctx, self.tables_ptr[].scope, name)
         if res.is_indeterminate():
-            return (List[ResolvedSymbol](), res.reason)
-        if res.is_known():
-            var hits = res.value.value().copy()
-            if len(hits) > 0:
-                return (hits^, IndeterminateReason.NONE)
+            out_reason = res.reason
+        elif res.is_known() and len(res.value.value()) > 0:
+            out_hits = res.value.value().copy()
         # When checking a `std.*` source file whose module name resolves to a
         # prebuilt `BASE_MODULE` (which sets `has_prelude_fallback=False`),
         # still resolve implicit `std.prelude` symbols.
-        if self.scope.kind == ScopeKind.BASE_MODULE:
-            if case .some(ref ps) = self.prelude_scope:
+        elif self.tables_ptr[].scope.kind == ScopeKind.BASE_MODULE:
+            if case .some(ref ps) = self.tables_ptr[].prelude_scope:
                 var pres = resolve_path(ctx, ps, name)
-                if pres.is_known():
-                    var phits = pres.value.value().copy()
-                    if len(phits) > 0:
-                        return (phits^, IndeterminateReason.NONE)
-            elif self.scope.name != PRELUDE_MODULE_NAME:
-                var prel_res = module_scope(ctx, String(PRELUDE_MODULE_NAME))
-                if prel_res.is_known():
-                    var pscope = prel_res.value.value().copy()
-                    var sym = ctx.intern_sym(name)
-                    if case .some(phits) = pscope.lookup_exported(sym, True, name):
-                        if len(phits) > 0:
-                            return (phits.copy(), IndeterminateReason.NONE)
-        return (List[ResolvedSymbol](), IndeterminateReason.NONE)
+                if pres.is_known() and len(pres.value.value()) > 0:
+                    out_hits = pres.value.value().copy()
+            elif self.tables_ptr[].scope.name != PRELUDE_MODULE_NAME:
+                var prel_res = lookup_in_module_scope(
+                    ctx,
+                    String(PRELUDE_MODULE_NAME),
+                    name,
+                    include_local=False,
+                    is_wildcard=True,
+                )
+                if prel_res.is_known() and len(prel_res.value.value()) > 0:
+                    out_hits = prel_res.value.value().copy()
+        if can_cache and len(self.tables_ptr[].resolved_sym_cache) < 4096:
+            self.tables_ptr[].resolved_sym_cache[name] = (
+                out_hits.copy(),
+                out_reason,
+            )
+        return (out_hits^, out_reason)
 
     def _resolve_type_expr(
         mut self,
@@ -2804,19 +3093,24 @@ struct _BodyChecker(Deinitable, not Movable):
         var is_parameterized = base_name.byte_length() < raw_name.byte_length()
 
         # Check lexical scope first (type parameters like `T`, local aliases, `Self`).
-        if case .some(lb) = self._lookup_local(base_name):
-            if lb.is_indeterminate or lb.is_param:
-                var ty = _intern_type_for_name(self.body, raw_name, lb.decl_id)
-                return (ty, raw_name, lb.decl_id, True)
+        var lidx_t = self._lookup_local_idx(base_name)
+        if lidx_t >= 0:
+            var lb_decl = self.body.bindings[lidx_t].decl_id
+            var lb_indet = self.body.bindings[lidx_t].is_indeterminate
+            var lb_param = self.body.bindings[lidx_t].is_param
+            var lb_ty = self.body.bindings[lidx_t].type_id
+            if lb_indet or lb_param:
+                var ty = _intern_type_for_name(self.body, raw_name, lb_decl)
+                return (ty, raw_name, lb_decl, True)
             var ty = (
-                lb.type_id
-                if not is_parameterized and lb.type_id.is_valid()
-                else _intern_type_for_name(self.body, raw_name, lb.decl_id)
+                lb_ty
+                if not is_parameterized and lb_ty.is_valid()
+                else _intern_type_for_name(self.body, raw_name, lb_decl)
             )
-            return (ty, raw_name, lb.decl_id, False)
+            return (ty, raw_name, lb_decl, False)
 
         # Check pre-registered same-file top-level declarations & imports.
-        if case .some(fb) = self.file_scope_symbols.find(base_name):
+        if case .some(fb) = self._lookup_file_sym(base_name):
             var ty = _intern_type_for_name(self.body, raw_name, fb.decl_id)
             return (ty, raw_name, fb.decl_id, fb.is_indeterminate)
 
@@ -2889,18 +3183,20 @@ struct _BodyChecker(Deinitable, not Movable):
         var res = self._resolve_symbol_in_scope(ctx, name)
         if len(res[0]) > 0:
             return res[0][0].decl_id
-        if case .some(ref pscope) = self.prelude_scope:
+        if case .some(ref pscope) = self.tables_ptr[].prelude_scope:
             var psym = ctx.intern_sym(name)
             if case .some(phits) = pscope.lookup_exported(psym, False, name):
                 if len(phits) > 0:
                     return phits[0].decl_id
-        var prel_res = module_scope(ctx, String(PRELUDE_MODULE_NAME))
-        if prel_res.is_known():
-            var pms = prel_res.value.value().copy()
-            var psym = ctx.intern_sym(name)
-            if case .some(phits) = pms.lookup_exported(psym, False, name):
-                if len(phits) > 0:
-                    return phits[0].decl_id
+        var prel_res = lookup_in_module_scope(
+            ctx,
+            String(PRELUDE_MODULE_NAME),
+            name,
+            include_local=False,
+            is_wildcard=False,
+        )
+        if prel_res.is_known() and len(prel_res.value.value()) > 0:
+            return prel_res.value.value()[0].decl_id
         return DeclId.INVALID
 
     def _unwrap_alias_chain_ctx(
@@ -2925,7 +3221,7 @@ struct _BodyChecker(Deinitable, not Movable):
             visited.append(cur_name)
 
             # 1. Local same-file alias table.
-            if case .some(next_local) = self.local_alias_targets.find(cur_name):
+            if case .some(next_local) = self._lookup_local_alias(cur_name):
                 var next_head = _extract_alias_target_head(next_local)
                 if next_head.byte_length() > 0 and next_head != cur_name:
                     cur_name = next_head
@@ -2948,17 +3244,21 @@ struct _BodyChecker(Deinitable, not Movable):
                     var dhead = String(cur_name[byte=0:dot_p])
                     var dtail = String(cur_name[byte=dot_p + 1 : len(cbs)])
                     var h_decl = DeclId.INVALID
-                    if case .some(lb) = self._lookup_local(dhead):
-                        var lbase = _strip_type_params(lb.type_name)
+                    var dhead_lidx = self._lookup_local_idx(dhead)
+                    if dhead_lidx >= 0:
+                        var lbase = _strip_type_params(self.body.bindings[dhead_lidx].type_name)
                         if lbase.byte_length() > 0:
                             h_decl = self._resolve_decl_for_alias_step(ctx, lbase)
                     if not h_decl.is_valid():
                         h_decl = self._resolve_decl_for_alias_step(ctx, dhead)
                     if h_decl.is_valid():
-                        var mr = lookup_member(ctx, h_decl, dtail)
-                        if mr.is_known() and len(mr.value.value()) > 0:
-                            var mh0 = mr.value.value()[0].copy()
-                            var mstep = _resolve_alias_target_step_decl(ctx, mh0.decl_id)
+                        var mr_idx = self._lookup_member_cached_idx(ctx, h_decl, dtail)
+                        if (
+                            self.tables_ptr[].member_entries[mr_idx].is_known()
+                            and len(self.tables_ptr[].member_entries[mr_idx].value.value()) > 0
+                        ):
+                            var mh_did = self.tables_ptr[].member_entries[mr_idx].value.value()[0].decl_id
+                            var mstep = self._resolve_alias_target_step_decl_cached(ctx, mh_did)
                             var mtarget = mstep[0]
                             if mtarget.byte_length() > 0:
                                 if _is_conditional_alias_expr(mtarget):
@@ -2981,7 +3281,7 @@ struct _BodyChecker(Deinitable, not Movable):
 
             # 3. Follow `CoreDeclKind.ALIAS` via unified `FlatTypeRecord` / `decl_signature` graph.
             if cur_decl.is_valid():
-                var step = _resolve_alias_target_step_decl(ctx, cur_decl)
+                var step = self._resolve_alias_target_step_decl_cached(ctx, cur_decl)
                 var raw_target = step[0]
                 if raw_target.byte_length() > 0:
                     if _is_conditional_alias_expr(raw_target):
@@ -3105,6 +3405,34 @@ struct _BodyChecker(Deinitable, not Movable):
         owner_decl: DeclId = DeclId.INVALID,
     ) -> Bool:
         """Walk declared and inherited trait conformances transitively with cycle guard."""
+        self.tables_ptr[].sync_revision(ctx.db.revision.value)
+        var has_matching_where = False
+        for fi in range(len(self.fn_stack) - 1, -1, -1):
+            ref wt = self.fn_stack[fi].where_traits
+            for wi in range(len(wt)):
+                var target = _strip_type_params(_strip_outer_parens(wt[wi][0]))
+                if target == owner_name:
+                    has_matching_where = True
+                    break
+            if has_matching_where:
+                break
+        var can_cache_tm = (
+            len(seed_traits) == 0
+            and not has_matching_where
+            and len(self._overlay_struct_traits) == 0
+            and len(self._overlay_struct_members) == 0
+            and not ctx.db.debug_reverify
+            and len(ctx.db.active_stack) == 0
+            and not ctx.db.bypass_memo
+        )
+        var tm_key = String("")
+        if can_cache_tm:
+            tm_key = String(t"{owner_decl.raw}:{owner_name}:{attr_name}")
+            if case .some(cached_tm) = self.tables_ptr[].trait_member_cache.find(
+                tm_key
+            ):
+                return cached_tm
+
         var queue = List[String]()
         var visited = List[String]()
         var search_mods = List[String]()
@@ -3120,8 +3448,12 @@ struct _BodyChecker(Deinitable, not Movable):
             # enqueue it so parent traits (`Tensor.shape`) are walked.
             var owner_is_trait = False
             if owner_decl.is_valid():
-                var osig = decl_signature(ctx, owner_decl)
-                if osig.is_known() and osig.value.value().kind == CoreDeclKind.TRAIT:
+                var osig_idx = self._sig_idx(ctx, owner_decl)
+                if (
+                    self.sig_cache_ptr[].sig_entries[osig_idx].is_known()
+                    and self.sig_cache_ptr[].sig_entries[osig_idx].value.value().kind
+                    == CoreDeclKind.TRAIT
+                ):
                     owner_is_trait = True
             if owner_is_trait:
                 queue.append(owner_name)
@@ -3130,71 +3462,104 @@ struct _BodyChecker(Deinitable, not Movable):
             if tn.byte_length() > 0 and not _has_name(visited, tn):
                 visited.append(tn)
                 queue.append(tn)
-        if case .some(ref ltraits) = self.local_struct_traits.find(owner_name):
-            for i in range(len(ltraits)):
-                var tn = ltraits[i]
-                if tn.byte_length() > 0 and not _has_name(visited, tn):
-                    visited.append(tn)
-                    queue.append(tn)
-        for fi in range(len(self.fn_stack) - 1, -1, -1):
-            ref wt = self.fn_stack[fi].where_traits
-            for wi in range(len(wt)):
-                var target = _strip_type_params(_strip_outer_parens(wt[wi][0]))
-                if target == owner_name:
-                    var tn = wt[wi][1]
+        var found_ltr_ov = False
+        if len(self._overlay_struct_traits) > 0:
+            if case .some(ref ltraits) = self._overlay_struct_traits.find(owner_name):
+                found_ltr_ov = True
+                for i in range(len(ltraits)):
+                    var tn = ltraits[i]
                     if tn.byte_length() > 0 and not _has_name(visited, tn):
                         visited.append(tn)
                         queue.append(tn)
+        if not found_ltr_ov:
+            if case .some(ref ltraits) = self.tables_ptr[].local_struct_traits.find(owner_name):
+                for i in range(len(ltraits)):
+                    var tn = ltraits[i]
+                    if tn.byte_length() > 0 and not _has_name(visited, tn):
+                        visited.append(tn)
+                        queue.append(tn)
+        if has_matching_where:
+            for fi in range(len(self.fn_stack) - 1, -1, -1):
+                ref wt = self.fn_stack[fi].where_traits
+                for wi in range(len(wt)):
+                    var target = _strip_type_params(_strip_outer_parens(wt[wi][0]))
+                    if target == owner_name:
+                        var tn = wt[wi][1]
+                        if tn.byte_length() > 0 and not _has_name(visited, tn):
+                            visited.append(tn)
+                            queue.append(tn)
         var qi = 0
         while qi < len(queue) and qi < 32:
             var tname = queue[qi]
             qi += 1
             # Same-file trait members & parent traits.
-            if case .some(ref tmems) = self.local_struct_members.find(tname):
-                if attr_name in tmems:
-                    return True
-            if case .some(ref ptraits) = self.local_struct_traits.find(tname):
-                for pi in range(len(ptraits)):
-                    if ptraits[pi].byte_length() > 0 and not _has_name(visited, ptraits[pi]):
-                        visited.append(ptraits[pi])
-                        queue.append(ptraits[pi])
+            var found_tm_ov = False
+            if len(self._overlay_struct_members) > 0:
+                if case .some(ref tmems) = self._overlay_struct_members.find(tname):
+                    found_tm_ov = True
+                    if attr_name in tmems:
+                        if can_cache_tm and len(self.tables_ptr[].trait_member_cache) < 4096:
+                            self.tables_ptr[].trait_member_cache[tm_key] = True
+                        return True
+            if not found_tm_ov:
+                if case .some(ref tmems) = self.tables_ptr[].local_struct_members.find(tname):
+                    if attr_name in tmems:
+                        if can_cache_tm and len(self.tables_ptr[].trait_member_cache) < 4096:
+                            self.tables_ptr[].trait_member_cache[tm_key] = True
+                        return True
+            var found_pt_ov = False
+            if len(self._overlay_struct_traits) > 0:
+                if case .some(ref ptraits) = self._overlay_struct_traits.find(tname):
+                    found_pt_ov = True
+                    for pi in range(len(ptraits)):
+                        if ptraits[pi].byte_length() > 0 and not _has_name(visited, ptraits[pi]):
+                            visited.append(ptraits[pi])
+                            queue.append(ptraits[pi])
+            if not found_pt_ov:
+                if case .some(ref ptraits) = self.tables_ptr[].local_struct_traits.find(tname):
+                    for pi in range(len(ptraits)):
+                        if ptraits[pi].byte_length() > 0 and not _has_name(visited, ptraits[pi]):
+                            visited.append(ptraits[pi])
+                            queue.append(ptraits[pi])
             # Cross-file / `FrozenBaseImage` trait members & parent conformances.
             # Resolve in caller scope first, then in the owner's / parent traits' module scopes
             # (handles `Welford -> ReduceOp`, `FiberIo -> Io` when caller didn't import the trait).
             var tdecl = self._resolve_decl_for_alias_step(ctx, tname)
             if not tdecl.is_valid():
-                var tsym = ctx.intern_sym(tname)
                 for smi in range(len(search_mods)):
-                    var ms_res = module_scope(ctx, search_mods[smi])
-                    if ms_res.is_known():
-                        var ms = ms_res.value.value().copy()
-                        if case .some(mhits) = ms.lookup_exported(tsym, False, tname):
-                            if len(mhits) > 0:
-                                tdecl = mhits[0].decl_id
-                                break
-                        # Also check module-private/local bindings of the owner module (e.g. `_Trait`).
-                        if case .some(lhits) = ms.lookup_local(tsym):
-                            if len(lhits) > 0:
-                                tdecl = lhits[0].decl_id
-                                break
+                    var ms_res = lookup_in_module_scope(
+                        ctx,
+                        search_mods[smi],
+                        tname,
+                        include_local=True,
+                        is_wildcard=False,
+                    )
+                    if ms_res.is_known() and len(ms_res.value.value()) > 0:
+                        tdecl = ms_res.value.value()[0].decl_id
+                        break
             if tdecl.is_valid():
                 if case .some(ref tbind) = ctx.state._decl_bindings.find(tdecl):
                     if tbind.module_name.byte_length() > 0 and not _has_name(
                         search_mods, tbind.module_name
                     ):
                         search_mods.append(tbind.module_name)
-                var mr = lookup_member(ctx, tdecl, attr_name)
-                if mr.is_known() and len(mr.value.value()) > 0:
+                var mr_idx = self._lookup_member_cached_idx(ctx, tdecl, attr_name)
+                if (
+                    self.tables_ptr[].member_entries[mr_idx].is_known()
+                    and len(self.tables_ptr[].member_entries[mr_idx].value.value()) > 0
+                ):
+                    if can_cache_tm and len(self.tables_ptr[].trait_member_cache) < 4096:
+                        self.tables_ptr[].trait_member_cache[tm_key] = True
                     return True
-                var tlay = struct_layout(ctx, tdecl)
-                if tlay.is_known():
-                    var tl = tlay.value.value().copy()
+                var tlay_idx = self._layout_idx(ctx, tdecl)
+                if self.sig_cache_ptr[].layout_entries[tlay_idx].is_known():
+                    ref tl = self.sig_cache_ptr[].layout_entries[tlay_idx].value.value()
                     for ci in range(len(tl.conformances)):
                         var pn = _strip_type_params(_strip_outer_parens(tl.conformances[ci].trait_name))
                         if pn.byte_length() > 0 and not _has_name(visited, pn):
                             visited.append(pn)
                             queue.append(pn)
-                var raw_t = _resolve_alias_target_step_decl(ctx, tdecl)[0]
+                var raw_t = self._resolve_alias_target_step_decl_cached(ctx, tdecl)[0]
                 if raw_t.byte_length() > 0:
                     var expanded = List[String]()
                     self._collect_trait_names_from_text(raw_t, expanded)
@@ -3256,6 +3621,8 @@ struct _BodyChecker(Deinitable, not Movable):
                                             if not _has_name(visited, expanded_p[ei]):
                                                 visited.append(expanded_p[ei])
                                                 queue.append(expanded_p[ei])
+        if can_cache_tm and len(self.tables_ptr[].trait_member_cache) < 4096:
+            self.tables_ptr[].trait_member_cache[tm_key] = False
         return False
 
     def _is_non_pointer_trivial_reg_passable(
@@ -3297,32 +3664,41 @@ struct _BodyChecker(Deinitable, not Movable):
             or _is_concrete_scalar_type_name(base)
         ):
             return True
-        if case .some(ref lts) = self.local_struct_traits.find(base):
-            if (
-                _has_name(lts, String("TrivialRegisterPassable"))
-                or _has_name(lts, String("RegisterPassableTrivial"))
-                or _has_name(lts, String("RegisterPassable"))
-            ):
-                return True
+        var found_tr_ov = False
+        if len(self._overlay_struct_traits) > 0:
+            if case .some(ref lts) = self._overlay_struct_traits.find(base):
+                found_tr_ov = True
+                if (
+                    _has_name(lts, String("TrivialRegisterPassable"))
+                    or _has_name(lts, String("RegisterPassableTrivial"))
+                    or _has_name(lts, String("RegisterPassable"))
+                ):
+                    return True
+        if not found_tr_ov:
+            if case .some(ref lts) = self.tables_ptr[].local_struct_traits.find(base):
+                if (
+                    _has_name(lts, String("TrivialRegisterPassable"))
+                    or _has_name(lts, String("RegisterPassableTrivial"))
+                    or _has_name(lts, String("RegisterPassable"))
+                ):
+                    return True
         var tdecl = self._resolve_decl_for_alias_step(ctx, base)
         if not tdecl.is_valid() and callee_decl.is_valid():
             if case .some(ref cbind) = ctx.state._decl_bindings.find(callee_decl):
                 if cbind.module_name.byte_length() > 0:
-                    var cms_r = module_scope(ctx, cbind.module_name)
-                    if cms_r.is_known():
-                        var cms = cms_r.value.value().copy()
-                        var bsym = ctx.intern_sym(base)
-                        if case .some(lhits) = cms.lookup_local(bsym):
-                            if len(lhits) > 0:
-                                tdecl = lhits[0].decl_id
-                        if not tdecl.is_valid():
-                            if case .some(ehits) = cms.lookup_exported(bsym, False, base):
-                                if len(ehits) > 0:
-                                    tdecl = ehits[0].decl_id
+                    var cms_r = lookup_in_module_scope(
+                        ctx,
+                        cbind.module_name,
+                        base,
+                        include_local=True,
+                        is_wildcard=False,
+                    )
+                    if cms_r.is_known() and len(cms_r.value.value()) > 0:
+                        tdecl = cms_r.value.value()[0].decl_id
         if tdecl.is_valid():
-            var lay_r = struct_layout(ctx, tdecl)
-            if lay_r.is_known():
-                var lay = lay_r.value.value().copy()
+            var lay_idx_r = self._layout_idx(ctx, tdecl)
+            if self.sig_cache_ptr[].layout_entries[lay_idx_r].is_known():
+                ref lay = self.sig_cache_ptr[].layout_entries[lay_idx_r].value.value()
                 for ci in range(len(lay.conformances)):
                     var tn = _strip_type_params(_strip_outer_parens(lay.conformances[ci].trait_name))
                     if (
@@ -3437,9 +3813,12 @@ struct _BodyChecker(Deinitable, not Movable):
             var mem_nm = _strip_backticks(_node_text(arena, toks[s + 2].handle))
             var od = self._resolve_decl_for_alias_step(ctx, owner_nm)
             if od.is_valid():
-                var mr = lookup_member(ctx, od, mem_nm)
-                if mr.is_known() and len(mr.value.value()) == 1:
-                    var md = mr.value.value()[0].decl_id
+                var mr_idx = self._lookup_member_cached_idx(ctx, od, mem_nm)
+                if (
+                    self.tables_ptr[].member_entries[mr_idx].is_known()
+                    and len(self.tables_ptr[].member_entries[mr_idx].value.value()) == 1
+                ):
+                    var md = self.tables_ptr[].member_entries[mr_idx].value.value()[0].decl_id
                     if md.is_valid():
                         var ir = eval_comptime_decl(ctx, md, self.options.interp_config)
                         if ir.status == AnalysisStatus.KNOWN and ir.value.is_concrete():
@@ -3706,55 +4085,55 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Module attribute access: `mod.item`.
         if base.is_module and base.module_name.byte_length() > 0:
-            var ms_res = module_scope(ctx, base.module_name)
+            var ms_res = resolve_export_in_module(
+                ctx, base.module_name, attr_name
+            )
             if ms_res.is_indeterminate():
                 return _ExprVal.indet_val(
                     ms_res.reason, base.abs_start, attr_end
                 )
             if ms_res.is_known():
-                var ms = ms_res.value.value().copy()
-                var sym_id = ctx.intern_sym(attr_name)
-                if case .some(hits) = ms.lookup_exported(sym_id, False, attr_name):
-                    if len(hits) > 0:
-                        var h0 = hits[0].copy()
-                        var is_mod = h0.is_module_like()
-                        var is_ty = (
-                            h0.decl_kind == CoreDeclKind.STRUCT.code
-                            or h0.decl_kind == CoreDeclKind.TRAIT.code
-                            or h0.decl_kind == CoreDeclKind.ENUM.code
-                            or h0.decl_kind == CoreDeclKind.UNION.code
-                            or h0.decl_kind == CoreDeclKind.ALIAS.code
-                        )
-                        var ty = _intern_type_for_name(
-                            self.body, attr_name, h0.decl_id
-                        )
-                        self.body.record_ref(
-                            attr_start,
-                            attr_end - attr_start,
-                            h0.decl_id,
-                            attr_name,
-                            False,
-                            True,
-                        )
-                        _ = self.body.record_expr(
-                            base.abs_start,
-                            attr_end - base.abs_start,
-                            ty,
-                            attr_name,
-                            h0.decl_id,
-                            False,
-                        )
-                        return _ExprVal(
-                            type_id=ty,
-                            type_name=attr_name,
-                            decl_id=h0.decl_id,
-                            is_type_value=is_ty,
-                            is_module=is_mod,
-                            module_name=h0.target_module,
-                            abs_start=base.abs_start,
-                            abs_end=attr_end,
-                            overload_group=h0.overload_group,
-                        )
+                ref hits = ms_res.value.value()
+                if len(hits) > 0:
+                    var h0 = hits[0].copy()
+                    var is_mod = h0.is_module_like()
+                    var is_ty = (
+                        h0.decl_kind == CoreDeclKind.STRUCT.code
+                        or h0.decl_kind == CoreDeclKind.TRAIT.code
+                        or h0.decl_kind == CoreDeclKind.ENUM.code
+                        or h0.decl_kind == CoreDeclKind.UNION.code
+                        or h0.decl_kind == CoreDeclKind.ALIAS.code
+                    )
+                    var ty = _intern_type_for_name(
+                        self.body, attr_name, h0.decl_id
+                    )
+                    self.body.record_ref(
+                        attr_start,
+                        attr_end - attr_start,
+                        h0.decl_id,
+                        attr_name,
+                        False,
+                        True,
+                    )
+                    _ = self.body.record_expr(
+                        base.abs_start,
+                        attr_end - base.abs_start,
+                        ty,
+                        attr_name,
+                        h0.decl_id,
+                        False,
+                    )
+                    return _ExprVal(
+                        type_id=ty,
+                        type_name=attr_name,
+                        decl_id=h0.decl_id,
+                        is_type_value=is_ty,
+                        is_module=is_mod,
+                        module_name=h0.target_module,
+                        abs_start=base.abs_start,
+                        abs_end=attr_end,
+                        overload_group=h0.overload_group,
+                    )
             return _ExprVal.indet_val(
                 IndeterminateReason.UNRESOLVED_IMPORT, base.abs_start, attr_end
             )
@@ -3872,12 +4251,12 @@ struct _BodyChecker(Deinitable, not Movable):
                     if case .some(ref info) = tf.members.find(tail):
                         var at_head = _extract_alias_target_head(info.alias_target)
                         var ty_head = _extract_alias_target_head(info.type_name)
-                        if at_head.byte_length() > 0 and at_head in self.local_struct_members:
+                        if at_head.byte_length() > 0 and self._has_local_struct(at_head):
                             owner_name = at_head
                             owner_decl = DeclId.INVALID
                             matched_qual = True
                             break
-                        if ty_head.byte_length() > 0 and ty_head in self.local_struct_members:
+                        if ty_head.byte_length() > 0 and self._has_local_struct(ty_head):
                             owner_name = ty_head
                             owner_decl = DeclId.INVALID
                             matched_qual = True
@@ -3909,15 +4288,26 @@ struct _BodyChecker(Deinitable, not Movable):
                             owner_decl = info.decl_id
                             matched_qual = True
                             break
-            elif case .some(ref hmems) = self.local_struct_members.find(head):
-                if case .some(ref info) = hmems.find(tail):
+            elif self._has_local_struct(head):
+                var q_mem_opt: Optional[_MemberInfo] = None
+                var found_qm_ov = False
+                if len(self._overlay_struct_members) > 0:
+                    if case .some(ref hmems) = self._overlay_struct_members.find(head):
+                        found_qm_ov = True
+                        if case .some(ref info) = hmems.find(tail):
+                            q_mem_opt = Optional(info.copy())
+                if not found_qm_ov:
+                    if case .some(ref hmems) = self.tables_ptr[].local_struct_members.find(head):
+                        if case .some(ref info) = hmems.find(tail):
+                            q_mem_opt = Optional(info.copy())
+                if case .some(ref info) = q_mem_opt:
                     var at_head = _extract_alias_target_head(info.alias_target)
                     var ty_head = _extract_alias_target_head(info.type_name)
-                    if at_head.byte_length() > 0 and at_head in self.local_struct_members:
+                    if at_head.byte_length() > 0 and self._has_local_struct(at_head):
                         owner_name = at_head
                         owner_decl = DeclId.INVALID
                         matched_qual = True
-                    elif ty_head.byte_length() > 0 and ty_head in self.local_struct_members:
+                    elif ty_head.byte_length() > 0 and self._has_local_struct(ty_head):
                         owner_name = ty_head
                         owner_decl = DeclId.INVALID
                         matched_qual = True
@@ -3940,14 +4330,16 @@ struct _BodyChecker(Deinitable, not Movable):
                         return _ExprVal.indet_val(
                             IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
                         )
-                    var m_res = lookup_member(ctx, h_un[1], tail)
-                    if m_res.is_known() and len(m_res.value.value()) > 0:
-                        var mh0 = m_res.value.value()[0].copy()
-                        var msig = decl_signature(ctx, mh0.decl_id)
-                        if msig.is_known():
-                            var ms = msig.value.value().copy()
-                            if ms.kind == CoreDeclKind.ALIAS:
-                                var target = _resolve_alias_target_once(ctx, mh0.decl_id)
+                    var m_idx = self._lookup_member_cached_idx(ctx, h_un[1], tail)
+                    if (
+                        self.tables_ptr[].member_entries[m_idx].is_known()
+                        and len(self.tables_ptr[].member_entries[m_idx].value.value()) > 0
+                    ):
+                        var mh0 = self.tables_ptr[].member_entries[m_idx].value.value()[0].copy()
+                        var msig_idx = self._sig_idx(ctx, mh0.decl_id)
+                        if self.sig_cache_ptr[].sig_entries[msig_idx].is_known():
+                            if self.sig_cache_ptr[].sig_entries[msig_idx].value.value().kind == CoreDeclKind.ALIAS:
+                                var target = self._resolve_alias_target_step_decl_cached(ctx, mh0.decl_id)[0]
                                 if _is_conditional_alias_expr(target):
                                     return _ExprVal.indet_val(
                                         IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
@@ -3967,8 +4359,12 @@ struct _BodyChecker(Deinitable, not Movable):
                             matched_qual = True
                     else:
                         # If `head` has a generic param or alias target, avoid false error on `head.tail`.
-                        var h_sig = decl_signature(ctx, h_un[1])
-                        if h_sig.is_known() and h_sig.value.value().kind == CoreDeclKind.ALIAS:
+                        var h_sig_idx = self._sig_idx(ctx, h_un[1])
+                        if (
+                            self.sig_cache_ptr[].sig_entries[h_sig_idx].is_known()
+                            and self.sig_cache_ptr[].sig_entries[h_sig_idx].value.value().kind
+                            == CoreDeclKind.ALIAS
+                        ):
                             fallback_indet = True
             if fallback_indet:
                 return _ExprVal.indet_val(
@@ -4012,116 +4408,137 @@ struct _BodyChecker(Deinitable, not Movable):
         var cur_owner = owner_name
         var alias_hops = 0
         while alias_hops < 8 and cur_owner.byte_length() > 0:
-            if case .some(ref mems) = self.local_struct_members.find(cur_owner):
-                if case .some(ref info) = mems.find(attr_name):
-                    var out_name = (
-                        info.alias_target
-                        if info.alias_target.byte_length() > 0
-                        else info.type_name
-                    )
-                    var out_is_indet = info.is_indeterminate
-                    if (
-                        info.is_mut
-                        and out_name.byte_length() > 5
-                        and String(out_name[byte=0:5]) == "Self."
-                        and "." in String(out_name[byte=5 : out_name.byte_length()])
-                    ):
-                        var f_tail = String(out_name[byte=5 : out_name.byte_length()])
-                        var f_dot = -1
-                        var f_bs = f_tail.as_bytes()
-                        for fdi in range(len(f_bs)):
-                            if f_bs[fdi] == UInt8(ord(".")):
-                                f_dot = fdi
-                                break
-                        if f_dot > 0 and f_dot + 1 < len(f_bs):
-                            var f_rest = String(f_tail[byte = f_dot + 1 : len(f_bs)])
-                            var sub_ok = False
-                            if "[" in base.type_name:
-                                var targs = _split_type_args_str(base.type_name)
-                                for tai in range(len(targs)):
-                                    var targ_base = _strip_type_params(_strip_outer_parens(targs[tai]))
-                                    if case .some(ref tmems) = self.local_struct_members.find(targ_base):
-                                        if case .some(ref aminfo) = tmems.find(_strip_type_params(f_rest)):
-                                            var atgt = (
-                                                aminfo.alias_target
-                                                if aminfo.alias_target.byte_length() > 0
-                                                else aminfo.type_name
-                                            )
-                                            if atgt.byte_length() > 0:
-                                                out_name = atgt
-                                                sub_ok = True
-                                                break
-                            if not sub_ok:
-                                out_is_indet = True
-                    var mty = _intern_type_for_name(self.body, out_name, info.decl_id)
-                    var rv = ValueId.INVALID
-                    if not info.is_mut and (not info.is_method or info.is_static_method):
-                        self._rewrite_ref_to_decl_ref(base.value_id)
-                    if (
-                        not base.is_type_value
-                        and info.is_mut
-                        and not info.is_type_value
-                        and not info.is_method
-                        and attr_end != self._suppress_getattr_end
-                    ):
-                        var sym = self.body.ir.intern_str(attr_name)
-                        var gops = List[ValueId]()
-                        if base.value_id.is_valid():
-                            gops.append(base.value_id)
-                        var grtys = List[TypeId]()
-                        var eff_rty = mty
-                        if not eff_rty.is_valid() and info.is_method:
-                            eff_rty = _intern_type_for_name(self.body, String("None"))
-                        if eff_rty.is_valid():
-                            grtys.append(eff_rty)
-                        var goid = self._emit_body_op(
-                            self.cur_block,
-                            CoreOp.make(
-                                CoreOpKind.LIT_GETATTR,
-                                type_id=eff_rty,
-                                callee_decl=info.decl_id,
-                                name_sym=sym,
-                                span_start=base.abs_start,
-                                span_end=attr_end,
-                            ),
-                            gops,
-                            grtys,
-                        )
-                        rv = self.body.ir.get_op_result(goid, 0)
-                    _ = self.body.record_expr(
-                        base.abs_start,
-                        attr_end - base.abs_start,
-                        mty,
-                        out_name,
-                        info.decl_id,
-                        info.is_mut,
-                    )
-                    return _ExprVal(
-                        type_id=mty,
-                        type_name=out_name,
-                        decl_id=info.decl_id,
-                        value_id=rv,
-                        is_mut=info.is_mut,
-                        is_type_value=info.is_type_value,
-                        is_indeterminate=out_is_indet,
-                        indeterminate_reason=(
-                            IndeterminateReason.SYMBOLIC_PARAM
-                            if out_is_indet
-                            else IndeterminateReason.NONE
+            var cur_mem_opt: Optional[_MemberInfo] = None
+            var found_cm_ov = False
+            if len(self._overlay_struct_members) > 0:
+                if case .some(ref mems) = self._overlay_struct_members.find(cur_owner):
+                    found_cm_ov = True
+                    if case .some(ref info) = mems.find(attr_name):
+                        cur_mem_opt = Optional(info.copy())
+            if not found_cm_ov:
+                if case .some(ref mems) = self.tables_ptr[].local_struct_members.find(cur_owner):
+                    if case .some(ref info) = mems.find(attr_name):
+                        cur_mem_opt = Optional(info.copy())
+            if case .some(ref info) = cur_mem_opt:
+                var out_name = (
+                    info.alias_target
+                    if info.alias_target.byte_length() > 0
+                    else info.type_name
+                )
+                var out_is_indet = info.is_indeterminate
+                if (
+                    info.is_mut
+                    and out_name.byte_length() > 5
+                    and String(out_name[byte=0:5]) == "Self."
+                    and "." in String(out_name[byte=5 : out_name.byte_length()])
+                ):
+                    var f_tail = String(out_name[byte=5 : out_name.byte_length()])
+                    var f_dot = -1
+                    var f_bs = f_tail.as_bytes()
+                    for fdi in range(len(f_bs)):
+                        if f_bs[fdi] == UInt8(ord(".")):
+                            f_dot = fdi
+                            break
+                    if f_dot > 0 and f_dot + 1 < len(f_bs):
+                        var f_rest = String(f_tail[byte = f_dot + 1 : len(f_bs)])
+                        var sub_ok = False
+                        if "[" in base.type_name:
+                            var targs = _split_type_args_str(base.type_name)
+                            var f_rest_base = _strip_type_params(f_rest)
+                            for tai in range(len(targs)):
+                                var targ_base = _strip_type_params(_strip_outer_parens(targs[tai]))
+                                var targ_mem_opt: Optional[_MemberInfo] = None
+                                var found_tm_ov = False
+                                if len(self._overlay_struct_members) > 0:
+                                    if case .some(ref tmems) = self._overlay_struct_members.find(targ_base):
+                                        found_tm_ov = True
+                                        if case .some(ref aminfo) = tmems.find(f_rest_base):
+                                            targ_mem_opt = Optional(aminfo.copy())
+                                if not found_tm_ov:
+                                    if case .some(ref tmems) = self.tables_ptr[].local_struct_members.find(targ_base):
+                                        if case .some(ref aminfo) = tmems.find(f_rest_base):
+                                            targ_mem_opt = Optional(aminfo.copy())
+                                if case .some(ref aminfo) = targ_mem_opt:
+                                    var atgt = (
+                                        aminfo.alias_target
+                                        if aminfo.alias_target.byte_length() > 0
+                                        else aminfo.type_name
+                                    )
+                                    if atgt.byte_length() > 0:
+                                        out_name = atgt
+                                        sub_ok = True
+                                        break
+                        if not sub_ok:
+                            out_is_indet = True
+                var mty = _intern_type_for_name(self.body, out_name, info.decl_id)
+                var rv = ValueId.INVALID
+                if not info.is_mut and (not info.is_method or info.is_static_method):
+                    self._rewrite_ref_to_decl_ref(base.value_id)
+                if (
+                    not base.is_type_value
+                    and info.is_mut
+                    and not info.is_type_value
+                    and not info.is_method
+                    and attr_end != self._suppress_getattr_end
+                ):
+                    var sym = self.body.ir.intern_str(attr_name)
+                    var gops = List[ValueId]()
+                    if base.value_id.is_valid():
+                        gops.append(base.value_id)
+                    var grtys = List[TypeId]()
+                    var eff_rty = mty
+                    if not eff_rty.is_valid() and info.is_method:
+                        eff_rty = _intern_type_for_name(self.body, String("None"))
+                    if eff_rty.is_valid():
+                        grtys.append(eff_rty)
+                    var goid = self._emit_body_op(
+                        self.cur_block,
+                        CoreOp.make(
+                            CoreOpKind.LIT_GETATTR,
+                            type_id=eff_rty,
+                            callee_decl=info.decl_id,
+                            name_sym=sym,
+                            span_start=base.abs_start,
+                            span_end=attr_end,
                         ),
-                        abs_start=base.abs_start,
-                        abs_end=attr_end,
-                        is_callable_fn=info.is_method,
-                        is_method=info.is_method,
-                        is_bound_method=info.is_method and not base.is_type_value and not info.is_static_method,
-                        receiver_value_id=base.value_id,
-                        receiver_name=base.place_var_name,
-                        is_deinit_method=info.is_deinit_method,
-                        receiver_is_transfer=base.is_transfer,
-                        receiver_from_getattr=base.place_field_name.byte_length() > 0,
-                        place_field_name=String("") if (info.is_method or not info.is_mut) else attr_name,
+                        gops,
+                        grtys,
                     )
-            if case .some(next_owner) = self.local_alias_targets.find(cur_owner):
+                    rv = self.body.ir.get_op_result(goid, 0)
+                _ = self.body.record_expr(
+                    base.abs_start,
+                    attr_end - base.abs_start,
+                    mty,
+                    out_name,
+                    info.decl_id,
+                    info.is_mut,
+                )
+                return _ExprVal(
+                    type_id=mty,
+                    type_name=out_name,
+                    decl_id=info.decl_id,
+                    value_id=rv,
+                    is_mut=info.is_mut,
+                    is_type_value=info.is_type_value,
+                    is_indeterminate=out_is_indet,
+                    indeterminate_reason=(
+                        IndeterminateReason.SYMBOLIC_PARAM
+                        if out_is_indet
+                        else IndeterminateReason.NONE
+                    ),
+                    abs_start=base.abs_start,
+                    abs_end=attr_end,
+                    is_callable_fn=info.is_method,
+                    is_method=info.is_method,
+                    is_bound_method=info.is_method and not base.is_type_value and not info.is_static_method,
+                    receiver_value_id=base.value_id,
+                    receiver_name=base.place_var_name,
+                    is_deinit_method=info.is_deinit_method,
+                    receiver_is_transfer=base.is_transfer,
+                    receiver_from_getattr=base.place_field_name.byte_length() > 0,
+                    place_field_name=String("") if (info.is_method or not info.is_mut) else attr_name,
+                )
+            if case .some(next_owner) = self._lookup_local_alias(cur_owner):
                 if next_owner == cur_owner:
                     break
                 cur_owner = _strip_type_params(next_owner)
@@ -4209,7 +4626,14 @@ struct _BodyChecker(Deinitable, not Movable):
                     )
 
         # Check enclosing `enum` / `union` variants.
-        if case .some(ref e_info) = self.enum_infos.find(owner_name):
+        var e_info_opt: Optional[_EnumOrUnionInfo] = None
+        if len(self._overlay_enum_infos) > 0:
+            if case .some(ref ei_ov) = self._overlay_enum_infos.find(owner_name):
+                e_info_opt = Optional(ei_ov.copy())
+        if not e_info_opt:
+            if case .some(ref ei_tb) = self.tables_ptr[].enum_infos.find(owner_name):
+                e_info_opt = Optional(ei_tb.copy())
+        if case .some(ref e_info) = e_info_opt:
             for vi in range(len(e_info.variants)):
                 if e_info.variants[vi] == attr_name:
                     var ety = _intern_type_for_name(self.body, owner_name, e_info.decl_id)
@@ -4240,17 +4664,20 @@ struct _BodyChecker(Deinitable, not Movable):
         # `decl_signature(ctx, decl_id)` (`alias_value` / `alias_type`) with cycle guard.
         if owner_decl.is_valid():
             var eff_owner_decl = owner_decl
-            var mem_res = lookup_member(ctx, eff_owner_decl, attr_name)
-            if mem_res.is_indeterminate():
+            var mem_idx = self._lookup_member_cached_idx(ctx, eff_owner_decl, attr_name)
+            if self.tables_ptr[].member_entries[mem_idx].is_indeterminate():
                 return _ExprVal.indet_val(
-                    mem_res.reason, base.abs_start, attr_end
+                    self.tables_ptr[].member_entries[mem_idx].reason, base.abs_start, attr_end
                 )
-            var found_hits = mem_res.is_known() and len(mem_res.value.value()) > 0
+            var found_hits = (
+                self.tables_ptr[].member_entries[mem_idx].is_known()
+                and len(self.tables_ptr[].member_entries[mem_idx].value.value()) > 0
+            )
             if not found_hits:
                 # Check generic type parameters on the direct declaration first (e.g. `DeviceContext.target`, `Pointer.mut`).
-                var direct_sig = decl_signature(ctx, eff_owner_decl)
-                if direct_sig.is_known():
-                    var ds = direct_sig.value.value().copy()
+                var direct_sig_idx = self._sig_idx(ctx, eff_owner_decl)
+                if self.sig_cache_ptr[].sig_entries[direct_sig_idx].is_known():
+                    ref ds = self.sig_cache_ptr[].sig_entries[direct_sig_idx].value.value()
                     for pi in range(len(ds.params)):
                         if ds.params[pi].name == attr_name:
                             self._rewrite_ref_to_decl_ref(base.value_id)
@@ -4265,7 +4692,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 if owner_name.byte_length() > 0:
                     visited.append(owner_name)
                 while uhops < 16 and not found_hits:
-                    var step = _resolve_alias_target_step_decl(ctx, eff_owner_decl)
+                    var step = self._resolve_alias_target_step_decl_cached(ctx, eff_owner_decl)
                     var raw_target = step[0]
                     if raw_target.byte_length() == 0:
                         break
@@ -4285,19 +4712,24 @@ struct _BodyChecker(Deinitable, not Movable):
                         else self._resolve_decl_for_alias_step(ctx, next_base)
                     )
                     if not next_decl.is_valid() or next_decl == eff_owner_decl:
-                        var sig_fb = decl_signature(ctx, eff_owner_decl)
-                        if sig_fb.is_known():
-                            var sf = sig_fb.value.value().copy()
-                            if sf.kind == CoreDeclKind.ALIAS and sf.alias_type.byte_length() > 0:
-                                var at_head = _extract_alias_target_head(sf.alias_type)
+                        var sig_fb_idx = self._sig_idx(ctx, eff_owner_decl)
+                        var sf_known = self.sig_cache_ptr[].sig_entries[sig_fb_idx].is_known()
+                        var sf_is_alias = (
+                            sf_known
+                            and self.sig_cache_ptr[].sig_entries[sig_fb_idx].value.value().kind
+                            == CoreDeclKind.ALIAS
+                        )
+                        if sf_is_alias:
+                            var sf_alias_ty = self.sig_cache_ptr[].sig_entries[sig_fb_idx].value.value().alias_type
+                            if sf_alias_ty.byte_length() > 0:
+                                var at_head = _extract_alias_target_head(sf_alias_ty)
                                 if at_head.byte_length() > 0 and not _has_name(visited, at_head):
                                     next_base = at_head
                                     next_decl = self._resolve_decl_for_alias_step(ctx, at_head)
                         if not next_decl.is_valid() or next_decl == eff_owner_decl:
                             # If `eff_owner_decl` is an alias whose target is unimported/symbolic,
                             # avoid emitting a false E_NO_ATTRIBUTE on the alias name.
-                            var sig_al = decl_signature(ctx, eff_owner_decl)
-                            if sig_al.is_known() and sig_al.value.value().kind == CoreDeclKind.ALIAS:
+                            if sf_is_alias:
                                 return _ExprVal.indet_val(
                                     IndeterminateReason.SYMBOLIC_PARAM,
                                     base.abs_start,
@@ -4306,8 +4738,18 @@ struct _BodyChecker(Deinitable, not Movable):
                             break
                     eff_owner_decl = next_decl
                     # Also check same-file members if the unwrapped base is defined locally.
-                    if case .some(ref lmems) = self.local_struct_members.find(next_base):
-                        if case .some(ref info) = lmems.find(attr_name):
+                    var unwrapped_mem_opt: Optional[_MemberInfo] = None
+                    var found_um_ov = False
+                    if len(self._overlay_struct_members) > 0:
+                        if case .some(ref lmems) = self._overlay_struct_members.find(next_base):
+                            found_um_ov = True
+                            if case .some(ref info) = lmems.find(attr_name):
+                                unwrapped_mem_opt = Optional(info.copy())
+                    if not found_um_ov:
+                        if case .some(ref lmems) = self.tables_ptr[].local_struct_members.find(next_base):
+                            if case .some(ref info) = lmems.find(attr_name):
+                                unwrapped_mem_opt = Optional(info.copy())
+                    if case .some(ref info) = unwrapped_mem_opt:
                             var out_name = (
                                 info.alias_target
                                 if info.alias_target.byte_length() > 0
@@ -4332,16 +4774,19 @@ struct _BodyChecker(Deinitable, not Movable):
                                 is_method=info.is_method,
                                 is_bound_method=info.is_method and not base.is_type_value,
                             )
-                    mem_res = lookup_member(ctx, eff_owner_decl, attr_name)
-                    if mem_res.is_indeterminate():
+                    mem_idx = self._lookup_member_cached_idx(ctx, eff_owner_decl, attr_name)
+                    if self.tables_ptr[].member_entries[mem_idx].is_indeterminate():
                         return _ExprVal.indet_val(
-                            mem_res.reason, base.abs_start, attr_end
+                            self.tables_ptr[].member_entries[mem_idx].reason, base.abs_start, attr_end
                         )
-                    found_hits = mem_res.is_known() and len(mem_res.value.value()) > 0
+                    found_hits = (
+                        self.tables_ptr[].member_entries[mem_idx].is_known()
+                        and len(self.tables_ptr[].member_entries[mem_idx].value.value()) > 0
+                    )
                     if not found_hits:
-                        var hop_sig = decl_signature(ctx, eff_owner_decl)
-                        if hop_sig.is_known():
-                            var hs = hop_sig.value.value().copy()
+                        var hop_sig_idx = self._sig_idx(ctx, eff_owner_decl)
+                        if self.sig_cache_ptr[].sig_entries[hop_sig_idx].is_known():
+                            ref hs = self.sig_cache_ptr[].sig_entries[hop_sig_idx].value.value()
                             for pi in range(len(hs.params)):
                                 if hs.params[pi].name == attr_name:
                                     self._rewrite_ref_to_decl_ref(base.value_id)
@@ -4352,10 +4797,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                         hs.params[pi].type_name,
                                     )
                     uhops += 1
-            if mem_res.is_known():
-                var hits = mem_res.value.value().copy()
-                if len(hits) > 0:
-                    var h0 = hits[0].copy()
+            if self.tables_ptr[].member_entries[mem_idx].is_known():
+                if len(self.tables_ptr[].member_entries[mem_idx].value.value()) > 0:
+                    var h0 = self.tables_ptr[].member_entries[mem_idx].value.value()[0].copy()
                     var m_ty_name = String("")
                     var m_ty = TypeId.INVALID
                     var val_decl_id = DeclId.INVALID
@@ -4364,15 +4808,17 @@ struct _BodyChecker(Deinitable, not Movable):
                     var is_m_mut = False
                     var is_m_field = False
                     var is_m_param = False
-                    var sig_res = decl_signature(ctx, h0.decl_id)
-                    if sig_res.is_known():
-                        var s = sig_res.value.value().copy()
-                        if s.kind == CoreDeclKind.FIELD or s.kind == CoreDeclKind.GLOBAL:
-                            is_m_field = s.kind == CoreDeclKind.FIELD
+                    var sig_idx = self._sig_idx(ctx, h0.decl_id)
+                    if self.sig_cache_ptr[].sig_entries[sig_idx].is_known():
+                        var s_kind = self.sig_cache_ptr[].sig_entries[sig_idx].value.value().kind
+                        if s_kind == CoreDeclKind.FIELD or s_kind == CoreDeclKind.GLOBAL:
+                            is_m_field = s_kind == CoreDeclKind.FIELD
+                            # Read only the type string before any nested `_sig_idx` can reallocate `sig_entries`.
+                            ref s_fg = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
                             m_ty_name = _strip_outer_parens(
-                                s.alias_type if s.alias_type.byte_length() > 0 else s.return_type
+                                s_fg.alias_type if s_fg.alias_type.byte_length() > 0 else s_fg.return_type
                             )
-                            if s.kind == CoreDeclKind.FIELD and m_ty_name.byte_length() > 0:
+                            if s_kind == CoreDeclKind.FIELD and m_ty_name.byte_length() > 0:
                                 var f_raw = m_ty_name
                                 var has_self_pref = (
                                     f_raw.byte_length() > 5
@@ -4392,9 +4838,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                         f_rest = String(f_tail[byte = fi_d + 1 : len(f_bs)])
                                         break
                                 var f_base = _strip_type_params(f_head)
-                                var ow_sig_r = decl_signature(ctx, eff_owner_decl)
-                                if ow_sig_r.is_known():
-                                    var ow_sig = ow_sig_r.value.value().copy()
+                                var ow_sig_idx = self._sig_idx(ctx, eff_owner_decl)
+                                if self.sig_cache_ptr[].sig_entries[ow_sig_idx].is_known():
+                                    ref ow_sig = self.sig_cache_ptr[].sig_entries[ow_sig_idx].value.value()
                                     for pi in range(len(ow_sig.params)):
                                         if ow_sig.params[pi].name == f_base:
                                             var sub_resolved = False
@@ -4404,9 +4850,13 @@ struct _BodyChecker(Deinitable, not Movable):
                                                     var targ_base = _strip_type_params(_strip_outer_parens(targs[pi]))
                                                     var targ_decl = self._resolve_decl_for_alias_step(ctx, targ_base)
                                                     if targ_decl.is_valid():
-                                                        var amr = lookup_member(ctx, targ_decl, _strip_type_params(f_rest))
-                                                        if amr.is_known() and len(amr.value.value()) > 0:
-                                                            var astep = _resolve_alias_target_step_decl(ctx, amr.value.value()[0].decl_id)
+                                                        var amr_idx = self._lookup_member_cached_idx(ctx, targ_decl, _strip_type_params(f_rest))
+                                                        if (
+                                                            self.tables_ptr[].member_entries[amr_idx].is_known()
+                                                            and len(self.tables_ptr[].member_entries[amr_idx].value.value()) > 0
+                                                        ):
+                                                            var amr_did = self.tables_ptr[].member_entries[amr_idx].value.value()[0].decl_id
+                                                            var astep = self._resolve_alias_target_step_decl_cached(ctx, amr_did)
                                                             if astep[0].byte_length() > 0 and not _is_conditional_alias_expr(astep[0]):
                                                                 m_ty_name = astep[0]
                                                                 val_decl_id = astep[1]
@@ -4422,25 +4872,51 @@ struct _BodyChecker(Deinitable, not Movable):
                             m_ty_name = _strip_ref_prefix(m_ty_name)
                             if not val_decl_id.is_valid() and m_ty_name.byte_length() > 0:
                                 var fb_nm = _strip_type_params(m_ty_name)
+                                var ow_mod = String("")
                                 if case .some(ref ow_bind) = ctx.state._decl_bindings.find(eff_owner_decl):
-                                    if ow_bind.module_name.byte_length() > 0:
-                                        var ow_ms = module_scope(ctx, ow_bind.module_name)
-                                        if ow_ms.is_known():
-                                            var ow_s = ow_ms.value.value().copy()
-                                            var fsym = ctx.intern_sym(fb_nm)
-                                            if case .some(fhits) = ow_s.lookup_exported(fsym, True, fb_nm):
-                                                if len(fhits) > 0:
-                                                    val_decl_id = fhits[0].decl_id
+                                    ow_mod = ow_bind.module_name
+                                if ow_mod.byte_length() > 0:
+                                    self.tables_ptr[].sync_revision(ctx.db.revision.value)
+                                    var can_cache_ow = (
+                                        not ctx.db.debug_reverify
+                                        and len(ctx.db.active_stack) == 0
+                                        and not ctx.db.bypass_memo
+                                    )
+                                    var ow_key = String(ow_mod, "\x1f", fb_nm)
+                                    var ow_hit = False
+                                    if can_cache_ow:
+                                        if case .some(cached_did) = self.tables_ptr[].owner_type_decl_cache.find(ow_key):
+                                            val_decl_id = cached_did
+                                            ow_hit = True
+                                    if not ow_hit:
+                                        var ow_res = lookup_in_module_scope(
+                                            ctx,
+                                            ow_mod,
+                                            fb_nm,
+                                            include_local=False,
+                                            is_wildcard=True,
+                                        )
+                                        var resolved_did = DeclId.INVALID
+                                        if ow_res.is_known() and len(ow_res.value.value()) > 0:
+                                            resolved_did = ow_res.value.value()[0].decl_id
+                                        val_decl_id = resolved_did
+                                        if can_cache_ow and ow_res.is_known():
+                                            if len(self.tables_ptr[].owner_type_decl_cache) > 4096:
+                                                self.tables_ptr[].owner_type_decl_cache.clear()
+                                            self.tables_ptr[].owner_type_decl_cache[ow_key] = resolved_did
                                 if not val_decl_id.is_valid():
                                     val_decl_id = self._resolve_decl_for_alias_step(ctx, fb_nm)
                             m_ty = _intern_type_for_name(self.body, m_ty_name, val_decl_id)
                             is_m_mut = True
-                        elif s.kind == CoreDeclKind.ALIAS:
-                            is_m_param = len(s.params) > 0
+                        elif s_kind == CoreDeclKind.ALIAS:
+                            ref s_al = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
+                            is_m_param = len(s_al.params) > 0
+                            var s_alias_type = s_al.alias_type
+                            var s_alias_value = s_al.alias_value
                             val_decl_id = h0.decl_id
                             var eff_at = (
-                                s.alias_type
-                                if s.alias_type.byte_length() > 0
+                                s_alias_type
+                                if s_alias_type.byte_length() > 0
                                 else _base_alias_declared_type(ctx, h0.decl_id)
                             )
                             if eff_at.byte_length() > 0:
@@ -4456,10 +4932,10 @@ struct _BodyChecker(Deinitable, not Movable):
                                     m_ty_name = at_c
                                     m_ty = _intern_type_for_name(self.body, m_ty_name)
                                 elif (
-                                    "(" in s.alias_value
-                                    or "[" in s.alias_value
-                                    or "." in s.alias_value
-                                    or _is_conditional_alias_expr(s.alias_value)
+                                    "(" in s_alias_value
+                                    or "[" in s_alias_value
+                                    or "." in s_alias_value
+                                    or _is_conditional_alias_expr(s_alias_value)
                                 ):
                                     return _ExprVal.indet_val(
                                         IndeterminateReason.SYMBOLIC_PARAM,
@@ -4472,10 +4948,10 @@ struct _BodyChecker(Deinitable, not Movable):
                                     if not is_m_param:
                                         val_decl_id = owner_decl
                             elif (
-                                "(" in s.alias_value
-                                or "[" in s.alias_value
-                                or "." in s.alias_value
-                                or _is_conditional_alias_expr(s.alias_value)
+                                "(" in s_alias_value
+                                or "[" in s_alias_value
+                                or "." in s_alias_value
+                                or _is_conditional_alias_expr(s_alias_value)
                             ):
                                 # Call/generic/dotted/conditional static alias (e.g. `Self.LayoutType.rank`, `get_gpu_info[...]()`).
                                 return _ExprVal.indet_val(
@@ -4485,16 +4961,16 @@ struct _BodyChecker(Deinitable, not Movable):
                                 )
                             else:
                                 var owner_is_trait_or_alias = False
-                                var osig_res = decl_signature(ctx, eff_owner_decl)
-                                if osig_res.is_known():
-                                    var osig = osig_res.value.value().copy()
+                                var osig_idx = self._sig_idx(ctx, eff_owner_decl)
+                                if self.sig_cache_ptr[].sig_entries[osig_idx].is_known():
+                                    var okind = self.sig_cache_ptr[].sig_entries[osig_idx].value.value().kind
                                     if (
-                                        osig.kind == CoreDeclKind.TRAIT
-                                        or osig.kind == CoreDeclKind.ALIAS
+                                        okind == CoreDeclKind.TRAIT
+                                        or okind == CoreDeclKind.ALIAS
                                     ):
                                         owner_is_trait_or_alias = True
                                 if owner_is_trait_or_alias:
-                                    var lit_ty = _parse_literal_value_type_name(s.alias_value)
+                                    var lit_ty = _parse_literal_value_type_name(s_alias_value)
                                     if lit_ty.byte_length() > 0:
                                         m_ty_name = lit_ty
                                         m_ty = _intern_type_for_name(self.body, m_ty_name)
@@ -4510,36 +4986,40 @@ struct _BodyChecker(Deinitable, not Movable):
                                     m_ty = _intern_type_for_name(self.body, m_ty_name, owner_decl)
                                     if not is_m_param:
                                         val_decl_id = owner_decl
-                        elif s.kind == CoreDeclKind.FN:
-                            m_ty_name = s.name
-                            m_ty = _intern_type_for_name(self.body, s.return_type)
+                        elif s_kind == CoreDeclKind.FN:
+                            ref s_fn = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
+                            m_ty_name = s_fn.name
+                            m_ty = _intern_type_for_name(self.body, s_fn.return_type)
                             val_decl_id = h0.decl_id
                             is_m_fn = True
                         elif (
-                            s.kind == CoreDeclKind.STRUCT
-                            or s.kind == CoreDeclKind.TRAIT
-                            or s.kind == CoreDeclKind.ENUM
-                            or s.kind == CoreDeclKind.UNION
+                            s_kind == CoreDeclKind.STRUCT
+                            or s_kind == CoreDeclKind.TRAIT
+                            or s_kind == CoreDeclKind.ENUM
+                            or s_kind == CoreDeclKind.UNION
                         ):
-                            m_ty_name = s.name
+                            ref s_ty = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
+                            m_ty_name = s_ty.name
                             m_ty = _intern_type_for_name(self.body, m_ty_name, h0.decl_id)
                             val_decl_id = h0.decl_id
                             is_m_ty = True
-                    if self.options.enable_lints and sig_res.is_known():
-                        var s2 = sig_res.value.value().copy()
-                        if s2.is_deprecated:
-                            var di = DecoratorInfo()
-                            di.is_deprecated = True
-                            di.deprecation_message = s2.deprecated_message
-                            check_deprecation_and_warn(
-                                di,
-                                attr_name,
-                                attr_start,
-                                attr_end,
-                                self.line_index,
-                                self.options.lint_config,
-                                self.body,
-                            )
+                    if self.options.enable_lints:
+                        var s2_idx = self._sig_idx(ctx, h0.decl_id)
+                        if self.sig_cache_ptr[].sig_entries[s2_idx].is_known():
+                            ref s2 = self.sig_cache_ptr[].sig_entries[s2_idx].value.value()
+                            if s2.is_deprecated:
+                                var di = DecoratorInfo()
+                                di.is_deprecated = True
+                                di.deprecation_message = s2.deprecated_message
+                                check_deprecation_and_warn(
+                                    di,
+                                    attr_name,
+                                    attr_start,
+                                    attr_end,
+                                    self.line_index_ptr[],
+                                    self.options.lint_config,
+                                    self.body,
+                                )
                     self.body.record_ref(
                         attr_start,
                         attr_end - attr_start,
@@ -4576,15 +5056,17 @@ struct _BodyChecker(Deinitable, not Movable):
                         )
                         rv = self.body.ir.get_op_result(op_id, 0)
                     var is_deinit_m = False
-                    if is_m_fn and sig_res.is_known():
-                        ref s_dm = sig_res.value.value()
-                        for mai in range(len(s_dm.args)):
-                            if (
-                                s_dm.args[mai].name == "self"
-                                and s_dm.args[mai].convention == ArgConvention.DEINIT
-                            ):
-                                is_deinit_m = True
-                                break
+                    if is_m_fn:
+                        var s_dm_idx = self._sig_idx(ctx, h0.decl_id)
+                        if self.sig_cache_ptr[].sig_entries[s_dm_idx].is_known():
+                            ref s_dm = self.sig_cache_ptr[].sig_entries[s_dm_idx].value.value()
+                            for mai in range(len(s_dm.args)):
+                                if (
+                                    s_dm.args[mai].name == "self"
+                                    and s_dm.args[mai].convention == ArgConvention.DEINIT
+                                ):
+                                    is_deinit_m = True
+                                    break
                     _ = self.body.record_expr(
                         base.abs_start,
                         attr_end - base.abs_start,
@@ -4620,9 +5102,9 @@ struct _BodyChecker(Deinitable, not Movable):
 
             # Check synthesized methods (`__init__`, `__copyinit__`, `__moveinit__`, `__deinit__`)
             # and `__getattr__` / `__getattr_param__` dynamic attribute providers.
-            var lay_res = struct_layout(ctx, eff_owner_decl)
-            if lay_res.is_known():
-                var lay = lay_res.value.value().copy()
+            var lay_idx = self._layout_idx(ctx, eff_owner_decl)
+            if self.sig_cache_ptr[].layout_entries[lay_idx].is_known():
+                ref lay = self.sig_cache_ptr[].layout_entries[lay_idx].value.value()
                 for fi in range(len(lay.fields)):
                     if lay.fields[fi].name == attr_name:
                         var ftn = _strip_outer_parens(lay.fields[fi].type_name)
@@ -4643,9 +5125,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                     f_rest = String(f_tail[byte = fi_d + 1 : len(f_bs)])
                                     break
                             var f_base = _strip_type_params(f_head)
-                            var ow_sig_r = decl_signature(ctx, eff_owner_decl)
-                            if ow_sig_r.is_known():
-                                var ow_sig = ow_sig_r.value.value().copy()
+                            var ow_sig_idx = self._sig_idx(ctx, eff_owner_decl)
+                            if self.sig_cache_ptr[].sig_entries[ow_sig_idx].is_known():
+                                ref ow_sig = self.sig_cache_ptr[].sig_entries[ow_sig_idx].value.value()
                                 for pi in range(len(ow_sig.params)):
                                     if ow_sig.params[pi].name == f_base:
                                         var sub_ok = False
@@ -4655,9 +5137,13 @@ struct _BodyChecker(Deinitable, not Movable):
                                                 var targ_base = _strip_type_params(_strip_outer_parens(targs[pi]))
                                                 var targ_decl = self._resolve_decl_for_alias_step(ctx, targ_base)
                                                 if targ_decl.is_valid():
-                                                    var amr = lookup_member(ctx, targ_decl, _strip_type_params(f_rest))
-                                                    if amr.is_known() and len(amr.value.value()) > 0:
-                                                        var astep = _resolve_alias_target_step_decl(ctx, amr.value.value()[0].decl_id)
+                                                    var amr_idx = self._lookup_member_cached_idx(ctx, targ_decl, _strip_type_params(f_rest))
+                                                    if (
+                                                        self.tables_ptr[].member_entries[amr_idx].is_known()
+                                                        and len(self.tables_ptr[].member_entries[amr_idx].value.value()) > 0
+                                                    ):
+                                                        var amr_did = self.tables_ptr[].member_entries[amr_idx].value.value()[0].decl_id
+                                                        var astep = self._resolve_alias_target_step_decl_cached(ctx, amr_did)
                                                         if astep[0].byte_length() > 0 and not _is_conditional_alias_expr(astep[0]):
                                                             ftn = astep[0]
                                                             f_decl = astep[1]
@@ -4722,29 +5208,35 @@ struct _BodyChecker(Deinitable, not Movable):
                             attr_end,
                         )
 
-            var ga_res = lookup_member(ctx, eff_owner_decl, String("__getattr__"))
-            if ga_res.is_known() and len(ga_res.value.value()) > 0:
+            var ga_idx = self._lookup_member_cached_idx(ctx, eff_owner_decl, String("__getattr__"))
+            if (
+                self.tables_ptr[].member_entries[ga_idx].is_known()
+                and len(self.tables_ptr[].member_entries[ga_idx].value.value()) > 0
+            ):
                 return _ExprVal.indet_val(
                     IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
                 )
-            var gap_res = lookup_member(
+            var gap_idx = self._lookup_member_cached_idx(
                 ctx, eff_owner_decl, String("__getattr_param__")
             )
-            if gap_res.is_known() and len(gap_res.value.value()) > 0:
+            if (
+                self.tables_ptr[].member_entries[gap_idx].is_known()
+                and len(self.tables_ptr[].member_entries[gap_idx].value.value()) > 0
+            ):
                 self._fn_has_comptime_intrinsic = True
                 return _ExprVal.indet_val(
                     IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
                 )
 
-            # Check imported cross-file `__extension <Owner>:` blocks registered on `self.scope.extension_decls`
+            # Check imported cross-file `__extension <Owner>:` blocks registered on `self.tables_ptr[].scope.extension_decls`
             # (e.g. `from .amd_structured.mla_decode import Attention`, `mla_prefill_generic` extending `SM100MLA`).
-            if len(self.scope.extension_decls) > 0 and owner_name.byte_length() > 0:
+            if len(self.tables_ptr[].scope.extension_decls) > 0 and owner_name.byte_length() > 0:
                 var ext_target = owner_name
                 if ext_target == "Self" and len(self.type_stack) > 0:
                     ext_target = self.type_stack[len(self.type_stack) - 1].type_name
                 var ext_target_sym = ctx.intern_sym(ext_target)
-                for ex_i in range(len(self.scope.extension_decls)):
-                    var ext_did = self.scope.extension_decls[ex_i]
+                for ex_i in range(len(self.tables_ptr[].scope.extension_decls)):
+                    var ext_did = self.tables_ptr[].scope.extension_decls[ex_i]
                     var ext_matches = False
                     var ext_mod = String("")
                     if case .some(ref ebind) = ctx.state._decl_bindings.find(ext_did):
@@ -4754,29 +5246,31 @@ struct _BodyChecker(Deinitable, not Movable):
                     if not ext_matches:
                         continue
                     if eff_owner_decl.is_valid() and ext_mod.byte_length() > 0:
-                        var emod_res = module_scope(ctx, ext_mod)
+                        var emod_res = resolve_export_in_module(
+                            ctx, ext_mod, ext_target
+                        )
                         if emod_res.is_known():
-                            var emod = emod_res.value.value().copy()
-                            if case .some(ehits) = emod.lookup_exported(
-                                ext_target_sym, False, ext_target
-                            ):
-                                if len(ehits) > 0:
-                                    var same_target = False
-                                    for ehi in range(len(ehits)):
-                                        if ehits[ehi].decl_id == eff_owner_decl:
-                                            same_target = True
-                                            break
-                                    if not same_target:
-                                        continue
-                    var em_res = lookup_member(ctx, ext_did, attr_name)
-                    if em_res.is_known() and len(em_res.value.value()) > 0:
-                        var eh0 = em_res.value.value()[0].copy()
-                        var e_sig_res = decl_signature(ctx, eh0.decl_id)
+                            ref ehits = emod_res.value.value()
+                            if len(ehits) > 0:
+                                var same_target = False
+                                for ehi in range(len(ehits)):
+                                    if ehits[ehi].decl_id == eff_owner_decl:
+                                        same_target = True
+                                        break
+                                if not same_target:
+                                    continue
+                    var em_idx = self._lookup_member_cached_idx(ctx, ext_did, attr_name)
+                    if (
+                        self.tables_ptr[].member_entries[em_idx].is_known()
+                        and len(self.tables_ptr[].member_entries[em_idx].value.value()) > 0
+                    ):
+                        var eh0 = self.tables_ptr[].member_entries[em_idx].value.value()[0].copy()
+                        var e_sig_idx = self._sig_idx(ctx, eh0.decl_id)
                         var e_is_fn = eh0.decl_kind == CoreDeclKind.FN.code
                         var e_ret_nm = attr_name
                         var e_ret_ty = TypeId.INVALID
-                        if e_sig_res.is_known():
-                            var es = e_sig_res.value.value().copy()
+                        if self.sig_cache_ptr[].sig_entries[e_sig_idx].is_known():
+                            ref es = self.sig_cache_ptr[].sig_entries[e_sig_idx].value.value()
                             if es.kind == CoreDeclKind.FN:
                                 e_is_fn = True
                                 e_ret_nm = es.name
@@ -4815,8 +5309,9 @@ struct _BodyChecker(Deinitable, not Movable):
             # Walk declared & inherited trait conformances (e.g. `Copyable.copy`, parent traits)
             # before emitting E_NO_ATTRIBUTE.
             var seed_traits = List[String]()
-            if lay_res.is_known():
-                var lay_t = lay_res.value.value().copy()
+            var lay_idx_st = self._layout_idx(ctx, eff_owner_decl)
+            if self.sig_cache_ptr[].layout_entries[lay_idx_st].is_known():
+                ref lay_t = self.sig_cache_ptr[].layout_entries[lay_idx_st].value.value()
                 for ci in range(len(lay_t.conformances)):
                     seed_traits.append(lay_t.conformances[ci].trait_name)
             if self._has_member_in_traits(
@@ -4833,14 +5328,20 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
 
             # Compiler-provided enum/union intrinsics (`std/builtin/_enum.mojo:108,121`).
-            var end_sig = decl_signature(ctx, eff_owner_decl)
+            var end_sig_idx = self._sig_idx(ctx, eff_owner_decl)
+            var end_sig_known = self.sig_cache_ptr[].sig_entries[end_sig_idx].is_known()
+            var end_sig_kind = (
+                self.sig_cache_ptr[].sig_entries[end_sig_idx].value.value().kind
+                if end_sig_known
+                else CoreDeclKind.FN
+            )
             var is_enum_owner = (
-                owner_name in self.enum_infos
+                self._has_enum_info(owner_name)
                 or (
-                    end_sig.is_known()
+                    end_sig_known
                     and (
-                        end_sig.value.value().kind == CoreDeclKind.ENUM
-                        or end_sig.value.value().kind == CoreDeclKind.UNION
+                        end_sig_kind == CoreDeclKind.ENUM
+                        or end_sig_kind == CoreDeclKind.UNION
                     )
                 )
             )
@@ -4856,18 +5357,34 @@ struct _BodyChecker(Deinitable, not Movable):
                 return _ExprVal.indet_val(
                     IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
                 )
-            if case .some(ref lts) = self.local_struct_traits.find(owner_name):
-                if _has_name(lts, String("EnumLike")):
-                    return _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
-                    )
-                if attr_name == "copy" and (
-                    _has_name(lts, String("Copyable"))
-                    or _has_name(lts, String("ImplicitlyCopyable"))
-                ):
-                    return _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
-                    )
+            var found_lts_ov = False
+            if len(self._overlay_struct_traits) > 0:
+                if case .some(ref lts) = self._overlay_struct_traits.find(owner_name):
+                    found_lts_ov = True
+                    if _has_name(lts, String("EnumLike")):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+                    if attr_name == "copy" and (
+                        _has_name(lts, String("Copyable"))
+                        or _has_name(lts, String("ImplicitlyCopyable"))
+                    ):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+            if not found_lts_ov:
+                if case .some(ref lts) = self.tables_ptr[].local_struct_traits.find(owner_name):
+                    if _has_name(lts, String("EnumLike")):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+                    if attr_name == "copy" and (
+                        _has_name(lts, String("Copyable"))
+                        or _has_name(lts, String("ImplicitlyCopyable"))
+                    ):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
             if attr_name == "copy" and (
                 _has_name(seed_traits, String("Copyable"))
                 or _has_name(seed_traits, String("ImplicitlyCopyable"))
@@ -4875,7 +5392,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 return _ExprVal.indet_val(
                     IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
                 )
-            if owner_name in self.local_alias_targets:
+            if self._has_local_alias(owner_name):
                 return _ExprVal.indet_val(
                     IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
                 )
@@ -4890,10 +5407,14 @@ struct _BodyChecker(Deinitable, not Movable):
                                 base.abs_start,
                                 attr_end,
                             )
-            if case .some(fb_own) = self.file_scope_symbols.find(owner_name):
+            if case .some(fb_own) = self._lookup_file_sym(owner_name):
                 if fb_own.decl_id.is_valid():
-                    var fs_own = decl_signature(ctx, fb_own.decl_id)
-                    if fs_own.is_known() and fs_own.value.value().kind == CoreDeclKind.ALIAS:
+                    var fs_own_idx = self._sig_idx(ctx, fb_own.decl_id)
+                    if (
+                        self.sig_cache_ptr[].sig_entries[fs_own_idx].is_known()
+                        and self.sig_cache_ptr[].sig_entries[fs_own_idx].value.value().kind
+                        == CoreDeclKind.ALIAS
+                    ):
                         return _ExprVal.indet_val(
                             IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
                         )
@@ -4901,18 +5422,29 @@ struct _BodyChecker(Deinitable, not Movable):
             # If `eff_owner_decl` is still an unexpanded `ALIAS` (e.g. conditional/multiline
             # `comptime` type alias such as `MaxPluginForTarget`, `ImmTileTensor`, `MBarType`),
             # mark indeterminate instead of emitting a false E_NO_ATTRIBUTE on the alias name.
-            if end_sig.is_known() and end_sig.value.value().kind == CoreDeclKind.ALIAS:
+            if end_sig_known and end_sig_kind == CoreDeclKind.ALIAS:
                 return _ExprVal.indet_val(
                     IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
                 )
 
-            if case .some(ref lms) = self.local_struct_members.find(owner_name):
-                if "__getattr__" in lms or "__getattr_param__" in lms:
-                    if "__getattr_param__" in lms:
-                        self._fn_has_comptime_intrinsic = True
-                    return _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
-                    )
+            var found_lms_ov = False
+            if len(self._overlay_struct_members) > 0:
+                if case .some(ref lms) = self._overlay_struct_members.find(owner_name):
+                    found_lms_ov = True
+                    if "__getattr__" in lms or "__getattr_param__" in lms:
+                        if "__getattr_param__" in lms:
+                            self._fn_has_comptime_intrinsic = True
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+            if not found_lms_ov:
+                if case .some(ref lms) = self.tables_ptr[].local_struct_members.find(owner_name):
+                    if "__getattr__" in lms or "__getattr_param__" in lms:
+                        if "__getattr_param__" in lms:
+                            self._fn_has_comptime_intrinsic = True
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
 
             # Definitively missing attribute! Emit verbatim `mojo 1.3.0` wording.
             var disp_ty = (
@@ -4936,9 +5468,9 @@ struct _BodyChecker(Deinitable, not Movable):
             return _ExprVal.error_val(base.abs_start, attr_end)
 
         # No owner `DeclId` resolved: check declared/inherited traits and enum intrinsics before emitting E_NO_ATTRIBUTE.
-        if owner_name in self.local_struct_members:
+        if self._has_local_struct(owner_name):
             if (
-                owner_name in self.enum_infos
+                self._has_enum_info(owner_name)
                 and (
                     attr_name == "_get_enum_discriminant"
                     or attr_name == "_unsafe_get_enum_payload"
@@ -4955,18 +5487,34 @@ struct _BodyChecker(Deinitable, not Movable):
                 return _ExprVal.indet_val(
                     IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
                 )
-            if case .some(ref lts2) = self.local_struct_traits.find(owner_name):
-                if _has_name(lts2, String("EnumLike")):
-                    return _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
-                    )
-                if attr_name == "copy" and (
-                    _has_name(lts2, String("Copyable"))
-                    or _has_name(lts2, String("ImplicitlyCopyable"))
-                ):
-                    return _ExprVal.indet_val(
-                        IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
-                    )
+            var found_lts2_ov = False
+            if len(self._overlay_struct_traits) > 0:
+                if case .some(ref lts2) = self._overlay_struct_traits.find(owner_name):
+                    found_lts2_ov = True
+                    if _has_name(lts2, String("EnumLike")):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+                    if attr_name == "copy" and (
+                        _has_name(lts2, String("Copyable"))
+                        or _has_name(lts2, String("ImplicitlyCopyable"))
+                    ):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+            if not found_lts2_ov:
+                if case .some(ref lts2) = self.tables_ptr[].local_struct_traits.find(owner_name):
+                    if _has_name(lts2, String("EnumLike")):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
+                    if attr_name == "copy" and (
+                        _has_name(lts2, String("Copyable"))
+                        or _has_name(lts2, String("ImplicitlyCopyable"))
+                    ):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                        )
             var msg = format_no_attribute_error(owner_name, attr_name)
             var did = self._emit_error(
                 String("E_NO_ATTRIBUTE"), msg, base.abs_start, attr_end
@@ -5027,10 +5575,14 @@ struct _BodyChecker(Deinitable, not Movable):
         # Function value (local or imported) assigned to `OptionalReg[FnType]` / `Optional[FnType]` (e.g. plugin hook tables).
         var dst_base_opt = _strip_type_params(dst_disp)
         if dst_base_opt == "OptionalReg" or dst_base_opt == "Optional":
-            var is_fn_val = val.is_callable_fn or val.type_name in self.local_fn_sigs
+            var is_fn_val = val.is_callable_fn or self._has_local_fn_sig(val.type_name)
             if not is_fn_val and val.decl_id.is_valid():
-                var vsig = decl_signature(ctx, val.decl_id)
-                if vsig.is_known() and vsig.value.value().kind == CoreDeclKind.FN:
+                var vsig_idx = self._sig_idx(ctx, val.decl_id)
+                if (
+                    self.sig_cache_ptr[].sig_entries[vsig_idx].is_known()
+                    and self.sig_cache_ptr[].sig_entries[vsig_idx].value.value().kind
+                    == CoreDeclKind.FN
+                ):
                     is_fn_val = True
             if is_fn_val:
                 self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
@@ -5131,7 +5683,7 @@ struct _BodyChecker(Deinitable, not Movable):
             src_vis.append(sb)
             if not src_un_d.is_valid():
                 src_un_d = self._resolve_decl_for_alias_step(ctx, sb)
-            var step = _resolve_alias_target_step_decl(ctx, src_un_d)
+            var step = self._resolve_alias_target_step_decl_cached(ctx, src_un_d)
             var nxt = step[0]
             if nxt.byte_length() == 0:
                 break
@@ -5155,7 +5707,7 @@ struct _BodyChecker(Deinitable, not Movable):
             dst_vis.append(db)
             if not eff_dst_decl.is_valid():
                 eff_dst_decl = self._resolve_decl_for_alias_step(ctx, db)
-            var step = _resolve_alias_target_step_decl(ctx, eff_dst_decl)
+            var step = self._resolve_alias_target_step_decl_cached(ctx, eff_dst_decl)
             var nxt = step[0]
             if nxt.byte_length() == 0:
                 break
@@ -5190,7 +5742,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 self.body.mark_indeterminate(conv.reason)
                 return val.copy()
 
-        if case .some(lt) = self.local_alias_targets.find(_strip_type_params(src_chk)):
+        if case .some(lt) = self._lookup_local_alias(_strip_type_params(src_chk)):
             if (
                 _is_conditional_alias_expr(lt)
                 or _strip_type_params(lt) == _strip_type_params(dst_chk)
@@ -5277,7 +5829,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 ir_ops.append(aval.value_id)
                 ir_arg_orig_idxs.append(op_idx)
                 ir_arg_transfers.append(aval.is_transfer)
-            var a_pos = self.line_index.line_col(aval.abs_start)
+            var a_pos = self.line_index_ptr[].line_col(aval.abs_start)
             operands.append(
                 CallOperand(
                     expr_node=NodeId(self.body.alloc_node_id()),
@@ -5315,25 +5867,48 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Check deprecation lint on direct/local calls.
         if self.options.enable_lints and callee.type_name.byte_length() > 0:
-            if case .some(ref dec) = self.local_decorators.find(callee.type_name):
-                check_deprecation_and_warn(
-                    dec,
-                    callee.type_name,
-                    callee.abs_start,
-                    callee.abs_end,
-                    self.line_index,
-                    self.options.lint_config,
-                    self.body,
-                )
-                check_unavailable_and_error(
-                    dec,
-                    callee.type_name,
-                    callee.abs_start,
-                    callee.abs_end,
-                    self.line_index,
-                    self.options.lint_config,
-                    self.body,
-                )
+            var found_dec_ov = False
+            if len(self._overlay_decorators) > 0:
+                if case .some(ref dec) = self._overlay_decorators.find(callee.type_name):
+                    found_dec_ov = True
+                    check_deprecation_and_warn(
+                        dec,
+                        callee.type_name,
+                        callee.abs_start,
+                        callee.abs_end,
+                        self.line_index_ptr[],
+                        self.options.lint_config,
+                        self.body,
+                    )
+                    check_unavailable_and_error(
+                        dec,
+                        callee.type_name,
+                        callee.abs_start,
+                        callee.abs_end,
+                        self.line_index_ptr[],
+                        self.options.lint_config,
+                        self.body,
+                    )
+            if not found_dec_ov:
+                if case .some(ref dec) = self.tables_ptr[].local_decorators.find(callee.type_name):
+                    check_deprecation_and_warn(
+                        dec,
+                        callee.type_name,
+                        callee.abs_start,
+                        callee.abs_end,
+                        self.line_index_ptr[],
+                        self.options.lint_config,
+                        self.body,
+                    )
+                    check_unavailable_and_error(
+                        dec,
+                        callee.type_name,
+                        callee.abs_start,
+                        callee.abs_end,
+                        self.line_index_ptr[],
+                        self.options.lint_config,
+                        self.body,
+                    )
 
         # Calling a type value (constructor call `Foo(...)`) returns an instance of `Foo`.
         # First check if `callee` is actually an alias to a function (e.g. `comptime f = g[p]`)
@@ -5341,8 +5916,12 @@ struct _BodyChecker(Deinitable, not Movable):
         # of a bogus `default_accelerator` instance type!
         if callee.is_type_value:
             if callee.decl_id.is_valid():
-                var csig_res = decl_signature(ctx, callee.decl_id)
-                if csig_res.is_known() and csig_res.value.value().kind == CoreDeclKind.ALIAS:
+                var csig_idx = self._sig_idx(ctx, callee.decl_id)
+                if (
+                    self.sig_cache_ptr[].sig_entries[csig_idx].is_known()
+                    and self.sig_cache_ptr[].sig_entries[csig_idx].value.value().kind
+                    == CoreDeclKind.ALIAS
+                ):
                     var aun = self._unwrap_alias_chain_ctx(
                         ctx, callee.type_name, callee.decl_id
                     )
@@ -5354,9 +5933,9 @@ struct _BodyChecker(Deinitable, not Movable):
                             call_end,
                         )
                     if aun[1].is_valid():
-                        var tsig_res = decl_signature(ctx, aun[1])
-                        if tsig_res.is_known():
-                            var ts = tsig_res.value.value().copy()
+                        var tsig_idx = self._sig_idx(ctx, aun[1])
+                        if self.sig_cache_ptr[].sig_entries[tsig_idx].is_known():
+                            ref ts = self.sig_cache_ptr[].sig_entries[tsig_idx].value.value()
                             if ts.kind == CoreDeclKind.FN:
                                 var frt = _strip_outer_parens(ts.return_type)
                                 if frt.byte_length() > 0:
@@ -5384,7 +5963,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                 )
                     else:
                         # Alias target is unimported/symbolic (e.g. `default_accelerator = get_gpu_target[...]`).
-                        var raw_a = _resolve_alias_target_step_decl(ctx, callee.decl_id)[0]
+                        var raw_a = self._resolve_alias_target_step_decl_cached(ctx, callee.decl_id)[0]
                         if "[" in raw_a or raw_a.byte_length() == 0:
                             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
                             return _ExprVal.indet_val(
@@ -5428,27 +6007,38 @@ struct _BodyChecker(Deinitable, not Movable):
         var callee_base = _strip_type_params(callee.type_name)
         var used_local_sigs = False
         if not callee.is_method:
-            if case .some(ref lsigs) = self.local_fn_sigs.find(callee_base):
-                used_local_sigs = True
-                for ci in range(len(lsigs)):
-                    var cdecl = lsigs[ci].decl_id
-                    if not cdecl.is_valid():
-                        cdecl = DeclId(UInt32(ci + 1))
-                    candidates.append(OverloadCandidate(lsigs[ci].copy(), cdecl))
+            var found_cs_ov = False
+            if len(self._overlay_fn_sigs) > 0:
+                if case .some(ref lsigs) = self._overlay_fn_sigs.find(callee_base):
+                    found_cs_ov = True
+                    used_local_sigs = True
+                    for ci in range(len(lsigs)):
+                        var cdecl = lsigs[ci].decl_id
+                        if not cdecl.is_valid():
+                            cdecl = DeclId(UInt32(ci + 1))
+                        candidates.append(OverloadCandidate(lsigs[ci].copy(), cdecl))
+            if not found_cs_ov:
+                if case .some(ref lsigs) = self.tables_ptr[].local_fn_sigs.find(callee_base):
+                    used_local_sigs = True
+                    for ci in range(len(lsigs)):
+                        var cdecl = lsigs[ci].decl_id
+                        if not cdecl.is_valid():
+                            cdecl = DeclId(UInt32(ci + 1))
+                        candidates.append(OverloadCandidate(lsigs[ci].copy(), cdecl))
         if not used_local_sigs and len(callee.overload_group) > 0:
             for ci in range(len(callee.overload_group)):
                 var did = callee.overload_group[ci]
-                var sres = decl_signature(ctx, did)
-                if sres.is_known():
-                    var s = sres.value.value().copy()
+                var s_idx = self._sig_idx(ctx, did)
+                if self.sig_cache_ptr[].sig_entries[s_idx].is_known():
+                    ref s = self.sig_cache_ptr[].sig_entries[s_idx].value.value()
                     if s.kind == CoreDeclKind.FN:
-                        candidates.append(OverloadCandidate(s^, did))
+                        candidates.append(OverloadCandidate(s.copy(), did))
         elif not used_local_sigs and callee.decl_id.is_valid():
-            var sres = decl_signature(ctx, callee.decl_id)
-            if sres.is_known():
-                var s = sres.value.value().copy()
+            var s_idx = self._sig_idx(ctx, callee.decl_id)
+            if self.sig_cache_ptr[].sig_entries[s_idx].is_known():
+                ref s = self.sig_cache_ptr[].sig_entries[s_idx].value.value()
                 if s.kind == CoreDeclKind.FN:
-                    candidates.append(OverloadCandidate(s^, callee.decl_id))
+                    candidates.append(OverloadCandidate(s.copy(), callee.decl_id))
 
         # Strip `self` for bound instance method calls (`obj.method(x)` does not include `self`
         # in `operands`) and named `out <name>: T` return parameters (not call arguments in Mojo 1.3).
@@ -5552,7 +6142,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var selected_sig_idx = -1
 
         if len(candidates) > 0 and not any_error_arg and not any_indet_arg:
-            var c_pos = self.line_index.line_col(callee.abs_start)
+            var c_pos = self.line_index_ptr[].line_col(callee.abs_start)
             var call_span = TextSpan(
                 self.file_path,
                 callee.abs_start,
@@ -5608,9 +6198,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                                     if case .some(psym) = ctx.state._register_base_decl(drec.parent_decl):
                                                         ow_did = psym.decl_id
                                     if ow_did.is_valid():
-                                        var osig_r = decl_signature(ctx, ow_did)
-                                        if osig_r.is_known():
-                                            var osig = osig_r.value.value().copy()
+                                        var osig_idx = self._sig_idx(ctx, ow_did)
+                                        if self.sig_cache_ptr[].sig_entries[osig_idx].is_known():
+                                            ref osig = self.sig_cache_ptr[].sig_entries[osig_idx].value.value()
                                             for pi in range(len(osig.params)):
                                                 if osig.params[pi].name == rbase or _type_mentions_param_name(
                                                     ret_name, osig.params[pi].name
@@ -5751,9 +6341,13 @@ struct _BodyChecker(Deinitable, not Movable):
                                         var atail = String(anm[byte=dpos + 1 : len(anm_bs)])
                                         var h_decl = self._resolve_decl_for_alias_step(ctx, ahead)
                                         if h_decl.is_valid():
-                                            var mr_o = lookup_member(ctx, h_decl, atail)
-                                            if mr_o.is_known() and len(mr_o.value.value()) > 0:
-                                                var raw_tgt = _resolve_alias_target_once(ctx, mr_o.value.value()[0].decl_id)
+                                            var mr_idx = self._lookup_member_cached_idx(ctx, h_decl, atail)
+                                            if (
+                                                self.tables_ptr[].member_entries[mr_idx].is_known()
+                                                and len(self.tables_ptr[].member_entries[mr_idx].value.value()) > 0
+                                            ):
+                                                var mr_did = self.tables_ptr[].member_entries[mr_idx].value.value()[0].decl_id
+                                                var raw_tgt = self._resolve_alias_target_step_decl_cached(ctx, mr_did)[0]
                                                 var op_nm2 = self.body.ir.types.format_type(
                                                     retry_ops[ai].type_id, self.body.ir.strings
                                                 )
@@ -5862,16 +6456,16 @@ struct _BodyChecker(Deinitable, not Movable):
                         if drec.parent_decl != INVALID_RAW_ID:
                             var p_opt = ctx.state._register_base_decl(drec.parent_decl)
                             if case .some(pbind) = p_opt:
-                                var sib_res = lookup_member(ctx, pbind.decl_id, callee_base)
-                                if sib_res.is_known():
-                                    var sibs = sib_res.value.value().copy()
+                                var sib_idx = self._lookup_member_cached_idx(ctx, pbind.decl_id, callee_base)
+                                if self.tables_ptr[].member_entries[sib_idx].is_known():
+                                    var sibs = self.tables_ptr[].member_entries[sib_idx].value.value().copy()
                                     for si in range(len(sibs)):
                                         var sd = sibs[si].decl_id
                                         if sd == candidates[0].decl_id:
                                             continue
-                                        var ss_res = decl_signature(ctx, sd)
-                                        if ss_res.is_known():
-                                            var ss = ss_res.value.value().copy()
+                                        var ss_idx = self._sig_idx(ctx, sd)
+                                        if self.sig_cache_ptr[].sig_entries[ss_idx].is_known():
+                                            ref ss = self.sig_cache_ptr[].sig_entries[ss_idx].value.value()
                                             if ss.kind == CoreDeclKind.FN and not ss.raises:
                                                 has_non_raising_sibling = True
                                                 break
@@ -5936,9 +6530,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                     if case .some(psym) = ctx.state._register_base_decl(drec.parent_decl):
                                         ow_did = psym.decl_id
                     if ow_did.is_valid():
-                        var osig_r = decl_signature(ctx, ow_did)
-                        if osig_r.is_known():
-                            var osig = osig_r.value.value().copy()
+                        var osig_idx = self._sig_idx(ctx, ow_did)
+                        if self.sig_cache_ptr[].sig_entries[osig_idx].is_known():
+                            ref osig = self.sig_cache_ptr[].sig_entries[osig_idx].value.value()
                             for pi in range(len(osig.params)):
                                 if osig.params[pi].name == rbase or _type_mentions_param_name(
                                     ret_name, osig.params[pi].name
@@ -5985,7 +6579,7 @@ struct _BodyChecker(Deinitable, not Movable):
             ref fn_ctx = self.fn_stack[len(self.fn_stack) - 1]
             if not fn_ctx.raises and fn_ctx.try_depth == 0:
                 var notes = List[DiagNote]()
-                var cp = self.line_index.line_col(callee.abs_start)
+                var cp = self.line_index_ptr[].line_col(callee.abs_start)
                 notes.append(
                     DiagNote(
                         String("try surrounding the call in a 'try' block"),
@@ -5999,7 +6593,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     )
                 )
                 if fn_ctx.decl_len > 0:
-                    var fp = self.line_index.line_col(fn_ctx.decl_offset)
+                    var fp = self.line_index_ptr[].line_col(fn_ctx.decl_offset)
                     notes.append(
                         DiagNote(
                             String("or mark surrounding function as 'raises'"),
@@ -6147,11 +6741,19 @@ struct _BodyChecker(Deinitable, not Movable):
                 and not callee.receiver_from_getattr
                 and callee.receiver_name.byte_length() > 0
             ):
-                if case .some(rlb) = self._lookup_local(callee.receiver_name):
-                    var rbase = _strip_type_params(rlb.type_name)
-                    if case .some(ref rsli) = self.local_struct_life_infos.find(rbase):
-                        if rsli.destroy_mode == BODY_DESTROY_LINEAR:
-                            should_drop_receiver = True
+                var rlb_idx = self._lookup_local_idx(callee.receiver_name)
+                if rlb_idx >= 0:
+                    var rbase = _strip_type_params(self.body.bindings[rlb_idx].type_name)
+                    var found_rsli_ov = False
+                    if len(self._overlay_struct_life_infos) > 0:
+                        if case .some(ref rsli) = self._overlay_struct_life_infos.find(rbase):
+                            found_rsli_ov = True
+                            if rsli.destroy_mode == BODY_DESTROY_LINEAR:
+                                should_drop_receiver = True
+                    if not found_rsli_ov:
+                        if case .some(ref rsli) = self.tables_ptr[].local_struct_life_infos.find(rbase):
+                            if rsli.destroy_mode == BODY_DESTROY_LINEAR:
+                                should_drop_receiver = True
             if should_drop_receiver:
                 var dops = List[ValueId]()
                 if callee.receiver_value_id.is_valid():
@@ -6358,7 +6960,14 @@ struct _BodyChecker(Deinitable, not Movable):
             var vend = toks[idx + 1].abs_end
             if dest.has_expected_name():
                 var exp_base = _strip_type_params(dest.expected_type_name)
-                if case .some(ref ei) = self.enum_infos.find(exp_base):
+                var ei_hit: Optional[_EnumOrUnionInfo] = None
+                if len(self._overlay_enum_infos) > 0:
+                    if case .some(ref ei_ov) = self._overlay_enum_infos.find(exp_base):
+                        ei_hit = Optional(ei_ov.copy())
+                if not ei_hit:
+                    if case .some(ref ei_tb) = self.tables_ptr[].enum_infos.find(exp_base):
+                        ei_hit = Optional(ei_tb.copy())
+                if case .some(ref ei) = ei_hit:
                     for vi in range(len(ei.variants)):
                         if ei.variants[vi] == vname:
                             _ = self.body.record_expr(
@@ -7021,22 +7630,39 @@ struct _BodyChecker(Deinitable, not Movable):
             if name == "type_of":
                 self._fn_has_comptime_intrinsic = True
             # 1. Check lexical locals / params / comptime bindings.
-            if case .some(lb) = self._lookup_local(name):
-                var lb_ty_name = lb.type_name
-                var lb_ty = lb.type_id
-                var lb_is_ty = lb.is_type_value
+            var lb_lidx = self._lookup_local_idx(name)
+            if lb_lidx >= 0:
+                var lb_ty_name = self.body.bindings[lb_lidx].type_name
+                var lb_ty = self.body.bindings[lb_lidx].type_id
+                var lb_decl = self.body.bindings[lb_lidx].decl_id
+                var lb_mut = self.body.bindings[lb_lidx].is_mut
+                var lb_is_ty = self.body.bindings[lb_lidx].is_type_value
+                var lb_is_comptime = self.body.bindings[lb_lidx].is_comptime
+                var lb_is_indet = self.body.bindings[lb_lidx].is_indeterminate
                 var lb_is_param = False
-                if lb.is_type_value and lb.decl_id.is_valid():
-                    var lsig_res = decl_signature(ctx, lb.decl_id)
-                    if lsig_res.is_known():
-                        var lsig = lsig_res.value.value().copy()
-                        if lsig.kind == CoreDeclKind.ALIAS:
+                if lb_is_ty and lb_decl.is_valid():
+                    var lsig_idx = self._sig_idx(ctx, lb_decl)
+                    if self.sig_cache_ptr[].sig_entries[lsig_idx].is_known():
+                        var lsig_is_alias = (
+                            self.sig_cache_ptr[].sig_entries[lsig_idx].value.value().kind
+                            == CoreDeclKind.ALIAS
+                        )
+                        var lsig_no_params = (
+                            len(self.sig_cache_ptr[].sig_entries[lsig_idx].value.value().params)
+                            == 0
+                        )
+                        var lsig_alias_ty = (
+                            self.sig_cache_ptr[].sig_entries[lsig_idx].value.value().alias_type
+                            if lsig_is_alias and lsig_no_params
+                            else String("")
+                        )
+                        if lsig_is_alias:
                             lb_is_param = True
-                            if len(lsig.params) == 0:
+                            if lsig_no_params:
                                 var eff_at = (
-                                    lsig.alias_type
-                                    if lsig.alias_type.byte_length() > 0
-                                    else _base_alias_declared_type(ctx, lb.decl_id)
+                                    lsig_alias_ty
+                                    if lsig_alias_ty.byte_length() > 0
+                                    else _base_alias_declared_type(ctx, lb_decl)
                                 )
                                 if eff_at.byte_length() > 0:
                                     var at_clean = _strip_outer_parens(eff_at)
@@ -7057,9 +7683,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                     ):
                                         var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
                                         if at_decl.is_valid():
-                                            var at_sig = decl_signature(ctx, at_decl)
-                                            if at_sig.is_known():
-                                                var ak = at_sig.value.value().kind
+                                            var at_sig_idx = self._sig_idx(ctx, at_decl)
+                                            if self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
+                                                var ak = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().kind
                                                 if (
                                                     ak == CoreDeclKind.STRUCT
                                                     or ak == CoreDeclKind.ENUM
@@ -7074,7 +7700,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var ref_op_k = (
                     CoreOpKind.LIT_DECL_REF
                     if (
-                        lb.is_comptime
+                        lb_is_comptime
                         or name in self._imm_pattern_names
                         or self._in_comptime_rhs
                     )
@@ -7083,7 +7709,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var op = CoreOp.make(
                     ref_op_k,
                     type_id=lb_ty,
-                    callee_decl=lb.decl_id,
+                    callee_decl=lb_decl,
                     name_sym=sym,
                     span_start=a_s,
                     span_end=a_e,
@@ -7096,21 +7722,21 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
                 var rv = self.body.ir.get_op_result(oid, 0)
                 _ = self.body.record_expr(
-                    a_s, a_e - a_s, lb_ty, lb_ty_name, lb.decl_id, lb.is_mut
+                    a_s, a_e - a_s, lb_ty, lb_ty_name, lb_decl, lb_mut
                 )
-                self.body.record_ref(a_s, a_e - a_s, lb.decl_id, name, False, False)
+                self.body.record_ref(a_s, a_e - a_s, lb_decl, name, False, False)
                 return (
                     _ExprVal(
                         type_id=lb_ty,
                         type_name=lb_ty_name,
-                        decl_id=lb.decl_id,
+                        decl_id=lb_decl,
                         value_id=rv,
-                        is_mut=lb.is_mut,
+                        is_mut=lb_mut,
                         is_type_value=lb_is_ty,
-                        is_indeterminate=lb.is_indeterminate,
+                        is_indeterminate=lb_is_indet,
                         indeterminate_reason=(
                             IndeterminateReason.SYMBOLIC_PARAM
-                            if lb.is_indeterminate
+                            if lb_is_indet
                             else IndeterminateReason.NONE
                         ),
                         abs_start=a_s,
@@ -7122,20 +7748,32 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
 
             # 1b. Check pre-registered same-file top-level decls & imports (incl. forward refs, `_private`, `from mod import *`).
-            if case .some(fb) = self.file_scope_symbols.find(name):
+            if case .some(fb) = self._lookup_file_sym(name):
                 var fb_ty_name = fb.type_name
                 var fb_is_ty = fb.is_type_value
                 var fb_is_param = False
                 if fb.decl_id.is_valid():
-                    var fsig_res = decl_signature(ctx, fb.decl_id)
-                    if fsig_res.is_known():
-                        var fsig = fsig_res.value.value().copy()
-                        if fsig.kind == CoreDeclKind.ALIAS:
+                    var fsig_idx = self._sig_idx(ctx, fb.decl_id)
+                    if self.sig_cache_ptr[].sig_entries[fsig_idx].is_known():
+                        var fsig_is_alias = (
+                            self.sig_cache_ptr[].sig_entries[fsig_idx].value.value().kind
+                            == CoreDeclKind.ALIAS
+                        )
+                        var fsig_no_params = (
+                            len(self.sig_cache_ptr[].sig_entries[fsig_idx].value.value().params)
+                            == 0
+                        )
+                        var fsig_alias_ty = (
+                            self.sig_cache_ptr[].sig_entries[fsig_idx].value.value().alias_type
+                            if fsig_is_alias and fsig_no_params
+                            else String("")
+                        )
+                        if fsig_is_alias:
                             fb_is_param = True
-                            if len(fsig.params) == 0:
+                            if fsig_no_params:
                                 var eff_at = (
-                                    fsig.alias_type
-                                    if fsig.alias_type.byte_length() > 0
+                                    fsig_alias_ty
+                                    if fsig_alias_ty.byte_length() > 0
                                     else _base_alias_declared_type(ctx, fb.decl_id)
                                 )
                                 if eff_at.byte_length() > 0:
@@ -7157,9 +7795,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                     ):
                                         var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
                                         if at_decl.is_valid():
-                                            var at_sig = decl_signature(ctx, at_decl)
-                                            if at_sig.is_known():
-                                                var ak = at_sig.value.value().kind
+                                            var at_sig_idx = self._sig_idx(ctx, at_decl)
+                                            if self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
+                                                var ak = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().kind
                                                 if (
                                                     ak == CoreDeclKind.STRUCT
                                                     or ak == CoreDeclKind.ENUM
@@ -7212,21 +7850,35 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
 
             # 2. Check locally declared functions (for recursion / forward refs).
-            if case .some(ref lsigs) = self.local_fn_sigs.find(name):
-                var did = lsigs[0].decl_id if len(lsigs) > 0 else DeclId.INVALID
-                var og = List[DeclId]()
-                for i in range(len(lsigs)):
-                    if lsigs[i].decl_id.is_valid():
-                        og.append(lsigs[i].decl_id)
-                _ = self.body.record_expr(a_s, a_e - a_s, TypeId.INVALID, name, did, False)
+            var fn_hit = False
+            var fn_did = DeclId.INVALID
+            var fn_og = List[DeclId]()
+            var found_fn_ov = False
+            if len(self._overlay_fn_sigs) > 0:
+                if case .some(ref lsigs) = self._overlay_fn_sigs.find(name):
+                    found_fn_ov = True
+                    fn_hit = True
+                    fn_did = lsigs[0].decl_id if len(lsigs) > 0 else DeclId.INVALID
+                    for i in range(len(lsigs)):
+                        if lsigs[i].decl_id.is_valid():
+                            fn_og.append(lsigs[i].decl_id)
+            if not found_fn_ov:
+                if case .some(ref lsigs) = self.tables_ptr[].local_fn_sigs.find(name):
+                    fn_hit = True
+                    fn_did = lsigs[0].decl_id if len(lsigs) > 0 else DeclId.INVALID
+                    for i in range(len(lsigs)):
+                        if lsigs[i].decl_id.is_valid():
+                            fn_og.append(lsigs[i].decl_id)
+            if fn_hit:
+                _ = self.body.record_expr(a_s, a_e - a_s, TypeId.INVALID, name, fn_did, False)
                 return (
                     _ExprVal(
                         type_id=TypeId.INVALID,
                         type_name=name,
-                        decl_id=did,
+                        decl_id=fn_did,
                         abs_start=a_s,
                         abs_end=a_e,
-                        overload_group=og,
+                        overload_group=fn_og,
                         is_callable_fn=True,
                     ),
                     idx + 1,
@@ -7283,12 +7935,25 @@ struct _BodyChecker(Deinitable, not Movable):
                 var is_val_indet = False
                 var out_is_ty = is_ty
                 if h0.decl_kind == CoreDeclKind.ALIAS.code and h0.decl_id.is_valid():
-                    var asig_res = decl_signature(ctx, h0.decl_id)
-                    if asig_res.is_known():
-                        var asig = asig_res.value.value().copy()
-                        if len(asig.params) == 0:
-                            if asig.alias_type.byte_length() > 0:
-                                var at_clean = _strip_outer_parens(asig.alias_type)
+                    var asig_idx = self._sig_idx(ctx, h0.decl_id)
+                    if self.sig_cache_ptr[].sig_entries[asig_idx].is_known():
+                        var asig_no_params = (
+                            len(self.sig_cache_ptr[].sig_entries[asig_idx].value.value().params)
+                            == 0
+                        )
+                        var asig_alias_ty = (
+                            self.sig_cache_ptr[].sig_entries[asig_idx].value.value().alias_type
+                            if asig_no_params
+                            else String("")
+                        )
+                        var asig_alias_val = (
+                            self.sig_cache_ptr[].sig_entries[asig_idx].value.value().alias_value
+                            if asig_no_params and asig_alias_ty.byte_length() == 0
+                            else String("")
+                        )
+                        if asig_no_params:
+                            if asig_alias_ty.byte_length() > 0:
+                                var at_clean = _strip_outer_parens(asig_alias_ty)
                                 var at_base = _strip_type_params(at_clean)
                                 if at_base != "AnyType" and at_base != "type" and at_base != "TrivialRegisterPassable" and at_base != "Copyable" and at_base != "Movable":
                                     var is_val_ty = (
@@ -7300,9 +7965,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                     if not is_val_ty:
                                         var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
                                         if at_decl.is_valid():
-                                            var at_sig = decl_signature(ctx, at_decl)
-                                            if at_sig.is_known():
-                                                var ak = at_sig.value.value().kind
+                                            var at_sig_idx = self._sig_idx(ctx, at_decl)
+                                            if self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
+                                                var ak = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().kind
                                                 if (
                                                     ak == CoreDeclKind.STRUCT
                                                     or ak == CoreDeclKind.ENUM
@@ -7313,8 +7978,8 @@ struct _BodyChecker(Deinitable, not Movable):
                                         val_ty_name = at_clean
                                         ty = _intern_type_for_name(self.body, val_ty_name)
                                         out_is_ty = False
-                            elif asig.alias_value.byte_length() > 0:
-                                var lit_tn = _parse_literal_value_type_name(asig.alias_value)
+                            elif asig_alias_val.byte_length() > 0:
+                                var lit_tn = _parse_literal_value_type_name(asig_alias_val)
                                 if lit_tn.byte_length() > 0:
                                     val_ty_name = lit_tn
                                     ty = _intern_type_for_name(self.body, val_ty_name)
@@ -7534,9 +8199,9 @@ struct _BodyChecker(Deinitable, not Movable):
         if cur.is_type_value:
             # Parameterized value alias (e.g. `is_trivially_deinitable[Self.T]: Bool`).
             if cur.is_parametric and cur.decl_id.is_valid():
-                var asig_res = decl_signature(ctx, cur.decl_id)
-                if asig_res.is_known():
-                    var asig = asig_res.value.value().copy()
+                var asig_idx = self._sig_idx(ctx, cur.decl_id)
+                if self.sig_cache_ptr[].sig_entries[asig_idx].is_known():
+                    ref asig = self.sig_cache_ptr[].sig_entries[asig_idx].value.value()
                     var eff_at = (
                         asig.alias_type
                         if asig.alias_type.byte_length() > 0
@@ -7575,44 +8240,55 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Generic function / method / parametric alias instantiation (e.g. `f[1]()`, `Self._matches[T, i]()`).
         var cur_base = _strip_type_params(cur.type_name)
-        if (
+        var is_generic_hit = (
             cur.is_callable_fn
             or cur.is_parametric
             or len(cur.overload_group) > 0
-            or cur_base in self.local_fn_sigs
-        ):
-            if case .some(ref lsigs_o) = self.local_fn_sigs.find(cur_base):
-                if len(lsigs_o) == 1:
-                    ref sig_o = lsigs_o[0]
-                    var p_pos = 0
-                    for si in range(len(segs)):
-                        var s0 = segs[si][0]
-                        var e0 = segs[si][1]
-                        if s0 >= e0:
-                            continue
+        )
+        var sig_check_opt: Optional[DeclSignature] = None
+        var found_ov_ls = False
+        if len(self._overlay_fn_sigs) > 0:
+            if case .some(ref lsigs_o) = self._overlay_fn_sigs.find(cur_base):
+                is_generic_hit = True
+                found_ov_ls = True
+                if len(lsigs_o) == 1 and len(lsigs_o[0].params) > 0:
+                    sig_check_opt = Optional(lsigs_o[0].copy())
+        if not found_ov_ls:
+            if case .some(ref lsigs_o) = self.tables_ptr[].local_fn_sigs.find(cur_base):
+                is_generic_hit = True
+                if len(lsigs_o) == 1 and len(lsigs_o[0].params) > 0:
+                    sig_check_opt = Optional(lsigs_o[0].copy())
+        if is_generic_hit:
+            if case .some(ref sig_o) = sig_check_opt:
+                var p_pos = 0
+                for si in range(len(segs)):
+                    var s0 = segs[si][0]
+                    var e0 = segs[si][1]
+                    if s0 >= e0:
+                        continue
+                    if (
+                        s0 + 1 < e0
+                        and _is_ident_token_kind(skids[s0].kind)
+                        and skids[s0 + 1].kind == SyntaxKind.EQUAL
+                    ):
+                        continue
+                    if p_pos < len(sig_o.params):
+                        var p_ty_nm = _strip_outer_parens(sig_o.params[p_pos].type_name)
                         if (
-                            s0 + 1 < e0
-                            and _is_ident_token_kind(skids[s0].kind)
-                            and skids[s0 + 1].kind == SyntaxKind.EQUAL
-                        ):
-                            continue
-                        if p_pos < len(sig_o.params):
-                            var p_ty_nm = _strip_outer_parens(sig_o.params[p_pos].type_name)
-                            if (
-                                p_ty_nm == "MutOrigin"
-                                or p_ty_nm == "Origin[mut=True]"
-                            ) and e0 - s0 == 1 and _is_ident_token_kind(skids[s0].kind):
-                                var a_nm = _node_text(arena, skids[s0].handle)
-                                if a_nm == "ImmStaticOrigin" or a_nm == "ImmOrigin":
-                                    _ = self._emit_error(
-                                        String("E_ORIGIN_MUT_MISMATCH"),
-                                        String(
-                                            t"invalid call to '{cur_base}': value passed to '{sig_o.params[p_pos].name}' cannot be converted from 'ImmOrigin' to 'MutOrigin'"
-                                        ),
-                                        skids[s0].abs_start,
-                                        skids[s0].abs_end,
-                                    )
-                        p_pos += 1
+                            p_ty_nm == "MutOrigin"
+                            or p_ty_nm == "Origin[mut=True]"
+                        ) and e0 - s0 == 1 and _is_ident_token_kind(skids[s0].kind):
+                            var a_nm = _node_text(arena, skids[s0].handle)
+                            if a_nm == "ImmStaticOrigin" or a_nm == "ImmOrigin":
+                                _ = self._emit_error(
+                                    String("E_ORIGIN_MUT_MISMATCH"),
+                                    String(
+                                        t"invalid call to '{cur_base}': value passed to '{sig_o.params[p_pos].name}' cannot be converted from 'ImmOrigin' to 'MutOrigin'"
+                                    ),
+                                    skids[s0].abs_start,
+                                    skids[s0].abs_end,
+                                )
+                    p_pos += 1
             var out = cur.copy()
             out.abs_end = sub_end
             out.explicit_type_arg_count = pos_type_args
@@ -7675,7 +8351,8 @@ struct _BodyChecker(Deinitable, not Movable):
             and (cur_base == "Bool" or cur_base == "None" or cur_base == "Float64")
         ):
             if cur.decl_id.is_valid():
-                var cds = decl_signature(ctx, cur.decl_id)
+                var cds_idx = self._sig_idx(ctx, cur.decl_id)
+                ref cds = self.sig_cache_ptr[].sig_entries[cds_idx]
                 if cds.is_known() and cds.value.value().kind == CoreDeclKind.ALIAS:
                     return _ExprVal.indet_val(
                         IndeterminateReason.SYMBOLIC_PARAM, cur.abs_start, sub_end
@@ -8038,20 +8715,23 @@ struct _BodyChecker(Deinitable, not Movable):
                 var ambiguous_ret = False
                 if d_decl.is_valid():
                     var owner_params = List[String]()
-                    var osig_res = decl_signature(ctx, d_decl)
-                    if osig_res.is_known():
-                        var osig = osig_res.value.value().copy()
+                    var osig_idx = self._sig_idx(ctx, d_decl)
+                    if self.sig_cache_ptr[].sig_entries[osig_idx].is_known():
+                        ref osig = self.sig_cache_ptr[].sig_entries[osig_idx].value.value()
                         for opi in range(len(osig.params)):
                             owner_params.append(osig.params[opi].name)
-                    var mr = lookup_member(ctx, d_decl, String(dunder))
-                    if mr.is_known() and len(mr.value.value()) > 0:
-                        var hits = mr.value.value().copy()
+                    var mr_idx = self._lookup_member_cached_idx(ctx, d_decl, String(dunder))
+                    if (
+                        self.tables_ptr[].member_entries[mr_idx].is_known()
+                        and len(self.tables_ptr[].member_entries[mr_idx].value.value()) > 0
+                    ):
+                        var hits = self.tables_ptr[].member_entries[mr_idx].value.value().copy()
                         for hi in range(len(hits)):
-                            var sres = decl_signature(ctx, hits[hi].decl_id)
-                            if not sres.is_known():
+                            var s_idx = self._sig_idx(ctx, hits[hi].decl_id)
+                            if not self.sig_cache_ptr[].sig_entries[s_idx].is_known():
                                 ambiguous_ret = True
                                 break
-                            var sr = sres.value.value().copy()
+                            ref sr = self.sig_cache_ptr[].sig_entries[s_idx].value.value()
                             var rt = _strip_outer_parens(sr.return_type)
                             if (
                                 rt.byte_length() == 0
@@ -9024,12 +9704,12 @@ struct _BodyChecker(Deinitable, not Movable):
                 bind_indet = False
             if is_ct and alias_target_base.byte_length() > 0 and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
                 var anm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
-                self.local_alias_targets[anm] = alias_target_base
+                self._set_local_alias(anm, alias_target_base)
             elif is_ct and has_rhs and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
                 var raw_rhs_loc = _join_tok_text(arena, toks, eq_i + 1, end)
                 if _is_conditional_alias_expr(raw_rhs_loc):
                     var anm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
-                    self.local_alias_targets[anm] = raw_rhs_loc
+                    self._set_local_alias(anm, raw_rhs_loc)
 
             var pre_bind_name_str = (
                 _strip_backticks(_node_text(arena, toks[decl_s].handle))
@@ -9042,7 +9722,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 and pat_end == decl_s + 1
                 and pre_bind_name_str.byte_length() > 0
                 and pre_bind_name_str != "_"
-                and Bool(self._lookup_local(pre_bind_name_str))
+                and self._lookup_local_idx(pre_bind_name_str) >= 0
             )
 
             self._bind_pattern_names(
@@ -9128,19 +9808,36 @@ struct _BodyChecker(Deinitable, not Movable):
                     var cmsg: Optional[String] = None
                     var dm_methods = List[String]()
                     var fmetas = List[BodyFieldMeta]()
-                    if case .some(ref sli) = self.local_struct_life_infos.find(bbase):
-                        dmode = sli.destroy_mode
-                        cmsg = sli.custom_else_message.copy()
-                        dm_methods = sli.deinit_methods.copy()
-                        for fi in range(len(sli.fields)):
-                            fmetas.append(
-                                BodyFieldMeta(
-                                    sli.fields[fi][0],
-                                    BODY_DESTROY_TRIVIAL,
-                                    None,
-                                    has_rhs,
+                    var found_sli_v = False
+                    if len(self._overlay_struct_life_infos) > 0:
+                        if case .some(ref sli) = self._overlay_struct_life_infos.find(bbase):
+                            found_sli_v = True
+                            dmode = sli.destroy_mode
+                            cmsg = sli.custom_else_message.copy()
+                            dm_methods = sli.deinit_methods.copy()
+                            for fi in range(len(sli.fields)):
+                                fmetas.append(
+                                    BodyFieldMeta(
+                                        sli.fields[fi][0],
+                                        BODY_DESTROY_TRIVIAL,
+                                        None,
+                                        has_rhs,
+                                    )
                                 )
-                            )
+                    if not found_sli_v:
+                        if case .some(ref sli) = self.tables_ptr[].local_struct_life_infos.find(bbase):
+                            dmode = sli.destroy_mode
+                            cmsg = sli.custom_else_message.copy()
+                            dm_methods = sli.deinit_methods.copy()
+                            for fi in range(len(sli.fields)):
+                                fmetas.append(
+                                    BodyFieldMeta(
+                                        sli.fields[fi][0],
+                                        BODY_DESTROY_TRIVIAL,
+                                        None,
+                                        has_rhs,
+                                    )
+                                )
                     self.body.var_metas.append(
                         BodyVarMeta(
                             name=bind_name_str,
@@ -9238,7 +9935,9 @@ struct _BodyChecker(Deinitable, not Movable):
             if is_simple_ident_lhs:
                 var lhs_nm = _strip_backticks(_node_text(arena, toks[start].handle))
                 var rhs_dest = ExprDest.null(ExprContext.ASSIGNMENT)
-                if case .some(lb) = self._lookup_local(lhs_nm):
+                var lhs_idx = self._lookup_local_idx(lhs_nm)
+                if lhs_idx >= 0:
+                    ref lb = self.body.bindings[lhs_idx]
                     if (
                         lb.type_name.byte_length() > 0
                         and not lb.is_indeterminate
@@ -9450,7 +10149,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     _node_text(arena, toks[start].handle),
                     toks[start].abs_start,
                     toks[start].abs_end,
-                    self.line_index,
+                    self.line_index_ptr[],
                     self.options.lint_config,
                     self.body,
                 )
@@ -9477,20 +10176,23 @@ struct _BodyChecker(Deinitable, not Movable):
             return
         if to_file_scope:
             var sym = ctx.intern_sym(nm)
-            self.file_scope_symbols[nm] = LocalBinding(
-                name=sym,
-                name_str=nm,
-                type_id=type_id,
-                type_name=type_name,
-                decl_id=decl_id,
-                is_mut=False,
-                is_param=False,
-                is_comptime=True,
-                decl_offset=abs_offset,
-                decl_len=length,
-                scope_depth=UInt32(0),
-                is_indeterminate=is_indet,
-                is_type_value=is_ty,
+            self._set_file_sym(
+                nm,
+                LocalBinding(
+                    name=sym,
+                    name_str=nm,
+                    type_id=type_id,
+                    type_name=type_name,
+                    decl_id=decl_id,
+                    is_mut=False,
+                    is_param=False,
+                    is_comptime=True,
+                    decl_offset=abs_offset,
+                    decl_len=length,
+                    scope_depth=UInt32(0),
+                    is_indeterminate=is_indet,
+                    is_type_value=is_ty,
+                ),
             )
         else:
             self._bind_local(
@@ -9566,13 +10268,8 @@ struct _BodyChecker(Deinitable, not Movable):
         for mi in range(mp_i, imp_i):
             rel_mod += _node_text(arena, toks[mi].handle)
         var target_mod = _resolve_relative_module_name(
-            self.scope.name, self.scope.package_name, self.scope.is_package, dot_count, rel_mod
+            self.tables_ptr[].scope.name, self.tables_ptr[].scope.package_name, self.tables_ptr[].scope.is_package, dot_count, rel_mod
         )
-        var ms_opt: Optional[ModuleScope] = None
-        if target_mod.byte_length() > 0:
-            var ms_res = module_scope(ctx, target_mod)
-            if ms_res.is_known():
-                ms_opt = Optional(ms_res.value.value().copy())
 
         # Unwrap optional `(` ... `)` around multiline import items.
         var list_s = imp_i + 1
@@ -9590,43 +10287,26 @@ struct _BodyChecker(Deinitable, not Movable):
                 continue
             # Wildcard `from mod import *`.
             if toks[s].kind == SyntaxKind.STAR:
-                if case .some(ref ms) = ms_opt:
-                    for entry in ms.bindings.items():
-                        var nm = String(ctx.state.sym_interner.resolve(entry.key))
-                        if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
-                            continue
-                        if len(entry.value) == 0:
-                            continue
-                        var h0 = entry.value[0].copy()
-                        var is_ty = (
-                            h0.decl_kind == CoreDeclKind.STRUCT.code
-                            or h0.decl_kind == CoreDeclKind.TRAIT.code
-                            or h0.decl_kind == CoreDeclKind.ENUM.code
-                            or h0.decl_kind == CoreDeclKind.UNION.code
-                            or h0.decl_kind == CoreDeclKind.ALIAS.code
-                        )
-                        var ty = _intern_type_for_name(self.body, nm, h0.decl_id)
-                        self._record_imported_binding(
-                            ctx, nm, ty, nm, h0.decl_id, toks[s].abs_start, UInt32(1), False, is_ty, to_file_scope
-                        )
-                    for entry in ms.reexports.items():
-                        var nm = String(ctx.state.sym_interner.resolve(entry.key))
-                        if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
-                            continue
-                        if len(entry.value) == 0:
-                            continue
-                        var h0 = entry.value[0].copy()
-                        var is_ty = (
-                            h0.decl_kind == CoreDeclKind.STRUCT.code
-                            or h0.decl_kind == CoreDeclKind.TRAIT.code
-                            or h0.decl_kind == CoreDeclKind.ENUM.code
-                            or h0.decl_kind == CoreDeclKind.UNION.code
-                            or h0.decl_kind == CoreDeclKind.ALIAS.code
-                        )
-                        var ty = _intern_type_for_name(self.body, nm, h0.decl_id)
-                        self._record_imported_binding(
-                            ctx, nm, ty, nm, h0.decl_id, toks[s].abs_start, UInt32(1), False, is_ty, to_file_scope
-                        )
+                if target_mod.byte_length() > 0:
+                    var wres = lookup_module_wildcard_exports(ctx, target_mod)
+                    if wres.is_known():
+                        var wsyms = wres.value.value().copy()
+                        for wi in range(len(wsyms)):
+                            var h0 = wsyms[wi].copy()
+                            var nm = ctx.state.sym_interner.resolve(h0.name)
+                            if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
+                                continue
+                            var is_ty = (
+                                h0.decl_kind == CoreDeclKind.STRUCT.code
+                                or h0.decl_kind == CoreDeclKind.TRAIT.code
+                                or h0.decl_kind == CoreDeclKind.ENUM.code
+                                or h0.decl_kind == CoreDeclKind.UNION.code
+                                or h0.decl_kind == CoreDeclKind.ALIAS.code
+                            )
+                            var ty = _intern_type_for_name(self.body, nm, h0.decl_id)
+                            self._record_imported_binding(
+                                ctx, nm, ty, nm, h0.decl_id, toks[s].abs_start, UInt32(1), False, is_ty, to_file_scope
+                            )
                 continue
 
             var as_i = _find_top_level_tok(toks, s, e, SyntaxKind.KW_AS)
@@ -9637,11 +10317,18 @@ struct _BodyChecker(Deinitable, not Movable):
             var orig_nm = _strip_backticks(_node_text(arena, orig_tok.handle))
             var bind_nm = _strip_backticks(_node_text(arena, bind_tok.handle))
             var found_sym: Optional[ResolvedSymbol] = None
-            if case .some(ref ms) = ms_opt:
-                var osym = ctx.intern_sym(orig_nm)
-                if case .some(hits) = ms.lookup_local(osym):
+            if (
+                to_file_scope
+                and self.tables_ptr[].scope.name == self.tables_ptr[].mod_name
+            ):
+                var bsym = ctx.intern_sym(bind_nm)
+                if case .some(hits) = self.tables_ptr[].scope.lookup_local(bsym):
                     if len(hits) > 0:
                         found_sym = Optional(hits[0].copy())
+            if not found_sym and target_mod.byte_length() > 0:
+                var eres = resolve_export_in_module(ctx, target_mod, orig_nm)
+                if eres.is_known() and len(eres.value.value()) > 0:
+                    found_sym = Optional(eres.value.value()[0].copy())
             if case .some(ref h0) = found_sym:
                 var is_ty = (
                     h0.decl_kind == CoreDeclKind.STRUCT.code
@@ -10309,7 +10996,14 @@ struct _BodyChecker(Deinitable, not Movable):
             var idx = len(nodes)
             nodes.append(BodyPatternSpaceHint(BODY_PSPACE_OPEN_CTORS, clean, False))
             return (idx, True)
-        if case .some(ref einfo) = self.enum_infos.find(base):
+        var ei_opt: Optional[_EnumOrUnionInfo] = None
+        if len(self._overlay_enum_infos) > 0:
+            if case .some(ref ei_ov) = self._overlay_enum_infos.find(base):
+                ei_opt = Optional(ei_ov.copy())
+        if not ei_opt:
+            if case .some(ref ei_tb) = self.tables_ptr[].enum_infos.find(base):
+                ei_opt = Optional(ei_tb.copy())
+        if case .some(ref einfo) = ei_opt:
             if not einfo.is_exhaustive or len(einfo.variants) == 0:
                 var idx = len(nodes)
                 nodes.append(BodyPatternSpaceHint(BODY_PSPACE_OPEN_CTORS, base, False))
@@ -10324,7 +11018,14 @@ struct _BodyChecker(Deinitable, not Movable):
             var idx = len(nodes)
             nodes.append(node^)
             return (idx, False)
-        if case .some(ref sli) = self.local_struct_life_infos.find(base):
+        var sli_opt: Optional[_StructLifeInfo] = None
+        if len(self._overlay_struct_life_infos) > 0:
+            if case .some(ref sli_ov) = self._overlay_struct_life_infos.find(base):
+                sli_opt = Optional(sli_ov.copy())
+        if not sli_opt:
+            if case .some(ref sli_tb) = self.tables_ptr[].local_struct_life_infos.find(base):
+                sli_opt = Optional(sli_tb.copy())
+        if case .some(ref sli) = sli_opt:
             if len(sli.fields) > 0 and len(sli.fields) <= 8:
                 var fnames = List[String]()
                 var child_idxs = List[Int]()
@@ -10451,9 +11152,16 @@ struct _BodyChecker(Deinitable, not Movable):
         var subj_clean_base = _strip_type_params(_strip_outer_parens(subject_type_name))
         var has_known_einfo = False
         var known_einfo = _EnumOrUnionInfo(String(""))
-        if case .some(ref ei) = self.enum_infos.find(subj_clean_base):
-            has_known_einfo = True
-            known_einfo = ei.copy()
+        var found_ei_ov = False
+        if len(self._overlay_enum_infos) > 0:
+            if case .some(ref ei) = self._overlay_enum_infos.find(subj_clean_base):
+                has_known_einfo = True
+                known_einfo = ei.copy()
+                found_ei_ov = True
+        if not found_ei_ov:
+            if case .some(ref ei) = self.tables_ptr[].enum_infos.find(subj_clean_base):
+                has_known_einfo = True
+                known_einfo = ei.copy()
         for ci in range(len(case_nodes)):
             var cnode_p = case_nodes[ci]
             var cabs_p = case_offsets[ci]
@@ -10559,16 +11267,16 @@ struct _BodyChecker(Deinitable, not Movable):
                     else self._resolve_decl_for_alias_step(ctx, subj_clean_base)
                 )
                 if s_decl.is_valid():
-                    var s_sig = decl_signature(ctx, s_decl)
-                    if s_sig.is_known() and (
-                        s_sig.value.value().kind == CoreDeclKind.ENUM
-                        or s_sig.value.value().kind == CoreDeclKind.UNION
+                    var s_sig_idx = self._sig_idx(ctx, s_decl)
+                    if self.sig_cache_ptr[].sig_entries[s_sig_idx].is_known() and (
+                        self.sig_cache_ptr[].sig_entries[s_sig_idx].value.value().kind == CoreDeclKind.ENUM
+                        or self.sig_cache_ptr[].sig_entries[s_sig_idx].value.value().kind == CoreDeclKind.UNION
                     ):
                         var vnames = List[String]()
                         var enum_exh = True
-                        var s_lay = struct_layout(ctx, s_decl)
-                        if s_lay.is_known():
-                            var lay = s_lay.value.value().copy()
+                        var s_lay_idx = self._layout_idx(ctx, s_decl)
+                        if self.sig_cache_ptr[].layout_entries[s_lay_idx].is_known():
+                            ref lay = self.sig_cache_ptr[].layout_entries[s_lay_idx].value.value()
                             for fi in range(len(lay.fields)):
                                 if lay.fields[fi].name.byte_length() > 0:
                                     vnames.append(lay.fields[fi].name)
@@ -10679,7 +11387,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 regs,
             )
 
-        var match_lc = self.line_index.line_col(toks[kw_idx].abs_start)
+        var match_lc = self.line_index_ptr[].line_col(toks[kw_idx].abs_start)
         var match_indent = Int(match_lc[1]) - 1 if match_lc[1] > UInt32(0) else 0
         var case_infos = List[BodyMatchCaseInfo](capacity=len(case_nodes))
         var prev_blk = self.cur_block
@@ -10710,14 +11418,14 @@ struct _BodyChecker(Deinitable, not Movable):
             )
             var has_guard = guard_i > 1
             var is_same_line = ccol_i >= 0 and ccol_i + 1 < len(ctoks)
-            var c_lc = self.line_index.line_col(ctoks[0].abs_start)
+            var c_lc = self.line_index_ptr[].line_col(ctoks[0].abs_start)
             var c_indent = Int(c_lc[1]) - 1 if c_lc[1] > UInt32(0) else 0
             var b_indent = c_indent + 4
             if not is_same_line:
                 if case .some(cbp) = cblk_opt:
                     var cbtoks = _collect_non_trivia(arena, cbp[0], cabs + cbp[1])
                     if len(cbtoks) > 0:
-                        var b_lc = self.line_index.line_col(cbtoks[0].abs_start)
+                        var b_lc = self.line_index_ptr[].line_col(cbtoks[0].abs_start)
                         if b_lc[1] > UInt32(0):
                             b_indent = Int(b_lc[1]) - 1
             # Validate union pattern parens and enum/union case name casing (`union_fixits`, `match_case_name_fixit`).
@@ -11454,8 +12162,7 @@ struct _BodyChecker(Deinitable, not Movable):
         if case .some(fd) = FnDef.cast(arena, decl_handle):
             fn_nm = fd.name(arena)
         _ = ctx
-        var local_interner = StringInterner()
-        var fn_sym = local_interner.intern(fn_nm)
+        var fn_sym = self.tables_ptr[].interner.intern(fn_nm)
         var path = List[SymId]()
         path.append(fn_sym)
         var item = ItemEntry(
@@ -11470,7 +12177,7 @@ struct _BodyChecker(Deinitable, not Movable):
             True,
         )
         var sres = build_decl_signature_from_cst(
-            arena, item, local_interner, decl_id
+            arena, item, self.tables_ptr[].interner, decl_id
         )
         if not sres.is_known():
             return None
@@ -11640,16 +12347,42 @@ struct _BodyChecker(Deinitable, not Movable):
                 sig.return_type = oty
         dec.decl_offset = abs_off
         dec.decl_len = arena.child_text_len(decl_handle)
+        if self._collect_deferred_type_diags:
+            self.tables_ptr[].top_level_fn_sigs[abs_off] = sig.copy()
         if add_to_local_fn_sigs:
-            self.local_decorators[sig.name] = dec^
-            if case .some(ref existing) = self.local_fn_sigs.find(sig.name):
-                var copy_list = existing.copy()
-                copy_list.append(sig.copy())
-                self.local_fn_sigs[sig.name] = copy_list^
+            if self._mutate_tables:
+                self.tables_ptr[].local_decorators[sig.name] = dec^
+                if case .some(ref existing) = self.tables_ptr[].local_fn_sigs.find(
+                    sig.name
+                ):
+                    var copy_list = existing.copy()
+                    copy_list.append(sig.copy())
+                    self.tables_ptr[].local_fn_sigs[sig.name] = copy_list^
+                else:
+                    var fresh = List[DeclSignature]()
+                    fresh.append(sig.copy())
+                    self.tables_ptr[].local_fn_sigs[sig.name] = fresh^
             else:
-                var fresh = List[DeclSignature]()
-                fresh.append(sig.copy())
-                self.local_fn_sigs[sig.name] = fresh^
+                self._overlay_decorators[sig.name] = dec^
+                var found_ov = False
+                if case .some(ref existing) = self._overlay_fn_sigs.find(
+                    sig.name
+                ):
+                    var copy_list = existing.copy()
+                    copy_list.append(sig.copy())
+                    self._overlay_fn_sigs[sig.name] = copy_list^
+                    found_ov = True
+                if not found_ov:
+                    if case .some(ref existing) = self.tables_ptr[].local_fn_sigs.find(
+                        sig.name
+                    ):
+                        var copy_list = existing.copy()
+                        copy_list.append(sig.copy())
+                        self._overlay_fn_sigs[sig.name] = copy_list^
+                    else:
+                        var fresh = List[DeclSignature]()
+                        fresh.append(sig.copy())
+                        self._overlay_fn_sigs[sig.name] = fresh^
         return Optional(sig^)
 
     def _preregister_type_decl(
@@ -11664,6 +12397,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var hdr_info = _extract_type_decl_name_and_params(arena, decl_handle, abs_off)
         var tname = hdr_info[0]
         var gparams = hdr_info[1].copy()
+        var deferred_diags = List[Tuple[String, String, UInt32, UInt32]]()
         var is_enum_or_union = (
             kind == SyntaxKind.DECL_ENUM or kind == SyntaxKind.DECL_UNION
         )
@@ -11675,15 +12409,24 @@ struct _BodyChecker(Deinitable, not Movable):
 
         var mem_map = Dict[String, _MemberInfo]()
         # For `__extension`, merge into any already-known same-file members.
-        if kind == SyntaxKind.DECL_EXTENSION:
-            if case .some(ref existing) = self.local_struct_members.find(tname):
+        var copied_mm = False
+        if len(self._overlay_struct_members) > 0:
+            if case .some(ref existing) = self._overlay_struct_members.find(tname):
                 mem_map = existing.copy()
-        elif case .some(ref existing) = self.local_struct_members.find(tname):
-            mem_map = existing.copy()
+                copied_mm = True
+        if not copied_mm:
+            if case .some(ref existing) = self.tables_ptr[].local_struct_members.find(tname):
+                mem_map = existing.copy()
 
         var life_info = _StructLifeInfo()
-        if case .some(ref ex_li) = self.local_struct_life_infos.find(tname):
-            life_info = ex_li.copy()
+        var copied_li = False
+        if len(self._overlay_struct_life_infos) > 0:
+            if case .some(ref ex_li) = self._overlay_struct_life_infos.find(tname):
+                life_info = ex_li.copy()
+                copied_li = True
+        if not copied_li:
+            if case .some(ref ex_li) = self.tables_ptr[].local_struct_life_infos.find(tname):
+                life_info = ex_li.copy()
         var dec_info = parse_decorators_from_header(arena, decl_handle)
         if _has_explicit_destroy_decorator(arena, decl_handle):
             life_info.destroy_mode = BODY_DESTROY_LINEAR
@@ -11852,24 +12595,48 @@ struct _BodyChecker(Deinitable, not Movable):
                             if cname.byte_length() > 0:
                                 variants.append(cname)
                                 if kind == SyntaxKind.DECL_UNION:
-                                    if not has_case_parens and not to_file_scope:
+                                    if not has_case_parens:
+                                        if self._collect_deferred_type_diags:
+                                            deferred_diags.append(
+                                                (
+                                                    String("E_UNION_CASE_PARENS"),
+                                                    String(
+                                                        t"union case '{cname}' must have parentheses; add '()' for a case without a payload"
+                                                    ),
+                                                    cname_start,
+                                                    cname_end,
+                                                )
+                                            )
+                                        elif not to_file_scope:
+                                            _ = self._emit_error(
+                                                String("E_UNION_CASE_PARENS"),
+                                                String(
+                                                    t"union case '{cname}' must have parentheses; add '()' for a case without a payload"
+                                                ),
+                                                cname_start,
+                                                cname_end,
+                                            )
+                                elif kind == SyntaxKind.DECL_ENUM and has_case_parens:
+                                    if self._collect_deferred_type_diags:
+                                        deferred_diags.append(
+                                            (
+                                                String("E_ENUM_CASE_PAYLOAD"),
+                                                String(
+                                                    t"enum case '{cname}' cannot have a payload; use 'union' instead of 'enum'"
+                                                ),
+                                                cname_start,
+                                                ctoks[1].abs_end,
+                                            )
+                                        )
+                                    elif not to_file_scope:
                                         _ = self._emit_error(
-                                            String("E_UNION_CASE_PARENS"),
+                                            String("E_ENUM_CASE_PAYLOAD"),
                                             String(
-                                                t"union case '{cname}' must have parentheses; add '()' for a case without a payload"
+                                                t"enum case '{cname}' cannot have a payload; use 'union' instead of 'enum'"
                                             ),
                                             cname_start,
-                                            cname_end,
+                                            ctoks[1].abs_end,
                                         )
-                                elif kind == SyntaxKind.DECL_ENUM and has_case_parens and not to_file_scope:
-                                    _ = self._emit_error(
-                                        String("E_ENUM_CASE_PAYLOAD"),
-                                        String(
-                                            t"enum case '{cname}' cannot have a payload; use 'union' instead of 'enum'"
-                                        ),
-                                        cname_start,
-                                        ctoks[1].abs_end,
-                                    )
                                 variant_arities.append(arity)
                 elif ck == SyntaxKind.DECL_FUNC:
                     var msig = self._register_fn_sig(
@@ -11927,7 +12694,10 @@ struct _BodyChecker(Deinitable, not Movable):
                 boff += clen
 
         if tname.byte_length() > 0:
-            self.local_struct_members[tname] = mem_map^
+            if self._mutate_tables:
+                self.tables_ptr[].local_struct_members[tname] = mem_map^
+            else:
+                self._overlay_struct_members[tname] = mem_map^
             var hdr_t_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
             if case .some(htp) = hdr_t_opt:
                 var htoks = List[_FlatTok]()
@@ -11946,23 +12716,41 @@ struct _BodyChecker(Deinitable, not Movable):
                     if cp > hi + 1:
                         var trait_txt = _join_tok_text(arena, htoks, hi + 1, cp)
                         var traits = List[String]()
-                        if case .some(ref ex_t) = self.local_struct_traits.find(tname):
-                            traits = ex_t.copy()
+                        var copied_ex_t = False
+                        if len(self._overlay_struct_traits) > 0:
+                            if case .some(ref ex_t) = self._overlay_struct_traits.find(tname):
+                                traits = ex_t.copy()
+                                copied_ex_t = True
+                        if not copied_ex_t:
+                            if case .some(ref ex_t) = self.tables_ptr[].local_struct_traits.find(tname):
+                                traits = ex_t.copy()
                         self._collect_trait_names_from_text(trait_txt, traits)
                         if (
                             kind == SyntaxKind.DECL_TRAIT
-                            and not to_file_scope
                             and _has_explicit_destroy_decorator(arena, decl_handle)
                             and _has_name(traits, String("Deinitable"))
                         ):
-                            _ = self._emit_error(
-                                String("E_EXPLICIT_DESTROY_DEINITABLE"),
-                                String("@explicit_destroy cannot be used on a trait that conforms to Deinitable"),
-                                abs_off,
-                                htoks[hi].abs_start,
-                            )
+                            if self._collect_deferred_type_diags:
+                                deferred_diags.append(
+                                    (
+                                        String("E_EXPLICIT_DESTROY_DEINITABLE"),
+                                        String("@explicit_destroy cannot be used on a trait that conforms to Deinitable"),
+                                        abs_off,
+                                        htoks[hi].abs_start,
+                                    )
+                                )
+                            elif not to_file_scope:
+                                _ = self._emit_error(
+                                    String("E_EXPLICIT_DESTROY_DEINITABLE"),
+                                    String("@explicit_destroy cannot be used on a trait that conforms to Deinitable"),
+                                    abs_off,
+                                    htoks[hi].abs_start,
+                                )
                         if len(traits) > 0:
-                            self.local_struct_traits[tname] = traits^
+                            if self._mutate_tables:
+                                self.tables_ptr[].local_struct_traits[tname] = traits^
+                            else:
+                                self._overlay_struct_traits[tname] = traits^
                         # Detect `not Deinitable [else "..."]` or `Deinitable where False [else "..."]`.
                         var lin_info = _detect_linear_trait_clause(arena, htoks, hi + 1, cp)
                         if lin_info[0]:
@@ -11970,9 +12758,12 @@ struct _BodyChecker(Deinitable, not Movable):
                             if lin_info[1]:
                                 life_info.custom_else_message = lin_info[1]
             if kind == SyntaxKind.DECL_STRUCT or kind == SyntaxKind.DECL_EXTENSION:
-                self.local_struct_life_infos[tname] = life_info^
+                if self._mutate_tables:
+                    self.tables_ptr[].local_struct_life_infos[tname] = life_info^
+                else:
+                    self._overlay_struct_life_infos[tname] = life_info^
             if is_enum_or_union:
-                self.enum_infos[tname] = _EnumOrUnionInfo(
+                var e_info = _EnumOrUnionInfo(
                     tname,
                     tdecl,
                     variants,
@@ -11980,23 +12771,34 @@ struct _BodyChecker(Deinitable, not Movable):
                     enum_is_exhaustive,
                     variant_arities,
                 )
+                if self._mutate_tables:
+                    self.tables_ptr[].enum_infos[tname] = e_info^
+                else:
+                    self._overlay_enum_infos[tname] = e_info^
             if to_file_scope and kind != SyntaxKind.DECL_EXTENSION:
                 var sym = ctx.intern_sym(tname)
-                self.file_scope_symbols[tname] = LocalBinding(
-                    name=sym,
-                    name_str=tname,
-                    type_id=tty,
-                    type_name=tname,
-                    decl_id=tdecl,
-                    is_mut=False,
-                    is_param=False,
-                    is_comptime=True,
-                    decl_offset=abs_off,
-                    decl_len=arena.child_text_len(decl_handle),
-                    scope_depth=UInt32(0),
-                    is_indeterminate=False,
-                    is_type_value=True,
+                self._set_file_sym(
+                    tname,
+                    LocalBinding(
+                        name=sym,
+                        name_str=tname,
+                        type_id=tty,
+                        type_name=tname,
+                        decl_id=tdecl,
+                        is_mut=False,
+                        is_param=False,
+                        is_comptime=True,
+                        decl_offset=abs_off,
+                        decl_len=arena.child_text_len(decl_handle),
+                        scope_depth=UInt32(0),
+                        is_indeterminate=False,
+                        is_type_value=True,
+                    ),
                 )
+        if self._collect_deferred_type_diags:
+            self.tables_ptr[].top_level_type_infos[abs_off] = _TopLevelTypeInfo(
+                tname, tdecl, is_enum_or_union, gparams, deferred_diags
+            )
         return (tname, tty, tdecl, is_enum_or_union, gparams^)
 
     def _preregister_top_level_decl(
@@ -12084,28 +12886,31 @@ struct _BodyChecker(Deinitable, not Movable):
                             )
                             var has_tbase = tbase.byte_length() > 0
                             if has_tbase:
-                                self.local_alias_targets[nm] = tbase
+                                self._set_local_alias(nm, tbase)
                             elif is_ct and eq_i >= 0 and eq_i + 1 < len(toks):
                                 var raw_rhs = _join_tok_text(arena, toks, eq_i + 1, len(toks))
                                 if _is_conditional_alias_expr(raw_rhs):
-                                    self.local_alias_targets[nm] = raw_rhs
+                                    self._set_local_alias(nm, raw_rhs)
                             var sym = ctx.intern_sym(nm)
                             var ty_nm = tbase if has_tbase else nm
                             var ty = _intern_type_for_name(self.body, ty_nm)
-                            self.file_scope_symbols[nm] = LocalBinding(
-                                name=sym,
-                                name_str=nm,
-                                type_id=ty,
-                                type_name=nm,
-                                decl_id=DeclId.INVALID,
-                                is_mut=not is_ct,
-                                is_param=False,
-                                is_comptime=is_ct,
-                                decl_offset=toks[decl_s].abs_start,
-                                decl_len=toks[decl_s].abs_end - toks[decl_s].abs_start,
-                                scope_depth=UInt32(0),
-                                is_indeterminate=is_ct,
-                                is_type_value=has_tbase,
+                            self._set_file_sym(
+                                nm,
+                                LocalBinding(
+                                    name=sym,
+                                    name_str=nm,
+                                    type_id=ty,
+                                    type_name=nm,
+                                    decl_id=DeclId.INVALID,
+                                    is_mut=not is_ct,
+                                    is_param=False,
+                                    is_comptime=is_ct,
+                                    decl_offset=toks[decl_s].abs_start,
+                                    decl_len=toks[decl_s].abs_end - toks[decl_s].abs_start,
+                                    scope_depth=UInt32(0),
+                                    is_indeterminate=is_ct,
+                                    is_type_value=has_tbase,
+                                ),
                             )
 
     def _check_fn_decl(
@@ -12118,18 +12923,27 @@ struct _BodyChecker(Deinitable, not Movable):
         is_method: Bool = False,
         already_registered: Bool = False,
     ):
-        var sig_opt = self._register_fn_sig(
-            ctx,
-            arena,
-            decl_handle,
-            abs_off,
-            decl_id,
-            add_to_local_fn_sigs=(
-                not is_method
-                and not already_registered
-                and len(self.fn_stack) == 0
-            ),
-        )
+        var sig_opt: Optional[DeclSignature] = None
+        var used_cached_sig = False
+        if len(self.fn_stack) == 0 and not self._collect_deferred_type_diags:
+            if case .some(ref cached_sig) = self.tables_ptr[].top_level_fn_sigs.find(
+                abs_off
+            ):
+                sig_opt = Optional(cached_sig.copy())
+                used_cached_sig = True
+        if not used_cached_sig:
+            sig_opt = self._register_fn_sig(
+                ctx,
+                arena,
+                decl_handle,
+                abs_off,
+                decl_id,
+                add_to_local_fn_sigs=(
+                    not is_method
+                    and not already_registered
+                    and len(self.fn_stack) == 0
+                ),
+            )
         var fn_name = sig_opt.value().name if sig_opt else String("")
         if len(self.fn_stack) > 0 and fn_name.byte_length() > 0:
             self._bind_local(
@@ -12170,14 +12984,15 @@ struct _BodyChecker(Deinitable, not Movable):
         var ret_decl = DeclId.INVALID
         if has_exp_ret and ret_name.byte_length() > 0:
             var rb = _strip_type_params(ret_name)
+            var rb_lidx = self._lookup_local_idx(rb)
             if rb == "Self" and len(self.type_stack) > 0:
                 ref tf = self.type_stack[len(self.type_stack) - 1]
                 ret_ty = tf.type_id
                 ret_decl = tf.decl_id
-            elif case .some(lb) = self._lookup_local(rb):
-                ret_decl = lb.decl_id
+            elif rb_lidx >= 0:
+                ret_decl = self.body.bindings[rb_lidx].decl_id
                 ret_ty = _intern_type_for_name(self.body, ret_name, ret_decl)
-            elif case .some(fb) = self.file_scope_symbols.find(rb):
+            elif case .some(fb) = self._lookup_file_sym(rb):
                 ret_decl = fb.decl_id
                 ret_ty = _intern_type_for_name(self.body, ret_name, ret_decl)
             else:
@@ -12280,7 +13095,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         aty_name = tf.type_name
                         adecl = tf.decl_id
                         a_indet = False
-                    elif case .some(fb) = self.file_scope_symbols.find(ab):
+                    elif case .some(fb) = self._lookup_file_sym(ab):
                         adecl = fb.decl_id
                         a_indet = fb.is_indeterminate
                     else:
@@ -12337,22 +13152,40 @@ struct _BodyChecker(Deinitable, not Movable):
                         var dm_methods = List[String]()
                         var fmetas = List[BodyFieldMeta]()
                         var found_sli = False
-                        if case .some(ref sli) = self.local_struct_life_infos.find(abase):
-                            found_sli = True
-                            if is_owned_arg:
-                                dmode = sli.destroy_mode
-                                cmsg = sli.custom_else_message.copy()
-                                dm_methods = sli.deinit_methods.copy()
-                            for fi in range(len(sli.fields)):
-                                var f_init = not is_out_self
-                                fmetas.append(
-                                    BodyFieldMeta(
-                                        sli.fields[fi][0],
-                                        BODY_DESTROY_TRIVIAL,
-                                        None,
-                                        f_init,
+                        if len(self._overlay_struct_life_infos) > 0:
+                            if case .some(ref sli) = self._overlay_struct_life_infos.find(abase):
+                                found_sli = True
+                                if is_owned_arg:
+                                    dmode = sli.destroy_mode
+                                    cmsg = sli.custom_else_message.copy()
+                                    dm_methods = sli.deinit_methods.copy()
+                                for fi in range(len(sli.fields)):
+                                    var f_init = not is_out_self
+                                    fmetas.append(
+                                        BodyFieldMeta(
+                                            sli.fields[fi][0],
+                                            BODY_DESTROY_TRIVIAL,
+                                            None,
+                                            f_init,
+                                        )
                                     )
-                                )
+                        if not found_sli:
+                            if case .some(ref sli) = self.tables_ptr[].local_struct_life_infos.find(abase):
+                                found_sli = True
+                                if is_owned_arg:
+                                    dmode = sli.destroy_mode
+                                    cmsg = sli.custom_else_message.copy()
+                                    dm_methods = sli.deinit_methods.copy()
+                                for fi in range(len(sli.fields)):
+                                    var f_init = not is_out_self
+                                    fmetas.append(
+                                        BodyFieldMeta(
+                                            sli.fields[fi][0],
+                                            BODY_DESTROY_TRIVIAL,
+                                            None,
+                                            f_init,
+                                        )
+                                    )
                         var init_state = (
                             (found_sli and len(fmetas) == 0)
                             if is_out_self
@@ -12521,14 +13354,34 @@ struct _BodyChecker(Deinitable, not Movable):
         abs_off: UInt32,
         kind: SyntaxKind,
     ):
-        var info = self._preregister_type_decl(
-            ctx, arena, decl_handle, abs_off, kind, to_file_scope=False
-        )
-        var tname = info[0]
-        var tty = info[1]
-        var tdecl = info[2]
-        var is_enum_or_union = info[3]
-        var gparams = info[4].copy()
+        var tname = String("")
+        var tty = TypeId.INVALID
+        var tdecl = DeclId.INVALID
+        var is_enum_or_union = False
+        var gparams = List[Tuple[String, String, UInt32, UInt32]]()
+        var used_cached_type_info = False
+        if not self._collect_deferred_type_diags:
+            if case .some(ref cached_ti) = self.tables_ptr[].top_level_type_infos.find(
+                abs_off
+            ):
+                used_cached_type_info = True
+                tname = cached_ti.tname
+                tdecl = cached_ti.decl_id
+                is_enum_or_union = cached_ti.is_enum_or_union
+                gparams = cached_ti.gparams.copy()
+                tty = _intern_type_for_name(self.body, tname, tdecl)
+                for ddi in range(len(cached_ti.deferred_diags)):
+                    ref dd = cached_ti.deferred_diags[ddi]
+                    _ = self._emit_error(dd[0], dd[1], dd[2], dd[3])
+        if not used_cached_type_info:
+            var info = self._preregister_type_decl(
+                ctx, arena, decl_handle, abs_off, kind, to_file_scope=False
+            )
+            tname = info[0]
+            tty = info[1]
+            tdecl = info[2]
+            is_enum_or_union = info[3]
+            gparams = info[4].copy()
 
         var op_k = CoreOpKind.LIT_STRUCT
         if kind == SyntaxKind.DECL_TRAIT:
@@ -12574,8 +13427,14 @@ struct _BodyChecker(Deinitable, not Movable):
                 arena, decl_handle, "__allow_legacy_any_origin_fields"
             ),
         )
-        if case .some(ref mems) = self.local_struct_members.find(tname):
-            frame.members = mems.copy()
+        if len(self._overlay_struct_members) > 0:
+            if case .some(ref mems) = self._overlay_struct_members.find(tname):
+                frame.members = mems.copy()
+        if len(frame.members) == 0:
+            if case .some(ref mems) = self.tables_ptr[].local_struct_members.find(
+                tname
+            ):
+                frame.members = mems.copy()
         self.type_stack.append(frame^)
         self._push_scope()
 
@@ -12600,9 +13459,9 @@ struct _BodyChecker(Deinitable, not Movable):
             )
         if kind == SyntaxKind.DECL_EXTENSION and tdecl.is_valid():
             var ext_params = List[Tuple[String, String]]()
-            var tsig_res = decl_signature(ctx, tdecl)
-            if tsig_res.is_known():
-                var tsig = tsig_res.value.value().copy()
+            var tsig_idx = self._sig_idx(ctx, tdecl)
+            if self.sig_cache_ptr[].sig_entries[tsig_idx].is_known():
+                ref tsig = self.sig_cache_ptr[].sig_entries[tsig_idx].value.value()
                 for pi in range(len(tsig.params)):
                     ext_params.append((tsig.params[pi].name, tsig.params[pi].type_name))
             # Supplement from target struct CST header so params following `#` comments
@@ -12678,36 +13537,19 @@ struct _BodyChecker(Deinitable, not Movable):
                         var mc = _BodyChecker(
                             file_id=self.file_id,
                             file_path=self.file_path,
-                            line_index=self.line_index,
-                            scope=self.scope,
+                            line_index_ptr=self.line_index_ptr,
+                            tables_ptr=self.tables_ptr,
+                            sig_cache_ptr=self.sig_cache_ptr,
                             options=self.options,
                             cancel=self.cancel,
                             anchor_offset=boff,
                             body_name=tname,
                             fn_decl_id=DeclId.INVALID,
                             has_base_image=self._has_base_image,
-                            prelude_scope=self.prelude_scope,
+                            mutate_tables=False,
                         )
                         mc._is_method_body_root = True
                         mc._emit_method_bodies = True
-                        var mc_fn_sigs = Dict[String, List[DeclSignature]]()
-                        for fn_entry in self.local_fn_sigs.items():
-                            var cleared = List[DeclSignature](capacity=len(fn_entry.value))
-                            for fi in range(len(fn_entry.value)):
-                                var fs = fn_entry.value[fi].copy()
-                                fs.return_type_id = TypeId.INVALID
-                                for ai in range(len(fs.args)):
-                                    fs.args[ai].type_id = TypeId.INVALID
-                                cleared.append(fs^)
-                            mc_fn_sigs[fn_entry.key] = cleared^
-                        mc.local_fn_sigs = mc_fn_sigs^
-                        mc.local_decorators = self.local_decorators.copy()
-                        mc.local_struct_members = self.local_struct_members.copy()
-                        mc.local_struct_life_infos = self.local_struct_life_infos.copy()
-                        mc.local_alias_targets = self.local_alias_targets.copy()
-                        mc.local_struct_traits = self.local_struct_traits.copy()
-                        mc.file_scope_symbols = self.file_scope_symbols.copy()
-                        mc.enum_infos = self.enum_infos.copy()
                         mc.type_stack = List[_TypeCtxFrame](capacity=len(self.type_stack))
                         for tfi in range(len(self.type_stack)):
                             ref src_tf = self.type_stack[tfi]
@@ -12755,9 +13597,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         mc._check_fn_decl(ctx, arena, ch, boff, is_method=True)
                         mc._pop_scope()
                         mc._finalize_ir_contiguity()
-                        self.extra_bodies.append(mc.body.copy())
-                        for ebi in range(len(mc.extra_bodies)):
-                            self.extra_bodies.append(mc.extra_bodies[ebi].copy())
+                        mc^.drain_bodies_into(self.extra_bodies)
                     else:
                         self._check_fn_decl(ctx, arena, ch, boff, is_method=True)
                     pending_allow_legacy = False
@@ -12837,44 +13677,61 @@ def check_body(
             scope = prel_res.value.value().copy()
 
     var has_base = Bool(ctx.state.base_image)
+    var sig_cache = SigMemoCache()
+    var tables = FileSemaTables(
+        file_id=file_id,
+        file_path=fpath,
+        mod_name=mod_name,
+        has_base_image=has_base,
+        scope=scope,
+        prelude_scope=prelude_scope,
+    )
+    var tables_ptr = Pointer(to=tables).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var sig_cache_ptr = Pointer(to=sig_cache).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var li_ptr = Pointer(to=line_index).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var checker = _BodyChecker(
         file_id=file_id,
         file_path=fpath,
-        line_index=line_index,
-        scope=scope,
+        line_index_ptr=li_ptr,
+        tables_ptr=tables_ptr,
+        sig_cache_ptr=sig_cache_ptr,
         options=options,
         cancel=cancel,
         anchor_offset=anchor_offset,
         body_name=mod_name,
         fn_decl_id=DeclId.INVALID,
         has_base_image=has_base,
-        prelude_scope=prelude_scope,
+        mutate_tables=True,
     )
     checker._check_item_node(ctx, gt.arena[], fn_node_handle, anchor_offset)
     checker._finalize_ir_contiguity()
+    _pin_alive(tables)
+    _pin_alive(sig_cache)
+    _pin_alive(line_index)
     if cancel.is_cancelled():
         return AnalysisResult[TypedBody].indeterminate(
             IndeterminateReason.CANCELLED
         )
-    return AnalysisResult[TypedBody].known(checker.body.copy())
+    return AnalysisResult[TypedBody].known(checker^.into_body())
 
 
 # upstream: Mojo/lib/MojoParser/ParserStmts.cpp
-# upstream: Mojo/lib/MojoParser/IREmitter.cpp
-def check_file_bodies_from_tree(
+def prepare_file_sema_tables(
     mut ctx: ResolverContext,
     file_id: FileId,
     tree: GreenTree,
     line_index: FileLineIndex,
     cancel: CancelToken,
-    options: CheckBodyOptions = CheckBodyOptions(),
-) -> Tuple[List[TypedBody], List[Diagnostic]]:
-    """Bidirectionally check every top-level body using an already-parsed `GreenTree`."""
-    var bodies = List[TypedBody]()
-    var all_diags = List[Diagnostic]()
-    if cancel.is_cancelled():
-        return (bodies^, all_diags^)
-
+    options: CheckBodyOptions,
+    mut sig_cache: SigMemoCache,
+) -> FileSemaTables:
+    """Build Pass-1 `FileSemaTables` once for a file (clearing `TypeId`s on signatures)."""
     var fpath = options.file_path
     if fpath.byte_length() == 0:
         if case .some(p) = ctx.state.vfs.path_for_file_id(file_id):
@@ -12898,19 +13755,43 @@ def check_file_bodies_from_tree(
             scope = prel_res.value.value().copy()
 
     var has_base = Bool(ctx.state.base_image)
-    var root = tree.root
+    var tables = FileSemaTables(
+        file_id=file_id,
+        file_path=fpath,
+        mod_name=mod_name,
+        has_base_image=has_base,
+        scope=scope,
+        prelude_scope=prelude_scope,
+    )
+    tables.synced_rev = ctx.db.revision.value
+    sig_cache.sync_revision(ctx.db.revision.value)
+    if cancel.is_cancelled():
+        return tables^
+
+    var li_copy = line_index.copy()
+    var tables_ptr = Pointer(to=tables).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var sig_cache_ptr = Pointer(to=sig_cache).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var li_ptr = Pointer(to=li_copy).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var checker = _BodyChecker(
         file_id=file_id,
         file_path=fpath,
-        line_index=line_index,
-        scope=scope,
+        line_index_ptr=li_ptr,
+        tables_ptr=tables_ptr,
+        sig_cache_ptr=sig_cache_ptr,
         options=options,
         cancel=cancel,
         anchor_offset=UInt32(0),
         body_name=mod_name,
         fn_decl_id=DeclId.INVALID,
         has_base_image=has_base,
-        prelude_scope=prelude_scope,
+        mutate_tables=True,
+        collect_deferred_type_diags=True,
     )
     checker._emit_method_bodies = True
 
@@ -12918,6 +13799,7 @@ def check_file_bodies_from_tree(
     # structs, traits, enums, unions, extensions, comptime aliases, vars,
     # wildcard/relative/multiline imports) so forward references and `_private`
     # sibling decls resolve cleanly in Pass 2.
+    var root = tree.root
     var off = UInt32(0)
     var child_count = tree.arena[].node_child_count(root)
     for i in range(child_count):
@@ -12926,75 +13808,170 @@ def check_file_bodies_from_tree(
         checker._preregister_top_level_decl(ctx, tree.arena[], ch, off)
         off += tlen
 
-    # Pass 2: Check all top-level items (functions, structs, enums, unions, stmts).
-    off = UInt32(0)
+    _pin_alive(tables)
+    _pin_alive(sig_cache)
+    _pin_alive(li_copy)
+
+    # Clear per-body TypeIds on Pass-1 signatures ONCE so Pass-2 bodies never
+    # copy/clear `local_fn_sigs` per function or method.
+    for fn_entry in tables.local_fn_sigs.items():
+        var cleared = List[DeclSignature](capacity=len(fn_entry.value))
+        for fi in range(len(fn_entry.value)):
+            var fs = fn_entry.value[fi].copy()
+            fs.return_type_id = TypeId.INVALID
+            for ai in range(len(fs.args)):
+                fs.args[ai].type_id = TypeId.INVALID
+            cleared.append(fs^)
+        tables.local_fn_sigs[fn_entry.key] = cleared^
+    for off_entry in tables.top_level_fn_sigs.items():
+        var fs = off_entry.value.copy()
+        fs.return_type_id = TypeId.INVALID
+        for ai in range(len(fs.args)):
+            fs.args[ai].type_id = TypeId.INVALID
+        tables.top_level_fn_sigs[off_entry.key] = fs^
+    return tables^
+
+
+# upstream: Mojo/lib/MojoParser/ParserStmts.cpp
+# upstream: Mojo/lib/MojoParser/IREmitter.cpp
+def check_file_bodies_with_tables(
+    mut ctx: ResolverContext,
+    mut tables: FileSemaTables,
+    mut sig_cache: SigMemoCache,
+    tree: GreenTree,
+    line_index: FileLineIndex,
+    cancel: CancelToken,
+    options: CheckBodyOptions = CheckBodyOptions(),
+    min_byte: UInt32 = UInt32(0),
+    max_byte: UInt32 = UInt32.max,
+    only_child_indices: Optional[List[Int]] = None,
+) -> Tuple[List[TypedBody], List[Diagnostic]]:
+    """Run Pass-2 body checking against prebuilt `FileSemaTables` (optionally filtered)."""
+    var bodies = List[TypedBody]()
+    var all_diags = List[Diagnostic]()
+    if cancel.is_cancelled():
+        return (bodies^, all_diags^)
+
+    tables.sync_revision(ctx.db.revision.value)
+    sig_cache.sync_revision(ctx.db.revision.value)
+    var has_idx_filter = Bool(only_child_indices)
+    var idx_filter_set = Set[Int]()
+    if case .some(ref only_list) = only_child_indices:
+        for oi in range(len(only_list)):
+            idx_filter_set.add(only_list[oi])
+    var is_filtered = (
+        has_idx_filter or min_byte > UInt32(0) or max_byte < UInt32.max
+    )
+
+    var li_copy = line_index.copy()
+    var tables_ptr = Pointer(to=tables).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var sig_cache_ptr = Pointer(to=sig_cache).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var li_ptr = Pointer(to=li_copy).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var file_id = tables.file_id
+    var fpath = tables.file_path
+    var mod_name = tables.mod_name
+    var has_base = tables.has_base_image
+    var root = tree.root
+    var child_count = tree.arena[].node_child_count(root)
+
+    var checker = _BodyChecker(
+        file_id=file_id,
+        file_path=fpath,
+        line_index_ptr=li_ptr,
+        tables_ptr=tables_ptr,
+        sig_cache_ptr=sig_cache_ptr,
+        options=options,
+        cancel=cancel,
+        anchor_offset=UInt32(0),
+        body_name=mod_name,
+        fn_decl_id=DeclId.INVALID,
+        has_base_image=has_base,
+        mutate_tables=not is_filtered,
+    )
+    checker._emit_method_bodies = True
+
+    # Pass 2: Check matching top-level items (functions, structs, enums, unions, stmts).
+    var off = UInt32(0)
     for i in range(child_count):
         if cancel.is_cancelled() or checker.stop_for_completion:
             break
         var ch = tree.arena[].node_child_at(root, i)
         var tlen = tree.arena[].child_text_len(ch)
+        if is_filtered:
+            if has_idx_filter and i not in idx_filter_set:
+                off += tlen
+                continue
+            var ch_end = off + tlen
+            var overlaps = (
+                (ch_end > min_byte and off <= max_byte)
+                if tlen > UInt32(0)
+                else (off >= min_byte and off <= max_byte)
+            )
+            if not overlaps:
+                off += tlen
+                continue
         var ck = tree.arena[].child_kind(ch)
         if ck == SyntaxKind.DECL_FUNC:
             var item_checker = _BodyChecker(
                 file_id=file_id,
                 file_path=fpath,
-                line_index=line_index,
-                scope=scope,
+                line_index_ptr=li_ptr,
+                tables_ptr=tables_ptr,
+                sig_cache_ptr=sig_cache_ptr,
                 options=options,
                 cancel=cancel,
                 anchor_offset=off,
                 body_name=mod_name,
                 fn_decl_id=DeclId.INVALID,
                 has_base_image=has_base,
-                prelude_scope=prelude_scope,
+                mutate_tables=False,
             )
             item_checker._emit_method_bodies = True
-            var ic_fn_sigs = Dict[String, List[DeclSignature]]()
-            for fn_entry in checker.local_fn_sigs.items():
-                var cleared = List[DeclSignature](capacity=len(fn_entry.value))
-                for fi in range(len(fn_entry.value)):
-                    var fs = fn_entry.value[fi].copy()
-                    fs.return_type_id = TypeId.INVALID
-                    for ai in range(len(fs.args)):
-                        fs.args[ai].type_id = TypeId.INVALID
-                    cleared.append(fs^)
-                ic_fn_sigs[fn_entry.key] = cleared^
-            item_checker.local_fn_sigs = ic_fn_sigs^
-            item_checker.local_decorators = checker.local_decorators.copy()
-            item_checker.local_struct_members = checker.local_struct_members.copy()
-            item_checker.local_struct_life_infos = checker.local_struct_life_infos.copy()
-            item_checker.local_alias_targets = checker.local_alias_targets.copy()
-            item_checker.local_struct_traits = checker.local_struct_traits.copy()
-            item_checker.file_scope_symbols = checker.file_scope_symbols.copy()
-            item_checker.enum_infos = checker.enum_infos.copy()
             item_checker._check_fn_decl(
                 ctx, tree.arena[], ch, off, already_registered=True
             )
             item_checker._finalize_ir_contiguity()
-            for di in range(len(item_checker.body.diagnostics)):
-                all_diags.append(item_checker.body.diagnostics[di].copy())
-            bodies.append(item_checker.body.copy())
-            for ebi in range(len(item_checker.extra_bodies)):
-                ref eb = item_checker.extra_bodies[ebi]
-                for edi in range(len(eb.diagnostics)):
-                    all_diags.append(eb.diagnostics[edi].copy())
-                bodies.append(eb.copy())
+            item_checker^.drain_into(bodies, all_diags)
         else:
             checker._check_item_node(ctx, tree.arena[], ch, off)
         off += tlen
 
     # Include top-level module body, method bodies, & diagnostics.
     checker._finalize_ir_contiguity()
-    for di in range(len(checker.body.diagnostics)):
-        all_diags.append(checker.body.diagnostics[di].copy())
-    bodies.append(checker.body.copy())
-    for ebi in range(len(checker.extra_bodies)):
-        ref eb = checker.extra_bodies[ebi]
-        for edi in range(len(eb.diagnostics)):
-            all_diags.append(eb.diagnostics[edi].copy())
-        bodies.append(eb.copy())
+    checker^.drain_into(bodies, all_diags)
 
+    _pin_alive(tables)
+    _pin_alive(sig_cache)
+    _pin_alive(li_copy)
     return (bodies^, all_diags^)
+
+
+# upstream: Mojo/lib/MojoParser/ParserStmts.cpp
+# upstream: Mojo/lib/MojoParser/IREmitter.cpp
+def check_file_bodies_from_tree(
+    mut ctx: ResolverContext,
+    file_id: FileId,
+    tree: GreenTree,
+    line_index: FileLineIndex,
+    cancel: CancelToken,
+    options: CheckBodyOptions = CheckBodyOptions(),
+) -> Tuple[List[TypedBody], List[Diagnostic]]:
+    """Bidirectionally check every top-level body using an already-parsed `GreenTree`."""
+    if cancel.is_cancelled():
+        return (List[TypedBody](), List[Diagnostic]())
+    var sig_cache = SigMemoCache()
+    var tables = prepare_file_sema_tables(
+        ctx, file_id, tree, line_index, cancel, options, sig_cache
+    )
+    return check_file_bodies_with_tables(
+        ctx, tables, sig_cache, tree, line_index, cancel, options
+    )
 
 
 # upstream: Mojo/lib/MojoParser/ParserStmts.cpp

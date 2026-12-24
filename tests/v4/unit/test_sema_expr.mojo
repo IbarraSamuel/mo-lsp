@@ -4,7 +4,7 @@ from std.collections import List, Optional
 from std.time import perf_counter_ns
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
-from mo_v4.base import CancelToken, Diagnostic, Severity
+from mo_v4.base import CancelToken, Diagnostic, FileLineIndex, Severity
 from mo_v4.core_ir import CoreOpKind, ERROR_TYPE_ID
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
@@ -18,12 +18,18 @@ from mo_v4.sema_expr import (
     ConversionKind,
     ExprContext,
     ExprDest,
+    FileSemaTables,
     LintConfig,
     can_implicitly_convert_names,
     check_file_bodies,
+    check_file_bodies_from_tree,
+    check_file_bodies_with_tables,
     format_implicit_convert_error,
     format_no_attribute_error,
+    prepare_file_sema_tables,
 )
+from mo_v4.sig import SigMemoCache
+from mo_v4.syntax import PARSE_FULL, SyntaxKind, parse_source
 from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
 
@@ -1323,6 +1329,252 @@ def test_non_ascii_string_literal_regression() raises:
     assert_equal(_count_errors(res[1]), 0, _dump_diags(res[1]))
 
 
+def _diags_equal(a: List[Diagnostic], b: List[Diagnostic]) -> Bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if (
+            a[i].code != b[i].code
+            or a[i].message != b[i].message
+            or a[i].span.start_byte != b[i].span.start_byte
+            or a[i].span.end_byte != b[i].span.end_byte
+            or a[i].severity != b[i].severity
+        ):
+            return False
+    return True
+
+
+def test_file_sema_tables_and_filtered_checking() raises:
+    var src = String(
+        "def ok_fwd() -> Int:\n"
+        "    comptime LocalOnly = Int\n"
+        "    var v: LocalOnly = helper()\n"
+        "    return v\n"
+        "\n"
+        "def helper() -> Int:\n"
+        "    return 42\n"
+        "\n"
+        "def bad_fn() -> Int:\n"
+        '    var x: Int = "oops"\n'
+        "    return x\n"
+        "\n"
+        "struct Pair:\n"
+        "    var a: Int\n"
+        "    def bad_method(self):\n"
+        "        print(self.no_such_field)\n"
+        "\n"
+        "def after_local_alias():\n"
+        "    var z: LocalOnly = 1\n"
+        "    _ = z\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/tables_test.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/tables_test.mojo", src)
+    var tree = parse_source(src, PARSE_FULL)
+    var line_idx = FileLineIndex(src)
+    var opts = CheckBodyOptions(file_path="/ws/tables_test.mojo")
+
+    # 1. Full check via legacy `check_file_bodies_from_tree`.
+    var full_res = check_file_bodies_from_tree(
+        ctx, fid, tree, line_idx, CancelToken.none(), opts
+    )
+    assert_true(_count_errors(full_res[1]) >= 2, _dump_diags(full_res[1]))
+
+    # 2. Full check via `prepare_file_sema_tables` + `check_file_bodies_with_tables`.
+    var sig_cache = SigMemoCache()
+    var tables = prepare_file_sema_tables(
+        ctx, fid, tree, line_idx, CancelToken.none(), opts, sig_cache
+    )
+    var tabled_res = check_file_bodies_with_tables(
+        ctx, tables, sig_cache, tree, line_idx, CancelToken.none(), opts
+    )
+    assert_true(
+        _diags_equal(full_res[1], tabled_res[1]),
+        String(t"mismatch full vs tabled: full={_dump_diags(full_res[1])} tabled={_dump_diags(tabled_res[1])}"),
+    )
+
+    # Locate child indices and byte spans for `bad_fn` and `Pair`.
+    var root = tree.root
+    var bad_fn_idx = -1
+    var bad_fn_start = UInt32(0)
+    var bad_fn_end = UInt32(0)
+    var pair_idx = -1
+    var pair_start = UInt32(0)
+    var pair_end = UInt32(0)
+    var off = UInt32(0)
+    var n_kids = tree.arena[].node_child_count(root)
+    for i in range(n_kids):
+        var ch = tree.arena[].node_child_at(root, i)
+        var tlen = tree.arena[].child_text_len(ch)
+        var ck = tree.arena[].child_kind(ch)
+        if ck == SyntaxKind.DECL_FUNC and bad_fn_idx < 0:
+            # Third top-level DECL_FUNC is `bad_fn` (after `ok_fwd` and `helper`).
+            var chunk = String(src[byte=Int(off) : Int(off + tlen)])
+            if "def bad_fn" in chunk:
+                bad_fn_idx = i
+                bad_fn_start = off
+                bad_fn_end = off + tlen
+        elif ck == SyntaxKind.DECL_STRUCT:
+            pair_idx = i
+            pair_start = off
+            pair_end = off + tlen
+        off += tlen
+    assert_true(bad_fn_idx >= 0, "did not find bad_fn child index")
+    assert_true(pair_idx >= 0, "did not find Pair struct child index")
+
+    # 3. `only_child_indices` filtering to `bad_fn` matches only `bad_fn` diagnostics.
+    var alias_count_before = len(tables.local_alias_targets)
+    var only_bad_fn = List[Int]()
+    only_bad_fn.append(bad_fn_idx)
+    var bad_fn_res = check_file_bodies_with_tables(
+        ctx,
+        tables,
+        sig_cache,
+        tree,
+        line_idx,
+        CancelToken.none(),
+        opts,
+        only_child_indices=Optional(only_bad_fn^),
+    )
+    assert_equal(len(tables.local_alias_targets), alias_count_before)
+    assert_true(_count_errors(bad_fn_res[1]) >= 1, _dump_diags(bad_fn_res[1]))
+    for i in range(len(bad_fn_res[1])):
+        var sb = bad_fn_res[1][i].span.start_byte
+        assert_true(
+            sb >= bad_fn_start and sb < bad_fn_end,
+            String(t"unexpected diag outside bad_fn: {_dump_diags(bad_fn_res[1])}"),
+        )
+
+    # 4. `min_byte..max_byte` filtering to `Pair` matches only `Pair` diagnostics.
+    var pair_res = check_file_bodies_with_tables(
+        ctx,
+        tables,
+        sig_cache,
+        tree,
+        line_idx,
+        CancelToken.none(),
+        opts,
+        min_byte=pair_start,
+        max_byte=pair_end - UInt32(1),
+    )
+    assert_true(_count_errors(pair_res[1]) >= 1, _dump_diags(pair_res[1]))
+    for i in range(len(pair_res[1])):
+        var sb = pair_res[1][i].span.start_byte
+        assert_true(
+            sb >= pair_start and sb < pair_end,
+            String(t"unexpected diag outside Pair: {_dump_diags(pair_res[1])}"),
+        )
+
+    # 5. Re-running `only_child_indices` on both items together matches full diagnostics.
+    var both_idxs = List[Int]()
+    for i in range(n_kids):
+        both_idxs.append(i)
+    var both_res = check_file_bodies_with_tables(
+        ctx,
+        tables,
+        sig_cache,
+        tree,
+        line_idx,
+        CancelToken.none(),
+        opts,
+        only_child_indices=Optional(both_idxs^),
+    )
+    assert_true(
+        _diags_equal(full_res[1], both_res[1]),
+        String(t"mismatch full vs all-index-filtered: {_dump_diags(both_res[1])}"),
+    )
+    # 6. `ok_fwd`'s local `comptime LocalOnly` must NOT leak into `after_local_alias`.
+    assert_false("LocalOnly" in tables.local_alias_targets, "local alias leaked into tables")
+
+
+def test_zero_copy_imports_and_owner_type_cache() raises:
+    var mem = InMemoryFileSystem(working_dir="/ws", fallback_to_os=False)
+    var dep_src = String(
+        "struct Leaf:\n"
+        "    var v: Int\n"
+        "    def __init__(out self, v: Int):\n"
+        "        self.v = v\n"
+        "struct Holder:\n"
+        "    var leaf: Leaf\n"
+        "    def __init__(out self, leaf: Leaf):\n"
+        "        self.leaf = leaf\n"
+        "def _internal_val() -> Int:\n"
+        "    return 7\n"
+        "def pub_val() -> Int:\n"
+        "    return 11\n"
+    )
+    var user_src = String(
+        "import dep\n"
+        "from dep import Holder as H, _internal_val\n"
+        "from dep import *\n"
+        "def use_all(h: H) -> Int:\n"
+        "    from dep import pub_val as pv\n"
+        "    _ = h.leaf.v\n"
+        "    _ = h.leaf.no_such_field\n"
+        "    _ = dep.pub_val()\n"
+        "    _ = _internal_val() + pv() + pub_val()\n"
+        "    return h.leaf.v\n"
+    )
+    mem.write_file("/ws/dep.mojo", dep_src)
+    mem.write_file("/ws/user.mojo", user_src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=None,
+        include_roots=roots^,
+    )
+    var fid = ctx.open_overlay("/ws/user.mojo", user_src)
+    var tree = parse_source(user_src, PARSE_FULL)
+    var lidx = FileLineIndex(user_src)
+    var opts = CheckBodyOptions(file_path="/ws/user.mojo", module_name="user")
+    var sig_cache = SigMemoCache()
+    var tables = prepare_file_sema_tables(
+        ctx, fid, tree, lidx, CancelToken.none(), opts, sig_cache
+    )
+    var res = check_file_bodies_with_tables(
+        ctx, tables, sig_cache, tree, lidx, CancelToken.none(), opts
+    )
+    assert_true(
+        _has_diag_substr(res[1], "no_such_field"),
+        String(t"expected missing field diag on h.leaf.no_such_field: {_dump_diags(res[1])}"),
+    )
+    assert_equal(
+        _count_errors(res[1]),
+        1,
+        String(t"unexpected extra errors: {_dump_diags(res[1])}"),
+    )
+    assert_true(
+        len(tables.owner_type_decl_cache) > 0,
+        "expected owner_type_decl_cache to populate on cross-module field access",
+    )
+    # Revision bump must clear `owner_type_decl_cache`.
+    tables.sync_revision(ctx.db.revision.value + UInt64(1))
+    assert_equal(len(tables.owner_type_decl_cache), 0)
+
+    # `debug_reverify=True` must match normal run and bypass cache writes.
+    ctx.db.debug_reverify = True
+    var rev_res = check_file_bodies_with_tables(
+        ctx, tables, sig_cache, tree, lidx, CancelToken.none(), opts
+    )
+    ctx.db.debug_reverify = False
+    assert_equal(
+        _count_errors(rev_res[1]),
+        _count_errors(res[1]),
+        String(t"debug_reverify mismatch: {_dump_diags(rev_res[1])}"),
+    )
+    assert_equal(len(tables.owner_type_decl_cache), 0)
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -1389,6 +1641,14 @@ def main() raises:
     runner.run(
         "non_ascii_string_literal_regression",
         test_non_ascii_string_literal_regression,
+    )
+    runner.run(
+        "file_sema_tables_and_filtered_checking",
+        test_file_sema_tables_and_filtered_checking,
+    )
+    runner.run(
+        "zero_copy_imports_and_owner_type_cache",
+        test_zero_copy_imports_and_owner_type_cache,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")
