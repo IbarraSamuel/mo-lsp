@@ -515,7 +515,11 @@ def _should_treat_name_indeterminate(
         return True
     if is_optional_type_name(src_base) or is_optional_type_name(dst_base):
         return True
-    if (src_base == "List" or src_base == "Array") and is_span_type_name(dst_base):
+    if (
+        src_base == "List"
+        or src_base == "Array"
+        or is_span_type_name(src_base)
+    ) and is_span_type_name(dst_base):
         return True
     return False
 

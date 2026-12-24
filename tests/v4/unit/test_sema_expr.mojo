@@ -906,6 +906,95 @@ def test_wave5_subwave2_aliases_patterns_and_tuples() raises:
     )
 
 
+def test_wave6_tail_regressions() raises:
+    var traits_src = String(
+        "trait Base:\n"
+        "    def foo(self) -> Int: ...\n"
+        "trait Sub(Base):\n"
+        "    pass\n"
+    )
+    var att_src = String(
+        "struct Attention[\n"
+        "    a: Int,\n"
+        "    # comment between params\n"
+        "    b: Bool = False,\n"
+        "]:\n"
+        "    pass\n"
+    )
+    var dc_src = String(
+        "struct DC[t: Int = 0]:\n"
+        "    comptime Optional[\n"
+        "        t: Int = 0\n"
+        "    ] = Optional[DC[t]]\n"
+        "    comptime NoneValue = Optional[DC[0]](None)\n"
+    )
+    var main_src = String(
+        "from traits import Sub\n"
+        "from att import Attention\n"
+        "from dc import DC\n"
+        "\n"
+        "comptime Gen = __generator_type[label: Int] Int\n"
+        "\n"
+        "struct MyId:\n"
+        "    var raw: UInt32\n"
+        "\n"
+        "comptime BAD_ID: MyId = MyId(0)\n"
+        "\n"
+        "struct Holder:\n"
+        "    var op: MyId  # @0\n"
+        "    def consume(self) -> Tuple[Self, Bool]:\n"
+        "        return (Self(self.op), True)\n"
+        "    @staticmethod\n"
+        "    def deref_self(p: Pointer[Self, MutAnyOrigin]) -> Holder:\n"
+        "        return p[]\n"
+        "\n"
+        "def take_id(x: MyId) -> MyId:\n"
+        "    var y = BAD_ID\n"
+        "    return y\n"
+        "\n"
+        "def bool_check(a: Bool, b: Bool, c: UInt8) -> Tuple[Bool, Bool, Bool, UInt8]:\n"
+        "    var x = a and not b and c == UInt8(58)\n"
+        "    return (x, a, b, c)\n"
+        "\n"
+        "def call_some(x: Some[Sub]) -> Int:\n"
+        "    return x.foo()\n"
+        "\n"
+        "__extension Attention:\n"
+        "    def check_b(self):\n"
+        "        comptime assert not Self.b\n"
+        "\n"
+        "def take_opt_dc(ctx: DC.Optional = DC.NoneValue):\n"
+        "    pass\n"
+        "\n"
+        "def call_opt_dc(ctx: DC):\n"
+        "    take_opt_dc(ctx)\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/traits.mojo", traits_src)
+    mem.write_file("/ws/att.mojo", att_src)
+    mem.write_file("/ws/dc.mojo", dc_src)
+    mem.write_file("/ws/w6_tail.mojo", main_src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/w6_tail.mojo", main_src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        main_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w6_tail.mojo"),
+    )
+    var dumped = _dump_diags(res[1])
+    assert_equal(_count_errors(res[1]), 0, dumped)
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -956,6 +1045,10 @@ def main() raises:
     runner.run(
         "wave5_subwave2_aliases_patterns_and_tuples",
         test_wave5_subwave2_aliases_patterns_and_tuples,
+    )
+    runner.run(
+        "wave6_tail_regressions",
+        test_wave6_tail_regressions,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

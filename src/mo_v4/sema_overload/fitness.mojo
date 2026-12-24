@@ -1124,6 +1124,37 @@ def classify_builtin_conversion_names(
             return NAME_CONV_INDETERMINATE
         return NAME_CONV_INDETERMINATE
 
+    # `@implicit def SIMDLength.__init__(out self, value: Int, /)`
+    # (`stdlib/std/builtin/simd_length.mojo:70`).
+    if src_base == "Int" and dst_base == "SIMDLength":
+        return NAME_CONV_IMPLICIT_CTOR
+
+    # `OpaquePointer` / `MutOpaquePointer` / `ImmOpaquePointer` <-> `Pointer[NoneType, ...]`.
+    var src_is_opaque = (
+        src_base == "OpaquePointer"
+        or src_base == "MutOpaquePointer"
+        or src_base == "ImmOpaquePointer"
+    )
+    var dst_is_opaque = (
+        dst_base == "OpaquePointer"
+        or dst_base == "MutOpaquePointer"
+        or dst_base == "ImmOpaquePointer"
+    )
+    if (
+        src_is_opaque
+        and is_pointer_type_name(dst_base)
+        and extract_first_type_arg(dst_name) == "NoneType"
+    ) or (
+        dst_is_opaque
+        and is_pointer_type_name(src_base)
+        and extract_first_type_arg(src_name) == "NoneType"
+    ):
+        if (src_base == "ImmOpaquePointer" and dst_base == "MutPointer") or (
+            src_base == "ImmPointer" and dst_base == "MutOpaquePointer"
+        ):
+            return NAME_CONV_REJECT
+        return NAME_CONV_ZERO_COST_ALIAS
+
     # Distinct concrete builtin scalars do NOT implicitly convert to each other
     # (`String -> Int`, `Bool -> Int`, `Int -> Bool`, `Float64 -> Int`, etc.).
     if is_known_builtin_scalar_name(src_base) and is_known_builtin_scalar_name(

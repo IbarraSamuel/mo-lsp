@@ -1,7 +1,7 @@
 """V4 checking driver: BaseImage auto-cache, parallel ComputePool batching, and reusable single-file checking.
 
 Layer: `mo_v4.engine` (depends on `base`, `syntax`, `vfs`, `query_db`, `core_ir`,
-`mojoc_base`, `resolve`, `sig`, `sema_expr`, and `perno`).
+`mojoc_base`, `resolve`, `sig`, `interp`, `sema_expr`, and `perno`).
 """
 
 from std.collections import Dict, ImmSpan, List, Optional
@@ -27,6 +27,7 @@ from mo_v4.base import (
     fnv1a_64_u64,
 )
 from mo_v4.core_ir import FLAT_FORMAT_VERSION
+from mo_v4.interp import ComptimeFFIPolicy, InterpConfig
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
     FrozenBaseImage,
@@ -189,6 +190,49 @@ struct CheckerConfig(Copyable, Movable):
         if self.cache_dir.byte_length() > 0:
             return self.cache_dir.copy()
         return default_cache_dir()
+
+    def to_interp_config(
+        self, cancel: CancelToken = CancelToken.none()
+    ) -> InterpConfig:
+        """Build `mo_v4.interp.InterpConfig` from CLI/engine configuration.
+
+        Forces `ComptimeFFIPolicy.DISABLED_CLI` unless `allow_comptime_ffi`
+        (`--allow-comptime-ffi`) is explicitly enabled.
+        """
+        var policy = (
+            ComptimeFFIPolicy.ALLOW_CLI
+            if self.allow_comptime_ffi
+            else ComptimeFFIPolicy.DISABLED_CLI
+        )
+        var triple = (
+            self.target_triple.copy()
+            if self.target_triple.byte_length() > 0
+            else String("x86_64-unknown-linux-gnu")
+        )
+        return InterpConfig(
+            target_triple=triple,
+            defines=_parse_defines_map(self.defines),
+            ffi_policy=policy,
+            loop_unroll_warn_threshold=self.loop_unrolling_warn_threshold,
+            cancel_token=cancel,
+        )
+
+
+def _parse_defines_map(defines: List[String]) -> Dict[String, String]:
+    """Parse repeatable `-D KEY[=VAL]` strings into an `InterpConfig` map."""
+    var out = Dict[String, String]()
+    for i in range(len(defines)):
+        ref raw = defines[i]
+        if raw.byte_length() == 0:
+            continue
+        var eq_pos = raw.find("=")
+        if case .some(idx) = eq_pos:
+            if idx == 0:
+                continue
+            out[String(raw[byte=:idx])] = String(raw[byte = idx + 1 :])
+        else:
+            out[raw.copy()] = String("1")
+    return out^
 
 
 struct BaseImageLoadInfo(Copyable, Movable):
@@ -681,10 +725,12 @@ def _check_file_with_context(
             var fdir = dirname(file_path)
             if fdir.byte_length() > 0:
                 ctx.set_working_dir(fdir)
+        var interp_cfg = config.to_interp_config(cancel)
         var body_opts = CheckBodyOptions(
             enable_lints=False,
             file_path=file_path,
             lint_config=LintConfig(enable_lints=False),
+            interp_config=interp_cfg,
         )
         var body_res = check_file_bodies(
             ctx, file_id, source_text, cancel, body_opts
@@ -868,6 +914,7 @@ struct CheckerEngine(Deinitable, not Movable):
     """Reusable checking engine owning mmap `FrozenBaseImage` and `ResolverContext`."""
 
     var config: CheckerConfig
+    var interp_config: InterpConfig
     var base_image_info: BaseImageLoadInfo
     var resolver: ResolverContext
     var diags: DiagnosticEngine
@@ -882,7 +929,9 @@ struct CheckerEngine(Deinitable, not Movable):
         var roots = config.include_roots.copy()
         var disable_pre = config.disable_prebuilt_packages
         var img = info.image
+        var interp_cfg = config.to_interp_config()
         self.config = config^
+        self.interp_config = interp_cfg^
         self.base_image_info = info^
         self.resolver = ResolverContext(
             VfsStore(OsFileSystem()),
@@ -901,7 +950,9 @@ struct CheckerEngine(Deinitable, not Movable):
     ):
         var roots = config.include_roots.copy()
         var disable_pre = config.disable_prebuilt_packages
+        var interp_cfg = config.to_interp_config()
         self.config = config^
+        self.interp_config = interp_cfg^
         self.base_image_info = BaseImageLoadInfo(image=base_image)
         self.resolver = ResolverContext(
             vfs^,

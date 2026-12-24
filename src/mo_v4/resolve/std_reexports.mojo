@@ -160,6 +160,8 @@ def std_package_reexports(package_name: String) -> List[PreludeReexport]:
         _add_pr(out, "std.bit.bit", "prev_power_of_two")
         _add_pr(out, "std.bit.bit", "rotate_bits_left")
         _add_pr(out, "std.bit.bit", "rotate_bits_right")
+    elif package_name == "std.builtin.tuple":
+        _add_pr(out, "std.builtin._enum", "__TupleLike")
     elif package_name == "std.collections":
         _add_pr(out, "std.collections.binary_heap", "BinaryHeap")
         _add_pr(out, "std.collections.bitset", "BitSet")

@@ -26,6 +26,7 @@ from std.collections import Dict, List, Optional
 
 from mo_v4.base import (
     AnalysisResult,
+    AnalysisStatus,
     CancelToken,
     DeclId,
     DiagId,
@@ -66,6 +67,16 @@ from mo_v4.resolve import (
     module_scope,
     resolve_path,
 )
+from mo_v4.interp import (
+    ComptimeValue,
+    ComptimeValueKind,
+    ComptimeValueStore,
+    InterpConfig,
+    eval_binary_arith,
+    eval_cmp,
+    eval_comptime_decl,
+    eval_unary_arith,
+)
 from mo_v4.sema_infer import InferenceState
 from mo_v4.sema_overload import (
     CallOperand,
@@ -78,6 +89,7 @@ from mo_v4.sig import (
     ArgSig,
     DeclSignature,
     ParamSig,
+    PassingKind,
     StructLayout,
     build_decl_signature_from_cst,
     decl_signature,
@@ -102,6 +114,7 @@ from mo_v4.sema_expr.conversions import (
     ExprDestKind,
     PatternDeclKind,
     can_implicitly_convert,
+    can_implicitly_convert_names,
     format_bare_raise_error,
     format_break_outside_loop_error,
     format_cannot_raise_error,
@@ -147,6 +160,7 @@ struct CheckBodyOptions(Copyable, Movable):
     var max_expr_nesting_depth: Int
     var file_path: String
     var module_name: String
+    var interp_config: InterpConfig
 
     def __init__(
         out self,
@@ -159,6 +173,7 @@ struct CheckBodyOptions(Copyable, Movable):
         module_name: String = "",
         lint_config: LintConfig = LintConfig(),
         max_expr_nesting_depth: Int = 1000,
+        interp_config: InterpConfig = InterpConfig.default_lsp(),
     ):
         self.enable_lints = enable_lints
         var lc = lint_config.copy()
@@ -172,6 +187,7 @@ struct CheckBodyOptions(Copyable, Movable):
         self.max_expr_nesting_depth = max_expr_nesting_depth
         self.file_path = file_path
         self.module_name = module_name
+        self.interp_config = interp_config.copy()
 
 
 
@@ -206,7 +222,9 @@ struct _ExprVal(Copyable, Movable):
     var overload_group: List[DeclId]
     var is_callable_fn: Bool
     var is_method: Bool
+    var is_bound_method: Bool
     var is_parametric: Bool
+    var explicit_type_arg_count: Int
 
     def __init__(
         out self,
@@ -227,7 +245,9 @@ struct _ExprVal(Copyable, Movable):
         overload_group: List[DeclId] = List[DeclId](),
         is_callable_fn: Bool = False,
         is_method: Bool = False,
+        is_bound_method: Bool = False,
         is_parametric: Bool = False,
+        explicit_type_arg_count: Int = 0,
     ):
         self.type_id = type_id
         self.type_name = type_name
@@ -246,7 +266,9 @@ struct _ExprVal(Copyable, Movable):
         self.overload_group = overload_group.copy()
         self.is_callable_fn = is_callable_fn
         self.is_method = is_method
+        self.is_bound_method = is_bound_method
         self.is_parametric = is_parametric
+        self.explicit_type_arg_count = explicit_type_arg_count
 
 
     @staticmethod
@@ -291,6 +313,7 @@ struct _FnFrame(Copyable, Movable):
     var ret_type_name: String
     var ret_decl: DeclId
     var has_explicit_return: Bool
+    var has_named_out: Bool
     var raises: Bool
     var raises_type: TypeId
     var is_async: Bool
@@ -301,6 +324,7 @@ struct _FnFrame(Copyable, Movable):
     var loop_depth: Int
     var try_depth: Int
     var except_depth: Int
+    var where_traits: List[Tuple[String, String]]
 
     def __init__(
         out self,
@@ -308,17 +332,20 @@ struct _FnFrame(Copyable, Movable):
         ret_type_name: String = "",
         ret_decl: DeclId = DeclId.INVALID,
         has_explicit_return: Bool = False,
+        has_named_out: Bool = False,
         raises: Bool = False,
         raises_type: TypeId = TypeId.INVALID,
         is_async: Bool = False,
         is_init: Bool = False,
         decl_offset: UInt32 = UInt32(0),
         decl_len: UInt32 = UInt32(0),
+        where_traits: List[Tuple[String, String]] = List[Tuple[String, String]](),
     ):
         self.ret_type = ret_type
         self.ret_type_name = ret_type_name
         self.ret_decl = ret_decl
         self.has_explicit_return = has_explicit_return
+        self.has_named_out = has_named_out
         self.raises = raises
         self.raises_type = raises_type
         self.is_async = is_async
@@ -329,6 +356,7 @@ struct _FnFrame(Copyable, Movable):
         self.loop_depth = 0
         self.try_depth = 0
         self.except_depth = 0
+        self.where_traits = where_traits.copy()
 
 
 
@@ -794,19 +822,125 @@ def _split_top_level_commas(
     var out = List[Tuple[Int, Int]]()
     var seg_start = start
     var depth = 0
+    var in_lambda_header = False
     for i in range(start, end):
         var k = toks[i].kind
         if k.is_open_delim():
             depth += 1
         elif k.is_close_delim() and depth > 0:
             depth -= 1
-        elif k == SyntaxKind.COMMA and depth == 0:
-            if i > seg_start:
-                out.append((seg_start, i))
-            seg_start = i + 1
+        elif depth == 0:
+            if k == SyntaxKind.KW_LAMBDA:
+                in_lambda_header = True
+            elif k == SyntaxKind.COLON and in_lambda_header:
+                in_lambda_header = False
+            elif k == SyntaxKind.COMMA and not in_lambda_header:
+                if i > seg_start:
+                    out.append((seg_start, i))
+                seg_start = i + 1
     if seg_start < end:
         out.append((seg_start, end))
     return out^
+
+
+def _is_ident_byte_local(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or b == UInt8(ord("_"))
+    )
+
+
+def _type_mentions_param_name(type_name: String, param_name: String) -> Bool:
+    """Return True if `type_name` contains `param_name` as a non-member identifier token."""
+    if param_name.byte_length() == 0 or type_name.byte_length() == 0:
+        return False
+    var bs = type_name.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        if not _is_ident_byte_local(bs[i]):
+            i += 1
+            continue
+        var prev_is_dot = i > 0 and bs[i - 1] == UInt8(ord("."))
+        var s = i
+        while i < n and _is_ident_byte_local(bs[i]):
+            i += 1
+        if not prev_is_dot and String(type_name[byte=s:i]) == param_name:
+            return True
+    return False
+
+
+def _binop_dunder_name(k: SyntaxKind) -> StaticString:
+    if k == SyntaxKind.PLUS:
+        return "__add__"
+    if k == SyntaxKind.MINUS:
+        return "__sub__"
+    if k == SyntaxKind.STAR:
+        return "__mul__"
+    if k == SyntaxKind.SLASH:
+        return "__truediv__"
+    if k == SyntaxKind.SLASH_SLASH:
+        return "__floordiv__"
+    if k == SyntaxKind.PERCENT:
+        return "__mod__"
+    if k == SyntaxKind.STAR_STAR:
+        return "__pow__"
+    if k == SyntaxKind.AT:
+        return "__matmul__"
+    if k == SyntaxKind.AMP:
+        return "__and__"
+    if k == SyntaxKind.PIPE:
+        return "__or__"
+    if k == SyntaxKind.CARET:
+        return "__xor__"
+    if k == SyntaxKind.LSHIFT:
+        return "__lshift__"
+    if k == SyntaxKind.RSHIFT:
+        return "__rshift__"
+    return ""
+
+
+def _parse_literal_value_type_name(val_text: String) -> String:
+    """Infer primitive type name from an exact literal `alias_value` string (e.g. `False`, `128`)."""
+    var v = _trim(val_text)
+    if v == "True" or v == "False":
+        return String("Bool")
+    if v == "None":
+        return String("None")
+    var bs = v.as_bytes()
+    var n = len(bs)
+    if n == 0:
+        return String("")
+    if (bs[0] == UInt8(ord('"')) and bs[n - 1] == UInt8(ord('"'))) or (
+        bs[0] == UInt8(ord("'")) and bs[n - 1] == UInt8(ord("'"))
+    ):
+        if n >= 2:
+            return String("StringLiteral")
+    var i = 0
+    if bs[0] == UInt8(ord("-")) or bs[0] == UInt8(ord("+")):
+        i = 1
+    if i >= n:
+        return String("")
+    var has_digit = False
+    var has_dot = False
+    while i < n:
+        var b = bs[i]
+        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+            has_digit = True
+        elif b == UInt8(ord("_")):
+            pass
+        elif b == UInt8(ord(".")) and not has_dot:
+            has_dot = True
+        elif (b == UInt8(ord("x")) or b == UInt8(ord("X")) or b == UInt8(ord("b")) or b == UInt8(ord("B"))) and i == 1:
+            return String("IntLiteral")
+        else:
+            return String("")
+        i += 1
+    if not has_digit:
+        return String("")
+    return String("FloatLiteral") if has_dot else String("IntLiteral")
 
 
 def _join_tok_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> String:
@@ -821,9 +955,15 @@ def _join_tok_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> S
                 or prev_k == SyntaxKind.ARROW
             ):
                 out += " "
-            elif cur_k == SyntaxKind.ARROW or cur_k == SyntaxKind.PIPE:
-                out += " "
-            elif prev_k == SyntaxKind.PIPE:
+            elif (
+                cur_k == SyntaxKind.ARROW
+                or cur_k == SyntaxKind.PIPE
+                or cur_k == SyntaxKind.KW_IF
+                or cur_k == SyntaxKind.KW_ELSE
+                or prev_k == SyntaxKind.PIPE
+                or prev_k == SyntaxKind.KW_IF
+                or prev_k == SyntaxKind.KW_ELSE
+            ):
                 out += " "
         out += _node_text(arena, toks[i].handle)
     return _trim(out)
@@ -842,8 +982,39 @@ def _is_mlir_intrinsic_name(name: String) -> Bool:
 
 
 def _strip_outer_parens(name: String) -> String:
-    """Strip balanced outer parentheses `(...)` from a type display string."""
-    var cur = _trim(name)
+    """Strip trailing `# ...` comments and balanced outer parentheses `(...)` from a type display string."""
+    var raw = name
+    if "#" in raw:
+        var rbs = raw.as_bytes()
+        var in_sq = False
+        var in_dq = False
+        var in_bt = False
+        var in_comment = False
+        var cleaned = String("")
+        var run_start = 0
+        for i in range(len(rbs)):
+            var c = rbs[i]
+            if in_comment:
+                if c == UInt8(ord("\n")):
+                    in_comment = False
+                    run_start = i
+                continue
+            if c == UInt8(ord("\\")) and (in_sq or in_dq) and i + 1 < len(rbs):
+                continue
+            if c == UInt8(ord("'")) and not in_dq and not in_bt:
+                in_sq = not in_sq
+            elif c == UInt8(ord("\"")) and not in_sq and not in_bt:
+                in_dq = not in_dq
+            elif c == UInt8(ord("`")) and not in_sq and not in_dq:
+                in_bt = not in_bt
+            elif c == UInt8(ord("#")) and not in_sq and not in_dq and not in_bt:
+                if i > run_start:
+                    cleaned += String(raw[byte=run_start:i])
+                in_comment = True
+        if not in_comment and len(rbs) > run_start:
+            cleaned += String(raw[byte=run_start : len(rbs)])
+        raw = cleaned^
+    var cur = _trim(raw)
     while cur.byte_length() >= 2:
         var bs = cur.as_bytes()
         if bs[0] != UInt8(ord("(")) or bs[len(bs) - 1] != UInt8(ord(")")):
@@ -866,105 +1037,352 @@ def _strip_outer_parens(name: String) -> String:
     return cur
 
 
-def _unwrap_known_stdlib_alias_base(base_name: String) -> String:
-    """Map Mojo 1.3.0 stdlib type aliases to their owning struct for member lookup.
+def _is_conditional_alias_expr(raw_expr: String) -> Bool:
+    """Return True if `raw_expr` contains a top-level ternary `if ... else ...`."""
+    var s = _strip_outer_parens(raw_expr)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    for i in range(n):
+        var c = bs[i]
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+        elif (
+            depth == 0
+            and i + 4 <= n
+            and bs[i] == UInt8(ord(" "))
+            and bs[i + 1] == UInt8(ord("i"))
+            and bs[i + 2] == UInt8(ord("f"))
+            and bs[i + 3] == UInt8(ord(" "))
+        ):
+            return True
+    return False
 
-    `FrozenBaseImage` does not always preserve `trec.decl_id` across alias chains
-    such as `UInt32 -> Scalar[DType.uint32] -> SIMD[DType.uint32, 1]`. Display
-    names stay alias-preserving; this is consulted only as a fallback when direct
-    `lookup_member` on the alias finds zero hits.
+
+def _split_type_args_str(raw_type: String) -> List[String]:
+    """Split top-level comma-separated arguments inside `Head[A, B, ...]`, returning `[]` if none."""
+    var out = List[String]()
+    var s = _strip_outer_parens(raw_type)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var lb = -1
+    var d0 = 0
+    for i in range(n):
+        var c = bs[i]
+        if c == UInt8(ord("[")):
+            if d0 == 0:
+                lb = i
+                break
+            d0 += 1
+        elif c == UInt8(ord("(")) or c == UInt8(ord("{")):
+            d0 += 1
+        elif c == UInt8(ord(")")) or c == UInt8(ord("}")) or c == UInt8(ord("]")):
+            if d0 > 0:
+                d0 -= 1
+    if lb < 0 or n <= lb + 1 or bs[n - 1] != UInt8(ord("]")):
+        return out^
+    var depth = 0
+    var seg_s = lb + 1
+    for i in range(lb + 1, n - 1):
+        var c = bs[i]
+        if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
+            depth += 1
+        elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+        elif c == UInt8(ord(",")) and depth == 0:
+            var part = _trim(StringSpan(unsafe_from_utf8=bs[seg_s:i]))
+            if part.byte_length() > 0:
+                out.append(part)
+            seg_s = i + 1
+    if seg_s < n - 1:
+        var last = _trim(StringSpan(unsafe_from_utf8=bs[seg_s : n - 1]))
+        if last.byte_length() > 0:
+            out.append(last)
+    return out^
+
+
+def _unwrap_metatype_wrapper(raw_expr: String) -> String:
+    """Peel balanced `type[...]` metatype wrapper(s) to expose the inner type expression."""
+    var cur = _strip_outer_parens(raw_expr)
+    for _ in range(4):
+        if cur.byte_length() > 6 and String(cur[byte=0:5]) == "type[":
+            var bs = cur.as_bytes()
+            if bs[len(bs) - 1] == UInt8(ord("]")):
+                cur = _strip_outer_parens(
+                    _trim(StringSpan(unsafe_from_utf8=bs[5 : len(bs) - 1]))
+                )
+                continue
+        break
+    return cur
+
+
+def _extract_alias_target_head(raw_expr: String) -> String:
+    """Extract the base type/symbol name from an alias RHS expression, or `\"\"` if conditional/non-named."""
+    var s = _unwrap_metatype_wrapper(raw_expr)
+    if s.byte_length() == 0 or _is_conditional_alias_expr(s):
+        return String("")
+    var cand = _strip_type_params(s)
+    if (
+        cand.byte_length() == 0
+        or cand == "type"
+        or cand == "AnyType"
+    ):
+        return String("")
+    var cbs = cand.as_bytes()
+    # Reject expressions containing operators/whitespace after stripping type params.
+    for i in range(len(cbs)):
+        var c = cbs[i]
+        var ok = (
+            (c >= UInt8(ord("a")) and c <= UInt8(ord("z")))
+            or (c >= UInt8(ord("A")) and c <= UInt8(ord("Z")))
+            or (c >= UInt8(ord("0")) and c <= UInt8(ord("9")))
+            or c == UInt8(ord("_"))
+            or c == UInt8(ord("."))
+        )
+        if not ok:
+            return String("")
+    return cand
+
+
+def _resolve_alias_target_step_decl(
+    mut ctx: ResolverContext, decl_id: DeclId
+) -> Tuple[String, DeclId]:
+    """Resolve one alias hop returning `(full_target_type_str, target_decl_id)`.
+
+    Follows `FrozenBaseImage` `FlatTypeRecord` links (`METATYPE` / `ALIAS_REF` ->
+    target `STRUCT`/`TRAIT`/`ENUM`/`UNION`/`SIMD`/`ALIAS_REF`) with zero name maps,
+    and falls back to `decl_signature` (`alias_value` / `alias_type`) for source decls.
     """
-    if (
-        base_name == "Scalar"
-        or base_name == "Int"
-        or base_name == "UInt"
-        or base_name == "Byte"
-        or base_name == "Index"
-        or base_name == "SIMDLength"
-        or base_name == "Int8"
-        or base_name == "Int16"
-        or base_name == "Int32"
-        or base_name == "Int64"
-        or base_name == "Int128"
-        or base_name == "Int256"
-        or base_name == "UInt8"
-        or base_name == "UInt16"
-        or base_name == "UInt32"
-        or base_name == "UInt64"
-        or base_name == "UInt128"
-        or base_name == "UInt256"
-        or base_name == "Float16"
-        or base_name == "Float32"
-        or base_name == "Float64"
-        or base_name == "BFloat16"
-        or base_name == "Float4_e2m1fn"
-        or base_name == "Float8_e4m3fn"
-        or base_name == "Float8_e4m3fnuz"
-        or base_name == "Float8_e5m2"
-        or base_name == "Float8_e5m2fnuz"
-        or base_name == "Float8_e8m0fnu"
-    ):
-        return String("SIMD")
-    if base_name == "ImmSpan" or base_name == "MutSpan":
-        return String("Span")
-    if (
-        base_name == "ImmPointer"
-        or base_name == "MutPointer"
-        or base_name == "UnsafePointer"
-        or base_name == "OutParam"
-        or base_name == "OpaquePointer"
-        or base_name == "ImmOpaquePointer"
-        or base_name == "MutOpaquePointer"
-    ):
-        return String("Pointer")
-    if base_name == "reflect":
-        return String("Reflected")
-    if (
-        base_name == "StaticString"
-        or base_name == "ImmStringSlice"
-        or base_name == "MutStringSlice"
-        or base_name == "StringSlice"
-        or base_name == "ImmStringSpan"
-        or base_name == "MutStringSpan"
-    ):
-        return String("StringSpan")
+    if not decl_id.is_valid():
+        return (String(""), DeclId.INVALID)
+
+    # 1. Unified base-image `FlatTypeRecord` alias graph (handles `Int`, `UInt32`,
+    #    `Float64`, `Scalar`, `Byte`, `c_int`, `ImmSpan`, `MutPointer`, `StaticString`,
+    #    `reflect`, `DynamicCoord`, etc. with zero hardcoded names!).
+    if ctx.state.base_image:
+        var bidx = INVALID_RAW_ID
+        if case .some(ref bind) = ctx.state._decl_bindings.find(decl_id):
+            bidx = bind.base_decl_idx
+        if bidx != INVALID_RAW_ID:
+            var img = ctx.state.base_image.value()
+            if case .some(drec) = img.decl_record(bidx):
+                if drec.kind != CoreDeclKind.ALIAS.code:
+                    return (String(""), DeclId.INVALID)
+                var tid = drec.type_id
+                var self_name = String(img.get_str(drec.name_sym))
+                for _ in range(8):
+                    if tid == INVALID_RAW_ID:
+                        break
+                    if case .some(tr) = img.type_record(tid):
+                        var tk = CoreTypeKind(tr.kind)
+                        # Peel `type[T]` metatype wrapper.
+                        if tk == CoreTypeKind.META_TYPE and tr.primary_type != INVALID_RAW_ID and tr.primary_type != tid:
+                            tid = tr.primary_type
+                            continue
+                        # Peel self-referential `ALIAS_REF` (e.g. `Int -> ALIAS_REF(Int) -> SIMD[DType.int, 1]`).
+                        if tk == CoreTypeKind.ALIAS_REF:
+                            if tr.decl_id != INVALID_RAW_ID and tr.decl_id != bidx:
+                                var target_did = DeclId.INVALID
+                                if case .some(td) = ctx.state._register_base_decl(tr.decl_id):
+                                    target_did = td.decl_id
+                                return (img.format_type(tid), target_did)
+                            if tr.primary_type != INVALID_RAW_ID and tr.primary_type != tid:
+                                tid = tr.primary_type
+                                continue
+                            break
+                        if tk == CoreTypeKind.SIMD:
+                            var simd_did = DeclId.INVALID
+                            if tr.decl_id != INVALID_RAW_ID:
+                                if case .some(td) = ctx.state._register_base_decl(tr.decl_id):
+                                    simd_did = td.decl_id
+                            return (img.format_type(tid), simd_did)
+                        if (
+                            tk == CoreTypeKind.STRUCT
+                            or tk == CoreTypeKind.TRAIT
+                            or tk == CoreTypeKind.ENUM
+                            or tk == CoreTypeKind.UNION
+                        ):
+                            var owner_did = DeclId.INVALID
+                            if tr.decl_id != INVALID_RAW_ID and tr.decl_id != bidx:
+                                if case .some(td) = ctx.state._register_base_decl(tr.decl_id):
+                                    owner_did = td.decl_id
+                            return (img.format_type(tid), owner_did)
+                    break
+                # Fall back to `value_expr` if non-self-referential.
+                if drec.value_expr != INVALID_RAW_ID:
+                    var aval = _unwrap_metatype_wrapper(
+                        img.format_param_expr(drec.value_expr, quote_strings=False)
+                    )
+                    if aval.byte_length() > 0 and _strip_type_params(aval) != self_name:
+                        return (aval, DeclId.INVALID)
+                return (String(""), DeclId.INVALID)
+
+    # 2. Source declaration fallback via `decl_signature`.
+    var sig_o = decl_signature(ctx, decl_id)
+    if not sig_o.is_known():
+        return (String(""), DeclId.INVALID)
+    var so = sig_o.value.value().copy()
+    if so.kind != CoreDeclKind.ALIAS:
+        return (String(""), DeclId.INVALID)
+    if so.alias_value.byte_length() > 0:
+        var av = _unwrap_metatype_wrapper(so.alias_value)
+        if av != so.name:
+            return (av, DeclId.INVALID)
+    if so.alias_type.byte_length() > 0:
+        var at = _unwrap_metatype_wrapper(so.alias_type)
+        if at != so.name:
+            return (at, DeclId.INVALID)
+    # Fallback for multiline source aliases (`comptime Optional[\n  ...\n] = Optional[DeviceContext[target]]`)
+    # where `sig/builder.mojo` returns empty `alias_value` and `alias_type`.
+    if case .some(ref sbind) = ctx.state._decl_bindings.find(decl_id):
+        if sbind.file_id.is_valid() and sbind.item_idx >= 0:
+            if case .some(ref sit) = ctx.state._item_trees.find(sbind.file_id):
+                var s_idx = Int(sbind.item_idx)
+                if s_idx < len(sit.items):
+                    if case .some(ref sgt) = ctx.state._green_trees.find(sbind.file_id):
+                        var shdr_opt = _find_child(
+                            sgt.arena[],
+                            sit.items[s_idx].node_handle,
+                            SyntaxKind.HEADER,
+                        )
+                        if case .some(shp) = shdr_opt:
+                            var stoks = List[_FlatTok]()
+                            _collect_leaf_non_trivia(
+                                sgt.arena[], shp[0], UInt32(0), stoks, True
+                            )
+                            var eq_i = _find_top_level_tok(
+                                stoks, 0, len(stoks), SyntaxKind.EQUAL
+                            )
+                            if eq_i >= 0 and eq_i + 1 < len(stoks):
+                                var rhs_s = _unwrap_metatype_wrapper(
+                                    _join_tok_text(
+                                        sgt.arena[], stoks, eq_i + 1, len(stoks)
+                                    )
+                                )
+                                if rhs_s.byte_length() > 0 and rhs_s != so.name:
+                                    return (rhs_s, DeclId.INVALID)
+    return (String(""), DeclId.INVALID)
+
+
+def _resolve_alias_target_once(mut ctx: ResolverContext, decl_id: DeclId) -> String:
+    """Read the direct target expression of a `CoreDeclKind.ALIAS` declaration."""
+    return _resolve_alias_target_step_decl(ctx, decl_id)[0]
+
+
+def _base_alias_declared_type(mut ctx: ResolverContext, decl_id: DeclId) -> String:
+    """Read the declared type annotation of an ALIAS decl from `FrozenBaseImage` or source CST.
+
+    `sig/builder.mojo` blanks `sig.alias_type` whenever `d.value_expr != INVALID`
+    and skips `: Type` on source parameterized `comptime` aliases like
+    `is_trivially_deinitable[T: AnyType]: Bool = ...`.
+    """
+    if not decl_id.is_valid():
+        return String("")
+    var bidx = INVALID_RAW_ID
+    var fid = FileId.INVALID
+    var mod_name = String("")
+    var sym_id = SymId.INVALID
+    if case .some(ref bind) = ctx.state._decl_bindings.find(decl_id):
+        bidx = bind.base_decl_idx
+        fid = bind.file_id
+        mod_name = bind.module_name
+        sym_id = bind.name_sym
+    if bidx != INVALID_RAW_ID and ctx.state.base_image:
+        var img = ctx.state.base_image.value()
+        if case .some(drec) = img.decl_record(bidx):
+            if drec.kind == CoreDeclKind.ALIAS.code and drec.type_id != INVALID_RAW_ID:
+                return _unwrap_metatype_wrapper(img.format_type(drec.type_id))
+    # Fallback for source-loaded decls (`-I stdlib` shadows `.moimg` with source):
+    # look up matching `ItemTree` entry's `DECL_COMPTIME`/`DECL_ALIAS` header `: Type`.
+    if fid.is_valid() and sym_id.is_valid():
+        var item_idx_i = -1
+        if case .some(ref bind) = ctx.state._decl_bindings.find(decl_id):
+            item_idx_i = Int(bind.item_idx)
+        if case .some(ref it) = ctx.state._item_trees.find(fid):
+            var match_idx = -1
+            if item_idx_i >= 0 and item_idx_i < len(it.items):
+                match_idx = item_idx_i
+            else:
+                for ii in range(len(it.items)):
+                    ref entry = it.items[ii]
+                    if (
+                        entry.kind == ItemKind.COMPTIME
+                        or entry.kind == ItemKind.ALIAS
+                    ) and entry.name == sym_id:
+                        match_idx = ii
+                        break
+            if match_idx >= 0:
+                var start_off = Int(it.items[match_idx].anchor_rel_offset)
+                var ft_opt = ctx.state.vfs.read(fid)
+                if ft_opt:
+                    var src_arc = ft_opt.value()
+                    ref src = src_arc.get().text()
+                    var sb = src.as_bytes()
+                    var n = len(sb)
+                    if start_off >= 0 and start_off < n:
+                        var limit = min(n, start_off + 512)
+                        var d = 0
+                        var eq_p = -1
+                        var col_p = -1
+                        for si in range(start_off, limit):
+                            var b = sb[si]
+                            if b == UInt8(ord("[")) or b == UInt8(ord("(")) or b == UInt8(ord("{")):
+                                d += 1
+                            elif (b == UInt8(ord("]")) or b == UInt8(ord(")")) or b == UInt8(ord("}"))) and d > 0:
+                                d -= 1
+                            elif d == 0:
+                                if b == UInt8(ord("=")):
+                                    eq_p = si
+                                    break
+                                elif b == UInt8(ord(":")):
+                                    col_p = si
+                                elif b == UInt8(ord("\n")):
+                                    break
+                        if col_p >= 0 and eq_p > col_p + 1:
+                            return _trim(String(src[byte=col_p + 1 : eq_p]))
+    _ = mod_name
     return String("")
 
 
-def _unwrap_c_numeric_alias(name: String) -> String:
-    """Unwrap POSIX/C integer and float typedef aliases for implicit conversions."""
-    if name == "c_int" or name == "c_pid_t" or name == "pid_t":
-        return String("Int32")
-    if name == "c_uint" or name == "in_addr_t":
-        return String("UInt32")
-    if name == "c_short":
-        return String("Int16")
-    if name == "c_ushort" or name == "in_port_t":
-        return String("UInt16")
-    if name == "c_long" or name == "c_longlong" or name == "off_t":
-        return String("Int64")
-    if name == "c_ulong" or name == "c_ulonglong":
-        return String("UInt64")
-    if name == "c_ssize_t" or name == "ssize_t" or name == "Py_ssize_t":
-        return String("Int")
-    if name == "c_size_t" or name == "size_t":
-        return String("UInt")
-    if name == "c_char" or name == "c_schar":
-        return String("Int8")
-    if name == "c_uchar":
-        return String("UInt8")
-    if name == "c_float":
-        return String("Float32")
-    if name == "c_double":
-        return String("Float64")
-    return String("")
+def _norm_type_ws(s: String) -> String:
+    """Collapse ASCII whitespace and trailing commas inside `[...]` for type equality checks."""
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    for i in range(n):
+        var b = bs[i]
+        if (
+            b == UInt8(ord(" "))
+            or b == UInt8(ord("\t"))
+            or b == UInt8(ord("\n"))
+            or b == UInt8(ord("\r"))
+        ):
+            continue
+        if b == UInt8(ord(",")):
+            # Skip trailing comma before closing bracket/paren.
+            var j = i + 1
+            while j < n and (
+                bs[j] == UInt8(ord(" "))
+                or bs[j] == UInt8(ord("\t"))
+                or bs[j] == UInt8(ord("\n"))
+                or bs[j] == UInt8(ord("\r"))
+            ):
+                j += 1
+            if j < n and (bs[j] == UInt8(ord("]")) or bs[j] == UInt8(ord(")"))):
+                continue
+        out += String(s[byte=i : i + 1])
+    return out^
 
 
-def _is_simd_like_type_name(name: String) -> Bool:
-    var b = _strip_type_params(name)
-    if b == "SIMD" or b == "Scalar" or b == "Self._Mask" or b == "_Mask":
-        return True
-    return _unwrap_known_stdlib_alias_base(b) == "SIMD" and b != "Int" and b != "UInt"
+def _has_name(list: List[String], target: String) -> Bool:
+    for i in range(len(list)):
+        if list[i] == target:
+            return True
+    return False
 
 
 def _collect_leaf_non_trivia(
@@ -1079,6 +1497,52 @@ def _extract_header_return_type(
     return (False, String(""))
 
 
+def _extract_header_where_traits(
+    arena: GreenArena, decl_handle: GreenHandle
+) -> List[Tuple[String, String]]:
+    """Extract `(target_type_expr, trait_name)` pairs from `where conforms_to(X, T)` clauses."""
+    var out = List[Tuple[String, String]]()
+    var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_opt:
+        return out^
+    var toks = List[_FlatTok]()
+    _collect_leaf_non_trivia(arena, hdr_opt.value()[0], hdr_opt.value()[1], toks, True)
+    var n = len(toks)
+    var depth = 0
+    var where_i = -1
+    for i in range(n):
+        var k = toks[i].kind
+        if k.is_open_delim():
+            depth += 1
+        elif k.is_close_delim() and depth > 0:
+            depth -= 1
+        elif depth == 0 and k == SyntaxKind.KW_WHERE:
+            where_i = i + 1
+            break
+    if where_i < 0:
+        return out^
+    var i = where_i
+    while i + 4 < n:
+        if (
+            (_is_ident_token_kind(toks[i].kind) or toks[i].kind == SyntaxKind.KW_CONFORMS_TO)
+            and _node_text(arena, toks[i].handle) == "conforms_to"
+            and toks[i + 1].kind == SyntaxKind.L_PAREN
+        ):
+            var cp = _find_matching_delim(toks, i + 1, n)
+            if cp > i + 1:
+                var segs = _split_top_level_commas(toks, i + 2, cp)
+                if len(segs) >= 2:
+                    var target = _trim(_join_tok_text(arena, toks, segs[0][0], segs[0][1]))
+                    var trait_raw = _trim(_join_tok_text(arena, toks, segs[1][0], segs[1][1]))
+                    var trait_base = _strip_type_params(_strip_outer_parens(trait_raw))
+                    if target.byte_length() > 0 and trait_base.byte_length() > 0:
+                        out.append((target, trait_base))
+                i = cp + 1
+                continue
+        i += 1
+    return out^
+
+
 def _extract_header_params_and_args(
     arena: GreenArena, decl_handle: GreenHandle
 ) -> Tuple[
@@ -1144,12 +1608,27 @@ def _parse_param_entries_from_slice(
             or toks[s].kind == SyntaxKind.KW_IMM
             or toks[s].kind == SyntaxKind.KW_REF
         ):
+            var tk_s = toks[s].kind
+            # Keep keywords like `mut` when used as the parameter name (`mut: Bool`).
+            if (
+                tk_s != SyntaxKind.STAR
+                and tk_s != SyntaxKind.STAR_STAR
+                and tk_s != SyntaxKind.SLASH
+                and tk_s != SyntaxKind.SLASH_SLASH
+                and s + 1 < e
+                and (
+                    toks[s + 1].kind == SyntaxKind.COLON
+                    or toks[s + 1].kind == SyntaxKind.EQUAL
+                    or toks[s + 1].kind == SyntaxKind.COMMA
+                )
+            ):
+                break
             if (
                 (
-                    toks[s].kind == SyntaxKind.KW_REF
-                    or toks[s].kind == SyntaxKind.KW_OUT
-                    or toks[s].kind == SyntaxKind.KW_VAR
-                    or toks[s].kind == SyntaxKind.KW_MUT
+                    tk_s == SyntaxKind.KW_REF
+                    or tk_s == SyntaxKind.KW_OUT
+                    or tk_s == SyntaxKind.KW_VAR
+                    or tk_s == SyntaxKind.KW_MUT
                 )
                 and s + 1 < e
                 and toks[s + 1].kind == SyntaxKind.L_BRACKET
@@ -1173,6 +1652,65 @@ def _parse_param_entries_from_slice(
         out.append(
             (pname, ty_str, toks[s].abs_start, toks[s].abs_end - toks[s].abs_start)
         )
+    return out^
+
+
+def _extract_header_out_result_names(
+    arena: GreenArena, decl_handle: GreenHandle
+) -> List[Tuple[String, String]]:
+    """Extract named `out <name>: <Type>` return parameters (excluding `out self`)."""
+    var out = List[Tuple[String, String]]()
+    var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_opt:
+        return out^
+    var toks = List[_FlatTok]()
+    _collect_leaf_non_trivia(arena, hdr_opt.value()[0], hdr_opt.value()[1], toks, True)
+    var n = len(toks)
+    var i = 0
+    while i < n and (
+        toks[i].kind == SyntaxKind.KW_DEF
+        or toks[i].kind == SyntaxKind.KW_FN
+        or toks[i].kind == SyntaxKind.KW_ASYNC
+    ):
+        i += 1
+    if i < n and _is_ident_token_kind(toks[i].kind):
+        i += 1
+    if i < n and toks[i].kind == SyntaxKind.L_BRACKET:
+        var cb = _find_matching_delim(toks, i, n)
+        if cb > i:
+            i = cb + 1
+    if i < n and toks[i].kind == SyntaxKind.L_BRACE:
+        var cc = _find_matching_delim(toks, i, n)
+        if cc >= 0:
+            i = cc + 1
+    if i >= n or toks[i].kind != SyntaxKind.L_PAREN:
+        return out^
+    var cp = _find_matching_delim(toks, i, n)
+    if cp <= i:
+        return out^
+    var segs = _split_top_level_commas(toks, i + 1, cp)
+    for si in range(len(segs)):
+        var s = segs[si][0]
+        var e = segs[si][1]
+        if s >= e or toks[s].kind != SyntaxKind.KW_OUT:
+            continue
+        var p = s + 1
+        if p < e and toks[p].kind == SyntaxKind.L_BRACKET:
+            var cb = _find_matching_delim(toks, p, e)
+            if cb > p:
+                p = cb + 1
+        if p >= e or not _is_ident_token_kind(toks[p].kind):
+            continue
+        var pname = _strip_backticks(_node_text(arena, toks[p].handle))
+        if pname.byte_length() == 0 or pname == "self" or pname == "_":
+            continue
+        var ty_str = String("")
+        var eq_i = _find_top_level_tok(toks, p + 1, e, SyntaxKind.EQUAL)
+        var rhs_end = eq_i if eq_i >= 0 else e
+        var col_i = _find_top_level_tok(toks, p + 1, rhs_end, SyntaxKind.COLON)
+        if col_i >= 0 and col_i + 1 < rhs_end:
+            ty_str = _join_tok_text(arena, toks, col_i + 1, rhs_end)
+        out.append((pname, ty_str))
     return out^
 
 
@@ -1226,13 +1764,21 @@ def _extract_target_type_base(
     if not _is_ident_token_kind(toks[start].kind):
         return String("")
     var head = _strip_backticks(_node_text(arena, toks[start].handle))
-    if start + 1 == end:
-        return head
-    if start + 1 < end and (
-        toks[start + 1].kind == SyntaxKind.SUBSCRIPT_LIST
-        or toks[start + 1].kind == SyntaxKind.L_BRACKET
+    var j = start + 1
+    while (
+        j + 1 < end
+        and toks[j].kind == SyntaxKind.DOT
+        and _is_ident_token_kind(toks[j + 1].kind)
     ):
-        var j = start + 1
+        head += "."
+        head += _strip_backticks(_node_text(arena, toks[j + 1].handle))
+        j += 2
+    if j == end:
+        return head
+    if j < end and (
+        toks[j].kind == SyntaxKind.SUBSCRIPT_LIST
+        or toks[j].kind == SyntaxKind.L_BRACKET
+    ):
         if toks[j].kind == SyntaxKind.SUBSCRIPT_LIST:
             j += 1
         else:
@@ -1349,6 +1895,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var local_fn_sigs: Dict[String, List[DeclSignature]]
     var local_struct_members: Dict[String, Dict[String, _MemberInfo]]
     var local_alias_targets: Dict[String, String]
+    var local_struct_traits: Dict[String, List[String]]
     var file_scope_symbols: Dict[String, LocalBinding]
     var in_comptime_branch: Bool
     var stop_for_completion: Bool
@@ -1395,6 +1942,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self.local_fn_sigs = Dict[String, List[DeclSignature]]()
         self.local_struct_members = Dict[String, Dict[String, _MemberInfo]]()
         self.local_alias_targets = Dict[String, String]()
+        self.local_struct_traits = Dict[String, List[String]]()
         self.file_scope_symbols = Dict[String, LocalBinding]()
         self.in_comptime_branch = False
         self.stop_for_completion = False
@@ -1658,6 +2206,672 @@ struct _BodyChecker(Deinitable, not Movable):
         )
         return self.body.ir.get_op_result(op_id, 0)
 
+    def _resolve_decl_for_alias_step(
+        mut self, mut ctx: ResolverContext, name: String
+    ) -> DeclId:
+        """Resolve a base type/alias name in scope or via prelude module."""
+        if name.byte_length() == 0:
+            return DeclId.INVALID
+        var res = self._resolve_symbol_in_scope(ctx, name)
+        if len(res[0]) > 0:
+            return res[0][0].decl_id
+        if case .some(ref pscope) = self.prelude_scope:
+            var psym = ctx.intern_sym(name)
+            if case .some(phits) = pscope.lookup_exported(psym, False, name):
+                if len(phits) > 0:
+                    return phits[0].decl_id
+        var prel_res = module_scope(ctx, String(PRELUDE_MODULE_NAME))
+        if prel_res.is_known():
+            var pms = prel_res.value.value().copy()
+            var psym = ctx.intern_sym(name)
+            if case .some(phits) = pms.lookup_exported(psym, False, name):
+                if len(phits) > 0:
+                    return phits[0].decl_id
+        return DeclId.INVALID
+
+    def _unwrap_alias_chain_ctx(
+        mut self,
+        mut ctx: ResolverContext,
+        start_name: String,
+        start_decl: DeclId = DeclId.INVALID,
+        max_hops: Int = 16,
+    ) -> Tuple[String, DeclId, Bool]:
+        """Follow alias chains transitively (`ALIAS_REF` / `local_alias_targets` / `decl_signature.alias_value` / `alias_type`) with cycle guard.
+
+        Returns `(resolved_base_name, resolved_decl_id, is_conditional_or_symbolic)`.
+        """
+        var cur_name = _strip_type_params(_strip_outer_parens(start_name))
+        var cur_decl = start_decl
+        var visited = List[String]()
+        var is_cond = False
+        var hops = 0
+        while hops < max_hops and cur_name.byte_length() > 0:
+            if _has_name(visited, cur_name):
+                break
+            visited.append(cur_name)
+
+            # 1. Local same-file alias table.
+            if case .some(next_local) = self.local_alias_targets.find(cur_name):
+                var next_head = _extract_alias_target_head(next_local)
+                if next_head.byte_length() > 0 and next_head != cur_name:
+                    cur_name = next_head
+                    cur_decl = DeclId.INVALID
+                    hops += 1
+                    continue
+                if _is_conditional_alias_expr(next_local):
+                    is_cond = True
+                    break
+
+            # 1b. Dotted `Owner.Alias` (e.g. `DeviceContext.Optional` or `data_layout_tensor.OffsetViewType`).
+            if "." in cur_name:
+                var dot_p = -1
+                var cbs = cur_name.as_bytes()
+                for ci in range(len(cbs)):
+                    if cbs[ci] == UInt8(ord(".")):
+                        dot_p = ci
+                        break
+                if dot_p > 0 and dot_p + 1 < len(cbs):
+                    var dhead = String(cur_name[byte=0:dot_p])
+                    var dtail = String(cur_name[byte=dot_p + 1 : len(cbs)])
+                    var h_decl = DeclId.INVALID
+                    if case .some(lb) = self._lookup_local(dhead):
+                        var lbase = _strip_type_params(lb.type_name)
+                        if lbase.byte_length() > 0:
+                            h_decl = self._resolve_decl_for_alias_step(ctx, lbase)
+                    if not h_decl.is_valid():
+                        h_decl = self._resolve_decl_for_alias_step(ctx, dhead)
+                    if h_decl.is_valid():
+                        var mr = lookup_member(ctx, h_decl, dtail)
+                        if mr.is_known() and len(mr.value.value()) > 0:
+                            var mh0 = mr.value.value()[0].copy()
+                            var mstep = _resolve_alias_target_step_decl(ctx, mh0.decl_id)
+                            var mtarget = mstep[0]
+                            if mtarget.byte_length() > 0:
+                                if _is_conditional_alias_expr(mtarget):
+                                    is_cond = True
+                                    break
+                                var mhead = _extract_alias_target_head(mtarget)
+                                if mhead.byte_length() > 0 and mhead != cur_name:
+                                    cur_name = mhead
+                                    cur_decl = (
+                                        mstep[1]
+                                        if mstep[1].is_valid()
+                                        else self._resolve_decl_for_alias_step(ctx, mhead)
+                                    )
+                                    hops += 1
+                                    continue
+
+            # 2. Resolve `DeclId` if not yet populated.
+            if not cur_decl.is_valid():
+                cur_decl = self._resolve_decl_for_alias_step(ctx, cur_name)
+
+            # 3. Follow `CoreDeclKind.ALIAS` via unified `FlatTypeRecord` / `decl_signature` graph.
+            if cur_decl.is_valid():
+                var step = _resolve_alias_target_step_decl(ctx, cur_decl)
+                var raw_target = step[0]
+                if raw_target.byte_length() > 0:
+                    if _is_conditional_alias_expr(raw_target):
+                        is_cond = True
+                        break
+                    var next_head = _extract_alias_target_head(raw_target)
+                    if next_head.byte_length() > 0 and next_head != cur_name:
+                        cur_name = next_head
+                        cur_decl = (
+                            step[1]
+                            if step[1].is_valid()
+                            else self._resolve_decl_for_alias_step(ctx, next_head)
+                        )
+                        hops += 1
+                        continue
+            break
+        return (cur_name, cur_decl, is_cond)
+
+    def _is_simd_like_type_ctx(
+        mut self, mut ctx: ResolverContext, name: String, decl_id: DeclId = DeclId.INVALID
+    ) -> Bool:
+        var b = _strip_type_params(name)
+        if b == "SIMD" or b == "Scalar" or b == "Self._Mask" or b == "_Mask":
+            return True
+        if b == "Int" or b == "UInt" or b == "Bool" or b.byte_length() == 0:
+            return False
+        var un = self._unwrap_alias_chain_ctx(ctx, b, decl_id)
+        return un[0] == "SIMD" or un[0] == "Scalar"
+
+    def _rewrite_self_members_in_type(
+        self, raw_type: String, depth: Int = 0
+    ) -> String:
+        """Substitute `Self.<Alias>` with the alias target recorded on `self.type_stack`."""
+        var s = _strip_outer_parens(raw_type)
+        if depth > 12 or "Self." not in s or len(self.type_stack) == 0:
+            return s
+        # Variadic pack unpack `*Self.<Alias>`.
+        if s.byte_length() > 1 and s.as_bytes()[0] == UInt8(ord("*")):
+            var inner_rw = self._rewrite_self_members_in_type(
+                String(s[byte=1 : s.byte_length()]), depth + 1
+            )
+            return String(t"*{inner_rw}")
+        # Direct `Self.<Member>`.
+        if s.byte_length() > 5 and String(s[byte=0:5]) == "Self." and "[" not in s:
+            var tail = String(s[byte=5 : s.byte_length()])
+            for ti in range(len(self.type_stack) - 1, -1, -1):
+                ref tf = self.type_stack[ti]
+                if case .some(ref info) = tf.members.find(tail):
+                    if info.alias_target.byte_length() > 0:
+                        return _strip_outer_parens(info.alias_target)
+                    if info.type_name.byte_length() > 0 and not info.is_indeterminate:
+                        return _strip_outer_parens(info.type_name)
+            return s
+        # Recurse inside `Head[Arg1, Arg2, ...]`.
+        var head = _strip_type_params(s)
+        var args = _split_type_args_str(s)
+        if len(args) == 0 or head.byte_length() == 0:
+            return s
+        var out = String(t"{head}[")
+        var changed = False
+        for i in range(len(args)):
+            if i > 0:
+                out += ", "
+            var ra = self._rewrite_self_members_in_type(args[i], depth + 1)
+            if ra != args[i]:
+                changed = True
+            out += ra
+        out += "]"
+        return out if changed else s
+
+    def _collect_trait_names_from_text(self, raw_text: String, mut out: List[String]):
+        """Split a trait list or `A & B` composition (stripping `where ...` and `[...]`) into bare trait names."""
+        var bs = raw_text.as_bytes()
+        var n = len(bs)
+        var depth = 0
+        var seg_s = 0
+        for i in range(n + 1):
+            var is_end = i == n
+            var split = is_end
+            if not is_end:
+                var c = bs[i]
+                if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
+                    depth += 1
+                elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
+                    if depth > 0:
+                        depth -= 1
+                elif depth == 0 and (c == UInt8(ord(",")) or c == UInt8(ord("&"))):
+                    split = True
+            if split:
+                if i > seg_s:
+                    var part = _trim(StringSpan(unsafe_from_utf8=bs[seg_s:i]))
+                    # Strip trailing `where ...` conditional conformance clause.
+                    var pbs = part.as_bytes()
+                    var cut = len(pbs)
+                    for j in range(len(pbs)):
+                        if (
+                            j + 7 <= len(pbs)
+                            and pbs[j] == UInt8(ord(" "))
+                            and pbs[j + 1] == UInt8(ord("w"))
+                            and pbs[j + 2] == UInt8(ord("h"))
+                            and pbs[j + 3] == UInt8(ord("e"))
+                            and pbs[j + 4] == UInt8(ord("r"))
+                            and pbs[j + 5] == UInt8(ord("e"))
+                            and pbs[j + 6] == UInt8(ord(" "))
+                        ):
+                            cut = j
+                            break
+                    var clean = _extract_alias_target_head(
+                        String(StringSpan(unsafe_from_utf8=pbs[0:cut]))
+                    )
+                    if clean.byte_length() > 0 and not _has_name(out, clean):
+                        out.append(clean)
+                seg_s = i + 1
+
+    def _has_member_in_traits(
+        mut self,
+        mut ctx: ResolverContext,
+        owner_name: String,
+        seed_traits: List[String],
+        attr_name: String,
+        owner_decl: DeclId = DeclId.INVALID,
+    ) -> Bool:
+        """Walk declared and inherited trait conformances transitively with cycle guard."""
+        var queue = List[String]()
+        var visited = List[String]()
+        var search_mods = List[String]()
+        if owner_decl.is_valid():
+            if case .some(ref obind) = ctx.state._decl_bindings.find(owner_decl):
+                if obind.module_name.byte_length() > 0 and not _has_name(
+                    search_mods, obind.module_name
+                ):
+                    search_mods.append(obind.module_name)
+        if owner_name.byte_length() > 0:
+            visited.append(owner_name)
+            # If `owner_name` is itself a trait (e.g. `Some[TileTensorable]`),
+            # enqueue it so parent traits (`Tensor.shape`) are walked.
+            var owner_is_trait = False
+            if owner_decl.is_valid():
+                var osig = decl_signature(ctx, owner_decl)
+                if osig.is_known() and osig.value.value().kind == CoreDeclKind.TRAIT:
+                    owner_is_trait = True
+            if owner_is_trait:
+                queue.append(owner_name)
+        for i in range(len(seed_traits)):
+            var tn = _strip_type_params(_strip_outer_parens(seed_traits[i]))
+            if tn.byte_length() > 0 and not _has_name(visited, tn):
+                visited.append(tn)
+                queue.append(tn)
+        if case .some(ref ltraits) = self.local_struct_traits.find(owner_name):
+            for i in range(len(ltraits)):
+                var tn = ltraits[i]
+                if tn.byte_length() > 0 and not _has_name(visited, tn):
+                    visited.append(tn)
+                    queue.append(tn)
+        for fi in range(len(self.fn_stack) - 1, -1, -1):
+            ref wt = self.fn_stack[fi].where_traits
+            for wi in range(len(wt)):
+                var target = _strip_type_params(_strip_outer_parens(wt[wi][0]))
+                if target == owner_name:
+                    var tn = wt[wi][1]
+                    if tn.byte_length() > 0 and not _has_name(visited, tn):
+                        visited.append(tn)
+                        queue.append(tn)
+        var qi = 0
+        while qi < len(queue) and qi < 32:
+            var tname = queue[qi]
+            qi += 1
+            # Same-file trait members & parent traits.
+            if case .some(ref tmems) = self.local_struct_members.find(tname):
+                if attr_name in tmems:
+                    return True
+            if case .some(ref ptraits) = self.local_struct_traits.find(tname):
+                for pi in range(len(ptraits)):
+                    if ptraits[pi].byte_length() > 0 and not _has_name(visited, ptraits[pi]):
+                        visited.append(ptraits[pi])
+                        queue.append(ptraits[pi])
+            # Cross-file / `FrozenBaseImage` trait members & parent conformances.
+            # Resolve in caller scope first, then in the owner's / parent traits' module scopes
+            # (handles `Welford -> ReduceOp`, `FiberIo -> Io` when caller didn't import the trait).
+            var tdecl = self._resolve_decl_for_alias_step(ctx, tname)
+            if not tdecl.is_valid():
+                var tsym = ctx.intern_sym(tname)
+                for smi in range(len(search_mods)):
+                    var ms_res = module_scope(ctx, search_mods[smi])
+                    if ms_res.is_known():
+                        var ms = ms_res.value.value().copy()
+                        if case .some(mhits) = ms.lookup_exported(tsym, False, tname):
+                            if len(mhits) > 0:
+                                tdecl = mhits[0].decl_id
+                                break
+                        # Also check module-private/local bindings of the owner module (e.g. `_Trait`).
+                        if case .some(lhits) = ms.lookup_local(tsym):
+                            if len(lhits) > 0:
+                                tdecl = lhits[0].decl_id
+                                break
+            if tdecl.is_valid():
+                if case .some(ref tbind) = ctx.state._decl_bindings.find(tdecl):
+                    if tbind.module_name.byte_length() > 0 and not _has_name(
+                        search_mods, tbind.module_name
+                    ):
+                        search_mods.append(tbind.module_name)
+                var mr = lookup_member(ctx, tdecl, attr_name)
+                if mr.is_known() and len(mr.value.value()) > 0:
+                    return True
+                var tlay = struct_layout(ctx, tdecl)
+                if tlay.is_known():
+                    var tl = tlay.value.value().copy()
+                    for ci in range(len(tl.conformances)):
+                        var pn = _strip_type_params(_strip_outer_parens(tl.conformances[ci].trait_name))
+                        if pn.byte_length() > 0 and not _has_name(visited, pn):
+                            visited.append(pn)
+                            queue.append(pn)
+                var raw_t = _resolve_alias_target_step_decl(ctx, tdecl)[0]
+                if raw_t.byte_length() > 0:
+                    var expanded = List[String]()
+                    self._collect_trait_names_from_text(raw_t, expanded)
+                    for ei in range(len(expanded)):
+                        if not _has_name(visited, expanded[ei]):
+                            visited.append(expanded[ei])
+                            queue.append(expanded[ei])
+                # Source-loaded trait parent list (`trait TileTensorable(Tensor):`).
+                var t_fid = FileId.INVALID
+                var t_idx = -1
+                var t_sym = SymId.INVALID
+                if case .some(ref bind) = ctx.state._decl_bindings.find(tdecl):
+                    t_fid = bind.file_id
+                    t_idx = Int(bind.item_idx)
+                    t_sym = bind.name_sym
+                if t_fid.is_valid():
+                    if case .some(ref it) = ctx.state._item_trees.find(t_fid):
+                        if t_idx < 0 and t_sym.is_valid():
+                            for ii in range(len(it.items)):
+                                if it.items[ii].kind == ItemKind.TRAIT and it.items[ii].name == t_sym:
+                                    t_idx = ii
+                                    break
+                        if t_idx >= 0 and t_idx < len(it.items):
+                            if case .some(ref tgt) = ctx.state._green_trees.find(t_fid):
+                                var thdr_opt = _find_child(
+                                    tgt.arena[],
+                                    it.items[t_idx].node_handle,
+                                    SyntaxKind.HEADER,
+                                )
+                                if case .some(thp) = thdr_opt:
+                                    var ttoks = List[_FlatTok]()
+                                    _collect_leaf_non_trivia(
+                                        tgt.arena[], thp[0], UInt32(0), ttoks, True
+                                    )
+                                    var lp_i = -1
+                                    var rp_i = -1
+                                    var d_i = 0
+                                    for ti in range(len(ttoks)):
+                                        var tk = ttoks[ti].kind
+                                        if tk == SyntaxKind.L_BRACKET:
+                                            d_i += 1
+                                        elif tk == SyntaxKind.R_BRACKET and d_i > 0:
+                                            d_i -= 1
+                                        elif d_i == 0 and tk == SyntaxKind.L_PAREN:
+                                            lp_i = ti
+                                            d_i = 1
+                                        elif lp_i >= 0 and d_i == 1 and tk == SyntaxKind.R_PAREN:
+                                            rp_i = ti
+                                            break
+                                        elif lp_i < 0 and d_i == 0 and tk == SyntaxKind.COLON:
+                                            break
+                                    if lp_i >= 0 and rp_i > lp_i + 1:
+                                        var plist = _join_tok_text(
+                                            tgt.arena[], ttoks, lp_i + 1, rp_i
+                                        )
+                                        var expanded_p = List[String]()
+                                        self._collect_trait_names_from_text(plist, expanded_p)
+                                        for ei in range(len(expanded_p)):
+                                            if not _has_name(visited, expanded_p[ei]):
+                                                visited.append(expanded_p[ei])
+                                                queue.append(expanded_p[ei])
+        return False
+
+    def _eval_const_atom(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        if s >= e or depth > 32:
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        var t0 = toks[s].copy()
+        var k0 = t0.kind
+        # Parenthesized single expression.
+        if k0 == SyntaxKind.L_PAREN and _find_matching_delim(toks, s, e) == e - 1:
+            return self._eval_const_or(ctx, arena, toks, s + 1, e - 1, store, depth + 1)
+        if e - s == 1:
+            if k0 == SyntaxKind.KW_TRUE:
+                return ComptimeValue.bool_val(True)
+            if k0 == SyntaxKind.KW_FALSE:
+                return ComptimeValue.bool_val(False)
+            if k0 == SyntaxKind.TOK_INT:
+                var txt = _node_text(arena, t0.handle)
+                try:
+                    var cleaned = String("")
+                    var bs = txt.as_bytes()
+                    for i in range(len(bs)):
+                        if bs[i] != UInt8(ord("_")):
+                            cleaned += String(chr(Int(bs[i])))
+                    var v = Int64(Int(cleaned))
+                    return ComptimeValue.int_val(v)
+                except:
+                    return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+            if _is_ident_token_kind(k0):
+                var nm = _strip_backticks(_node_text(arena, t0.handle))
+                # Do not evaluate runtime/symbolic local params.
+                for si in range(len(self.scopes) - 1, -1, -1):
+                    if case .some(lidx) = self.scopes[si].names.find(nm):
+                        ref lb = self.body.bindings[lidx]
+                        if lb.is_indeterminate or not lb.is_comptime:
+                            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                var res = self._resolve_symbol_in_scope(ctx, nm)
+                if len(res[0]) == 1 and res[0][0].decl_id.is_valid():
+                    var ir = eval_comptime_decl(
+                        ctx, res[0][0].decl_id, self.options.interp_config
+                    )
+                    if ir.status == AnalysisStatus.KNOWN and ir.value.is_concrete():
+                        return store.clone_value_from(ir.values, ir.value)
+        # Dotted static member reference like `DType.int32` / `Ordering.sequential` via `eval_comptime_decl`.
+        if e - s == 3 and _is_ident_token_kind(k0) and toks[s + 1].kind == SyntaxKind.DOT and _is_ident_token_kind(toks[s + 2].kind):
+            var owner_nm = _strip_backticks(_node_text(arena, t0.handle))
+            var mem_nm = _strip_backticks(_node_text(arena, toks[s + 2].handle))
+            var od = self._resolve_decl_for_alias_step(ctx, owner_nm)
+            if od.is_valid():
+                var mr = lookup_member(ctx, od, mem_nm)
+                if mr.is_known() and len(mr.value.value()) == 1:
+                    var md = mr.value.value()[0].decl_id
+                    if md.is_valid():
+                        var ir = eval_comptime_decl(ctx, md, self.options.interp_config)
+                        if ir.status == AnalysisStatus.KNOWN and ir.value.is_concrete():
+                            return store.clone_value_from(ir.values, ir.value)
+        return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+
+    def _eval_const_unary(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        if s >= e or depth > 32:
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        var k = toks[s].kind
+        if k == SyntaxKind.KW_NOT:
+            var v = self._eval_const_unary(ctx, arena, toks, s + 1, e, store, depth + 1)
+            if v.kind == ComptimeValueKind.BOOL:
+                return ComptimeValue.bool_val(not v.as_bool())
+            if v.kind == ComptimeValueKind.INT:
+                return ComptimeValue.bool_val(v.as_int() == 0)
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        if k == SyntaxKind.MINUS:
+            var v = self._eval_const_unary(ctx, arena, toks, s + 1, e, store, depth + 1)
+            var r = eval_unary_arith(String("neg"), v)
+            if r.handled and r.status == AnalysisStatus.KNOWN:
+                return r.value
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        if k == SyntaxKind.PLUS:
+            return self._eval_const_unary(ctx, arena, toks, s + 1, e, store, depth + 1)
+        if k == SyntaxKind.TILDE:
+            var v = self._eval_const_unary(ctx, arena, toks, s + 1, e, store, depth + 1)
+            var r = eval_unary_arith(String("not"), v)
+            if r.handled and r.status == AnalysisStatus.KNOWN:
+                return r.value
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        return self._eval_const_atom(ctx, arena, toks, s, e, store, depth + 1)
+
+    def _find_last_top_level(
+        self, toks: List[_FlatTok], s: Int, e: Int, k1: SyntaxKind, k2: SyntaxKind = SyntaxKind.TOK_EOF, k3: SyntaxKind = SyntaxKind.TOK_EOF
+    ) -> Int:
+        var depth = 0
+        var last = -1
+        for i in range(s, e):
+            var k = toks[i].kind
+            if k.is_open_delim():
+                depth += 1
+            elif k.is_close_delim() and depth > 0:
+                depth -= 1
+            elif depth == 0 and i > s and (k == k1 or (k2 != SyntaxKind.TOK_EOF and k == k2) or (k3 != SyntaxKind.TOK_EOF and k == k3)):
+                last = i
+        return last
+
+    def _eval_const_mul(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        var p = self._find_last_top_level(
+            toks, s, e, SyntaxKind.STAR, SyntaxKind.SLASH_SLASH, SyntaxKind.PERCENT
+        )
+        if p >= 0:
+            var lv = self._eval_const_mul(ctx, arena, toks, s, p, store, depth + 1)
+            var rv = self._eval_const_unary(ctx, arena, toks, p + 1, e, store, depth + 1)
+            if lv.is_concrete() and rv.is_concrete():
+                var op = (
+                    String("mul")
+                    if toks[p].kind == SyntaxKind.STAR
+                    else (
+                        String("floordiv")
+                        if toks[p].kind == SyntaxKind.SLASH_SLASH
+                        else String("rem")
+                    )
+                )
+                var r = eval_binary_arith(op, lv, rv)
+                if r.handled and r.status == AnalysisStatus.KNOWN:
+                    return r.value
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        return self._eval_const_unary(ctx, arena, toks, s, e, store, depth + 1)
+
+    def _eval_const_add(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        var p = self._find_last_top_level(toks, s, e, SyntaxKind.PLUS, SyntaxKind.MINUS)
+        if p >= 0:
+            var prev_k = toks[p - 1].kind
+            # Do not split unary `-` / `+` following another operator.
+            if (
+                prev_k == SyntaxKind.PLUS
+                or prev_k == SyntaxKind.MINUS
+                or prev_k == SyntaxKind.STAR
+                or prev_k == SyntaxKind.SLASH_SLASH
+                or prev_k == SyntaxKind.PERCENT
+                or prev_k == SyntaxKind.KW_NOT
+                or prev_k == SyntaxKind.KW_AND
+                or prev_k == SyntaxKind.KW_OR
+            ):
+                return self._eval_const_mul(ctx, arena, toks, s, e, store, depth + 1)
+            var lv = self._eval_const_add(ctx, arena, toks, s, p, store, depth + 1)
+            var rv = self._eval_const_mul(ctx, arena, toks, p + 1, e, store, depth + 1)
+            if lv.is_concrete() and rv.is_concrete():
+                var op = String("add") if toks[p].kind == SyntaxKind.PLUS else String("sub")
+                var r = eval_binary_arith(op, lv, rv)
+                if r.handled and r.status == AnalysisStatus.KNOWN:
+                    return r.value
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        return self._eval_const_mul(ctx, arena, toks, s, e, store, depth + 1)
+
+    def _eval_const_cmp(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        var depth_d = 0
+        for i in range(s + 1, e):
+            var k = toks[i].kind
+            if k.is_open_delim():
+                depth_d += 1
+            elif k.is_close_delim() and depth_d > 0:
+                depth_d -= 1
+            elif depth_d == 0 and (
+                k == SyntaxKind.EQ_EQ
+                or k == SyntaxKind.NEQ
+                or k == SyntaxKind.LESS
+                or k == SyntaxKind.LEQ
+                or k == SyntaxKind.GREATER
+                or k == SyntaxKind.GEQ
+            ):
+                var lv = self._eval_const_add(ctx, arena, toks, s, i, store, depth + 1)
+                var rv = self._eval_const_add(ctx, arena, toks, i + 1, e, store, depth + 1)
+                if lv.is_concrete() and rv.is_concrete():
+                    var pred = String("eq")
+                    if k == SyntaxKind.NEQ:
+                        pred = String("ne")
+                    elif k == SyntaxKind.LESS:
+                        pred = String("lt")
+                    elif k == SyntaxKind.LEQ:
+                        pred = String("le")
+                    elif k == SyntaxKind.GREATER:
+                        pred = String("gt")
+                    elif k == SyntaxKind.GEQ:
+                        pred = String("ge")
+                    var r = eval_cmp(pred, lv, rv, store)
+                    if r.handled and r.status == AnalysisStatus.KNOWN:
+                        return r.value
+                return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        return self._eval_const_add(ctx, arena, toks, s, e, store, depth + 1)
+
+    def _eval_const_and(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        var p = self._find_last_top_level(toks, s, e, SyntaxKind.KW_AND)
+        if p >= 0:
+            var lv = self._eval_const_and(ctx, arena, toks, s, p, store, depth + 1)
+            if lv.kind == ComptimeValueKind.BOOL and not lv.as_bool():
+                return ComptimeValue.bool_val(False)
+            var rv = self._eval_const_cmp(ctx, arena, toks, p + 1, e, store, depth + 1)
+            if lv.kind == ComptimeValueKind.BOOL and rv.kind == ComptimeValueKind.BOOL:
+                return ComptimeValue.bool_val(lv.as_bool() and rv.as_bool())
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        return self._eval_const_cmp(ctx, arena, toks, s, e, store, depth + 1)
+
+    def _eval_const_or(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+        mut store: ComptimeValueStore,
+        depth: Int,
+    ) -> ComptimeValue:
+        var p = self._find_last_top_level(toks, s, e, SyntaxKind.KW_OR)
+        if p >= 0:
+            var lv = self._eval_const_or(ctx, arena, toks, s, p, store, depth + 1)
+            if lv.kind == ComptimeValueKind.BOOL and lv.as_bool():
+                return ComptimeValue.bool_val(True)
+            var rv = self._eval_const_and(ctx, arena, toks, p + 1, e, store, depth + 1)
+            if lv.kind == ComptimeValueKind.BOOL and rv.kind == ComptimeValueKind.BOOL:
+                return ComptimeValue.bool_val(lv.as_bool() or rv.as_bool())
+            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        return self._eval_const_and(ctx, arena, toks, s, e, store, depth + 1)
+
+    def _eval_const_bool(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        s: Int,
+        e: Int,
+    ) -> Optional[Bool]:
+        """Evaluate a constant comptime boolean expression via `mo_v4.interp`, or `None` if symbolic/indeterminate."""
+        if s >= e:
+            return None
+        var store = ComptimeValueStore()
+        var v = self._eval_const_or(ctx, arena, toks, s, e, store, 0)
+        if v.kind == ComptimeValueKind.BOOL:
+            return Optional(v.as_bool())
+        if v.kind == ComptimeValueKind.INT:
+            return Optional(v.as_int() != 0)
+        return None
+
     def _check_attr_on_type(
         mut self,
         mut ctx: ResolverContext,
@@ -1760,9 +2974,71 @@ struct _BodyChecker(Deinitable, not Movable):
                     owner_name = inner_base
                     owner_decl = DeclId.INVALID
 
-        # Unwrap qualified nested/alias type names like `Self._Impl` or `DeviceContext.Unknown`.
+        # Unwrap `downcast[Value, Trait]` to its target `Trait` bound for member lookup.
+        if owner_name == "downcast":
+            var dargs = _split_type_args_str(base.type_name)
+            if len(dargs) >= 2:
+                var target_trait = _strip_type_params(dargs[1])
+                if target_trait.byte_length() > 0:
+                    owner_name = target_trait
+                    owner_decl = DeclId.INVALID
+
+        # Unwrap indexed `TypeList[Trait=T, ...][i]` (e.g. `Self.FullShapes[i]`,
+        # `Self._shape_types[i]`, `Self._stride_types[i]`) to element trait bound `T`.
+        var raw_bt = _trim(base.type_name)
+        if raw_bt.byte_length() > 3 and raw_bt.as_bytes()[raw_bt.byte_length() - 1] == UInt8(ord("]")):
+            var rbs = raw_bt.as_bytes()
+            var lb_i = -1
+            var depth_b = 0
+            for i in range(len(rbs) - 1, -1, -1):
+                var ch = rbs[i]
+                if ch == UInt8(ord("]")):
+                    depth_b += 1
+                elif ch == UInt8(ord("[")):
+                    depth_b -= 1
+                    if depth_b == 0:
+                        lb_i = i
+                        break
+            if lb_i > 0:
+                var base_expr = _trim(String(raw_bt[byte=0:lb_i]))
+                var cur_tl = base_expr
+                var tl_ty = String("")
+                for _ in range(6):
+                    if cur_tl.byte_length() >= 9 and String(cur_tl[byte=0:9]) == "TypeList[":
+                        tl_ty = cur_tl
+                        break
+                    if cur_tl.byte_length() > 5 and String(cur_tl[byte=0:5]) == "Self." and len(self.type_stack) > 0:
+                        var m_tail = String(cur_tl[byte=5 : cur_tl.byte_length()])
+                        var found_m = False
+                        for ti in range(len(self.type_stack) - 1, -1, -1):
+                            ref tf = self.type_stack[ti]
+                            if case .some(ref minfo) = tf.members.find(m_tail):
+                                if minfo.type_name.byte_length() >= 9 and String(minfo.type_name[byte=0:9]) == "TypeList[":
+                                    tl_ty = minfo.type_name
+                                    found_m = True
+                                    break
+                                if minfo.alias_target.byte_length() > 0 and minfo.alias_target != cur_tl:
+                                    cur_tl = minfo.alias_target
+                                    found_m = True
+                                    break
+                        if tl_ty.byte_length() > 0 or not found_m:
+                            break
+                    else:
+                        break
+                if tl_ty.byte_length() > 9:
+                    var targs = _split_type_args_str(tl_ty)
+                    for ai in range(len(targs)):
+                        var ta = _trim(targs[ai])
+                        if ta.byte_length() > 6 and String(ta[byte=0:6]) == "Trait=":
+                            var trait_nm = _strip_type_params(_trim(String(ta[byte=6 : ta.byte_length()])))
+                            if trait_nm.byte_length() > 0:
+                                owner_name = trait_nm
+                                owner_decl = DeclId.INVALID
+                            break
+
+        # Unwrap qualified nested/alias type names like `Self._Storage`, `Self._Impl`, or `DeviceContext.Unknown`.
         var qual_hops = 0
-        while qual_hops < 4 and "." in owner_name:
+        while qual_hops < 6 and "." in owner_name:
             var obs = owner_name.as_bytes()
             var dot_pos = -1
             for i in range(len(obs)):
@@ -1774,38 +3050,115 @@ struct _BodyChecker(Deinitable, not Movable):
             var head = String(owner_name[byte=0:dot_pos])
             var tail = String(owner_name[byte=dot_pos + 1 : len(obs)])
             var matched_qual = False
+            var fallback_indet = False
             if head == "Self":
                 for ti in range(len(self.type_stack) - 1, -1, -1):
                     ref tf = self.type_stack[ti]
                     if case .some(ref info) = tf.members.find(tail):
-                        if info.alias_target.byte_length() > 0:
-                            owner_name = _strip_type_params(info.alias_target)
+                        var at_head = _extract_alias_target_head(info.alias_target)
+                        var ty_head = _extract_alias_target_head(info.type_name)
+                        if at_head.byte_length() > 0 and at_head in self.local_struct_members:
+                            owner_name = at_head
                             owner_decl = DeclId.INVALID
                             matched_qual = True
                             break
+                        if ty_head.byte_length() > 0 and ty_head in self.local_struct_members:
+                            owner_name = ty_head
+                            owner_decl = DeclId.INVALID
+                            matched_qual = True
+                            break
+                        if at_head.byte_length() > 0:
+                            var ad = self._resolve_decl_for_alias_step(ctx, at_head)
+                            if ad.is_valid():
+                                owner_name = at_head
+                                owner_decl = ad
+                                matched_qual = True
+                                break
+                        if ty_head.byte_length() > 0:
+                            var td = self._resolve_decl_for_alias_step(ctx, ty_head)
+                            if td.is_valid():
+                                owner_name = ty_head
+                                owner_decl = td
+                                matched_qual = True
+                                break
                         if info.is_indeterminate:
-                            return _ExprVal.indet_val(
-                                IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
-                            )
-                        if info.type_name.byte_length() > 0:
-                            owner_name = _strip_type_params(info.type_name)
+                            fallback_indet = True
+                            break
+                        if at_head.byte_length() > 0:
+                            owner_name = at_head
+                            owner_decl = DeclId.INVALID
+                            matched_qual = True
+                            break
+                        if ty_head.byte_length() > 0:
+                            owner_name = ty_head
                             owner_decl = info.decl_id
                             matched_qual = True
                             break
             elif case .some(ref hmems) = self.local_struct_members.find(head):
                 if case .some(ref info) = hmems.find(tail):
-                    if info.alias_target.byte_length() > 0:
-                        owner_name = _strip_type_params(info.alias_target)
+                    var at_head = _extract_alias_target_head(info.alias_target)
+                    var ty_head = _extract_alias_target_head(info.type_name)
+                    if at_head.byte_length() > 0 and at_head in self.local_struct_members:
+                        owner_name = at_head
+                        owner_decl = DeclId.INVALID
+                        matched_qual = True
+                    elif ty_head.byte_length() > 0 and ty_head in self.local_struct_members:
+                        owner_name = ty_head
                         owner_decl = DeclId.INVALID
                         matched_qual = True
                     elif info.is_indeterminate:
+                        fallback_indet = True
+                    elif at_head.byte_length() > 0:
+                        owner_name = at_head
+                        owner_decl = DeclId.INVALID
+                        matched_qual = True
+                    elif ty_head.byte_length() > 0:
+                        owner_name = ty_head
+                        owner_decl = info.decl_id
+                        matched_qual = True
+            else:
+                # Cross-file qualified type name (e.g. `DeviceContext.Unknown`, `Buffer.Unknown`).
+                var head_decl = self._resolve_decl_for_alias_step(ctx, head)
+                if head_decl.is_valid():
+                    var h_un = self._unwrap_alias_chain_ctx(ctx, head, head_decl)
+                    if h_un[2]:
                         return _ExprVal.indet_val(
                             IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
                         )
-                    elif info.type_name.byte_length() > 0:
-                        owner_name = _strip_type_params(info.type_name)
-                        owner_decl = info.decl_id
-                        matched_qual = True
+                    var m_res = lookup_member(ctx, h_un[1], tail)
+                    if m_res.is_known() and len(m_res.value.value()) > 0:
+                        var mh0 = m_res.value.value()[0].copy()
+                        var msig = decl_signature(ctx, mh0.decl_id)
+                        if msig.is_known():
+                            var ms = msig.value.value().copy()
+                            if ms.kind == CoreDeclKind.ALIAS:
+                                var target = _resolve_alias_target_once(ctx, mh0.decl_id)
+                                if _is_conditional_alias_expr(target):
+                                    return _ExprVal.indet_val(
+                                        IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                                    )
+                                var thead = _extract_alias_target_head(target)
+                                if thead.byte_length() > 0:
+                                    owner_name = thead
+                                    owner_decl = self._resolve_decl_for_alias_step(ctx, thead)
+                                    matched_qual = True
+                            else:
+                                owner_name = tail
+                                owner_decl = mh0.decl_id
+                                matched_qual = True
+                        else:
+                            owner_name = tail
+                            owner_decl = mh0.decl_id
+                            matched_qual = True
+                    else:
+                        # If `head` has a generic param or alias target, avoid false error on `head.tail`.
+                        var h_sig = decl_signature(ctx, h_un[1])
+                        if h_sig.is_known() and h_sig.value.value().kind == CoreDeclKind.ALIAS:
+                            fallback_indet = True
+            if fallback_indet:
+                return _ExprVal.indet_val(
+                    IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                )
             if not matched_qual:
                 break
             qual_hops += 1
@@ -1876,6 +3229,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         abs_end=attr_end,
                         is_callable_fn=info.is_method,
                         is_method=info.is_method,
+                        is_bound_method=info.is_method and not base.is_type_value,
                     )
             if case .some(next_owner) = self.local_alias_targets.find(cur_owner):
                 if next_owner == cur_owner:
@@ -1891,10 +3245,12 @@ struct _BodyChecker(Deinitable, not Movable):
             owner_name = cur_owner
             owner_decl = DeclId.INVALID
 
-        # Check enclosing `type_stack` members directly (for `Self.X`).
-        if owner_name == "Self":
+        # Check enclosing `type_stack` members directly (for `Self.X` and resolved `Owner.X` inside `__extension`).
+        if len(self.type_stack) > 0:
             for ti in range(len(self.type_stack) - 1, -1, -1):
                 ref tf = self.type_stack[ti]
+                if owner_name != "Self" and owner_name != tf.type_name:
+                    continue
                 if case .some(ref info) = tf.members.find(attr_name):
                     var out_name = (
                         info.alias_target
@@ -1918,6 +3274,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         abs_end=attr_end,
                         is_callable_fn=info.is_method,
                         is_method=info.is_method,
+                        is_bound_method=info.is_method and not base.is_type_value,
                     )
 
         # Check enclosing `enum` / `union` variants.
@@ -1948,8 +3305,8 @@ struct _BodyChecker(Deinitable, not Movable):
                 owner_decl = owner_res[0][0].decl_id
 
         # Query unified member lookup (`FrozenBaseImage` + source `ItemTree` + `__extension`).
-        # If the direct alias finds zero hits, follow alias chains (`decl_signature.alias_type`
-        # and Mojo 1.3.0 stdlib aliases such as `UInt32 -> SIMD`, `ImmSpan -> Span`).
+        # If direct lookup finds zero hits, follow alias chains transitively via
+        # `decl_signature(ctx, decl_id)` (`alias_value` / `alias_type`) with cycle guard.
         if owner_decl.is_valid():
             var eff_owner_decl = owner_decl
             var mem_res = lookup_member(ctx, eff_owner_decl, attr_name)
@@ -1959,68 +3316,108 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
             var found_hits = mem_res.is_known() and len(mem_res.value.value()) > 0
             if not found_hits:
+                # Check generic type parameters on the direct declaration first (e.g. `DeviceContext.target`, `Pointer.mut`).
+                var direct_sig = decl_signature(ctx, eff_owner_decl)
+                if direct_sig.is_known():
+                    var ds = direct_sig.value.value().copy()
+                    for pi in range(len(ds.params)):
+                        if ds.params[pi].name == attr_name:
+                            return _ExprVal.indet_val(
+                                IndeterminateReason.SYMBOLIC_PARAM,
+                                base.abs_start,
+                                attr_end,
+                                ds.params[pi].type_name,
+                            )
                 var uhops = 0
-                var seen_name = owner_name
-                while uhops < 6 and not found_hits:
-                    var next_base = String("")
-                    var sb = _unwrap_known_stdlib_alias_base(seen_name)
-                    if sb.byte_length() > 0 and sb != seen_name:
-                        next_base = sb
-                    if next_base.byte_length() == 0:
-                        var sig_o = decl_signature(ctx, eff_owner_decl)
-                        if sig_o.is_known():
-                            var so = sig_o.value.value().copy()
-                            if so.kind == CoreDeclKind.ALIAS and so.alias_type.byte_length() > 0:
-                                var cand = _strip_type_params(_strip_outer_parens(so.alias_type))
-                                if (
-                                    cand.byte_length() > 0
-                                    and cand != seen_name
-                                    and cand != "type"
-                                    and cand != "AnyType"
-                                ):
-                                    next_base = cand
-                    if next_base.byte_length() == 0:
+                var visited = List[String]()
+                if owner_name.byte_length() > 0:
+                    visited.append(owner_name)
+                while uhops < 16 and not found_hits:
+                    var step = _resolve_alias_target_step_decl(ctx, eff_owner_decl)
+                    var raw_target = step[0]
+                    if raw_target.byte_length() == 0:
                         break
-                    var alt_res = self._resolve_symbol_in_scope(ctx, next_base)
-                    if len(alt_res[0]) == 0:
-                        # Fall back to prelude module (or `std.reflection` for `Reflected`).
-                        var fallback_mod = (
-                            String("std.reflection")
-                            if next_base == "Reflected"
-                            else String(PRELUDE_MODULE_NAME)
+                    if _is_conditional_alias_expr(raw_target):
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.SYMBOLIC_PARAM,
+                            base.abs_start,
+                            attr_end,
                         )
-                        if next_base != "Reflected":
-                            if case .some(ref pscope) = self.prelude_scope:
-                                var psym = ctx.intern_sym(next_base)
-                                if case .some(phits) = pscope.lookup_exported(psym, False, next_base):
-                                    if len(phits) > 0:
-                                        eff_owner_decl = phits[0].decl_id
-                                        seen_name = next_base
-                                        mem_res = lookup_member(ctx, eff_owner_decl, attr_name)
-                                        found_hits = mem_res.is_known() and len(mem_res.value.value()) > 0
-                                        uhops += 1
-                                        continue
-                        var prel_res = module_scope(ctx, fallback_mod)
-                        if prel_res.is_known():
-                            var pms = prel_res.value.value().copy()
-                            var psym = ctx.intern_sym(next_base)
-                            if case .some(phits) = pms.lookup_exported(psym, False, next_base):
-                                if len(phits) > 0:
-                                    eff_owner_decl = phits[0].decl_id
-                                    seen_name = next_base
-                                    mem_res = lookup_member(ctx, eff_owner_decl, attr_name)
-                                    found_hits = mem_res.is_known() and len(mem_res.value.value()) > 0
-                                    uhops += 1
-                                    continue
+                    var next_base = _extract_alias_target_head(raw_target)
+                    if next_base.byte_length() == 0 or _has_name(visited, next_base):
                         break
-                    eff_owner_decl = alt_res[0][0].decl_id
-                    seen_name = next_base
+                    visited.append(next_base)
+                    var next_decl = (
+                        step[1]
+                        if step[1].is_valid()
+                        else self._resolve_decl_for_alias_step(ctx, next_base)
+                    )
+                    if not next_decl.is_valid() or next_decl == eff_owner_decl:
+                        var sig_fb = decl_signature(ctx, eff_owner_decl)
+                        if sig_fb.is_known():
+                            var sf = sig_fb.value.value().copy()
+                            if sf.kind == CoreDeclKind.ALIAS and sf.alias_type.byte_length() > 0:
+                                var at_head = _extract_alias_target_head(sf.alias_type)
+                                if at_head.byte_length() > 0 and not _has_name(visited, at_head):
+                                    next_base = at_head
+                                    next_decl = self._resolve_decl_for_alias_step(ctx, at_head)
+                        if not next_decl.is_valid() or next_decl == eff_owner_decl:
+                            # If `eff_owner_decl` is an alias whose target is unimported/symbolic,
+                            # avoid emitting a false E_NO_ATTRIBUTE on the alias name.
+                            var sig_al = decl_signature(ctx, eff_owner_decl)
+                            if sig_al.is_known() and sig_al.value.value().kind == CoreDeclKind.ALIAS:
+                                return _ExprVal.indet_val(
+                                    IndeterminateReason.SYMBOLIC_PARAM,
+                                    base.abs_start,
+                                    attr_end,
+                                )
+                            break
+                    eff_owner_decl = next_decl
+                    # Also check same-file members if the unwrapped base is defined locally.
+                    if case .some(ref lmems) = self.local_struct_members.find(next_base):
+                        if case .some(ref info) = lmems.find(attr_name):
+                            var out_name = (
+                                info.alias_target
+                                if info.alias_target.byte_length() > 0
+                                else info.type_name
+                            )
+                            var mty = _intern_type_for_name(self.body, out_name, info.decl_id)
+                            return _ExprVal(
+                                type_id=mty,
+                                type_name=out_name,
+                                decl_id=info.decl_id,
+                                is_mut=info.is_mut,
+                                is_type_value=info.is_type_value,
+                                is_indeterminate=info.is_indeterminate,
+                                indeterminate_reason=(
+                                    IndeterminateReason.SYMBOLIC_PARAM
+                                    if info.is_indeterminate
+                                    else IndeterminateReason.NONE
+                                ),
+                                abs_start=base.abs_start,
+                                abs_end=attr_end,
+                                is_callable_fn=info.is_method,
+                                is_method=info.is_method,
+                                is_bound_method=info.is_method and not base.is_type_value,
+                            )
                     mem_res = lookup_member(ctx, eff_owner_decl, attr_name)
                     if mem_res.is_indeterminate():
                         return _ExprVal.indet_val(
                             mem_res.reason, base.abs_start, attr_end
                         )
                     found_hits = mem_res.is_known() and len(mem_res.value.value()) > 0
+                    if not found_hits:
+                        var hop_sig = decl_signature(ctx, eff_owner_decl)
+                        if hop_sig.is_known():
+                            var hs = hop_sig.value.value().copy()
+                            for pi in range(len(hs.params)):
+                                if hs.params[pi].name == attr_name:
+                                    return _ExprVal.indet_val(
+                                        IndeterminateReason.SYMBOLIC_PARAM,
+                                        base.abs_start,
+                                        attr_end,
+                                        hs.params[pi].type_name,
+                                    )
                     uhops += 1
             if mem_res.is_known():
                 var hits = mem_res.value.value().copy()
@@ -2039,17 +3436,97 @@ struct _BodyChecker(Deinitable, not Movable):
                             m_ty_name = _strip_outer_parens(
                                 s.alias_type if s.alias_type.byte_length() > 0 else s.return_type
                             )
+                            if s.kind == CoreDeclKind.FIELD and m_ty_name.byte_length() > 0:
+                                var f_base = m_ty_name
+                                if f_base.byte_length() > 5 and String(f_base[byte=0:5]) == "Self.":
+                                    var f_tail = String(f_base[byte=5 : f_base.byte_length()])
+                                    f_base = _strip_type_params(f_tail)
+                                else:
+                                    f_base = _strip_type_params(f_base)
+                                var ow_sig_r = decl_signature(ctx, eff_owner_decl)
+                                if ow_sig_r.is_known():
+                                    var ow_sig = ow_sig_r.value.value().copy()
+                                    for pi in range(len(ow_sig.params)):
+                                        if ow_sig.params[pi].name == f_base:
+                                            return _ExprVal.indet_val(
+                                                IndeterminateReason.SYMBOLIC_PARAM,
+                                                base.abs_start,
+                                                attr_end,
+                                                m_ty_name,
+                                            )
                             m_ty = _intern_type_for_name(self.body, m_ty_name)
                             is_m_mut = True
                         elif s.kind == CoreDeclKind.ALIAS:
-                            if s.alias_type.byte_length() > 0:
-                                m_ty_name = _strip_outer_parens(s.alias_type)
-                                m_ty = _intern_type_for_name(self.body, m_ty_name)
+                            var eff_at = (
+                                s.alias_type
+                                if s.alias_type.byte_length() > 0
+                                else _base_alias_declared_type(ctx, h0.decl_id)
+                            )
+                            if eff_at.byte_length() > 0:
+                                var at_c = _strip_outer_parens(eff_at)
+                                var at_b = _strip_type_params(at_c)
+                                if at_b != "type" and at_b != "AnyType":
+                                    if _is_conditional_alias_expr(at_c):
+                                        return _ExprVal.indet_val(
+                                            IndeterminateReason.SYMBOLIC_PARAM,
+                                            base.abs_start,
+                                            attr_end,
+                                        )
+                                    m_ty_name = at_c
+                                    m_ty = _intern_type_for_name(self.body, m_ty_name)
+                                elif (
+                                    "(" in s.alias_value
+                                    or "[" in s.alias_value
+                                    or "." in s.alias_value
+                                    or _is_conditional_alias_expr(s.alias_value)
+                                ):
+                                    return _ExprVal.indet_val(
+                                        IndeterminateReason.SYMBOLIC_PARAM,
+                                        base.abs_start,
+                                        attr_end,
+                                    )
+                                else:
+                                    m_ty_name = owner_name
+                                    m_ty = _intern_type_for_name(self.body, m_ty_name, owner_decl)
+                                    val_decl_id = owner_decl
+                            elif (
+                                "(" in s.alias_value
+                                or "[" in s.alias_value
+                                or "." in s.alias_value
+                                or _is_conditional_alias_expr(s.alias_value)
+                            ):
+                                # Call/generic/dotted/conditional static alias (e.g. `Self.LayoutType.rank`, `get_gpu_info[...]()`).
+                                return _ExprVal.indet_val(
+                                    IndeterminateReason.SYMBOLIC_PARAM,
+                                    base.abs_start,
+                                    attr_end,
+                                )
                             else:
-                                # Static enum/struct alias member (e.g. `Ordering.sequential`, `DType.int32`, `Int.max`).
-                                m_ty_name = owner_name
-                                m_ty = _intern_type_for_name(self.body, m_ty_name, owner_decl)
-                                val_decl_id = owner_decl
+                                var owner_is_trait_or_alias = False
+                                var osig_res = decl_signature(ctx, eff_owner_decl)
+                                if osig_res.is_known():
+                                    var osig = osig_res.value.value().copy()
+                                    if (
+                                        osig.kind == CoreDeclKind.TRAIT
+                                        or osig.kind == CoreDeclKind.ALIAS
+                                    ):
+                                        owner_is_trait_or_alias = True
+                                if owner_is_trait_or_alias:
+                                    var lit_ty = _parse_literal_value_type_name(s.alias_value)
+                                    if lit_ty.byte_length() > 0:
+                                        m_ty_name = lit_ty
+                                        m_ty = _intern_type_for_name(self.body, m_ty_name)
+                                    else:
+                                        return _ExprVal.indet_val(
+                                            IndeterminateReason.SYMBOLIC_PARAM,
+                                            base.abs_start,
+                                            attr_end,
+                                        )
+                                else:
+                                    # Static enum/struct alias member (e.g. `Ordering.sequential`, `DType.int32`, `Int.max`, `AddressSpace.generic`).
+                                    m_ty_name = owner_name
+                                    m_ty = _intern_type_for_name(self.body, m_ty_name, owner_decl)
+                                    val_decl_id = owner_decl
                         elif s.kind == CoreDeclKind.FN:
                             m_ty_name = s.name
                             m_ty = _intern_type_for_name(self.body, s.return_type)
@@ -2115,7 +3592,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         val_decl_id,
                         is_m_mut,
                     )
-                    var og = h0.overload_group.copy()
+                    var og = h0.overload_group.copy() if is_m_fn else List[DeclId]()
                     if len(og) == 0 and h0.decl_id.is_valid() and is_m_fn:
                         og.append(h0.decl_id)
                     return _ExprVal(
@@ -2130,6 +3607,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         overload_group=og,
                         is_callable_fn=is_m_fn,
                         is_method=is_m_fn,
+                        is_bound_method=is_m_fn and not base.is_type_value,
                     )
 
             # Check synthesized methods (`__init__`, `__copyinit__`, `__moveinit__`, `__deinit__`)
@@ -2140,6 +3618,33 @@ struct _BodyChecker(Deinitable, not Movable):
                 for fi in range(len(lay.fields)):
                     if lay.fields[fi].name == attr_name:
                         var ftn = _strip_outer_parens(lay.fields[fi].type_name)
+                        var f_is_gen = False
+                        if ftn.byte_length() > 5 and String(ftn[byte=0:5]) == "Self.":
+                            var f_tail = String(ftn[byte=5 : ftn.byte_length()])
+                            var f_base = _strip_type_params(f_tail)
+                            var ow_sig_r = decl_signature(ctx, eff_owner_decl)
+                            if ow_sig_r.is_known():
+                                var ow_sig = ow_sig_r.value.value().copy()
+                                for pi in range(len(ow_sig.params)):
+                                    if ow_sig.params[pi].name == f_base:
+                                        f_is_gen = True
+                                        break
+                        elif ftn.byte_length() > 0:
+                            var f_base2 = _strip_type_params(ftn)
+                            var ow_sig_r2 = decl_signature(ctx, eff_owner_decl)
+                            if ow_sig_r2.is_known():
+                                var ow_sig2 = ow_sig_r2.value.value().copy()
+                                for pi in range(len(ow_sig2.params)):
+                                    if ow_sig2.params[pi].name == f_base2:
+                                        f_is_gen = True
+                                        break
+                        if f_is_gen:
+                            return _ExprVal.indet_val(
+                                IndeterminateReason.SYMBOLIC_PARAM,
+                                base.abs_start,
+                                attr_end,
+                                ftn,
+                            )
                         var fty = _intern_type_for_name(self.body, ftn)
                         _ = self.body.record_expr(
                             base.abs_start,
@@ -2177,6 +3682,145 @@ struct _BodyChecker(Deinitable, not Movable):
                     IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
                 )
 
+            # Check imported cross-file `__extension <Owner>:` blocks registered on `self.scope.extension_decls`
+            # (e.g. `from .amd_structured.mla_decode import Attention`, `mla_prefill_generic` extending `SM100MLA`).
+            if len(self.scope.extension_decls) > 0 and owner_name.byte_length() > 0:
+                var ext_target = owner_name
+                if ext_target == "Self" and len(self.type_stack) > 0:
+                    ext_target = self.type_stack[len(self.type_stack) - 1].type_name
+                var ext_target_sym = ctx.intern_sym(ext_target)
+                for ex_i in range(len(self.scope.extension_decls)):
+                    var ext_did = self.scope.extension_decls[ex_i]
+                    var ext_matches = False
+                    if case .some(ref ebind) = ctx.state._decl_bindings.find(ext_did):
+                        if ebind.name_sym == ext_target_sym:
+                            ext_matches = True
+                    if not ext_matches:
+                        continue
+                    var em_res = lookup_member(ctx, ext_did, attr_name)
+                    if em_res.is_known() and len(em_res.value.value()) > 0:
+                        var eh0 = em_res.value.value()[0].copy()
+                        var e_sig_res = decl_signature(ctx, eh0.decl_id)
+                        var e_is_fn = eh0.decl_kind == CoreDeclKind.FN.code
+                        var e_ret_nm = attr_name
+                        var e_ret_ty = TypeId.INVALID
+                        if e_sig_res.is_known():
+                            var es = e_sig_res.value.value().copy()
+                            if es.kind == CoreDeclKind.FN:
+                                e_is_fn = True
+                                e_ret_nm = es.name
+                                e_ret_ty = _intern_type_for_name(self.body, es.return_type)
+                            elif es.kind == CoreDeclKind.ALIAS:
+                                e_ret_nm = _strip_outer_parens(
+                                    es.alias_type if es.alias_type.byte_length() > 0 else es.alias_value
+                                )
+                                e_ret_ty = _intern_type_for_name(self.body, e_ret_nm)
+                        var e_og = eh0.overload_group.copy() if e_is_fn else List[DeclId]()
+                        if len(e_og) == 0 and e_is_fn and eh0.decl_id.is_valid():
+                            e_og.append(eh0.decl_id)
+                        self.body.record_ref(
+                            attr_start,
+                            attr_end - attr_start,
+                            eh0.decl_id,
+                            attr_name,
+                            False,
+                            True,
+                        )
+                        return _ExprVal(
+                            type_id=e_ret_ty,
+                            type_name=e_ret_nm,
+                            decl_id=eh0.decl_id,
+                            is_mut=False,
+                            is_type_value=False,
+                            is_indeterminate=not e_is_fn and e_ret_nm.byte_length() == 0,
+                            abs_start=base.abs_start,
+                            abs_end=attr_end,
+                            overload_group=e_og,
+                            is_callable_fn=e_is_fn,
+                            is_method=e_is_fn,
+                            is_bound_method=e_is_fn and not base.is_type_value,
+                        )
+
+            # Walk declared & inherited trait conformances (e.g. `Copyable.copy`, parent traits)
+            # before emitting E_NO_ATTRIBUTE.
+            var seed_traits = List[String]()
+            if lay_res.is_known():
+                var lay_t = lay_res.value.value().copy()
+                for ci in range(len(lay_t.conformances)):
+                    seed_traits.append(lay_t.conformances[ci].trait_name)
+            if self._has_member_in_traits(
+                ctx, owner_name, seed_traits, attr_name, eff_owner_decl
+            ) or (
+                base.type_name.byte_length() > 0
+                and base.type_name != owner_name
+                and self._has_member_in_traits(
+                    ctx, base.type_name, seed_traits, attr_name, eff_owner_decl
+                )
+            ):
+                return _ExprVal.indet_val(
+                    IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                )
+
+            # Compiler-provided enum/union intrinsics (`std/builtin/_enum.mojo:108,121`).
+            var end_sig = decl_signature(ctx, eff_owner_decl)
+            var is_enum_owner = (
+                owner_name in self.enum_infos
+                or (
+                    end_sig.is_known()
+                    and (
+                        end_sig.value.value().kind == CoreDeclKind.ENUM
+                        or end_sig.value.value().kind == CoreDeclKind.UNION
+                    )
+                )
+            )
+            if is_enum_owner and (
+                attr_name == "_get_enum_discriminant"
+                or attr_name == "_unsafe_get_enum_payload"
+            ):
+                return _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                )
+            # `EnumLike` conformers synthesize case constants from `_enum_case_names` (e.g. `_Ops`).
+            if _has_name(seed_traits, String("EnumLike")):
+                return _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                )
+            if case .some(ref lts) = self.local_struct_traits.find(owner_name):
+                if _has_name(lts, String("EnumLike")):
+                    return _ExprVal.indet_val(
+                        IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                    )
+            if owner_name in self.local_alias_targets:
+                return _ExprVal.indet_val(
+                    IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                )
+            if owner_name.byte_length() > 5 and String(owner_name[byte=0:5]) == "Self.":
+                var s_tail = String(owner_name[byte=5 : owner_name.byte_length()])
+                for ti in range(len(self.type_stack) - 1, -1, -1):
+                    ref tf = self.type_stack[ti]
+                    if case .some(ref info) = tf.members.find(s_tail):
+                        if info.is_indeterminate or info.alias_target.byte_length() > 0:
+                            return _ExprVal.indet_val(
+                                IndeterminateReason.SYMBOLIC_PARAM,
+                                base.abs_start,
+                                attr_end,
+                            )
+            if case .some(fb_own) = self.file_scope_symbols.find(owner_name):
+                if fb_own.decl_id.is_valid():
+                    var fs_own = decl_signature(ctx, fb_own.decl_id)
+                    if fs_own.is_known() and fs_own.value.value().kind == CoreDeclKind.ALIAS:
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                        )
+
+            # If `eff_owner_decl` is still an unexpanded `ALIAS` (e.g. conditional/multiline
+            # `comptime` type alias such as `MaxPluginForTarget`, `ImmTileTensor`, `MBarType`),
+            # mark indeterminate instead of emitting a false E_NO_ATTRIBUTE on the alias name.
+            if end_sig.is_known() and end_sig.value.value().kind == CoreDeclKind.ALIAS:
+                return _ExprVal.indet_val(
+                    IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                )
+
             # Definitively missing attribute! Emit verbatim `mojo 1.3.0` wording.
             var disp_ty = (
                 base.type_name if base.type_name.byte_length() > 0 else owner_name
@@ -2198,9 +3842,26 @@ struct _BodyChecker(Deinitable, not Movable):
             )
             return _ExprVal.error_val(base.abs_start, attr_end)
 
-        # No owner `DeclId` resolved: if this is a known local struct whose members
-        # we fully collected OR a concrete scalar without BaseImage, check carefully.
+        # No owner `DeclId` resolved: check declared/inherited traits and enum intrinsics before emitting E_NO_ATTRIBUTE.
         if owner_name in self.local_struct_members:
+            if (
+                owner_name in self.enum_infos
+                and (
+                    attr_name == "_get_enum_discriminant"
+                    or attr_name == "_unsafe_get_enum_payload"
+                )
+            ):
+                return _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP, base.abs_start, attr_end
+                )
+            if self._has_member_in_traits(ctx, owner_name, List[String](), attr_name) or (
+                base.type_name.byte_length() > 0
+                and base.type_name != owner_name
+                and self._has_member_in_traits(ctx, base.type_name, List[String](), attr_name)
+            ):
+                return _ExprVal.indet_val(
+                    IndeterminateReason.SYMBOLIC_PARAM, base.abs_start, attr_end
+                )
             var msg = format_no_attribute_error(owner_name, attr_name)
             var did = self._emit_error(
                 String("E_NO_ATTRIBUTE"), msg, base.abs_start, attr_end
@@ -2234,23 +3895,101 @@ struct _BodyChecker(Deinitable, not Movable):
         if val.literal_text.byte_length() > 0 and src_disp == "StringLiteral":
             src_disp = String(t'StringLiteral["{val.literal_text}"]')
         var dst_disp = _strip_outer_parens(dest.expected_type_name)
+        if len(self.type_stack) > 0:
+            ref tf_self = self.type_stack[len(self.type_stack) - 1]
+            if src_disp == "Self" and tf_self.type_name.byte_length() > 0:
+                src_disp = tf_self.type_name
+            if dst_disp == "Self" and tf_self.type_name.byte_length() > 0:
+                dst_disp = tf_self.type_name
+        if src_disp.byte_length() > 0 and (
+            src_disp == dst_disp
+            or _norm_type_ws(src_disp) == _norm_type_ws(dst_disp)
+        ):
+            return val.copy()
+        if _is_conditional_alias_expr(src_disp) or _is_conditional_alias_expr(dst_disp):
+            self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+            return val.copy()
+        # Function value (local or imported) assigned to `OptionalReg[FnType]` / `Optional[FnType]` (e.g. plugin hook tables).
+        var dst_base_opt = _strip_type_params(dst_disp)
+        if dst_base_opt == "OptionalReg" or dst_base_opt == "Optional":
+            var is_fn_val = val.is_callable_fn or val.type_name in self.local_fn_sigs
+            if not is_fn_val and val.decl_id.is_valid():
+                var vsig = decl_signature(ctx, val.decl_id)
+                if vsig.is_known() and vsig.value.value().kind == CoreDeclKind.FN:
+                    is_fn_val = True
+            if is_fn_val:
+                self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                return val.copy()
+        # Symbolic `type_of(...)` return/arg types require full type-expression evaluation.
+        if "type_of(" in src_disp or "type_of(" in dst_disp:
+            self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+            return val.copy()
+        # Substitute `Self` inside `Optional[Self]` / `OptionalReg[Self]` with enclosing type name.
+        if (dst_disp == "Optional[Self]" or dst_disp == "OptionalReg[Self]") and len(self.type_stack) > 0:
+            ref tf = self.type_stack[len(self.type_stack) - 1]
+            if _strip_type_params(src_disp) == tf.type_name:
+                return val.copy()
+        # Element-wise `Tuple[...]` supporting whitespace normalization, bare `Optional`,
+        # literal widening, and transitive alias unwrapping (e.g. `StencilPoint = Coord`).
+        if _strip_type_params(src_disp) == "Tuple" and _strip_type_params(dst_disp) == "Tuple":
+            var sargs = _split_type_args_str(src_disp)
+            var dargs = _split_type_args_str(dst_disp)
+            if len(sargs) > 0 and len(sargs) == len(dargs):
+                var all_ok = True
+                for ti in range(len(sargs)):
+                    var sa = _norm_type_ws(sargs[ti])
+                    var da = _norm_type_ws(dargs[ti])
+                    if len(self.type_stack) > 0:
+                        ref tf_tup = self.type_stack[len(self.type_stack) - 1]
+                        if sa == "Self" and tf_tup.type_name.byte_length() > 0:
+                            sa = _norm_type_ws(tf_tup.type_name)
+                        if da == "Self" and tf_tup.type_name.byte_length() > 0:
+                            da = _norm_type_ws(tf_tup.type_name)
+                    if sa == da:
+                        continue
+                    if sargs[ti] == "Optional" and _strip_type_params(dargs[ti]) == "Optional":
+                        continue
+                    if dargs[ti] == "Optional" and _strip_type_params(sargs[ti]) == "Optional":
+                        continue
+                    var ec = can_implicitly_convert_names(sargs[ti], dargs[ti])
+                    if ec.is_convertible():
+                        continue
+                    var su = self._unwrap_alias_chain_ctx(ctx, sargs[ti], DeclId.INVALID)
+                    var du = self._unwrap_alias_chain_ctx(ctx, dargs[ti], DeclId.INVALID)
+                    if su[2] or du[2]:
+                        continue
+                    if _norm_type_ws(su[0]) == _norm_type_ws(du[0]):
+                        continue
+                    var ec2 = can_implicitly_convert_names(su[0], du[0])
+                    if ec2.is_convertible():
+                        continue
+                    var lit_su = _parse_literal_value_type_name(su[0])
+                    if lit_su.byte_length() > 0:
+                        if _norm_type_ws(lit_su) == _norm_type_ws(du[0]) or can_implicitly_convert_names(lit_su, du[0]).is_convertible():
+                            continue
+                    all_ok = False
+                    break
+                if all_ok:
+                    return val.copy()
 
-        # Unwrap C numeric typedef aliases and same-file alias targets for checking,
-        # while keeping original alias-preserving names for diagnostics.
-        var src_chk = src_disp
-        var dst_chk = dst_disp
+        # Substitute `Self.<Alias>` and check direct conversion FIRST so alias-preserving
+        # rules (e.g. `StaticString -> Optional[StaticString]`, `c_int -> c_int`) succeed
+        # before falling back to transitive alias-chain unwrapping.
+        var src_chk = self._rewrite_self_members_in_type(src_disp)
+        var dst_chk = self._rewrite_self_members_in_type(dst_disp)
+        if src_chk.byte_length() > 0 and (
+            src_chk == dst_chk
+            or _norm_type_ws(src_chk) == _norm_type_ws(dst_chk)
+        ):
+            return val.copy()
         var src_ty_chk = val.type_id
         var dst_ty_chk = dest.expected_type
-        var c_src = _unwrap_c_numeric_alias(_strip_type_params(src_chk))
-        if c_src.byte_length() > 0:
-            src_chk = c_src
+        if src_chk != src_disp:
             src_ty_chk = _intern_type_for_name(self.body, src_chk)
-        var c_dst = _unwrap_c_numeric_alias(_strip_type_params(dst_chk))
-        if c_dst.byte_length() > 0:
-            dst_chk = c_dst
+        if dst_chk != dst_disp:
             dst_ty_chk = _intern_type_for_name(self.body, dst_chk)
 
-        var conv = can_implicitly_convert(
+        var direct_conv = can_implicitly_convert(
             ctx,
             self.body.ir.types,
             src_ty_chk,
@@ -2260,11 +3999,81 @@ struct _BodyChecker(Deinitable, not Movable):
             dest.expected_decl,
             type_strings=Optional(self.body.ir.strings.copy()),
         )
-        if conv.is_convertible():
+        if direct_conv.is_convertible():
             return val.copy()
-        if conv.is_indeterminate():
-            self.body.mark_indeterminate(conv.reason)
+        if direct_conv.is_indeterminate():
+            self.body.mark_indeterminate(direct_conv.reason)
             return val.copy()
+
+        # Fallback: unwrap non-conditional alias chains transitively preserving full type args.
+        var src_un_d = val.decl_id
+        var src_vis = List[String]()
+        var unwrapped_any = False
+        for _ in range(8):
+            var sb = _strip_type_params(src_chk)
+            if "[" in src_chk or sb.byte_length() == 0 or _has_name(src_vis, sb):
+                break
+            src_vis.append(sb)
+            if not src_un_d.is_valid():
+                src_un_d = self._resolve_decl_for_alias_step(ctx, sb)
+            var step = _resolve_alias_target_step_decl(ctx, src_un_d)
+            var nxt = step[0]
+            if nxt.byte_length() == 0:
+                break
+            if _is_conditional_alias_expr(nxt):
+                self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                return val.copy()
+            src_chk = nxt
+            src_un_d = (
+                step[1]
+                if step[1].is_valid()
+                else self._resolve_decl_for_alias_step(ctx, _strip_type_params(nxt))
+            )
+            src_ty_chk = _intern_type_for_name(self.body, src_chk, src_un_d)
+            unwrapped_any = True
+        var eff_dst_decl = dest.expected_decl
+        var dst_vis = List[String]()
+        for _ in range(8):
+            var db = _strip_type_params(dst_chk)
+            if "[" in dst_chk or db.byte_length() == 0 or _has_name(dst_vis, db):
+                break
+            dst_vis.append(db)
+            if not eff_dst_decl.is_valid():
+                eff_dst_decl = self._resolve_decl_for_alias_step(ctx, db)
+            var step = _resolve_alias_target_step_decl(ctx, eff_dst_decl)
+            var nxt = step[0]
+            if nxt.byte_length() == 0:
+                break
+            if _is_conditional_alias_expr(nxt):
+                self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                return val.copy()
+            dst_chk = nxt
+            eff_dst_decl = (
+                step[1]
+                if step[1].is_valid()
+                else self._resolve_decl_for_alias_step(ctx, _strip_type_params(nxt))
+            )
+            dst_ty_chk = _intern_type_for_name(self.body, dst_chk, eff_dst_decl)
+            unwrapped_any = True
+
+        if unwrapped_any:
+            if src_chk.byte_length() > 0 and src_chk == dst_chk:
+                return val.copy()
+            var conv = can_implicitly_convert(
+                ctx,
+                self.body.ir.types,
+                src_ty_chk,
+                dst_ty_chk,
+                src_chk,
+                dst_chk,
+                eff_dst_decl,
+                type_strings=Optional(self.body.ir.strings.copy()),
+            )
+            if conv.is_convertible():
+                return val.copy()
+            if conv.is_indeterminate():
+                self.body.mark_indeterminate(conv.reason)
+                return val.copy()
 
         var msg = format_implicit_convert_error(src_disp, dst_disp)
         var did = self._emit_error(
@@ -2334,7 +4143,9 @@ struct _BodyChecker(Deinitable, not Movable):
             )
             if aval.is_error or aval.type_id == ERROR_TYPE_ID:
                 any_error_arg = True
-            if aval.is_indeterminate:
+            if aval.is_indeterminate or (
+                aval.is_callable_fn and not aval.type_id.is_valid()
+            ):
                 any_indet_arg = True
             if aval.value_id.is_valid():
                 ir_ops.append(aval.value_id)
@@ -2397,7 +4208,62 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
 
         # Calling a type value (constructor call `Foo(...)`) returns an instance of `Foo`.
+        # First check if `callee` is actually an alias to a function (e.g. `comptime f = g[p]`)
+        # or conditional alias, so `default_accelerator()` returns `CompilationTarget` / indet instead
+        # of a bogus `default_accelerator` instance type!
         if callee.is_type_value:
+            if callee.decl_id.is_valid():
+                var csig_res = decl_signature(ctx, callee.decl_id)
+                if csig_res.is_known() and csig_res.value.value().kind == CoreDeclKind.ALIAS:
+                    var aun = self._unwrap_alias_chain_ctx(
+                        ctx, callee.type_name, callee.decl_id
+                    )
+                    if aun[2]:
+                        _ = self.body.emit_op(self.cur_block, call_op, ir_ops)
+                        return _ExprVal.indet_val(
+                            IndeterminateReason.SYMBOLIC_PARAM,
+                            callee.abs_start,
+                            call_end,
+                        )
+                    if aun[1].is_valid():
+                        var tsig_res = decl_signature(ctx, aun[1])
+                        if tsig_res.is_known():
+                            var ts = tsig_res.value.value().copy()
+                            if ts.kind == CoreDeclKind.FN:
+                                var frt = _strip_outer_parens(ts.return_type)
+                                if frt.byte_length() > 0:
+                                    var fty = _intern_type_for_name(self.body, frt)
+                                    call_op.type_id = fty
+                                    var frtys = List[TypeId]()
+                                    if fty.is_valid():
+                                        frtys.append(fty)
+                                    var foid = self.body.emit_op(
+                                        self.cur_block, call_op, ir_ops, frtys
+                                    )
+                                    var frv = self.body.ir.get_op_result(foid, 0)
+                                    return _ExprVal(
+                                        type_id=fty,
+                                        type_name=frt,
+                                        value_id=frv,
+                                        abs_start=callee.abs_start,
+                                        abs_end=call_end,
+                                    )
+                                _ = self.body.emit_op(self.cur_block, call_op, ir_ops)
+                                return _ExprVal.indet_val(
+                                    IndeterminateReason.SYMBOLIC_PARAM,
+                                    callee.abs_start,
+                                    call_end,
+                                )
+                    else:
+                        # Alias target is unimported/symbolic (e.g. `default_accelerator = get_gpu_target[...]`).
+                        var raw_a = _resolve_alias_target_step_decl(ctx, callee.decl_id)[0]
+                        if "[" in raw_a or raw_a.byte_length() == 0:
+                            _ = self.body.emit_op(self.cur_block, call_op, ir_ops)
+                            return _ExprVal.indet_val(
+                                IndeterminateReason.SYMBOLIC_PARAM,
+                                callee.abs_start,
+                                call_end,
+                            )
             var ret_ty = callee.type_id
             var ret_name = callee.type_name
             call_op.type_id = ret_ty
@@ -2456,9 +4322,70 @@ struct _BodyChecker(Deinitable, not Movable):
                 if s.kind == CoreDeclKind.FN:
                     candidates.append(OverloadCandidate(s^, callee.decl_id))
 
+        # Strip `self` for bound instance method calls (`obj.method(x)` does not include `self`
+        # in `operands`) and named `out <name>: T` return parameters (not call arguments in Mojo 1.3).
+        for ci in range(len(candidates)):
+            ref csig = candidates[ci].signature
+            var needs_strip = False
+            for ai in range(len(csig.args)):
+                if (
+                    csig.args[ai].convention == ArgConvention.OUT
+                    and csig.args[ai].name != "self"
+                ) or (
+                    callee.is_bound_method
+                    and (csig.args[ai].is_self or csig.args[ai].name == "self")
+                ):
+                    needs_strip = True
+                    break
+            if needs_strip:
+                var call_args = List[ArgSig]()
+                for ai in range(len(csig.args)):
+                    if (
+                        csig.args[ai].convention == ArgConvention.OUT
+                        and csig.args[ai].name != "self"
+                    ):
+                        if not csig.has_explicit_return and csig.args[ai].type_name.byte_length() > 0:
+                            csig.has_explicit_return = True
+                            csig.return_type = csig.args[ai].type_name
+                            csig.return_type_id = csig.args[ai].type_id
+                    elif (
+                        callee.is_bound_method
+                        and (csig.args[ai].is_self or csig.args[ai].name == "self")
+                    ):
+                        continue
+                    else:
+                        call_args.append(csig.args[ai].copy())
+                csig.args = call_args^
+
+        # Filter candidates by explicit `[param1, ...]` count when caller wrote subscripted params.
+        if callee.explicit_type_arg_count > 0 and len(candidates) > 1:
+            var filtered_cands = List[OverloadCandidate]()
+            for ci in range(len(candidates)):
+                ref ps = candidates[ci].signature.params
+                var has_variadic_p = False
+                var explicit_cap = 0
+                for pi in range(len(ps)):
+                    if ps[pi].is_variadic:
+                        has_variadic_p = True
+                    if (
+                        ps[pi].passing_kind != PassingKind.INFERRED
+                        and ps[pi].passing_kind != PassingKind.IMPLICIT
+                        and ps[pi].passing_kind != PassingKind.KW_ONLY
+                    ):
+                        explicit_cap += 1
+                if has_variadic_p or explicit_cap >= callee.explicit_type_arg_count:
+                    filtered_cands.append(candidates[ci].copy())
+            if len(filtered_cands) > 0:
+                candidates = filtered_cands^
+
         # Populate interned TypeIds on candidate args when checking local signatures
         # so `sema_overload.resolve_overload_set` performs exact tier ranking!
-        var base_state = InferenceState(fuel_limit=self.options.fuel_limit)
+        var infer_fuel = (
+            self.options.fuel_limit
+            if self.options.fuel_limit < UInt32(512)
+            else UInt32(512)
+        )
+        var base_state = InferenceState(fuel_limit=infer_fuel)
         if used_local_sigs and len(candidates) > 0:
             for ci in range(len(candidates)):
                 ref csig = candidates[ci].signature
@@ -2523,27 +4450,79 @@ struct _BodyChecker(Deinitable, not Movable):
                             or len(candidates) == 1
                         ):
                             ref ws = candidates[ci].signature
-                            ret_name = (
-                                _strip_outer_parens(ws.return_type)
-                                if ws.return_type.byte_length() > 0
-                                else String("None")
-                            )
-                            var rbase = _strip_type_params(ret_name)
-                            if (
-                                rbase == "Self"
-                                or (
-                                    ret_name.byte_length() >= 8
-                                    and String(ret_name[byte=0:8]) == "type_of("
-                                )
-                            ):
+                            if ws.return_type.byte_length() == 0 and not used_local_sigs:
+                                ret_name = String("")
                                 ret_indet = True
                             else:
-                                ret_ty = (
-                                    ws.return_type_id
-                                    if ws.return_type_id.is_valid()
-                                    else _intern_type_for_name(self.body, ret_name)
+                                ret_name = (
+                                    _strip_outer_parens(ws.return_type)
+                                    if ws.return_type.byte_length() > 0
+                                    else String("None")
                                 )
-                                ret_indet = False
+                                var rbase = _strip_type_params(ret_name)
+                                var is_gen_ret = False
+                                for pi in range(len(ws.params)):
+                                    if ws.params[pi].name == rbase or _type_mentions_param_name(
+                                        ret_name, ws.params[pi].name
+                                    ):
+                                        is_gen_ret = True
+                                        break
+                                if not is_gen_ret and callee.is_method and rbase.byte_length() > 0:
+                                    var ow_did = DeclId.INVALID
+                                    if case .some(ref cbind) = ctx.state._decl_bindings.find(win.decl_id):
+                                        if cbind.owner_decl_id.is_valid():
+                                            ow_did = cbind.owner_decl_id
+                                        elif cbind.base_decl_idx != INVALID_RAW_ID and ctx.state.base_image:
+                                            var bimg = ctx.state.base_image.value()
+                                            if case .some(drec) = bimg.decl_record(cbind.base_decl_idx):
+                                                if drec.parent_decl != INVALID_RAW_ID:
+                                                    if case .some(psym) = ctx.state._register_base_decl(drec.parent_decl):
+                                                        ow_did = psym.decl_id
+                                    if ow_did.is_valid():
+                                        var osig_r = decl_signature(ctx, ow_did)
+                                        if osig_r.is_known():
+                                            var osig = osig_r.value.value().copy()
+                                            for pi in range(len(osig.params)):
+                                                if osig.params[pi].name == rbase or _type_mentions_param_name(
+                                                    ret_name, osig.params[pi].name
+                                                ):
+                                                    is_gen_ret = True
+                                                    break
+                                    if (
+                                        not is_gen_ret
+                                        and rbase.byte_length() == 1
+                                        and rbase.as_bytes()[0] >= UInt8(ord("A"))
+                                        and rbase.as_bytes()[0] <= UInt8(ord("Z"))
+                                        and not self._resolve_decl_for_alias_step(ctx, rbase).is_valid()
+                                    ):
+                                        is_gen_ret = True
+                                if (
+                                    rbase == "Self"
+                                    or "Self." in ret_name
+                                    or is_gen_ret
+                                    or (
+                                        ret_name.byte_length() >= 8
+                                        and String(ret_name[byte=0:8]) == "type_of("
+                                    )
+                                    or (
+                                        ret_name.byte_length() >= 9
+                                        and String(ret_name[byte=0:9]) == "downcast["
+                                    )
+                                    or (
+                                        not used_local_sigs
+                                        and ("Tuple[(" in ret_name or ", TypeList]" in ret_name)
+                                    )
+                                ):
+                                    ret_indet = True
+                                else:
+                                    # Never reuse `ws.return_type_id` from a foreign `FrozenBaseImage`
+                                    # type store inside `self.body.ir.types`!
+                                    ret_ty = (
+                                        ws.return_type_id
+                                        if used_local_sigs and ws.return_type_id.is_valid()
+                                        else _intern_type_for_name(self.body, ret_name)
+                                    )
+                                    ret_indet = False
                             selected_raises = ws.raises
                             break
             elif ores.kind == OverloadResolutionKind.NO_VIABLE:
@@ -2551,6 +4530,111 @@ struct _BodyChecker(Deinitable, not Movable):
                 # (stdlib `.mojoc` overloads can carry trait packs/implicit ctors
                 # handled by S6/full solver).
                 if used_local_sigs and len(ores.diags) > 0:
+                    # Retry with unwrapped alias names, aliased-import DeclId equality
+                    # (`Durability` <-> `VfsDurability`), and `Owner.Optional` -> `Optional[Inner]`
+                    # (e.g. `DeviceContext` -> `DeviceContext.Optional`).
+                    var retry_cands = List[OverloadCandidate]()
+                    var retry_ops = List[CallOperand]()
+                    var any_alias_change = False
+                    for oi in range(len(operands)):
+                        var rop = operands[oi].copy()
+                        if rop.type_id.is_valid():
+                            var onm = self.body.ir.types.format_type(rop.type_id, self.body.ir.strings)
+                            var o_un = self._unwrap_alias_chain_ctx(ctx, onm, DeclId.INVALID)
+                            if o_un[2]:
+                                any_alias_change = True
+                                rop.type_id = TypeId.INVALID
+                            elif o_un[0].byte_length() > 0 and o_un[0] != onm:
+                                any_alias_change = True
+                                rop.type_id = _intern_type_for_name(self.body, o_un[0], o_un[1])
+                        retry_ops.append(rop^)
+                    for ci in range(len(candidates)):
+                        var rc = candidates[ci].copy()
+                        for ai in range(len(rc.signature.args)):
+                            var anm = rc.signature.args[ai].type_name
+                            if anm.byte_length() > 0:
+                                # Match aliased import against same underlying `DeclId`.
+                                if ai < len(retry_ops) and retry_ops[ai].type_id.is_valid():
+                                    var op_nm = self.body.ir.types.format_type(
+                                        retry_ops[ai].type_id, self.body.ir.strings
+                                    )
+                                    var op_b = _strip_type_params(op_nm)
+                                    var arg_b = _strip_type_params(anm)
+                                    if op_b != arg_b and op_b.byte_length() > 0 and arg_b.byte_length() > 0:
+                                        var arg_d = self._resolve_decl_for_alias_step(ctx, arg_b)
+                                        var op_d = self._resolve_decl_for_alias_step(ctx, op_b)
+                                        if arg_d.is_valid() and op_d.is_valid() and arg_d == op_d:
+                                            any_alias_change = True
+                                            rc.signature.args[ai].type_name = op_nm
+                                            rc.signature.args[ai].type_id = retry_ops[ai].type_id
+                                            continue
+                                        if arg_d.is_valid():
+                                            var ad_bind_opt = ctx.state._decl_bindings.find(arg_d)
+                                            if ad_bind_opt:
+                                                var orig_nm = ctx.state.sym_interner.resolve(ad_bind_opt.value().name_sym)
+                                                if orig_nm == op_b:
+                                                    any_alias_change = True
+                                                    rc.signature.args[ai].type_name = op_nm
+                                                    rc.signature.args[ai].type_id = retry_ops[ai].type_id
+                                                    continue
+                                # Check dotted `Owner.Optional` alias targeting `Optional[Inner[...]]`.
+                                if "." in anm and ai < len(retry_ops) and retry_ops[ai].type_id.is_valid():
+                                    var anm_bs = anm.as_bytes()
+                                    var dpos = -1
+                                    for di in range(len(anm_bs)):
+                                        if anm_bs[di] == UInt8(ord(".")):
+                                            dpos = di
+                                            break
+                                    if dpos > 0 and dpos + 1 < len(anm_bs):
+                                        var ahead = String(anm[byte=0:dpos])
+                                        var atail = String(anm[byte=dpos + 1 : len(anm_bs)])
+                                        var h_decl = self._resolve_decl_for_alias_step(ctx, ahead)
+                                        if h_decl.is_valid():
+                                            var mr_o = lookup_member(ctx, h_decl, atail)
+                                            if mr_o.is_known() and len(mr_o.value.value()) > 0:
+                                                var raw_tgt = _resolve_alias_target_once(ctx, mr_o.value.value()[0].decl_id)
+                                                var op_nm2 = self.body.ir.types.format_type(
+                                                    retry_ops[ai].type_id, self.body.ir.strings
+                                                )
+                                                var op_b2 = _strip_type_params(op_nm2)
+                                                if (
+                                                    _strip_type_params(raw_tgt) == "Optional"
+                                                    or _strip_type_params(raw_tgt) == "OptionalReg"
+                                                ):
+                                                    var inner_args = _split_type_args_str(raw_tgt)
+                                                    if len(inner_args) == 1 and _strip_type_params(inner_args[0]) == op_b2:
+                                                        any_alias_change = True
+                                                        rc.signature.args[ai].type_name = op_nm2
+                                                        rc.signature.args[ai].type_id = retry_ops[ai].type_id
+                                                        continue
+                                var a_un = self._unwrap_alias_chain_ctx(ctx, anm, DeclId.INVALID)
+                                if a_un[2]:
+                                    any_alias_change = True
+                                    rc.signature.args[ai].type_id = TypeId.INVALID
+                                elif a_un[0].byte_length() > 0 and a_un[0] != anm:
+                                    any_alias_change = True
+                                    rc.signature.args[ai].type_name = a_un[0]
+                                    rc.signature.args[ai].type_id = _intern_type_for_name(self.body, a_un[0], a_un[1])
+                        retry_cands.append(rc^)
+                    if any_alias_change:
+                        var ores2 = resolve_overload_set(
+                            callee_base,
+                            retry_cands,
+                            retry_ops,
+                            base_state,
+                            self.body.ir.types,
+                            self.body.ir.param_exprs,
+                            self.body.ir.strings,
+                            call_span=call_span,
+                            syntax=CallSyntax.DIRECT_CALL,
+                        )
+                        if ores2.kind != OverloadResolutionKind.NO_VIABLE:
+                            _ = self.body.emit_op(self.cur_block, call_op, ir_ops)
+                            return _ExprVal.indet_val(
+                                IndeterminateReason.SYMBOLIC_PARAM,
+                                callee.abs_start,
+                                call_end,
+                            )
                     for di in range(len(ores.diags)):
                         _ = self._emit_error(
                             ores.diags[di].code,
@@ -2573,22 +4657,163 @@ struct _BodyChecker(Deinitable, not Movable):
                     return _ExprVal.error_val(callee.abs_start, call_end)
         elif len(candidates) == 1:
             ref ws = candidates[0].signature
-            selected_raises = ws.raises
+            var has_star = False
+            for oi in range(len(operands)):
+                if operands[oi].is_starred or operands[oi].is_double_starred:
+                    has_star = True
+                    break
+            var arity_ok = True
+            if not has_star:
+                var has_vararg = False
+                var max_args = 0
+                var min_req = 0
+                for ai in range(len(ws.args)):
+                    if ws.args[ai].is_synthetic or ws.args[ai].passing_kind == PassingKind.IMPLICIT:
+                        continue
+                    if ws.args[ai].is_variadic:
+                        has_vararg = True
+                        continue
+                    max_args += 1
+                    if ws.args[ai].default_expr.byte_length() == 0:
+                        min_req += 1
+                if len(operands) < min_req or (not has_vararg and len(operands) > max_args):
+                    arity_ok = False
+            var has_non_raising_sibling = False
+            if (
+                arity_ok
+                and ws.raises
+                and not used_local_sigs
+                and any_indet_arg
+                and candidates[0].decl_id.is_valid()
+            ):
+                var cbidx = INVALID_RAW_ID
+                var c_fid = FileId.INVALID
+                var c_idx = -1
+                var c_sym = SymId.INVALID
+                if case .some(ref bind) = ctx.state._decl_bindings.find(candidates[0].decl_id):
+                    cbidx = bind.base_decl_idx
+                    c_fid = bind.file_id
+                    c_idx = Int(bind.item_idx)
+                    c_sym = bind.name_sym
+                if cbidx != INVALID_RAW_ID and ctx.state.base_image:
+                    var img = ctx.state.base_image.value()
+                    if case .some(drec) = img.decl_record(cbidx):
+                        if drec.parent_decl != INVALID_RAW_ID:
+                            var p_opt = ctx.state._register_base_decl(drec.parent_decl)
+                            if case .some(pbind) = p_opt:
+                                var sib_res = lookup_member(ctx, pbind.decl_id, callee_base)
+                                if sib_res.is_known():
+                                    var sibs = sib_res.value.value().copy()
+                                    for si in range(len(sibs)):
+                                        var sd = sibs[si].decl_id
+                                        if sd == candidates[0].decl_id:
+                                            continue
+                                        var ss_res = decl_signature(ctx, sd)
+                                        if ss_res.is_known():
+                                            var ss = ss_res.value.value().copy()
+                                            if ss.kind == CoreDeclKind.FN and not ss.raises:
+                                                has_non_raising_sibling = True
+                                                break
+                elif c_fid.is_valid() and c_idx >= 0 and c_sym.is_valid():
+                    if case .some(ref ctree) = ctx.state._item_trees.find(c_fid):
+                        if c_idx < len(ctree.items):
+                            var parent_idx = Int(ctree.items[c_idx].parent_idx)
+                            var sib_idxs = ctree.find_by_name(c_sym, parent_idx)
+                            if len(sib_idxs) > 1:
+                                if case .some(ref cgt) = ctx.state._green_trees.find(c_fid):
+                                    for si in range(len(sib_idxs)):
+                                        var sidx = sib_idxs[si]
+                                        if sidx == c_idx or sidx < 0 or sidx >= len(ctree.items):
+                                            continue
+                                        if ctree.items[sidx].kind != ItemKind.FUNC:
+                                            continue
+                                        var s_hdr = _find_child(
+                                            cgt.arena[],
+                                            ctree.items[sidx].node_handle,
+                                            SyntaxKind.HEADER,
+                                        )
+                                        if case .some(shp) = s_hdr:
+                                            var stoks = List[_FlatTok]()
+                                            _collect_leaf_non_trivia(
+                                                cgt.arena[], shp[0], shp[1], stoks, True
+                                            )
+                                            var sib_raises = False
+                                            var depth_s = 0
+                                            for ti in range(len(stoks)):
+                                                var tk = stoks[ti].kind
+                                                if tk == SyntaxKind.L_PAREN or tk == SyntaxKind.L_BRACKET or tk == SyntaxKind.L_BRACE:
+                                                    depth_s += 1
+                                                elif (tk == SyntaxKind.R_PAREN or tk == SyntaxKind.R_BRACKET or tk == SyntaxKind.R_BRACE) and depth_s > 0:
+                                                    depth_s -= 1
+                                                elif depth_s == 0 and tk == SyntaxKind.KW_RAISES:
+                                                    sib_raises = True
+                                                    break
+                                            if not sib_raises:
+                                                has_non_raising_sibling = True
+                                                break
+            if arity_ok and not has_non_raising_sibling:
+                selected_raises = ws.raises
             if ws.return_type.byte_length() > 0:
                 ret_name = _strip_outer_parens(ws.return_type)
                 var rbase = _strip_type_params(ret_name)
+                var is_gen_ret = False
+                for pi in range(len(ws.params)):
+                    if ws.params[pi].name == rbase or _type_mentions_param_name(
+                        ret_name, ws.params[pi].name
+                    ):
+                        is_gen_ret = True
+                        break
+                if not is_gen_ret and callee.is_method and rbase.byte_length() > 0:
+                    var ow_did = DeclId.INVALID
+                    if case .some(ref cbind) = ctx.state._decl_bindings.find(candidates[0].decl_id):
+                        if cbind.owner_decl_id.is_valid():
+                            ow_did = cbind.owner_decl_id
+                        elif cbind.base_decl_idx != INVALID_RAW_ID and ctx.state.base_image:
+                            var bimg = ctx.state.base_image.value()
+                            if case .some(drec) = bimg.decl_record(cbind.base_decl_idx):
+                                if drec.parent_decl != INVALID_RAW_ID:
+                                    if case .some(psym) = ctx.state._register_base_decl(drec.parent_decl):
+                                        ow_did = psym.decl_id
+                    if ow_did.is_valid():
+                        var osig_r = decl_signature(ctx, ow_did)
+                        if osig_r.is_known():
+                            var osig = osig_r.value.value().copy()
+                            for pi in range(len(osig.params)):
+                                if osig.params[pi].name == rbase or _type_mentions_param_name(
+                                    ret_name, osig.params[pi].name
+                                ):
+                                    is_gen_ret = True
+                                    break
+                    if (
+                        not is_gen_ret
+                        and rbase.byte_length() == 1
+                        and rbase.as_bytes()[0] >= UInt8(ord("A"))
+                        and rbase.as_bytes()[0] <= UInt8(ord("Z"))
+                        and not self._resolve_decl_for_alias_step(ctx, rbase).is_valid()
+                    ):
+                        is_gen_ret = True
                 if (
                     rbase == "Self"
+                    or "Self." in ret_name
+                    or is_gen_ret
                     or (
                         ret_name.byte_length() >= 8
                         and String(ret_name[byte=0:8]) == "type_of("
+                    )
+                    or (
+                        ret_name.byte_length() >= 9
+                        and String(ret_name[byte=0:9]) == "downcast["
+                    )
+                    or (
+                        not used_local_sigs
+                        and ("Tuple[(" in ret_name or ", TypeList]" in ret_name)
                     )
                 ):
                     ret_indet = True
                 else:
                     ret_ty = (
                         ws.return_type_id
-                        if ws.return_type_id.is_valid()
+                        if used_local_sigs and ws.return_type_id.is_valid()
                         else _intern_type_for_name(self.body, ret_name)
                     )
                     ret_indet = False
@@ -3249,58 +5474,56 @@ struct _BodyChecker(Deinitable, not Movable):
                     )
                     var for_i = _find_top_level_tok(skids, lo, hi, SyntaxKind.KW_FOR)
                     if for_i > lo:
-                        var in_i = _find_top_level_tok(skids, for_i + 1, hi, SyntaxKind.KW_IN)
-                        if in_i > for_i + 1:
-                            var if_i = _find_top_level_tok(skids, in_i + 1, hi, SyntaxKind.KW_IF)
-                            var iter_e = if_i if if_i > in_i else hi
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                skids,
-                                in_i + 1,
-                                iter_e,
-                                ExprDest.null(ExprContext.FOR_ITERATOR),
-                            )
-                            self._push_scope()
-                            self._bind_pattern_names(
-                                ctx,
-                                arena,
-                                skids,
-                                for_i + 1,
-                                in_i,
-                                TypeId.INVALID,
-                                String(""),
-                                DeclId.INVALID,
-                                is_mut=False,
-                                is_indet=True,
-                            )
-                            if if_i > in_i and if_i + 1 < hi:
+                        self._push_scope()
+                        var cur_for = for_i
+                        while cur_for >= lo and cur_for < hi:
+                            var next_for = _find_top_level_tok(skids, cur_for + 1, hi, SyntaxKind.KW_FOR)
+                            var clause_e = next_for if next_for > cur_for else hi
+                            var in_i = _find_top_level_tok(skids, cur_for + 1, clause_e, SyntaxKind.KW_IN)
+                            if in_i > cur_for + 1:
+                                var if_i = _find_top_level_tok(skids, in_i + 1, clause_e, SyntaxKind.KW_IF)
+                                var iter_e = if_i if if_i > in_i else clause_e
                                 _ = self._synth_expr_slice(
                                     ctx,
                                     arena,
                                     skids,
-                                    if_i + 1,
-                                    hi,
-                                    ExprDest.null(ExprContext.BOOL_CONDITION),
+                                    in_i + 1,
+                                    iter_e,
+                                    ExprDest.null(ExprContext.FOR_ITERATOR),
                                 )
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                skids,
-                                lo,
-                                for_i,
-                                ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                            )
-                            self._pop_scope()
-                        else:
-                            _ = self._synth_expr_slice(
-                                ctx,
-                                arena,
-                                skids,
-                                lo,
-                                for_i,
-                                ExprDest.null(ExprContext.COLLECTION_LITERAL),
-                            )
+                                self._bind_pattern_names(
+                                    ctx,
+                                    arena,
+                                    skids,
+                                    cur_for + 1,
+                                    in_i,
+                                    TypeId.INVALID,
+                                    String(""),
+                                    DeclId.INVALID,
+                                    is_mut=False,
+                                    is_indet=True,
+                                )
+                                if if_i > in_i and if_i + 1 < clause_e:
+                                    _ = self._synth_expr_slice(
+                                        ctx,
+                                        arena,
+                                        skids,
+                                        if_i + 1,
+                                        clause_e,
+                                        ExprDest.null(ExprContext.BOOL_CONDITION),
+                                    )
+                            if next_for <= cur_for:
+                                break
+                            cur_for = next_for
+                        _ = self._synth_expr_slice(
+                            ctx,
+                            arena,
+                            skids,
+                            lo,
+                            for_i,
+                            ExprDest.null(ExprContext.COLLECTION_LITERAL),
+                        )
+                        self._pop_scope()
                     else:
                         var segs = _split_top_level_commas(skids, lo, hi)
                         for si in range(len(segs)):
@@ -3420,39 +5643,99 @@ struct _BodyChecker(Deinitable, not Movable):
                 r_end + 1 if close_i >= 0 else end,
             )
 
+        # `__generator_type[name: Type, ...] Ret` is tokenized as `KW_GENERATOR_TYPE`, not `TOK_IDENT`.
+        if k == SyntaxKind.KW_GENERATOR_TYPE:
+            return (
+                _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP,
+                    a_s,
+                    a_e,
+                    String("__generator_type"),
+                ),
+                idx + 1,
+            )
+
         # Identifiers / `Self` / soft keywords used as values.
         if _is_ident_token_kind(k):
             var name = _strip_backticks(_node_text(arena, tok.handle))
             # 1. Check lexical locals / params / comptime bindings.
             if case .some(lb) = self._lookup_local(name):
+                var lb_ty_name = lb.type_name
+                var lb_ty = lb.type_id
+                var lb_is_ty = lb.is_type_value
+                var lb_is_param = False
+                if lb.is_type_value and lb.decl_id.is_valid():
+                    var lsig_res = decl_signature(ctx, lb.decl_id)
+                    if lsig_res.is_known():
+                        var lsig = lsig_res.value.value().copy()
+                        if lsig.kind == CoreDeclKind.ALIAS:
+                            lb_is_param = True
+                            if len(lsig.params) == 0:
+                                var eff_at = (
+                                    lsig.alias_type
+                                    if lsig.alias_type.byte_length() > 0
+                                    else _base_alias_declared_type(ctx, lb.decl_id)
+                                )
+                                if eff_at.byte_length() > 0:
+                                    var at_clean = _strip_outer_parens(eff_at)
+                                    var at_base = _strip_type_params(at_clean)
+                                    var is_val_ty = (
+                                        at_base == "Bool"
+                                        or _is_concrete_scalar_type_name(at_base)
+                                        or at_base == "String"
+                                        or at_base == "StaticString"
+                                    )
+                                    if (
+                                        not is_val_ty
+                                        and at_base != "AnyType"
+                                        and at_base != "type"
+                                        and at_base != "TrivialRegisterPassable"
+                                        and at_base != "Copyable"
+                                        and at_base != "Movable"
+                                    ):
+                                        var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
+                                        if at_decl.is_valid():
+                                            var at_sig = decl_signature(ctx, at_decl)
+                                            if at_sig.is_known():
+                                                var ak = at_sig.value.value().kind
+                                                if (
+                                                    ak == CoreDeclKind.STRUCT
+                                                    or ak == CoreDeclKind.ENUM
+                                                    or ak == CoreDeclKind.UNION
+                                                ):
+                                                    is_val_ty = True
+                                    if is_val_ty:
+                                        lb_ty_name = at_clean
+                                        lb_ty = _intern_type_for_name(self.body, lb_ty_name)
+                                        lb_is_ty = False
                 var sym = self.body.ir.intern_str(name)
                 var op = CoreOp.make(
                     CoreOpKind.LIT_REF,
-                    type_id=lb.type_id,
+                    type_id=lb_ty,
                     callee_decl=lb.decl_id,
                     name_sym=sym,
                     span_start=a_s,
                     span_end=a_e,
                 )
                 var rtys = List[TypeId]()
-                if lb.type_id.is_valid():
-                    rtys.append(lb.type_id)
+                if lb_ty.is_valid():
+                    rtys.append(lb_ty)
                 var oid = self.body.emit_op(
                     self.cur_block, op, List[ValueId](), rtys
                 )
                 var rv = self.body.ir.get_op_result(oid, 0)
                 _ = self.body.record_expr(
-                    a_s, a_e - a_s, lb.type_id, lb.type_name, lb.decl_id, lb.is_mut
+                    a_s, a_e - a_s, lb_ty, lb_ty_name, lb.decl_id, lb.is_mut
                 )
                 self.body.record_ref(a_s, a_e - a_s, lb.decl_id, name, False, False)
                 return (
                     _ExprVal(
-                        type_id=lb.type_id,
-                        type_name=lb.type_name,
+                        type_id=lb_ty,
+                        type_name=lb_ty_name,
                         decl_id=lb.decl_id,
                         value_id=rv,
                         is_mut=lb.is_mut,
-                        is_type_value=lb.is_type_value,
+                        is_type_value=lb_is_ty,
                         is_indeterminate=lb.is_indeterminate,
                         indeterminate_reason=(
                             IndeterminateReason.SYMBOLIC_PARAM
@@ -3461,13 +5744,60 @@ struct _BodyChecker(Deinitable, not Movable):
                         ),
                         abs_start=a_s,
                         abs_end=a_e,
+                        is_parametric=lb_is_param,
                     ),
                     idx + 1,
                 )
 
             # 1b. Check pre-registered same-file top-level decls & imports (incl. forward refs, `_private`, `from mod import *`).
             if case .some(fb) = self.file_scope_symbols.find(name):
-                var fb_ty = _intern_type_for_name(self.body, fb.type_name, fb.decl_id)
+                var fb_ty_name = fb.type_name
+                var fb_is_ty = fb.is_type_value
+                var fb_is_param = False
+                if fb.decl_id.is_valid():
+                    var fsig_res = decl_signature(ctx, fb.decl_id)
+                    if fsig_res.is_known():
+                        var fsig = fsig_res.value.value().copy()
+                        if fsig.kind == CoreDeclKind.ALIAS:
+                            fb_is_param = True
+                            if len(fsig.params) == 0:
+                                var eff_at = (
+                                    fsig.alias_type
+                                    if fsig.alias_type.byte_length() > 0
+                                    else _base_alias_declared_type(ctx, fb.decl_id)
+                                )
+                                if eff_at.byte_length() > 0:
+                                    var at_clean = _strip_outer_parens(eff_at)
+                                    var at_base = _strip_type_params(at_clean)
+                                    var is_val_ty = (
+                                        at_base == "Bool"
+                                        or _is_concrete_scalar_type_name(at_base)
+                                        or at_base == "String"
+                                        or at_base == "StaticString"
+                                    )
+                                    if (
+                                        not is_val_ty
+                                        and at_base != "AnyType"
+                                        and at_base != "type"
+                                        and at_base != "TrivialRegisterPassable"
+                                        and at_base != "Copyable"
+                                        and at_base != "Movable"
+                                    ):
+                                        var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
+                                        if at_decl.is_valid():
+                                            var at_sig = decl_signature(ctx, at_decl)
+                                            if at_sig.is_known():
+                                                var ak = at_sig.value.value().kind
+                                                if (
+                                                    ak == CoreDeclKind.STRUCT
+                                                    or ak == CoreDeclKind.ENUM
+                                                    or ak == CoreDeclKind.UNION
+                                                ):
+                                                    is_val_ty = True
+                                    if is_val_ty:
+                                        fb_ty_name = at_clean
+                                        fb_is_ty = False
+                var fb_ty = _intern_type_for_name(self.body, fb_ty_name, fb.decl_id)
                 var sym = self.body.ir.intern_str(name)
                 var op = CoreOp.make(
                     CoreOpKind.LIT_DECL_REF,
@@ -3485,17 +5815,17 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
                 var rv = self.body.ir.get_op_result(oid, 0)
                 _ = self.body.record_expr(
-                    a_s, a_e - a_s, fb_ty, fb.type_name, fb.decl_id, fb.is_mut
+                    a_s, a_e - a_s, fb_ty, fb_ty_name, fb.decl_id, fb.is_mut
                 )
                 self.body.record_ref(a_s, a_e - a_s, fb.decl_id, name, False, False)
                 return (
                     _ExprVal(
                         type_id=fb_ty,
-                        type_name=fb.type_name,
+                        type_name=fb_ty_name,
                         decl_id=fb.decl_id,
                         value_id=rv,
                         is_mut=fb.is_mut,
-                        is_type_value=fb.is_type_value,
+                        is_type_value=fb_is_ty,
                         is_indeterminate=fb.is_indeterminate,
                         indeterminate_reason=(
                             IndeterminateReason.UNRESOLVED_IMPORT
@@ -3504,6 +5834,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         ),
                         abs_start=a_s,
                         abs_end=a_e,
+                        is_parametric=fb_is_param,
                     ),
                     idx + 1,
                 )
@@ -3572,6 +5903,46 @@ struct _BodyChecker(Deinitable, not Movable):
                     or h0.decl_kind == CoreDeclKind.ALIAS.code
                 )
                 var ty = _intern_type_for_name(self.body, name, h0.decl_id)
+                var val_ty_name = name
+                var is_val_indet = False
+                var out_is_ty = is_ty
+                if h0.decl_kind == CoreDeclKind.ALIAS.code and h0.decl_id.is_valid():
+                    var asig_res = decl_signature(ctx, h0.decl_id)
+                    if asig_res.is_known():
+                        var asig = asig_res.value.value().copy()
+                        if len(asig.params) == 0:
+                            if asig.alias_type.byte_length() > 0:
+                                var at_clean = _strip_outer_parens(asig.alias_type)
+                                var at_base = _strip_type_params(at_clean)
+                                if at_base != "AnyType" and at_base != "type" and at_base != "TrivialRegisterPassable" and at_base != "Copyable" and at_base != "Movable":
+                                    var is_val_ty = (
+                                        _is_concrete_scalar_type_name(at_base)
+                                        or at_base == "Bool"
+                                        or at_base == "String"
+                                        or at_base == "StaticString"
+                                    )
+                                    if not is_val_ty:
+                                        var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
+                                        if at_decl.is_valid():
+                                            var at_sig = decl_signature(ctx, at_decl)
+                                            if at_sig.is_known():
+                                                var ak = at_sig.value.value().kind
+                                                if (
+                                                    ak == CoreDeclKind.STRUCT
+                                                    or ak == CoreDeclKind.ENUM
+                                                    or ak == CoreDeclKind.UNION
+                                                ):
+                                                    is_val_ty = True
+                                    if is_val_ty:
+                                        val_ty_name = at_clean
+                                        ty = _intern_type_for_name(self.body, val_ty_name)
+                                        out_is_ty = False
+                            elif asig.alias_value.byte_length() > 0:
+                                var lit_tn = _parse_literal_value_type_name(asig.alias_value)
+                                if lit_tn.byte_length() > 0:
+                                    val_ty_name = lit_tn
+                                    ty = _intern_type_for_name(self.body, val_ty_name)
+                                    out_is_ty = False
                 var sym = self.body.ir.intern_str(name)
                 var op = CoreOp.make(
                     CoreOpKind.LIT_DECL_REF,
@@ -3588,20 +5959,21 @@ struct _BodyChecker(Deinitable, not Movable):
                     self.cur_block, op, List[ValueId](), rtys
                 )
                 var rv = self.body.ir.get_op_result(oid, 0)
-                _ = self.body.record_expr(a_s, a_e - a_s, ty, name, h0.decl_id, False)
+                _ = self.body.record_expr(a_s, a_e - a_s, ty, val_ty_name, h0.decl_id, False)
                 self.body.record_ref(a_s, a_e - a_s, h0.decl_id, name, False, False)
-                var og = h0.overload_group.copy()
+                var og = h0.overload_group.copy() if is_fn else List[DeclId]()
                 if len(og) == 0 and h0.decl_id.is_valid() and is_fn:
                     og.append(h0.decl_id)
                 return (
                     _ExprVal(
                         type_id=ty,
-                        type_name=name,
+                        type_name=val_ty_name,
                         decl_id=h0.decl_id,
                         value_id=rv,
-                        is_type_value=is_ty,
+                        is_type_value=out_is_ty,
                         is_module=is_mod,
                         module_name=h0.target_module,
+                        is_indeterminate=is_val_indet,
                         abs_start=a_s,
                         abs_end=a_e,
                         overload_group=og,
@@ -3687,18 +6059,23 @@ struct _BodyChecker(Deinitable, not Movable):
             else len(skids)
         )
         var segs = _split_top_level_commas(skids, lo, hi)
+        var pos_type_args = 0
         for si in range(len(segs)):
             var s = segs[si][0]
             var e = segs[si][1]
             if s >= e:
                 continue
             # Skip keyword parameter name (`foo[width=4]`, `CompilationTarget[_mlir_value=...]`).
+            var is_kw_param = False
             if (
                 s + 1 < e
                 and _is_ident_token_kind(skids[s].kind)
                 and skids[s + 1].kind == SyntaxKind.EQUAL
             ):
+                is_kw_param = True
                 s += 2
+            if not is_kw_param:
+                pos_type_args += 1
             if s >= e:
                 continue
             # Skip bare partial-application wildcard `_` (`takes_closure[_, Int]`).
@@ -3715,6 +6092,33 @@ struct _BodyChecker(Deinitable, not Movable):
             )
 
         if cur.is_type_value:
+            # Parameterized value alias (e.g. `is_trivially_deinitable[Self.T]: Bool`).
+            if cur.is_parametric and cur.decl_id.is_valid():
+                var asig_res = decl_signature(ctx, cur.decl_id)
+                if asig_res.is_known():
+                    var asig = asig_res.value.value().copy()
+                    var eff_at = (
+                        asig.alias_type
+                        if asig.alias_type.byte_length() > 0
+                        else _base_alias_declared_type(ctx, cur.decl_id)
+                    )
+                    if asig.kind == CoreDeclKind.ALIAS and eff_at.byte_length() > 0:
+                        var at_clean = _strip_outer_parens(eff_at)
+                        var at_base = _strip_type_params(at_clean)
+                        if (
+                            at_base == "Bool"
+                            or _is_concrete_scalar_type_name(at_base)
+                            or at_base == "String"
+                            or at_base == "StaticString"
+                        ):
+                            var vty = _intern_type_for_name(self.body, at_clean)
+                            return _ExprVal(
+                                type_id=vty,
+                                type_name=at_clean,
+                                is_type_value=False,
+                                abs_start=cur.abs_start,
+                                abs_end=sub_end,
+                            )
             # Parameterized type application e.g. `List[Int]`.
             var full_nm = String(
                 t"{cur.type_name}{_node_text(arena, sub_tok.handle)}"
@@ -3739,6 +6143,7 @@ struct _BodyChecker(Deinitable, not Movable):
         ):
             var out = cur.copy()
             out.abs_end = sub_end
+            out.explicit_type_arg_count = pos_type_args
             return out^
 
         if cur.is_error or cur.type_id == ERROR_TYPE_ID:
@@ -3779,6 +6184,9 @@ struct _BodyChecker(Deinitable, not Movable):
                     _trim(StringSpan(unsafe_from_utf8=cbs[lb + 1 : inner_end]))
                 )
                 if pointee.byte_length() > 0:
+                    if pointee == "Self" and len(self.type_stack) > 0:
+                        if self.type_stack[len(self.type_stack) - 1].type_name.byte_length() > 0:
+                            pointee = self.type_stack[len(self.type_stack) - 1].type_name
                     var pty = _intern_type_for_name(self.body, pointee)
                     return _ExprVal(
                         type_id=pty,
@@ -3991,6 +6399,16 @@ struct _BodyChecker(Deinitable, not Movable):
                 cur = self._apply_subscript_on_val(ctx, arena, cur, toks[pos])
                 pos += 1
                 continue
+            if k == SyntaxKind.L_BRACKET and _is_mlir_intrinsic_name(cur.type_name):
+                var close_b = _find_matching_delim(toks, pos, end)
+                if close_b > pos:
+                    cur = _ExprVal.indet_val(
+                        IndeterminateReason.UNSUPPORTED_OP,
+                        cur.abs_start,
+                        toks[close_b].abs_end,
+                    )
+                    pos = close_b + 1
+                    continue
             if k == SyntaxKind.CARET:
                 # Transfer suffix `x^` preserves type.
                 cur.abs_end = toks[pos].abs_end
@@ -4047,6 +6465,7 @@ struct _BodyChecker(Deinitable, not Movable):
 
     def _emit_binop(
         mut self,
+        mut ctx: ResolverContext,
         op_k: SyntaxKind,
         lhs: _ExprVal,
         rhs: _ExprVal,
@@ -4073,8 +6492,21 @@ struct _BodyChecker(Deinitable, not Movable):
         var res_indet = lhs.is_indeterminate or rhs.is_indeterminate
 
         if _is_comparison_op(op_k) or op_k == SyntaxKind.KW_AND or op_k == SyntaxKind.KW_OR:
-            var lhs_simd = _is_simd_like_type_name(lhs.type_name)
-            var rhs_simd = _is_simd_like_type_name(rhs.type_name)
+            var is_logical = op_k == SyntaxKind.KW_AND or op_k == SyntaxKind.KW_OR
+            var lhs_base_c = _strip_type_params(lhs.type_name)
+            var rhs_base_c = _strip_type_params(rhs.type_name)
+            var lhs_is_scalar_c = _is_concrete_scalar_type_name(lhs_base_c) or lhs_base_c == "Bool" or lhs_base_c == "Int" or lhs_base_c == "UInt"
+            var rhs_is_scalar_c = _is_concrete_scalar_type_name(rhs_base_c) or rhs_base_c == "Bool" or rhs_base_c == "Int" or rhs_base_c == "UInt"
+            var lhs_simd = (
+                not is_logical
+                and not lhs_is_scalar_c
+                and self._is_simd_like_type_ctx(ctx, lhs.type_name, lhs.decl_id)
+            )
+            var rhs_simd = (
+                not is_logical
+                and not rhs_is_scalar_c
+                and self._is_simd_like_type_ctx(ctx, rhs.type_name, rhs.decl_id)
+            )
             if lhs_simd or rhs_simd or res_indet:
                 if lhs_simd:
                     res_ty = lhs.type_id
@@ -4088,23 +6520,90 @@ struct _BodyChecker(Deinitable, not Movable):
                 res_nm = String("Bool")
                 res_indet = False
         elif not res_indet:
-            if lhs.type_name == rhs.type_name and lhs.type_name.byte_length() > 0:
-                res_ty = lhs.type_id
-                res_nm = lhs.type_name
-            elif lhs.type_name == "IntLiteral" and rhs.type_name == "Int":
-                res_ty = rhs.type_id
-                res_nm = rhs.type_name
-            elif lhs.type_name == "Int" and rhs.type_name == "IntLiteral":
-                res_ty = lhs.type_id
-                res_nm = lhs.type_name
-            elif lhs.type_name == "FloatLiteral" and (
-                rhs.type_name == "Float64" or rhs.type_name == "Float32"
-            ):
-                res_ty = rhs.type_id
-                res_nm = rhs.type_name
-            elif rhs.type_name == "FloatLiteral" and (
-                lhs.type_name == "Float64" or lhs.type_name == "Float32"
-            ):
+            var dunder = _binop_dunder_name(op_k)
+            var lhs_base = _strip_type_params(lhs.type_name)
+            var is_scalar_pair = (
+                (lhs.type_name == rhs.type_name and _is_concrete_scalar_type_name(lhs_base))
+                or (lhs.type_name == "IntLiteral" and rhs.type_name == "Int")
+                or (lhs.type_name == "Int" and rhs.type_name == "IntLiteral")
+                or (lhs.type_name == "FloatLiteral" and (rhs.type_name == "Float64" or rhs.type_name == "Float32"))
+                or (rhs.type_name == "FloatLiteral" and (lhs.type_name == "Float64" or lhs.type_name == "Float32"))
+            )
+            if is_scalar_pair:
+                if lhs.type_name == "IntLiteral" and rhs.type_name == "Int":
+                    res_ty = rhs.type_id
+                    res_nm = rhs.type_name
+                elif lhs.type_name == "FloatLiteral" and (rhs.type_name == "Float64" or rhs.type_name == "Float32"):
+                    res_ty = rhs.type_id
+                    res_nm = rhs.type_name
+                else:
+                    res_ty = lhs.type_id
+                    res_nm = lhs.type_name
+            elif dunder.byte_length() > 0:
+                var d_decl = lhs.decl_id
+                if not d_decl.is_valid() and lhs_base.byte_length() > 0:
+                    var lr = self._resolve_symbol_in_scope(ctx, lhs_base)
+                    if len(lr[0]) > 0:
+                        d_decl = lr[0][0].decl_id
+                var found_ret = String("")
+                var ambiguous_ret = False
+                if d_decl.is_valid():
+                    var owner_params = List[String]()
+                    var osig_res = decl_signature(ctx, d_decl)
+                    if osig_res.is_known():
+                        var osig = osig_res.value.value().copy()
+                        for opi in range(len(osig.params)):
+                            owner_params.append(osig.params[opi].name)
+                    var mr = lookup_member(ctx, d_decl, String(dunder))
+                    if mr.is_known() and len(mr.value.value()) > 0:
+                        var hits = mr.value.value().copy()
+                        for hi in range(len(hits)):
+                            var sres = decl_signature(ctx, hits[hi].decl_id)
+                            if not sres.is_known():
+                                ambiguous_ret = True
+                                break
+                            var sr = sres.value.value().copy()
+                            var rt = _strip_outer_parens(sr.return_type)
+                            if (
+                                rt.byte_length() == 0
+                                or "Self" in rt
+                                or "pop.const" in rt
+                                or (
+                                    lhs_base == _strip_type_params(rt)
+                                    and rt != lhs.type_name
+                                )
+                                or (
+                                    lhs_base == _strip_type_params(rt)
+                                    and len(owner_params) > 0
+                                )
+                            ):
+                                ambiguous_ret = True
+                                break
+                            for pi in range(len(sr.params)):
+                                if _type_mentions_param_name(rt, sr.params[pi].name):
+                                    ambiguous_ret = True
+                                    break
+                            for pi in range(len(owner_params)):
+                                if _type_mentions_param_name(rt, owner_params[pi]):
+                                    ambiguous_ret = True
+                                    break
+                            if ambiguous_ret:
+                                break
+                            if found_ret.byte_length() == 0:
+                                found_ret = rt
+                            elif found_ret != rt:
+                                ambiguous_ret = True
+                                break
+                if found_ret.byte_length() > 0 and not ambiguous_ret:
+                    res_nm = found_ret
+                    res_ty = _intern_type_for_name(self.body, res_nm)
+                    res_indet = False
+                elif lhs.type_name == rhs.type_name and lhs.type_name.byte_length() > 0 and not ambiguous_ret and not d_decl.is_valid():
+                    res_ty = lhs.type_id
+                    res_nm = lhs.type_name
+                else:
+                    res_indet = True
+            elif lhs.type_name == rhs.type_name and lhs.type_name.byte_length() > 0:
                 res_ty = lhs.type_id
                 res_nm = lhs.type_name
             else:
@@ -4172,6 +6671,28 @@ struct _BodyChecker(Deinitable, not Movable):
             return 10
         return -1
 
+    def _has_top_level_binop(
+        self, toks: List[_FlatTok], start: Int, end: Int, min_prec: Int
+    ) -> Bool:
+        var depth = 0
+        for i in range(start, end):
+            var k = toks[i].kind
+            if k.is_open_delim():
+                depth += 1
+            elif k.is_close_delim() and depth > 0:
+                depth -= 1
+            elif depth == 0 and i > start:
+                if self._binop_prec(k) >= min_prec:
+                    return True
+                if (
+                    k == SyntaxKind.KW_NOT
+                    and i + 1 < end
+                    and toks[i + 1].kind == SyntaxKind.KW_IN
+                    and self._binop_prec(SyntaxKind.KW_IN) >= min_prec
+                ):
+                    return True
+        return False
+
     def _synth_binop_prec(
         mut self,
         mut ctx: ResolverContext,
@@ -4182,21 +6703,34 @@ struct _BodyChecker(Deinitable, not Movable):
         min_prec: Int,
         dest: ExprDest,
     ) -> Tuple[_ExprVal, Int]:
-        var res = self._synth_unary(ctx, arena, toks, idx, end, dest)
+        var lhs_dest = (
+            ExprDest.null(ExprContext.OPERATOR_OPERAND_VALUE)
+            if self._has_top_level_binop(toks, idx, end, min_prec)
+            else dest.copy()
+        )
+        var res = self._synth_unary(ctx, arena, toks, idx, end, lhs_dest)
         var lhs = res[0].copy()
         var pos = res[1]
 
         while pos < end:
             var op_k = toks[pos].kind
-            var prec = self._binop_prec(op_k)
+            var is_not_in = (
+                op_k == SyntaxKind.KW_NOT
+                and pos + 1 < end
+                and toks[pos + 1].kind == SyntaxKind.KW_IN
+            )
+            var prec = (
+                self._binop_prec(SyntaxKind.KW_IN)
+                if is_not_in
+                else self._binop_prec(op_k)
+            )
             if prec < min_prec:
                 break
-            var op_pos = pos
             pos += 1
             # Handle compound `is not` and `not in`.
             if op_k == SyntaxKind.KW_IS and pos < end and toks[pos].kind == SyntaxKind.KW_NOT:
                 pos += 1
-            elif op_k == SyntaxKind.KW_NOT and pos < end and toks[pos].kind == SyntaxKind.KW_IN:
+            elif is_not_in:
                 op_k = SyntaxKind.KW_IN
                 pos += 1
             var next_min = prec if op_k == SyntaxKind.STAR_STAR else prec + 1
@@ -4209,7 +6743,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 next_min,
                 ExprDest.null(ExprContext.OPERATOR_OPERAND_VALUE),
             )
-            lhs = self._emit_binop(toks[op_pos].kind, lhs, rres[0])
+            lhs = self._emit_binop(ctx, op_k, lhs, rres[0])
             pos = rres[1]
 
         return (lhs^, pos)
@@ -4591,6 +7125,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     ops.append(rval.value_id)
             elif (
                 fn_ctx.has_explicit_return
+                and not fn_ctx.has_named_out
                 and fn_ctx.ret_type_name.byte_length() > 0
                 and fn_ctx.ret_type_name != "None"
                 and fn_ctx.ret_type_name != "NoneType"
@@ -4731,7 +7266,30 @@ struct _BodyChecker(Deinitable, not Movable):
                         span_end=line_end,
                     ),
                 )
-                self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                var eval_res = self._eval_const_bool(ctx, arena, toks, expr_s, cond_e)
+                if case .some(cond_val) = eval_res:
+                    # In Mojo 1.3.0, `comptime assert False` inside an uninstantiated
+                    # function body emits `kgen.param.assert` for elaboration-time checking
+                    # (`instantiate_fn`) rather than rejecting dead/generic bodies at parse time.
+                    if not cond_val and not self.in_comptime_branch and len(self.fn_stack) == 0:
+                        var amsg = String("assertion failed")
+                        if comma_i >= 0 and comma_i + 1 < end:
+                            var mtxt = _trim(_node_text(arena, toks[comma_i + 1].handle))
+                            if mtxt.byte_length() >= 2 and (
+                                mtxt.as_bytes()[0] == UInt8(ord("\""))
+                                or mtxt.as_bytes()[0] == UInt8(ord("'"))
+                            ):
+                                amsg = String(mtxt[byte=1 : mtxt.byte_length() - 1])
+                        _ = self._emit_error(
+                            String("E_COMPTIME_ASSERT"),
+                            amsg,
+                            s0.abs_start,
+                            line_end,
+                        )
+                    elif not cond_val:
+                        self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                else:
+                    self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
             return
 
         # `guard [case pat =] expr else: [stmt]` when emitted as `STMT_LINE`.
@@ -4933,6 +7491,13 @@ struct _BodyChecker(Deinitable, not Movable):
                     bind_name = String("Float64")
                     bind_ty = _intern_type_for_name(self.body, bind_name)
                     bind_decl = DeclId.INVALID
+                elif bind_name == "StringLiteral" or (
+                    bind_name.byte_length() >= 14
+                    and String(bind_name[byte=0:14]) == "StringLiteral["
+                ):
+                    bind_name = String("String")
+                    bind_ty = _intern_type_for_name(self.body, bind_name)
+                    bind_decl = DeclId.INVALID
             var bind_indet = (
                 (ann_indet or has_ct_params)
                 if has_ann
@@ -4943,6 +7508,11 @@ struct _BodyChecker(Deinitable, not Movable):
             if is_ct and alias_target_base.byte_length() > 0 and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
                 var anm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
                 self.local_alias_targets[anm] = alias_target_base
+            elif is_ct and has_rhs and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
+                var raw_rhs_loc = _join_tok_text(arena, toks, eq_i + 1, end)
+                if _is_conditional_alias_expr(raw_rhs_loc):
+                    var anm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
+                    self.local_alias_targets[anm] = raw_rhs_loc
 
             self._bind_pattern_names(
                 ctx,
@@ -5364,8 +7934,37 @@ struct _BodyChecker(Deinitable, not Movable):
         parent: GreenHandle,
         parent_abs: UInt32,
     ):
-        var off = parent_abs
         var n = arena.node_child_count(parent)
+        # Pre-bind order-independent `comptime` / `alias` declarations in this block.
+        var scan_off = parent_abs
+        for i in range(n):
+            var ch = arena.node_child_at(parent, i)
+            var tlen = arena.child_text_len(ch)
+            var ck = arena.child_kind(ch)
+            if ck == SyntaxKind.DECL_COMPTIME or ck == SyntaxKind.DECL_ALIAS:
+                var hdr_opt = _find_child(arena, ch, SyntaxKind.HEADER)
+                if case .some(hp) = hdr_opt:
+                    var htoks = _collect_non_trivia(arena, hp[0], scan_off + hp[1])
+                    if len(htoks) >= 2 and _is_ident_token_kind(htoks[1].kind):
+                        var cname = _strip_backticks(_node_text(arena, htoks[1].handle))
+                        if cname.byte_length() > 0 and cname != "_":
+                            var already_here = False
+                            if len(self.scopes) > 0:
+                                if cname in self.scopes[len(self.scopes) - 1].names:
+                                    already_here = True
+                            if not already_here:
+                                self._bind_local(
+                                    ctx,
+                                    cname,
+                                    TypeId.INVALID,
+                                    String(""),
+                                    is_comptime=True,
+                                    abs_offset=htoks[1].abs_start,
+                                    length=htoks[1].abs_end - htoks[1].abs_start,
+                                    is_indeterminate=True,
+                                )
+            scan_off += tlen
+        var off = parent_abs
         for i in range(n):
             if self.stop_for_completion:
                 return
@@ -5599,9 +8198,6 @@ struct _BodyChecker(Deinitable, not Movable):
                 self.fn_stack[len(self.fn_stack) - 1].loop_depth -= 1
             self._pop_scope()
         elif kw == SyntaxKind.KW_IF or kw == SyntaxKind.KW_ELIF:
-            if is_comptime:
-                self.in_comptime_branch = True
-                self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
             self._push_scope()
             var cond_dest_kind = (
                 ExprContext.COMPTIME_IF_CONDITION
@@ -5623,6 +8219,25 @@ struct _BodyChecker(Deinitable, not Movable):
                     c_start = ci + 1
             if c_start < cond_end:
                 clauses.append((c_start, cond_end))
+            var skip_dead_ct_branch = False
+            if is_comptime:
+                if (
+                    len(clauses) == 1
+                    and clauses[0][0] < clauses[0][1]
+                    and toks[clauses[0][0]].kind != SyntaxKind.KW_CASE
+                ):
+                    var ct_val = self._eval_const_bool(
+                        ctx, arena, toks, clauses[0][0], clauses[0][1]
+                    )
+                    if case .some(taken) = ct_val:
+                        if not taken:
+                            skip_dead_ct_branch = True
+                    else:
+                        self.in_comptime_branch = True
+                        self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                else:
+                    self.in_comptime_branch = True
+                    self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
             for cli in range(len(clauses)):
                 var cs = clauses[cli][0]
                 var ce = clauses[cli][1]
@@ -5663,10 +8278,11 @@ struct _BodyChecker(Deinitable, not Movable):
                     ce,
                     ExprDest.null(cond_dest_kind),
                 )
-            if colon_i >= 0 and colon_i + 1 < len(toks):
-                self._check_single_stmt(ctx, arena, toks, colon_i + 1, len(toks))
-            if case .some(bp) = blk_opt:
-                self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
+            if not skip_dead_ct_branch:
+                if colon_i >= 0 and colon_i + 1 < len(toks):
+                    self._check_single_stmt(ctx, arena, toks, colon_i + 1, len(toks))
+                if case .some(bp) = blk_opt:
+                    self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
             self._pop_scope()
         elif kw == SyntaxKind.KW_GUARD:
             var else_i = _find_top_level_tok(
@@ -5877,7 +8493,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 if case .some(bp) = blk_opt:
                     self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
                 self._pop_scope()
-        elif (
+        elif kw == SyntaxKind.KW_MLIR_REGION or (
             _is_ident_token_kind(kw)
             and _node_text(arena, toks[kw_idx].handle) == "__mlir_region"
         ):
@@ -6002,7 +8618,8 @@ struct _BodyChecker(Deinitable, not Movable):
             if nm.byte_length() > 0 and nm.as_bytes()[0] != UInt8(ord("#")):
                 cleaned_args.append(sig.args[ai].copy())
         sig.args = cleaned_args^
-        # Supplement any params/args dropped or corrupted by `#` comments in `sig/builder.mojo`.
+        # Rebuild params/args in CST declaration order when `#` comments caused
+        # `sig/builder.mojo` to drop or reorder entries (e.g. `num_partitions`, `a_template`).
         var cst_pa = _extract_header_params_and_args(arena, decl_handle)
         for pi in range(len(cst_pa[0])):
             var pn = cst_pa[0][pi][0]
@@ -6013,15 +8630,142 @@ struct _BodyChecker(Deinitable, not Movable):
                     break
             if not found:
                 sig.params.append(ParamSig(pn, cst_pa[0][pi][1]))
-        for ai in range(len(cst_pa[1])):
-            var an = cst_pa[1][ai][0]
-            var found = False
+        if len(cst_pa[1]) > 0:
+            var cst_arg_defaults = Dict[String, String]()
+            var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+            if case .some(hp) = hdr_opt:
+                var htoks = List[_FlatTok]()
+                _collect_leaf_non_trivia(arena, hp[0], hp[1], htoks, True)
+                var hn = len(htoks)
+                var hi = 0
+                while hi < hn and (
+                    htoks[hi].kind == SyntaxKind.KW_DEF
+                    or htoks[hi].kind == SyntaxKind.KW_FN
+                    or htoks[hi].kind == SyntaxKind.KW_ASYNC
+                ):
+                    hi += 1
+                if hi < hn and _is_ident_token_kind(htoks[hi].kind):
+                    hi += 1
+                if hi < hn and htoks[hi].kind == SyntaxKind.L_BRACKET:
+                    var cb = _find_matching_delim(htoks, hi, hn)
+                    if cb > hi:
+                        hi = cb + 1
+                if hi < hn and htoks[hi].kind == SyntaxKind.L_BRACE:
+                    var cc = _find_matching_delim(htoks, hi, hn)
+                    if cc >= 0:
+                        hi = cc + 1
+                if hi < hn and htoks[hi].kind == SyntaxKind.L_PAREN:
+                    var cp = _find_matching_delim(htoks, hi, hn)
+                    if cp > hi:
+                        var asegs = _split_top_level_commas(htoks, hi + 1, cp)
+                        for si in range(len(asegs)):
+                            var s = asegs[si][0]
+                            var e = asegs[si][1]
+                            var eq_p = _find_top_level_tok(htoks, s, e, SyntaxKind.EQUAL)
+                            if eq_p >= 0 and eq_p + 1 < e:
+                                while s < eq_p and (
+                                    htoks[s].kind == SyntaxKind.STAR
+                                    or htoks[s].kind == SyntaxKind.STAR_STAR
+                                    or htoks[s].kind == SyntaxKind.SLASH
+                                    or htoks[s].kind == SyntaxKind.KW_READ
+                                    or htoks[s].kind == SyntaxKind.KW_MUT
+                                    or htoks[s].kind == SyntaxKind.KW_VAR
+                                    or htoks[s].kind == SyntaxKind.KW_OUT
+                                    or htoks[s].kind == SyntaxKind.KW_DEINIT
+                                    or htoks[s].kind == SyntaxKind.KW_BORROWED
+                                    or htoks[s].kind == SyntaxKind.KW_INOUT
+                                    or htoks[s].kind == SyntaxKind.KW_OWNED
+                                    or htoks[s].kind == SyntaxKind.KW_IMM
+                                    or htoks[s].kind == SyntaxKind.KW_REF
+                                ):
+                                    if (
+                                        htoks[s].kind != SyntaxKind.STAR
+                                        and htoks[s].kind != SyntaxKind.STAR_STAR
+                                        and htoks[s].kind != SyntaxKind.SLASH
+                                        and s + 1 < eq_p
+                                        and (
+                                            htoks[s + 1].kind == SyntaxKind.COLON
+                                            or htoks[s + 1].kind == SyntaxKind.EQUAL
+                                        )
+                                    ):
+                                        break
+                                    if (
+                                        (
+                                            htoks[s].kind == SyntaxKind.KW_REF
+                                            or htoks[s].kind == SyntaxKind.KW_OUT
+                                            or htoks[s].kind == SyntaxKind.KW_VAR
+                                            or htoks[s].kind == SyntaxKind.KW_MUT
+                                        )
+                                        and s + 1 < eq_p
+                                        and htoks[s + 1].kind == SyntaxKind.L_BRACKET
+                                    ):
+                                        var cb2 = _find_matching_delim(htoks, s + 1, eq_p)
+                                        if cb2 > s:
+                                            s = cb2 + 1
+                                            continue
+                                    s += 1
+                                if s < eq_p and _is_ident_token_kind(htoks[s].kind):
+                                    var anm = _strip_backticks(_node_text(arena, htoks[s].handle))
+                                    cst_arg_defaults[anm] = _join_tok_text(arena, htoks, eq_p + 1, e)
+            var needs_rebuild = len(cst_pa[1]) != len(sig.args)
+            if not needs_rebuild:
+                for ai in range(len(cst_pa[1])):
+                    if cst_pa[1][ai][0] != sig.args[ai].name:
+                        needs_rebuild = True
+                        break
+            if needs_rebuild:
+                var rebuilt = List[ArgSig](capacity=len(cst_pa[1]))
+                for ai in range(len(cst_pa[1])):
+                    var an = cst_pa[1][ai][0]
+                    var aty = cst_pa[1][ai][1]
+                    var matched_idx = -1
+                    for ex in range(len(sig.args)):
+                        if sig.args[ex].name == an:
+                            matched_idx = ex
+                            break
+                    if matched_idx >= 0:
+                        var entry = sig.args[matched_idx].copy()
+                        if entry.type_name.byte_length() == 0 and aty.byte_length() > 0:
+                            entry.type_name = aty
+                        if entry.default_expr.byte_length() == 0:
+                            if case .some(df) = cst_arg_defaults.find(an):
+                                entry.default_expr = df
+                        rebuilt.append(entry^)
+                    else:
+                        var fresh_arg = ArgSig(an, aty)
+                        if case .some(df) = cst_arg_defaults.find(an):
+                            fresh_arg.default_expr = df
+                        rebuilt.append(fresh_arg^)
+                # Keep any `self` or special args not emitted by `_extract_header_params_and_args`.
+                for ex in range(len(sig.args)):
+                    var enm = sig.args[ex].name
+                    var seen = False
+                    for ri in range(len(rebuilt)):
+                        if rebuilt[ri].name == enm:
+                            seen = True
+                            break
+                    if not seen and enm == "self":
+                        rebuilt.insert(0, sig.args[ex].copy())
+                sig.args = rebuilt^
+        var out_results = _extract_header_out_result_names(arena, decl_handle)
+        for oi in range(len(out_results)):
+            var onm = out_results[oi][0]
+            var oty = out_results[oi][1]
+            var matched = False
             for ex in range(len(sig.args)):
-                if sig.args[ex].name == an:
-                    found = True
+                if sig.args[ex].name == onm:
+                    sig.args[ex].convention = ArgConvention.OUT
+                    if sig.args[ex].type_name.byte_length() == 0 and oty.byte_length() > 0:
+                        sig.args[ex].type_name = oty
+                    matched = True
                     break
-            if not found:
-                sig.args.append(ArgSig(an, cst_pa[1][ai][1]))
+            if not matched:
+                var oa = ArgSig(onm, oty)
+                oa.convention = ArgConvention.OUT
+                sig.args.append(oa^)
+            if not sig.has_explicit_return and oty.byte_length() > 0:
+                sig.has_explicit_return = True
+                sig.return_type = oty
         dec.decl_offset = abs_off
         dec.decl_len = arena.child_text_len(decl_handle)
         if add_to_local_fn_sigs:
@@ -6190,6 +8934,29 @@ struct _BodyChecker(Deinitable, not Movable):
 
         if tname.byte_length() > 0:
             self.local_struct_members[tname] = mem_map^
+            var hdr_t_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+            if case .some(htp) = hdr_t_opt:
+                var htoks = List[_FlatTok]()
+                _collect_leaf_non_trivia(arena, htp[0], abs_off + htp[1], htoks, True)
+                var hi = 0
+                var hn = len(htoks)
+                while hi < hn and htoks[hi].kind != SyntaxKind.L_PAREN and htoks[hi].kind != SyntaxKind.COLON and htoks[hi].kind != SyntaxKind.KW_WHERE:
+                    if htoks[hi].kind == SyntaxKind.L_BRACKET:
+                        var cb = _find_matching_delim(htoks, hi, hn)
+                        if cb > hi:
+                            hi = cb + 1
+                            continue
+                    hi += 1
+                if hi < hn and htoks[hi].kind == SyntaxKind.L_PAREN:
+                    var cp = _find_matching_delim(htoks, hi, hn)
+                    if cp > hi + 1:
+                        var trait_txt = _join_tok_text(arena, htoks, hi + 1, cp)
+                        var traits = List[String]()
+                        if case .some(ref ex_t) = self.local_struct_traits.find(tname):
+                            traits = ex_t.copy()
+                        self._collect_trait_names_from_text(trait_txt, traits)
+                        if len(traits) > 0:
+                            self.local_struct_traits[tname] = traits^
             if is_enum_or_union:
                 self.enum_infos[tname] = _EnumOrUnionInfo(tname, tdecl, variants)
             if to_file_scope and kind != SyntaxKind.DECL_EXTENSION:
@@ -6297,6 +9064,10 @@ struct _BodyChecker(Deinitable, not Movable):
                             var has_tbase = tbase.byte_length() > 0
                             if has_tbase:
                                 self.local_alias_targets[nm] = tbase
+                            elif is_ct and eq_i >= 0 and eq_i + 1 < len(toks):
+                                var raw_rhs = _join_tok_text(arena, toks, eq_i + 1, len(toks))
+                                if _is_conditional_alias_expr(raw_rhs):
+                                    self.local_alias_targets[nm] = raw_rhs
                             var sym = ctx.intern_sym(nm)
                             var ty_nm = tbase if has_tbase else nm
                             var ty = _intern_type_for_name(self.body, ty_nm)
@@ -6332,9 +9103,23 @@ struct _BodyChecker(Deinitable, not Movable):
             decl_handle,
             abs_off,
             decl_id,
-            add_to_local_fn_sigs=(not is_method and not already_registered),
+            add_to_local_fn_sigs=(
+                not is_method
+                and not already_registered
+                and len(self.fn_stack) == 0
+            ),
         )
         var fn_name = sig_opt.value().name if sig_opt else String("")
+        if len(self.fn_stack) > 0 and fn_name.byte_length() > 0:
+            self._bind_local(
+                ctx,
+                fn_name,
+                TypeId.INVALID,
+                fn_name,
+                abs_offset=abs_off,
+                length=UInt32(0),
+                is_indeterminate=True,
+            )
         var ret_name = sig_opt.value().return_type if sig_opt else String("")
         var has_exp_ret = sig_opt.value().has_explicit_return if sig_opt else False
         var raises = sig_opt.value().raises if sig_opt else False
@@ -6386,6 +9171,15 @@ struct _BodyChecker(Deinitable, not Movable):
         self.cur_region = fn_reg
         self.cur_block = fn_blk
 
+        var has_named_out = False
+        if case .some(ref sig_chk) = sig_opt:
+            for ai in range(len(sig_chk.args)):
+                if (
+                    sig_chk.args[ai].convention == ArgConvention.OUT
+                    and sig_chk.args[ai].name != "self"
+                ):
+                    has_named_out = True
+                    break
         self._push_scope()
         self.fn_stack.append(
             _FnFrame(
@@ -6393,11 +9187,13 @@ struct _BodyChecker(Deinitable, not Movable):
                 ret_type_name=ret_name,
                 ret_decl=ret_decl,
                 has_explicit_return=has_exp_ret,
+                has_named_out=has_named_out,
                 raises=raises,
                 is_async=is_async,
                 is_init=is_init,
                 decl_offset=abs_off,
                 decl_len=arena.child_text_len(decl_handle),
+                where_traits=_extract_header_where_traits(arena, decl_handle),
             )
         )
 
@@ -6423,7 +9219,9 @@ struct _BodyChecker(Deinitable, not Movable):
                 var aty_name = a.type_name
                 var adecl = DeclId.INVALID
                 var a_indet = True
-                if a.name == "self" and len(self.type_stack) > 0:
+                if a.is_variadic:
+                    a_indet = True
+                elif a.name == "self" and len(self.type_stack) > 0:
                     ref tf = self.type_stack[len(self.type_stack) - 1]
                     aty_name = tf.type_name
                     adecl = tf.decl_id
@@ -6557,6 +9355,70 @@ struct _BodyChecker(Deinitable, not Movable):
                 length=gp[3],
                 is_indeterminate=True,
             )
+        if kind == SyntaxKind.DECL_EXTENSION and tdecl.is_valid():
+            var ext_params = List[Tuple[String, String]]()
+            var tsig_res = decl_signature(ctx, tdecl)
+            if tsig_res.is_known():
+                var tsig = tsig_res.value.value().copy()
+                for pi in range(len(tsig.params)):
+                    ext_params.append((tsig.params[pi].name, tsig.params[pi].type_name))
+            # Supplement from target struct CST header so params following `#` comments
+            # (dropped by `sig/builder.mojo`) remain visible as `Self.<param>` inside `__extension`.
+            if case .some(ref tbind) = ctx.state._decl_bindings.find(tdecl):
+                if tbind.file_id.is_valid() and tbind.item_idx >= 0:
+                    if case .some(ref ttree) = ctx.state._item_trees.find(tbind.file_id):
+                        var ti_idx = Int(tbind.item_idx)
+                        if ti_idx < len(ttree.items):
+                            if case .some(ref tgt) = ctx.state._green_trees.find(tbind.file_id):
+                                var thdr = _extract_type_decl_name_and_params(
+                                    tgt.arena[],
+                                    ttree.items[ti_idx].node_handle,
+                                    ttree.items[ti_idx].anchor_rel_offset,
+                                )
+                                for pi in range(len(thdr[1])):
+                                    var pnm = thdr[1][pi][0]
+                                    var pty = thdr[1][pi][1]
+                                    var seen_p = False
+                                    for ep_i in range(len(ext_params)):
+                                        if ext_params[ep_i][0] == pnm:
+                                            seen_p = True
+                                            break
+                                    if not seen_p and pnm.byte_length() > 0:
+                                        ext_params.append((pnm, pty))
+            for pi in range(len(ext_params)):
+                var tp_name = ext_params[pi][0]
+                var tp_type = ext_params[pi][1]
+                var bound_already = False
+                for gi in range(len(gparams)):
+                    if gparams[gi][0] == tp_name:
+                        bound_already = True
+                        break
+                if not bound_already and tp_name.byte_length() > 0:
+                    var tpty = (
+                        _intern_type_for_name(self.body, tp_type)
+                        if tp_type.byte_length() > 0
+                        else TypeId.INVALID
+                    )
+                    self._bind_local(
+                        ctx,
+                        tp_name,
+                        tpty,
+                        tp_type,
+                        is_param=True,
+                        is_comptime=True,
+                        abs_offset=abs_off,
+                        length=UInt32(0),
+                        is_indeterminate=True,
+                    )
+                    if len(self.type_stack) > 0:
+                        self.type_stack[len(self.type_stack) - 1].members[tp_name] = _MemberInfo(
+                            type_name=tp_type,
+                            type_id=tpty,
+                            is_mut=False,
+                            is_type_value=False,
+                            is_indeterminate=True,
+                            is_method=False,
+                        )
 
         var blk_opt = _find_child(arena, decl_handle, SyntaxKind.BLOCK)
         if case .some(bp) = blk_opt:
@@ -6751,6 +9613,7 @@ def check_file_bodies(
             item_checker.local_decorators = checker.local_decorators.copy()
             item_checker.local_struct_members = checker.local_struct_members.copy()
             item_checker.local_alias_targets = checker.local_alias_targets.copy()
+            item_checker.local_struct_traits = checker.local_struct_traits.copy()
             item_checker.file_scope_symbols = checker.file_scope_symbols.copy()
             item_checker.enum_infos = checker.enum_infos.copy()
             item_checker._check_fn_decl(

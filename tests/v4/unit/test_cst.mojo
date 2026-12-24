@@ -750,6 +750,45 @@ def test_expr_nesting_limit() raises:
     )
 
 
+def test_trailing_where_headers() raises:
+    var src = (
+        "def foldable_requires_1[x: Int]()\n"
+        "    where x:\n"
+        "        pass\n"
+        "\n"
+        "def foldable_requires_2[x: Int, y: Int]()\n"
+        "    where y > 10  # comment\n"
+        "    where x < 1:\n"
+        "        pass\n"
+        "\n"
+        "struct Cond[T: AnyType](Movable where False)\n"
+        "    where conforms_to(T, Deinitable):\n"
+        "    var value: Int\n"
+        "\n"
+        "comptime passthrough[T: AnyType]\n"
+        "    where conforms_to(T, AnyType) = T\n"
+        "\n"
+        "def wrapped_params[T: AnyType]\n"
+        "                  (x: T):\n"
+        "    pass\n"
+        "\n"
+        "def missing_colon(x: Int)\n"
+        "    var y = x\n"
+    )
+    var t_full = parse_source(src, PARSE_FULL)
+    assert_true(t_full.render_bytes_eq(src), "trailing where lossless FULL")
+    var t_lazy = parse_source(src, PARSE_LAZY_DECL)
+    assert_true(t_lazy.render_bytes_eq(src), "trailing where lossless LAZY")
+    var t_top = parse_source(src, PARSE_TOP_SKIP)
+    assert_true(t_top.render_bytes_eq(src), "trailing where lossless TOP")
+    # Only the genuinely missing-colon function at the end should emit E-PARSE-EXPECTED-COLON.
+    assert_equal(
+        _count_diag_code(t_full.diagnostics[], "E-PARSE-EXPECTED-COLON"),
+        1,
+        "trailing where / wrapped params must not trigger E-PARSE-EXPECTED-COLON",
+    )
+
+
 def main() raises:
     var runner = TestRunner("test_cst")
     runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
@@ -762,4 +801,5 @@ def main() raises:
     runner.run("incremental_reparse_invariants", test_incremental_reparse_invariants)
     runner.run("ast_views", test_ast_views)
     runner.run("expr_nesting_limit", test_expr_nesting_limit)
+    runner.run("trailing_where_headers", test_trailing_where_headers)
     runner.finish()

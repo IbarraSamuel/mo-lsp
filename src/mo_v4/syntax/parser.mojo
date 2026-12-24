@@ -226,6 +226,178 @@ def _matching_close_kind(open_k: SyntaxKind) -> SyntaxKind:
     return SyntaxKind.R_BRACE
 
 
+@always_inline
+def _is_ident_byte(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or b == UInt8(ord("_"))
+    )
+
+
+def _line_first_code_pos(bytes: Span[UInt8, _], start: Int, end: Int) -> Int:
+    var p = start
+    while p < end and (bytes[p] == UInt8(ord(" ")) or bytes[p] == UInt8(ord("\t"))):
+        p += 1
+    return p
+
+
+def _starts_with_kw(
+    bytes: Span[UInt8, _], pos: Int, end: Int, kw: StaticString
+) -> Bool:
+    var kbs = kw.as_bytes()
+    var klen = len(kbs)
+    if pos + klen > end:
+        return False
+    for i in range(klen):
+        if bytes[pos + i] != kbs[i]:
+            return False
+    if pos + klen < end and _is_ident_byte(bytes[pos + klen]):
+        return False
+    return True
+
+
+def _scan_header_line_tail(
+    bytes: Span[UInt8, _], start: Int, end: Int
+) -> Tuple[Bool, Bool, Bool, UInt8]:
+    """Scan a logical header line returning `(has_block_colon, has_inline_suite, has_d0_eq, last_sig_byte)`."""
+    var p = start
+    var depth = 0
+    var in_quote: UInt8 = 0
+    var triple = False
+    var saw_d0_colon = False
+    var saw_tok_after_colon = False
+    var has_d0_eq = False
+    var last_sig: UInt8 = 0
+    while p < end:
+        var b = bytes[p]
+        if in_quote != 0:
+            if b == UInt8(ord("\\")) and p + 1 < end:
+                p += 2
+                continue
+            if triple:
+                if (
+                    p + 2 < end
+                    and bytes[p] == in_quote
+                    and bytes[p + 1] == in_quote
+                    and bytes[p + 2] == in_quote
+                ):
+                    in_quote = 0
+                    triple = False
+                    p += 3
+                    continue
+                p += 1
+                continue
+            if b == in_quote:
+                in_quote = 0
+            p += 1
+            continue
+        if b == UInt8(ord("#")):
+            while p < end and bytes[p] != UInt8(ord("\n")) and bytes[p] != UInt8(ord("\r")):
+                p += 1
+            continue
+        if b == UInt8(ord(" ")) or b == UInt8(ord("\t")) or b == UInt8(ord("\n")) or b == UInt8(ord("\r")) or b == UInt8(ord("\\")):
+            p += 1
+            continue
+        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+            in_quote = b
+            if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
+                triple = True
+                p += 3
+            else:
+                triple = False
+                p += 1
+            last_sig = b
+            if saw_d0_colon:
+                saw_tok_after_colon = True
+            continue
+        if b == UInt8(ord("(")) or b == UInt8(ord("[")) or b == UInt8(ord("{")):
+            depth += 1
+            last_sig = b
+            if saw_d0_colon:
+                saw_tok_after_colon = True
+            p += 1
+            continue
+        if b == UInt8(ord(")")) or b == UInt8(ord("]")) or b == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+            last_sig = b
+            if saw_d0_colon:
+                saw_tok_after_colon = True
+            p += 1
+            continue
+        if depth == 0 and b == UInt8(ord(":")):
+            if p + 1 < end and bytes[p + 1] == UInt8(ord("=")):
+                last_sig = UInt8(ord("="))
+                if saw_d0_colon:
+                    saw_tok_after_colon = True
+                p += 2
+                continue
+            if not saw_d0_colon:
+                saw_d0_colon = True
+                last_sig = b
+                p += 1
+                continue
+        if depth == 0 and b == UInt8(ord("=")):
+            var prev_cmp = p > start and (
+                bytes[p - 1] == UInt8(ord("="))
+                or bytes[p - 1] == UInt8(ord("!"))
+                or bytes[p - 1] == UInt8(ord("<"))
+                or bytes[p - 1] == UInt8(ord(">"))
+            )
+            var next_eq = p + 1 < end and bytes[p + 1] == UInt8(ord("="))
+            if not prev_cmp and not next_eq:
+                has_d0_eq = True
+        last_sig = b
+        if saw_d0_colon:
+            saw_tok_after_colon = True
+        p += 1
+    var has_block_colon = (
+        saw_d0_colon and not saw_tok_after_colon and last_sig == UInt8(ord(":"))
+    )
+    var has_inline_suite = saw_d0_colon and saw_tok_after_colon
+    return (has_block_colon, has_inline_suite, has_d0_eq, last_sig)
+
+
+def _is_decl_header_continuation(
+    bytes: Span[UInt8, _],
+    nxt_start: Int,
+    nxt_end: Int,
+    nxt_indent: Int,
+    hdr_indent: Int,
+    hdr_kind: UInt8,
+    last_sig_byte: UInt8,
+    has_d0_eq: Bool,
+) -> Bool:
+    var p = _line_first_code_pos(bytes, nxt_start, nxt_end)
+    if p >= nxt_end:
+        return False
+    if hdr_kind == HDR_DECL_COMPTIME or hdr_kind == HDR_DECL_ALIAS:
+        if has_d0_eq:
+            return False
+        return _starts_with_kw(bytes, p, nxt_end, "where")
+    if _starts_with_kw(bytes, p, nxt_end, "where"):
+        return True
+    if nxt_indent > hdr_indent:
+        if (
+            bytes[p] == UInt8(ord("("))
+            and last_sig_byte == UInt8(ord("]"))
+        ):
+            return True
+        if (
+            p + 1 < nxt_end
+            and bytes[p] == UInt8(ord("-"))
+            and bytes[p + 1] == UInt8(ord(">"))
+        ):
+            return True
+        if _starts_with_kw(bytes, p, nxt_end, "raises") or _starts_with_kw(
+            bytes, p, nxt_end, "capturing"
+        ):
+            return True
+    return False
+
+
 def _next_non_trivia_kind(
     arena: GreenArena, tokens: List[GreenHandle], start_idx: Int, end_idx: Int
 ) -> SyntaxKind:
@@ -941,8 +1113,89 @@ def _parse_block_contents(
                 pos = cur.end
                 continue
 
-        if cur.header_kind != HDR_NONE:
-            var node_kind = _hdr_to_node_kind(cur.header_kind)
+        var eff_hdr_kind = cur.header_kind
+        var hdr_end = cur.end
+        var hdr_has_block_colon = cur.has_block_colon
+        var hdr_has_inline_suite = cur.has_inline_suite
+        if eff_hdr_kind == HDR_NONE:
+            var fp = _line_first_code_pos(bytes, cur.start, cur.end)
+            if _starts_with_kw(bytes, fp, cur.end, "__mlir_region"):
+                var mt = _scan_header_line_tail(bytes, cur.start, cur.end)
+                eff_hdr_kind = HDR_COMPOUND
+                hdr_has_block_colon = mt[0]
+                hdr_has_inline_suite = mt[1]
+
+        if eff_hdr_kind != HDR_NONE:
+            if (
+                (
+                    _is_decl_with_param_lists(eff_hdr_kind)
+                    and not (hdr_has_block_colon or hdr_has_inline_suite)
+                )
+                or eff_hdr_kind == HDR_DECL_COMPTIME
+                or eff_hdr_kind == HDR_DECL_ALIAS
+            ):
+                var tail = _scan_header_line_tail(bytes, cur.start, hdr_end)
+                var has_d0_eq = tail[2]
+                var last_sig = tail[3]
+                var cont_pos = hdr_end
+                var cont_flags = hdr_flags
+                var saw_cont = False
+                while cont_pos < end:
+                    if (
+                        _is_decl_with_param_lists(eff_hdr_kind)
+                        and (hdr_has_block_colon or hdr_has_inline_suite)
+                    ):
+                        break
+                    if (
+                        (
+                            eff_hdr_kind == HDR_DECL_COMPTIME
+                            or eff_hdr_kind == HDR_DECL_ALIAS
+                        )
+                        and has_d0_eq
+                    ):
+                        break
+                    var p2 = cont_pos
+                    var pending_flags = cont_flags
+                    var matched = False
+                    while p2 < end:
+                        var nxt = scan_logical_line(bytes, p2, end)
+                        if nxt.kind == LINE_BLANK or nxt.kind == LINE_COMMENT:
+                            pending_flags |= nxt.flags
+                            p2 = nxt.end
+                            continue
+                        if _is_decl_header_continuation(
+                            bytes,
+                            nxt.start,
+                            nxt.end,
+                            nxt.indent_cols,
+                            hdr_indent,
+                            eff_hdr_kind,
+                            last_sig,
+                            has_d0_eq,
+                        ):
+                            pending_flags |= nxt.flags
+                            hdr_end = nxt.end
+                            cont_pos = nxt.end
+                            cont_flags = pending_flags
+                            saw_cont = True
+                            var nt = _scan_header_line_tail(
+                                bytes, nxt.start, nxt.end
+                            )
+                            if _is_decl_with_param_lists(eff_hdr_kind):
+                                hdr_has_block_colon = nt[0]
+                                hdr_has_inline_suite = nt[1]
+                            if nt[2]:
+                                has_d0_eq = True
+                            if nt[3] != 0:
+                                last_sig = nt[3]
+                            matched = True
+                        break
+                    if not matched:
+                        break
+                if saw_cont:
+                    hdr_flags = cont_flags
+
+            var node_kind = _hdr_to_node_kind(eff_hdr_kind)
             var item_kids = List[GreenHandle]()
             item_kids.append(
                 _build_header_node(
@@ -950,19 +1203,19 @@ def _parse_block_contents(
                     bytes,
                     dec_spans,
                     cur.start,
-                    cur.end,
+                    hdr_end,
                     Int16(hdr_indent),
                     hdr_flags,
-                    cur.header_kind,
-                    cur.has_block_colon or cur.has_inline_suite,
+                    eff_hdr_kind,
+                    hdr_has_block_colon or hdr_has_inline_suite,
                     mode,
                     diags,
                     eff_max,
                 )
             )
-            pos = cur.end
+            pos = hdr_end
 
-            if cur.has_block_colon:
+            if hdr_has_block_colon:
                 var peek = peek_next_code_indent(bytes, pos, end)
                 if peek[0] and peek[1] > hdr_indent:
                     var body_indent = peek[1]
