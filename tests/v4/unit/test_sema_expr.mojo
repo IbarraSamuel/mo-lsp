@@ -189,7 +189,7 @@ def test_valid_mojo_1_3_constructs_zero_false_positives() raises:
         "    case Blue\n"
         "\n"
         "union Value:\n"
-        "    case Empty\n"
+        "    case Empty()\n"
         "    case Num(Int)\n"
         "\n"
         "comptime Answer = 42\n"
@@ -995,6 +995,299 @@ def test_wave6_tail_regressions() raises:
     assert_equal(_count_errors(res[1]), 0, dumped)
 
 
+def test_wave7_fp_regressions() raises:
+    var pos_src = String(
+        "from std.os import abort\n"
+        "\n"
+        "struct Text:\n"
+        "    comptime V = Int\n"
+        "\n"
+        "trait Alg:\n"
+        "    comptime V: Copyable\n"
+        "\n"
+        "struct Holder[A: Alg]:\n"
+        "    var v: Self.A.V\n"
+        "\n"
+        "struct CM:\n"
+        "    def __enter__(mut self) -> Int:\n"
+        "        return 1\n"
+        "    def __exit__(mut self):\n"
+        "        pass\n"
+        "\n"
+        "def take_int(x: Int):\n"
+        "    pass\n"
+        "\n"
+        "def test_with_init_and_ret() -> Int:\n"
+        "    var y: Int\n"
+        "    with CM() as val:\n"
+        "        y = val + 1\n"
+        "        return y\n"
+        "\n"
+        "def test_match_guard_and_opt(o: Optional[Int]) -> Int:\n"
+        "    var res: Int\n"
+        "    match o:\n"
+        "        case .none:\n"
+        "            res = 0\n"
+        "        case .some(v) if v > 0:\n"
+        "            res = v\n"
+        "        case .some(v):\n"
+        "            res = -v\n"
+        "    return res\n"
+        "\n"
+        "def test_cmatch[N: Int]() -> Int:\n"
+        "    var y: Int\n"
+        "    comptime match N:\n"
+        "        case 1:\n"
+        "            y = 10\n"
+        "        case 2:\n"
+        "            y = 20\n"
+        "        case _:\n"
+        "            y = 30\n"
+        "    return y\n"
+        "\n"
+        "def test_xor_and_opt(a: Int, b: Int, opt: Optional[Int]) -> Int:\n"
+        "    var x = a ^ b\n"
+        "    var y = opt.or_else(0) + opt.or_else(1)\n"
+        "    return x + y + a\n"
+        "\n"
+        "def test_abort_stub() -> Int:\n"
+        "    abort('boom')\n"
+        "\n"
+        "def test_never_fn() -> Never:\n"
+        "    abort('never')\n"
+        "\n"
+        "def test_comptime_shadow[C: Bool](n: Int) -> Int:\n"
+        "    comptime if C:\n"
+        "        comptime lim = 4\n"
+        "        return lim\n"
+        "    else:\n"
+        "        var lim = n + 1\n"
+        "        return lim\n"
+        "\n"
+        "def test_assoc(h: Holder[Text]):\n"
+        "    take_int(h.v)\n"
+        "\n"
+        "def test_accesses_ret(x: Int) -> Int __accesses(imm x):\n"
+        "    return x\n"
+        "\n"
+        "def test_call_accesses(x: Int) -> Int:\n"
+        "    return test_accesses_ret(x)\n"
+    )
+    var neg_src = String(
+        "enum BadE:\n"
+        "    case A(Int)\n"
+        "union BadU:\n"
+        "    case Empty\n"
+        "@explicit_destroy('x')\n"
+        "trait BadT(Deinitable):\n"
+        "    def consume(deinit self): ...\n"
+        "union Tok:\n"
+        "    case eof()\n"
+        "    case word(String)\n"
+        "def match_typo(t: Tok):\n"
+        "    match t:\n"
+        "        case .Word(w):\n"
+        "            pass\n"
+        "        case Tok.EOF():\n"
+        "            pass\n"
+        "        case _:\n"
+        "            pass\n"
+        "def missing_ret() -> Int:\n"
+        "    var _i = 10\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/w7_pos.mojo", pos_src)
+    mem.write_file("/ws/w7_neg.mojo", neg_src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid_p = ctx.open_overlay("/ws/w7_pos.mojo", pos_src)
+    var res_p = check_file_bodies(
+        ctx,
+        fid_p,
+        pos_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w7_pos.mojo"),
+    )
+    assert_equal(_count_errors(res_p[1]), 0, _dump_diags(res_p[1]))
+
+    var fid_n = ctx.open_overlay("/ws/w7_neg.mojo", neg_src)
+    var res_n = check_file_bodies(
+        ctx,
+        fid_n,
+        neg_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w7_neg.mojo"),
+    )
+    var dumped_n = _dump_diags(res_n[1])
+    assert_true(
+        "enum case 'A' cannot have a payload" in dumped_n,
+        String(t"missing enum payload diag: {dumped_n}"),
+    )
+    assert_true(
+        "union case 'Empty' must have parentheses" in dumped_n,
+        String(t"missing union parens diag: {dumped_n}"),
+    )
+    assert_true(
+        "@explicit_destroy cannot be used on a trait that conforms to Deinitable" in dumped_n,
+        String(t"missing explicit_destroy trait diag: {dumped_n}"),
+    )
+    assert_true(
+        "'Word' is not a case of 'Tok'; did you mean 'word'?" in dumped_n,
+        String(t"missing Word typo diag: {dumped_n}"),
+    )
+    assert_true(
+        "'EOF' is not a case of 'Tok'; did you mean 'eof'?" in dumped_n,
+        String(t"missing EOF typo diag: {dumped_n}"),
+    )
+    assert_true(
+        "return expected at end of function with results" in dumped_n,
+        String(t"missing E_MISSING_RETURN diag: {dumped_n}"),
+    )
+
+
+def test_wave7_subwave2_regressions() raises:
+    var pos_src = String(
+        "from std.collections import Optional\n"
+        "struct Elem(Copyable, Movable):\n"
+        "    var x: Int\n"
+        "struct MethodTypeIso:\n"
+        "    @staticmethod\n"
+        "    def make_opt() -> Bool:\n"
+        "        var o = Optional(Elem(1))\n"
+        "        _ = o\n"
+        "        return True\n"
+        "struct MovePair(Movable):\n"
+        "    var a: String\n"
+        "    var b: String\n"
+        "    def __init__(out self, *, deinit move: Self):\n"
+        "        self.a = move.a^\n"
+        "        self.b = move.b^\n"
+        "struct CondCopy[T: Movable](Copyable where conforms_to(T, Copyable)):\n"
+        "    def dup(self) -> Self:\n"
+        "        return self.copy()\n"
+        "struct DynAttr:\n"
+        "    def __getattr__(self, var name: String) raises -> Int:\n"
+        "        return 0\n"
+        "    def call_dyn(self) raises -> Int:\n"
+        "        return self.missing_but_dynamic()\n"
+        "struct LegacyPtr:\n"
+        "    @__allow_legacy_any_origin_fields\n"
+        "    var p: Pointer[Int, MutAnyOrigin]\n"
+        "def inf_and_fin() raises -> Int:\n"
+        "    var x: Int\n"
+        "    while True:\n"
+        "        x = 1\n"
+        "        break\n"
+        "    try:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        raise Error('boom')\n"
+        "    return x\n"
+        "def ptr_sub_acc(rhs: Int) -> Int __accesses(none rhs.origin):\n"
+        "    return rhs\n"
+        "def has_acc(mut v: Int) __accesses(none v):\n"
+        "    pass\n"
+    )
+    var neg_src = String(
+        "struct BadAny:\n"
+        "    var p: Pointer[Int, MutAnyOrigin]\n"
+        "def need_mut[o: MutOrigin]():\n"
+        "    pass\n"
+        "def call_bad_orig():\n"
+        "    need_mut[ImmStaticOrigin]()\n"
+        "def eq_bad[o1: ImmOrigin, o2: ImmOrigin]() -> Bool:\n"
+        "    comptime if o1.equals[o2]:\n"
+        "        return True\n"
+        "    return False\n"
+        "def bad_ret[T: Movable](a: T) -> Pointer[T, origin_of(a)]:\n"
+        "    return Pointer(to=a)\n"
+        "def use(x: Int):\n"
+        "    pass\n"
+        "def typos():\n"
+        "    var count = 1\n"
+        "    var fooa = 2\n"
+        "    var foob = 3\n"
+        "    use(coun)\n"
+        "    use(foox)\n"
+        "    _ = typeof\n"
+        "    use(count)\n"
+        "    use(fooa)\n"
+        "    use(foob)\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/w7s2_pos.mojo", pos_src)
+    mem.write_file("/ws/w7s2_neg.mojo", neg_src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid_p = ctx.open_overlay("/ws/w7s2_pos.mojo", pos_src)
+    var res_p = check_file_bodies(
+        ctx,
+        fid_p,
+        pos_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w7s2_pos.mojo"),
+    )
+    assert_equal(_count_errors(res_p[1]), 0, _dump_diags(res_p[1]))
+
+    var saw_inf_flag = False
+    var saw_fin_flag = False
+    var saw_any_origin_clause = False
+    var saw_acc_kept = False
+    for bi in range(len(res_p[0])):
+        ref b = res_p[0][bi]
+        if ".origin" in b.access_contract_text:
+            saw_any_origin_clause = True
+        if b.access_contract_text == "__accesses(none v)":
+            saw_acc_kept = True
+        for oi in range(len(b.ir.ops)):
+            ref op = b.ir.ops[oi]
+            if (
+                op.kind == CoreOpKind.HLCF_RUNTIME_WHILE
+                and (op.flags & UInt8(1 << 5)) != UInt8(0)
+            ):
+                saw_inf_flag = True
+            if (
+                op.kind == CoreOpKind.HLCF_TRY
+                and (op.flags & UInt8(1 << 6)) != UInt8(0)
+            ):
+                saw_fin_flag = True
+    assert_true(saw_inf_flag, "missing LIFE_FLAG_INFINITE_LOOP on while True")
+    assert_true(saw_fin_flag, "missing LIFE_FLAG_TRY_HAS_FINALLY on try/finally")
+    assert_true(not saw_any_origin_clause, "expected .origin clause filtered on ptr_sub_acc")
+    assert_true(saw_acc_kept, "expected __accesses(none v) preserved on has_acc")
+
+    var fid_n = ctx.open_overlay("/ws/w7s2_neg.mojo", neg_src)
+    var res_n = check_file_bodies(
+        ctx,
+        fid_n,
+        neg_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/w7s2_neg.mojo"),
+    )
+    var dn = _dump_diags(res_n[1])
+    assert_true("struct fields cannot expose AnyOrigin" in dn, dn)
+    assert_true("cannot be converted from 'ImmOrigin' to 'MutOrigin'" in dn, dn)
+    assert_true("origin equality may only be tested in 'where' clauses" in dn, dn)
+    assert_true("might expand to a RegisterPassable type" in dn, dn)
+    assert_true("use of unknown declaration 'coun'; did you mean 'count'?" in dn, dn)
+    assert_true("use of unknown declaration 'typeof'; did you mean 'type_of'?" in dn, dn)
+    assert_true("did you mean 'foo" not in dn, dn)
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -1049,6 +1342,14 @@ def main() raises:
     runner.run(
         "wave6_tail_regressions",
         test_wave6_tail_regressions,
+    )
+    runner.run(
+        "wave7_fp_regressions",
+        test_wave7_fp_regressions,
+    )
+    runner.run(
+        "wave7_subwave2_regressions",
+        test_wave7_subwave2_regressions,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

@@ -26,8 +26,23 @@ from mo_v4.base import (
     fnv1a_64_u32,
     fnv1a_64_u64,
 )
-from mo_v4.core_ir import FLAT_FORMAT_VERSION
+from mo_v4.core_ir import FLAT_FORMAT_VERSION, OriginTable
 from mo_v4.interp import ComptimeFFIPolicy, InterpConfig
+from mo_v4.lifetimes import (
+    AccessContract,
+    DestroyMode,
+    FieldLifeMeta,
+    LifetimeOptions,
+    MatchCaseInput,
+    MatchExhaustivenessResult,
+    PatternSpace,
+    PatternSpaceKind,
+    PatternSpaceNode,
+    VarLifeMeta,
+    check_body_lifetimes,
+    check_match_exhaustiveness,
+    parse_accesses_contract,
+)
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
     FrozenBaseImage,
@@ -47,9 +62,11 @@ from mo_v4.resolve import (
     parse_imports_from_cst,
 )
 from mo_v4.sema_expr import (
+    BodyMatchInfo,
+    BodyVarMeta,
     CheckBodyOptions,
     LintConfig,
-    check_file_bodies,
+    check_file_bodies_from_tree,
 )
 from mo_v4.sig import (
     build_decl_signature_from_cst,
@@ -67,7 +84,7 @@ from perno.sched import ComputePool, compute_pool_config
 
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v1"
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v2"
 
 
 # ===-----------------------------------------------------------------------===#
@@ -504,7 +521,7 @@ def load_or_build_base_image(
             error_message="",
         )
 
-    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 write -> mmap.
+    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v2) write -> mmap.
     var t_build0 = perf_counter_ns()
     var built_path: String
     try:
@@ -560,6 +577,31 @@ def load_or_build_base_image(
 # ===-----------------------------------------------------------------------===#
 # Per-file checking pipeline
 # ===-----------------------------------------------------------------------===#
+
+
+def _resolve_include_roots(
+    vfs: VfsStore, include_roots: List[String]
+) -> List[String]:
+    """Normalize non-empty `-I` include roots (including relative paths) via `vfs`."""
+    var out = List[String](capacity=len(include_roots))
+    for i in range(len(include_roots)):
+        ref raw = include_roots[i]
+        if raw.byte_length() == 0:
+            continue
+        out.append(vfs.normalize_path(raw))
+    return out^
+
+
+def _resolve_file_working_dir(vfs: VfsStore, file_path: String) -> String:
+    """Return canonical directory of `file_path` for sibling import resolution."""
+    if file_path.byte_length() == 0 or file_path.startswith("<"):
+        return String("")
+    var fdir = dirname(file_path)
+    if fdir.byte_length() == 0:
+        fdir = dirname(vfs.normalize_path(file_path))
+    if fdir.byte_length() == 0:
+        return String("")
+    return vfs.normalize_path(fdir)
 
 
 def _check_file_with_context(
@@ -641,6 +683,14 @@ def _check_file_with_context(
     else:
         out.item_count = len(item_tree.items)
 
+    # Set canonical sibling directory before top-level import checks so
+    # sibling modules resolve consistently in both import and body passes.
+    var prev_wd = ctx.state.working_dir
+    if prev_wd.byte_length() == 0:
+        var fdir = _resolve_file_working_dir(ctx.state.vfs, file_path)
+        if fdir.byte_length() > 0:
+            ctx.set_working_dir(fdir)
+
     # Resolve top-level non-relative imports using mo_v4.resolve's CST import parser.
     var imports = parse_imports_from_cst(tree.arena[], tree.root)
     for ii in range(len(imports)):
@@ -720,11 +770,6 @@ def _check_file_with_context(
     # Skip body checking if `parse_source` hit `max_expr_nesting_depth` so
     # recursive expression checking cannot overflow the stack.
     if not out.cancelled and not has_expr_too_deep:
-        var prev_wd = ctx.state.working_dir
-        if prev_wd.byte_length() == 0:
-            var fdir = dirname(file_path)
-            if fdir.byte_length() > 0:
-                ctx.set_working_dir(fdir)
         var interp_cfg = config.to_interp_config(cancel)
         var body_opts = CheckBodyOptions(
             enable_lints=False,
@@ -732,24 +777,151 @@ def _check_file_with_context(
             lint_config=LintConfig(enable_lints=False),
             interp_config=interp_cfg,
         )
-        var body_res = check_file_bodies(
-            ctx, file_id, source_text, cancel, body_opts
+        var body_res = check_file_bodies_from_tree(
+            ctx, file_id, tree, line_idx, cancel, body_opts
         )
-        if prev_wd.byte_length() == 0:
-            ctx.set_working_dir(prev_wd)
         if cancel.is_cancelled():
             out.cancelled = True
         else:
+            ref bodies = body_res[0]
             ref body_diags = body_res[1]
+            # Collect spans of empty matches so `check_match_exhaustiveness` emits the
+            # single verbatim upstream `E_EMPTY_MATCH` without duplicating `check_body`'s.
+            var empty_match_starts = List[UInt32]()
+            for bdi in range(len(bodies)):
+                ref b_m = bodies[bdi]
+                for mi in range(len(b_m.match_infos)):
+                    if len(b_m.match_infos[mi].cases) == 0:
+                        empty_match_starts.append(b_m.match_infos[mi].abs_start)
             for bi in range(len(body_diags)):
-                _ = out.diags.emit(body_diags[bi].copy())
+                ref bd = body_diags[bi]
+                var skip_dup_empty = False
+                if bd.code == "E_EMPTY_MATCH":
+                    for emi in range(len(empty_match_starts)):
+                        if bd.span.start_byte == empty_match_starts[emi]:
+                            skip_dup_empty = True
+                            break
+                if not skip_dup_empty:
+                    _ = out.diags.emit(bd.copy())
+
+            # Run Wave 7 lifetimes, init/deinit, linear, and match-exhaustiveness checks
+            # directly on each body's CoreIR using zero-copy base origin views.
+            # Note: `BodyOriginArena(base_origins)` forks `TIER_BASE` from
+            # `FrozenBaseImage.as_origin_table_view()` (NOT `body.ir.origins`,
+            # whose `TIER_BODY_LOCAL` refs would miss in `base_origins` and
+            # cause `exclusivity.mojo` to skip checks on `table.get() == None`).
+            var base_origins: OriginTable
+            if case .some(ref bimg) = ctx.state.base_image:
+                base_origins = bimg.as_origin_table_view()
+            else:
+                base_origins = OriginTable()
+                base_origins.freeze_base()
+            var life_opts = LifetimeOptions(
+                strict_origins=config.strict_origins,
+                strict_generic_exclusivity=config.strict_generic_exclusivity,
+            )
+            var opt_line_idx = Optional(line_idx.copy())
+            for bidx in range(len(bodies)):
+                if cancel.is_cancelled():
+                    out.cancelled = True
+                    break
+                ref body = bodies[bidx]
+                var var_metas = _convert_body_var_metas(
+                    body.var_metas, body.anchor_offset, file_path, line_idx
+                )
+                var match_results = List[MatchExhaustivenessResult]()
+                for mi in range(len(body.match_infos)):
+                    ref minfo = body.match_infos[mi]
+                    if minfo.is_indeterminate and len(minfo.cases) > 0:
+                        continue
+                    var space = _convert_body_pattern_space(minfo)
+                    var cases = List[MatchCaseInput](capacity=len(minfo.cases))
+                    for ci in range(len(minfo.cases)):
+                        ref mc = minfo.cases[ci]
+                        var c_lc = line_idx.line_col(mc.abs_start)
+                        cases.append(
+                            MatchCaseInput.from_text(
+                                mc.pattern_text,
+                                has_guard=mc.has_guard,
+                                span=TextSpan(
+                                    file_path,
+                                    mc.abs_start,
+                                    mc.abs_end,
+                                    c_lc[0],
+                                    c_lc[1],
+                                ),
+                                case_indent=mc.case_indent,
+                                body_indent=mc.body_indent,
+                                is_same_line_body=mc.is_same_line_body,
+                            )
+                        )
+                    var m_lc = line_idx.line_col(minfo.abs_start)
+                    var m_span = TextSpan(
+                        file_path,
+                        minfo.abs_start,
+                        minfo.abs_end,
+                        m_lc[0],
+                        m_lc[1],
+                    )
+                    match_results.append(
+                        check_match_exhaustiveness(
+                            space,
+                            cases,
+                            match_span=m_span,
+                            match_indent=minfo.match_indent,
+                            emit_diagnostics=True,
+                        )
+                    )
+                var fn_contract = AccessContract()
+                if body.access_contract_text.byte_length() > 0:
+                    var a_lc = line_idx.line_col(body.anchor_offset)
+                    fn_contract = parse_accesses_contract(
+                        body.access_contract_text,
+                        TextSpan(
+                            file_path,
+                            body.anchor_offset,
+                            body.anchor_offset,
+                            a_lc[0],
+                            a_lc[1],
+                        ),
+                    )
+                var life_res = check_body_lifetimes(
+                    body,
+                    base_origins,
+                    life_opts,
+                    cancel,
+                    var_metas,
+                    match_results,
+                    opt_line_idx,
+                    fn_contract,
+                )
+                if life_res.is_indeterminate():
+                    if life_res.reason == IndeterminateReason.CANCELLED:
+                        out.cancelled = True
+                        break
+                    # Still emit non-indeterminate match diagnostics (e.g. E_EMPTY_MATCH
+                    # whose check_body copy was deduplicated above) when a body had 0 ops.
+                    for mi in range(len(match_results)):
+                        ref mres = match_results[mi]
+                        for mdi in range(len(mres.diagnostics)):
+                            if not mres.diagnostics[mdi].depends_on_indeterminate:
+                                _ = out.diags.emit(mres.diagnostics[mdi].copy())
+                    continue
+                if life_res.is_known():
+                    ref lval = life_res.value.value()
+                    for ldi in range(len(lval.diagnostics)):
+                        _ = out.diags.emit(lval.diagnostics[ldi].copy())
+                    # `lval.cfg.dead_code_sites` tracks post-terminator ops rather
+                    # than upstream `dead_code_warning.mojo`'s constant-condition /
+                    # unreachable-match warnings; leave unemitted to avoid corpus FPs.
+
+    if prev_wd.byte_length() == 0:
+        ctx.set_working_dir(prev_wd)
 
     # Propagate any diagnostics recorded by `query_db` / `resolve`.
     for di in range(len(ctx.db.diagnostics.records)):
         _ = out.diags.emit(ctx.db.diagnostics.records[di].copy())
 
-    _ = config.strict_origins
-    _ = config.strict_generic_exclusivity
     _ = config.strict_target_asserts
 
     out.refresh_counts()
@@ -757,6 +929,74 @@ def _check_file_with_context(
         out.source_text = source_text.copy()
     out.elapsed_ns = UInt64(perf_counter_ns() - t0)
     return out^
+
+
+# ===-----------------------------------------------------------------------===#
+# Adapters: `mo_v4.sema_expr` plain metadata -> `mo_v4.lifetimes`
+# ===-----------------------------------------------------------------------===#
+
+
+def _convert_body_var_metas(
+    src: List[BodyVarMeta],
+    anchor_offset: UInt32,
+    file_path: String,
+    line_idx: FileLineIndex,
+) -> List[VarLifeMeta]:
+    var out = List[VarLifeMeta](capacity=len(src))
+    for i in range(len(src)):
+        ref bv = src[i]
+        var fmetas = List[FieldLifeMeta](capacity=len(bv.fields))
+        for fi in range(len(bv.fields)):
+            ref bf = bv.fields[fi]
+            fmetas.append(
+                FieldLifeMeta(
+                    bf.name,
+                    DestroyMode(bf.destroy_mode),
+                    bf.custom_else_message.copy(),
+                    bf.initially_initialized,
+                )
+            )
+        var abs_start = anchor_offset + bv.decl_offset
+        var abs_end = abs_start + bv.decl_len
+        var lc = line_idx.line_col(abs_start)
+        var dspan = TextSpan(file_path, abs_start, abs_end, lc[0], lc[1])
+        out.append(
+            VarLifeMeta(
+                name=bv.name,
+                decl_id=bv.decl_id,
+                type_name=bv.type_name,
+                destroy_mode=DestroyMode(bv.destroy_mode),
+                custom_else_message=bv.custom_else_message.copy(),
+                deinit_methods=bv.deinit_methods.copy(),
+                fields=fmetas,
+                initially_initialized=bv.initially_initialized,
+                is_linear_obligation=bv.is_linear_obligation,
+                is_indeterminate=bv.is_indeterminate,
+                decl_span=dspan,
+            )
+        )
+    return out^
+
+
+def _convert_body_pattern_space(info: BodyMatchInfo) -> PatternSpace:
+    if (
+        len(info.space_nodes) == 0
+        or info.space_root < 0
+        or info.space_root >= len(info.space_nodes)
+    ):
+        return PatternSpace.open_space(info.subject_type_name)
+    var nodes = List[PatternSpaceNode](capacity=len(info.space_nodes))
+    for i in range(len(info.space_nodes)):
+        ref sn = info.space_nodes[i]
+        var n = PatternSpaceNode(
+            PatternSpaceKind(sn.kind), sn.type_name, sn.is_exhaustive
+        )
+        n.case_names = sn.case_names.copy()
+        n.payload_arities = sn.payload_arities.copy()
+        n.field_names = sn.field_names.copy()
+        n.children = sn.children.copy()
+        nodes.append(n^)
+    return PatternSpace(info.space_root, nodes^)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -926,7 +1166,8 @@ struct CheckerEngine(Deinitable, not Movable):
             ignore_incompatible=config.ignore_incompatible_precompiled_file_errors,
             expected_mlir_checksum=config.expected_mlir_checksum,
         )
-        var roots = config.include_roots.copy()
+        var os_vfs = VfsStore(OsFileSystem())
+        var roots = _resolve_include_roots(os_vfs, config.include_roots)
         var disable_pre = config.disable_prebuilt_packages
         var img = info.image
         var interp_cfg = config.to_interp_config()
@@ -934,7 +1175,7 @@ struct CheckerEngine(Deinitable, not Movable):
         self.interp_config = interp_cfg^
         self.base_image_info = info^
         self.resolver = ResolverContext(
-            VfsStore(OsFileSystem()),
+            os_vfs^,
             img,
             roots^,
             working_dir="",
@@ -948,7 +1189,7 @@ struct CheckerEngine(Deinitable, not Movable):
         var vfs: VfsStore,
         base_image: Optional[FrozenBaseImage],
     ):
-        var roots = config.include_roots.copy()
+        var roots = _resolve_include_roots(vfs, config.include_roots)
         var disable_pre = config.disable_prebuilt_packages
         var interp_cfg = config.to_interp_config()
         self.config = config^
@@ -1118,10 +1359,14 @@ struct CheckerEngine(Deinitable, not Movable):
                     }:
                         if not ok_ptr[][idx]:
                             return
+                        var local_vfs = VfsStore(OsFileSystem())
+                        var local_roots = _resolve_include_roots(
+                            local_vfs, cfg_ptr[].include_roots
+                        )
                         var local_ctx = ResolverContext(
-                            VfsStore(OsFileSystem()),
+                            local_vfs^,
                             img_ptr[],
-                            cfg_ptr[].include_roots.copy(),
+                            local_roots^,
                             working_dir="",
                             disable_prebuilt=cfg_ptr[].disable_prebuilt_packages,
                             cancel_token=cancel_ptr[],

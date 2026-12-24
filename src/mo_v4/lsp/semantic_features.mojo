@@ -38,9 +38,19 @@ from mo_v4.base import (
     INVALID_RAW_ID,
     LspPosition,
     LspRange,
+    Severity,
     StringInterner,
+    TextSpan,
 )
 from mo_v4.core_ir import ARG_SPEC_SELF, CoreDeclKind
+from mo_v4.lifetimes import (
+    MATCH_CODE_ACTION_KIND,
+    MATCH_CODE_ACTION_TITLE,
+    MatchCaseInput,
+    PatternSpace,
+    UnionVariantSpec,
+    check_match_exhaustiveness,
+)
 from mo_v4.lsp.completion import (
     CompletionLocalBinding,
     _find_enclosing_call_context,
@@ -60,6 +70,7 @@ from mo_v4.lsp.completion import (
 )
 from mo_v4.lsp.protocol import (
     CODE_ACTION_QUICKFIX,
+    CODE_ACTION_REFACTOR,
     LSP_HIGHLIGHT_READ,
     LSP_HIGHLIGHT_WRITE,
     LSP_INLAY_PARAMETER,
@@ -1758,37 +1769,470 @@ def _wants_kind(only_kinds: List[String], kind: StaticString) -> Bool:
     return False
 
 
-def _collect_enum_variants_local(
-    item_tree: ItemTree, interner: StringInterner, type_name: String
-) -> List[String]:
-    var vars = List[String]()
+def _split_top_level_commas(text: String) -> List[String]:
+    var out = List[String]()
+    var bs = text.as_bytes()
+    var n = len(bs)
+    var depth_p = 0
+    var depth_b = 0
+    var depth_c = 0
+    var in_quote: UInt8 = 0
+    var start = 0
+    for i in range(n):
+        var c = bs[i]
+        if in_quote != 0:
+            if c == in_quote and (i == 0 or bs[i - 1] != UInt8(ord("\\"))):
+                in_quote = 0
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_quote = c
+            continue
+        if c == UInt8(ord("#")):
+            break
+        if c == UInt8(ord("(")):
+            depth_p += 1
+        elif c == UInt8(ord(")")) and depth_p > 0:
+            depth_p -= 1
+        elif c == UInt8(ord("[")):
+            depth_b += 1
+        elif c == UInt8(ord("]")) and depth_b > 0:
+            depth_b -= 1
+        elif c == UInt8(ord("{")):
+            depth_c += 1
+        elif c == UInt8(ord("}")) and depth_c > 0:
+            depth_c -= 1
+        elif (
+            c == UInt8(ord(","))
+            and depth_p == 0
+            and depth_b == 0
+            and depth_c == 0
+        ):
+            var part = _trim_ws(String(text[byte = start : i]))
+            if part.byte_length() > 0:
+                out.append(part^)
+            start = i + 1
+    var tail = _trim_ws(String(text[byte = start : n]))
+    if tail.byte_length() > 0:
+        out.append(tail^)
+    return out^
+
+
+def _find_top_level_colon(text: String) -> Int:
+    var bs = text.as_bytes()
+    var n = len(bs)
+    var dp = 0
+    var db = 0
+    var dc = 0
+    var in_quote: UInt8 = 0
+    for i in range(n):
+        var c = bs[i]
+        if in_quote != 0:
+            if c == in_quote and (i == 0 or bs[i - 1] != UInt8(ord("\\"))):
+                in_quote = 0
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_quote = c
+            continue
+        if c == UInt8(ord("#")):
+            return -1
+        if c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif c == UInt8(ord("{")):
+            dc += 1
+        elif c == UInt8(ord("}")) and dc > 0:
+            dc -= 1
+        elif c == UInt8(ord(":")) and dp == 0 and db == 0 and dc == 0:
+            return i
+    return -1
+
+
+def _parse_balanced_type_expr(raw: String) -> String:
+    var s = _trim_ws(raw)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var dp = 0
+    var db = 0
+    var end = 0
+    while end < n:
+        var c = bs[end]
+        if c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif db == 0 and dp == 0 and (
+            c == UInt8(ord("="))
+            or c == UInt8(ord(","))
+            or c == UInt8(ord(")"))
+            or c == UInt8(ord("]"))
+            or c == UInt8(ord(":"))
+            or c == UInt8(ord("#"))
+            or c == UInt8(ord("\n"))
+        ):
+            break
+        end += 1
+    return _trim_ws(String(s[byte = 0 : end]))
+
+
+def _append_params_from_blob(
+    param_blob: String, mut out: List[CompletionLocalBinding]
+):
+    var parts = _split_top_level_commas(param_blob)
+    for i in range(len(parts)):
+        var pseg = parts[i]
+        if pseg.byte_length() == 0 or pseg == "/" or pseg == "*":
+            continue
+        var ptok = pseg.copy()
+        var strip_kws = [
+            "read ", "mut ", "var ", "out ",
+            "deinit ", "ref ", "owned ", "borrowed ", "inout ",
+        ]
+        for ski in range(len(strip_kws)):
+            var sk = String(strip_kws[ski])
+            if ptok.startswith(sk):
+                ptok = _trim_ws(String(ptok[byte = sk.byte_length() :]))
+                break
+        if ptok.startswith("**"):
+            var r2 = String(ptok[byte = 2 :])
+            ptok = r2^
+        elif ptok.startswith("*"):
+            var r1 = String(ptok[byte = 1 :])
+            ptok = r1^
+        var pbs = ptok.as_bytes()
+        var nm_end = 0
+        while nm_end < len(pbs) and _is_ident_char(pbs[nm_end]):
+            nm_end += 1
+        if nm_end == 0:
+            continue
+        var pname = String(ptok[byte = 0 : nm_end])
+        var col = _find_top_level_colon(ptok)
+        if col >= nm_end:
+            var ptype = _parse_balanced_type_expr(
+                String(ptok[byte = col + 1 :])
+            )
+            if ptype.byte_length() > 0:
+                out.append(
+                    CompletionLocalBinding(pname, ptype, is_param=True)
+                )
+
+
+def _find_matching_delim(
+    bs: Span[UInt8, _], open_idx: Int, limit: Int, open_b: UInt8, close_b: UInt8
+) -> Int:
+    var d = 0
+    for i in range(open_idx, limit):
+        if bs[i] == open_b:
+            d += 1
+        elif bs[i] == close_b:
+            d -= 1
+            if d == 0:
+                return i
+    return -1
+
+
+def _scan_match_local_types(
+    src: String, block_start: Int, match_line_start: Int
+) -> List[CompletionLocalBinding]:
+    """Scan enclosing function `[...]` comptime params, `(...)` params, and `var` bindings preserving balanced `[...]` type args."""
+    var out = List[CompletionLocalBinding]()
+    var bs = src.as_bytes()
+    var end = match_line_start if match_line_start <= len(bs) else len(bs)
+    var pos = block_start if block_start >= 0 else 0
+    while pos < end:
+        var nl = pos
+        while nl < end and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        var trimmed = _trim_ws(String(src[byte = pos : nl]))
+        if (
+            trimmed.startswith("def ")
+            or trimmed.startswith("fn ")
+            or trimmed.startswith("async def ")
+            or trimmed.startswith("async fn ")
+        ):
+            var scan = pos
+            while scan < end and bs[scan] != UInt8(ord("(")) and bs[scan] != UInt8(ord("[")) and bs[scan] != UInt8(ord(":")):
+                scan += 1
+            if scan < end and bs[scan] == UInt8(ord("[")):
+                var close_b = _find_matching_delim(
+                    bs, scan, end, UInt8(ord("[")), UInt8(ord("]"))
+                )
+                if close_b > scan:
+                    _append_params_from_blob(
+                        String(src[byte = scan + 1 : close_b]), out
+                    )
+                    scan = close_b + 1
+                    while scan < end and bs[scan] != UInt8(ord("(")) and bs[scan] != UInt8(ord(":")):
+                        scan += 1
+            if scan < end and bs[scan] == UInt8(ord("(")):
+                var close_p = _find_matching_delim(
+                    bs, scan, end, UInt8(ord("(")), UInt8(ord(")"))
+                )
+                if close_p > scan:
+                    _append_params_from_blob(
+                        String(src[byte = scan + 1 : close_p]), out
+                    )
+                    pos = close_p + 1
+                    while pos < end and bs[pos] != UInt8(ord("\n")):
+                        pos += 1
+                    pos += 1
+                    continue
+        elif trimmed.startswith("var "):
+            var rest = _trim_ws(String(trimmed[byte = 4 :]))
+            var rbs = rest.as_bytes()
+            var ne = 0
+            while ne < len(rbs) and _is_ident_char(rbs[ne]):
+                ne += 1
+            if ne > 0:
+                var vname = String(rest[byte = 0 : ne])
+                var col = _find_top_level_colon(rest)
+                if col >= ne:
+                    var vtype = _parse_balanced_type_expr(
+                        String(rest[byte = col + 1 :])
+                    )
+                    if vtype.byte_length() > 0:
+                        out.append(CompletionLocalBinding(vname, vtype))
+                elif case .some(eq) = rest.find("="):
+                    var rhs = _trim_ws(String(rest[byte = eq + 1 :]))
+                    if rhs == "True" or rhs == "False":
+                        out.append(
+                            CompletionLocalBinding(vname, String("Bool"))
+                        )
+                    else:
+                        var h_end = 0
+                        var h_bs = rhs.as_bytes()
+                        while h_end < len(h_bs) and (
+                            _is_ident_char(h_bs[h_end])
+                            or h_bs[h_end] == UInt8(ord("["))
+                            or h_bs[h_end] == UInt8(ord("]"))
+                            or h_bs[h_end] == UInt8(ord(","))
+                            or h_bs[h_end] == UInt8(ord(" "))
+                        ):
+                            if h_bs[h_end] == UInt8(ord("(")):
+                                break
+                            h_end += 1
+                        if h_end < len(h_bs) and h_bs[h_end] == UInt8(ord("(")):
+                            var ctor_ty = _trim_ws(String(rhs[byte = 0 : h_end]))
+                            if ctor_ty.byte_length() > 0:
+                                out.append(
+                                    CompletionLocalBinding(vname, ctor_ty)
+                                )
+        pos = nl + 1
+    return out^
+
+
+def _strip_optional_type_name(type_str: String) -> String:
+    var t = _trim_ws(type_str)
+    if t.startswith("Optional[") and t.endswith("]"):
+        return String("Optional")
+    return t^
+
+
+def _parse_union_variant_arity(variant_text: String) -> Int:
+    var s = _trim_ws(variant_text)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var lp = -1
+    for i in range(n):
+        if bs[i] == UInt8(ord("(")):
+            lp = i
+            break
+    if lp < 0:
+        return 0
+    var rp = _find_matching_delim(
+        bs, lp, n, UInt8(ord("(")), UInt8(ord(")"))
+    )
+    if rp <= lp + 1:
+        return 0
+    var inner = _trim_ws(String(s[byte = lp + 1 : rp]))
+    if inner.byte_length() == 0:
+        return 0
+    return len(_split_top_level_commas(inner))
+
+
+def _resolve_pattern_space_for_type(
+    type_str: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    depth: Int = 0,
+) -> Tuple[PatternSpace, Bool]:
+    """Build a `PatternSpace` for `type_str`; returns `(space, is_finite_known)`."""
+    if depth > 8:
+        return (PatternSpace.too_complex(), False)
+    var t = _trim_ws(type_str)
+    if t.byte_length() == 0:
+        return (PatternSpace.open_space(), False)
+    if t == "Bool":
+        return (PatternSpace.bool_space(), True)
+    if t == "Int":
+        return (PatternSpace.int_space(), False)
+    if t == "String":
+        return (PatternSpace.string_space(), False)
+    # upstream: Mojo/lib/MojoParser/ExprPatterns.cpp:2839-2859 — Optional is enum-style (.some/.none).
+    if t == "Optional" or (t.startswith("Optional[") and t.endswith("]")):
+        var opt_cases = List[String]()
+        opt_cases.append(String("some"))
+        opt_cases.append(String("none"))
+        return (PatternSpace.enum_space(String("Optional"), opt_cases), True)
+    if t.startswith("Tuple[") and t.endswith("]"):
+        var inner = String(t[byte = 6 : t.byte_length() - 1])
+        var parts = _split_top_level_commas(inner)
+        var elem_spaces = List[PatternSpace]()
+        var all_finite = True
+        for pi in range(len(parts)):
+            var ep = _resolve_pattern_space_for_type(
+                parts[pi], tree, item_tree, interner, depth + 1
+            )
+            if not ep[1]:
+                all_finite = False
+            elem_spaces.append(ep[0].copy())
+        if all_finite and len(elem_spaces) > 0:
+            return (PatternSpace.tuple_space(elem_spaces), True)
+        return (PatternSpace.too_complex(), False)
+
+    var base_name = _strip_generic_args(t)
     for i in range(len(item_tree.items)):
         ref it = item_tree.items[i]
-        if (
-            (it.kind == ItemKind.ENUM or it.kind == ItemKind.UNION)
-            and interner.resolve(it.name) == type_name
-        ):
+        if interner.resolve(it.name) != base_name:
+            continue
+        if it.kind == ItemKind.ENUM:
+            var cases = List[String]()
             var kids = item_tree.children_of(i)
             for k in range(len(kids)):
                 ref kit = item_tree.items[kids[k]]
                 if kit.kind == ItemKind.VARIANT:
                     var vnm = interner.resolve(kit.name)
                     if vnm.byte_length() > 0:
-                        vars.append(vnm^)
-            break
-    return vars^
+                        cases.append(vnm^)
+            if len(cases) > 0:
+                return (PatternSpace.enum_space(base_name, cases), True)
+        elif it.kind == ItemKind.UNION:
+            var specs = List[UnionVariantSpec]()
+            var kids = item_tree.children_of(i)
+            for k in range(len(kids)):
+                ref kit = item_tree.items[kids[k]]
+                if kit.kind == ItemKind.VARIANT:
+                    var vnm = interner.resolve(kit.name)
+                    if vnm.byte_length() > 0:
+                        var vtxt = tree.arena[].render(kit.node_handle)
+                        var arity = _parse_union_variant_arity(vtxt)
+                        specs.append(UnionVariantSpec(vnm, arity))
+            if len(specs) > 0:
+                return (PatternSpace.union_space(base_name, specs), True)
+        elif it.kind == ItemKind.STRUCT:
+            var fnames = List[String]()
+            var fspaces = List[PatternSpace]()
+            var all_finite = True
+            var kids = item_tree.children_of(i)
+            for k in range(len(kids)):
+                ref kit = item_tree.items[kids[k]]
+                if kit.kind == ItemKind.VAR:
+                    var fnm = interner.resolve(kit.name)
+                    var ftxt = tree.arena[].render(kit.node_handle)
+                    var col = _find_top_level_colon(ftxt)
+                    if fnm.byte_length() == 0 or col < 0:
+                        all_finite = False
+                        break
+                    var fty = _parse_balanced_type_expr(
+                        String(ftxt[byte = col + 1 :])
+                    )
+                    var fp = _resolve_pattern_space_for_type(
+                        fty, tree, item_tree, interner, depth + 1
+                    )
+                    if not fp[1]:
+                        all_finite = False
+                        break
+                    fnames.append(fnm^)
+                    fspaces.append(fp[0].copy())
+            if all_finite and len(fnames) > 0:
+                return (
+                    PatternSpace.struct_space(base_name, fnames, fspaces),
+                    True,
+                )
+    return (PatternSpace.open_space(base_name), False)
 
 
-def _add_match_exhaustive_actions(
-    uri: String,
+def _strip_case_guard(pat_raw: String) -> Tuple[String, Bool]:
+    var s = _trim_ws(pat_raw)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var dp = 0
+    var db = 0
+    var in_quote: UInt8 = 0
+    for i in range(n):
+        var c = bs[i]
+        if in_quote != 0:
+            if c == in_quote and (i == 0 or bs[i - 1] != UInt8(ord("\\"))):
+                in_quote = 0
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_quote = c
+            continue
+        if c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif dp == 0 and db == 0 and i + 3 <= n:
+            if (
+                c == UInt8(ord("i"))
+                and bs[i + 1] == UInt8(ord("f"))
+                and (i == 0 or not _is_ident_char(bs[i - 1]))
+                and (i + 2 == n or not _is_ident_char(bs[i + 2]))
+            ):
+                return (_trim_ws(String(s[byte = 0 : i])), True)
+    return (s^, False)
+
+
+struct _ParsedMatchStmt(Copyable, Movable):
+    var header_range: LspRange
+    var match_kw_range: LspRange
+    var insert_pos: LspPosition
+    var match_indent: Int
+    var space: PatternSpace
+    var space_finite: Bool
+    var cases: List[MatchCaseInput]
+
+    def __init__(
+        out self,
+        header_range: LspRange,
+        match_kw_range: LspRange,
+        insert_pos: LspPosition,
+        match_indent: Int,
+        var space: PatternSpace,
+        space_finite: Bool,
+        var cases: List[MatchCaseInput],
+    ):
+        self.header_range = header_range
+        self.match_kw_range = match_kw_range
+        self.insert_pos = insert_pos
+        self.match_indent = match_indent
+        self.space = space^
+        self.space_finite = space_finite
+        self.cases = cases^
+
+
+def _scan_match_statements(
     src: String,
     line_index: FileLineIndex,
-    req_range: LspRange,
+    tree: GreenTree,
     item_tree: ItemTree,
     interner: StringInterner,
-    mut actions: List[LspCodeAction],
-):
-    """Detect non-exhaustive `match` blocks and emit missing `case` / wildcard quickfixes."""
+) -> List[_ParsedMatchStmt]:
+    """Parse every `match` / `comptime match` statement (including incomplete empty headers)."""
+    var out = List[_ParsedMatchStmt]()
     var bs = src.as_bytes()
     var n = len(bs)
     var pos = 0
@@ -1799,17 +2243,42 @@ def _add_match_exhaustive_actions(
             nl += 1
         var line = String(src[byte = pos : nl])
         var trimmed = _trim_ws(line)
-        if trimmed.startswith("match ") and trimmed.endswith(":"):
+        var is_comptime = trimmed.startswith("comptime match ")
+        var is_plain = trimmed.startswith("match ")
+        if (is_comptime or is_plain) and trimmed.endswith(":"):
             var match_ind = _line_indent_cols(bs, pos, nl)
-            var subj = _trim_ws(String(trimmed[byte = 6 : trimmed.byte_length() - 1]))
-            # Scan body of this `match` statement.
+            var prefix_len = 15 if is_comptime else 6
+            var subj_raw = _trim_ws(
+                String(trimmed[byte = prefix_len : trimmed.byte_length() - 1])
+            )
+            var kw_rel = line.find("match ").or_else(0)
+            var kw_start = UInt32(pos + kw_rel)
+            var kw_end = kw_start + UInt32(5)
+            var hdr_start = UInt32(pos + match_ind)
+            var hdr_end = UInt32(nl)
+            while hdr_end > hdr_start and (
+                bs[Int(hdr_end) - 1] == UInt8(ord(" "))
+                or bs[Int(hdr_end) - 1] == UInt8(ord("\t"))
+                or bs[Int(hdr_end) - 1] == UInt8(ord("\r"))
+            ):
+                hdr_end -= UInt32(1)
+            var header_range = line_index.utf16_range(src, hdr_start, hdr_end)
+            var match_kw_range = line_index.utf16_range(src, kw_start, kw_end)
+            var last_content_end = Int(hdr_end)
+
+            # Scan `case` arms (`case` may align with `match` or be indented deeper).
+            var cases = List[MatchCaseInput]()
             var scan = nl + 1
-            var end_line = line_no
-            var end_byte = nl + 1 if nl < n else nl
-            var case_ind = match_ind + 4
-            var has_wildcard = False
-            var covered = Set[String]()
+            var cur_case_indent = -1
+            var cur_case_body_indent = -1
+            var cur_case_same_line = False
+            var cur_case_pat = String("")
+            var cur_case_guard = False
+            var cur_case_start = 0
+            var cur_case_end = 0
+            var has_pending_case = False
             var scan_line = line_no + UInt32(1)
+
             while scan < n:
                 var snl = scan
                 while snl < n and bs[snl] != UInt8(ord("\n")):
@@ -1821,94 +2290,236 @@ def _add_match_exhaustive_actions(
                     scan_line += UInt32(1)
                     continue
                 var sind = _line_indent_cols(bs, scan, snl)
-                if sind <= match_ind:
+                var is_case = strim.startswith("case ")
+                if is_case and sind >= match_ind:
+                    if has_pending_case:
+                        var b_ind = (
+                            cur_case_body_indent
+                            if cur_case_body_indent >= 0
+                            else (cur_case_indent + 4)
+                        )
+                        cases.append(
+                            MatchCaseInput.from_text(
+                                cur_case_pat,
+                                has_guard=cur_case_guard,
+                                span=TextSpan(
+                                    String(""),
+                                    UInt32(cur_case_start),
+                                    UInt32(cur_case_end),
+                                    UInt32(0),
+                                    UInt32(0),
+                                ),
+                                case_indent=cur_case_indent,
+                                body_indent=b_ind,
+                                is_same_line_body=cur_case_same_line,
+                            )
+                        )
+                    var after_case = String(strim[byte = 5 :])
+                    var col = _find_top_level_colon(after_case)
+                    var pat_part = (
+                        String(after_case[byte = 0 : col])
+                        if col >= 0
+                        else after_case.copy()
+                    )
+                    var tail_part = (
+                        _trim_ws(String(after_case[byte = col + 1 :]))
+                        if col >= 0
+                        else String("")
+                    )
+                    var pg = _strip_case_guard(pat_part)
+                    cur_case_pat = pg[0].copy()
+                    cur_case_guard = pg[1]
+                    cur_case_indent = sind
+                    cur_case_body_indent = -1
+                    cur_case_same_line = tail_part.byte_length() > 0
+                    cur_case_start = scan + sind
+                    cur_case_end = snl
+                    has_pending_case = True
+                    last_content_end = snl
+                elif has_pending_case and sind > cur_case_indent:
+                    if cur_case_body_indent < 0 and not cur_case_same_line:
+                        cur_case_body_indent = sind
+                    last_content_end = snl
+                else:
                     break
-                if strim.startswith("case "):
-                    case_ind = sind
-                    var pat = _trim_ws(String(strim[byte = 5 :]))
-                    if pat.endswith(":"):
-                        var p2 = _trim_ws(String(pat[byte = 0 : pat.byte_length() - 1]))
-                        pat = p2^
-                    if pat == "_":
-                        has_wildcard = True
-                    else:
-                        if pat.startswith("."):
-                            var p2 = String(pat[byte = 1 :])
-                            pat = p2^
-                        elif case .some(dot) = pat.rfind("."):
-                            var p2 = String(pat[byte = dot + 1 :])
-                            pat = p2^
-                        var p_end = 0
-                        var pbs = pat.as_bytes()
-                        while p_end < len(pbs) and _is_ident_char(pbs[p_end]):
-                            p_end += 1
-                        if p_end > 0:
-                            covered.add(String(pat[byte = 0 : p_end]))
-                end_line = scan_line
-                end_byte = snl + 1 if snl < n else snl
                 scan = snl + 1
                 scan_line += UInt32(1)
 
-            var match_range = LspRange(
-                LspPosition(line_no, UInt32(0)),
-                LspPosition(end_line, UInt32(0)),
+            if has_pending_case:
+                var b_ind = (
+                    cur_case_body_indent
+                    if cur_case_body_indent >= 0
+                    else (cur_case_indent + 4)
+                )
+                cases.append(
+                    MatchCaseInput.from_text(
+                        cur_case_pat,
+                        has_guard=cur_case_guard,
+                        span=TextSpan(
+                            String(""),
+                            UInt32(cur_case_start),
+                            UInt32(cur_case_end),
+                            UInt32(0),
+                            UInt32(0),
+                        ),
+                        case_indent=cur_case_indent,
+                        body_indent=b_ind,
+                        is_same_line_body=cur_case_same_line,
+                    )
+                )
+
+            # Trim trailing '\r' or spaces at insertion point (never cross '\n').
+            while last_content_end > Int(hdr_start) and bs[last_content_end - 1] == UInt8(ord("\r")):
+                last_content_end -= 1
+            var ins_pos = line_index.utf16_pos(src, UInt32(last_content_end))
+
+            # Resolve subject `PatternSpace` (supports bare tuple `match a, b:`).
+            var binfo = extract_enclosing_block_slice(src, pos)
+            var locals_list = _scan_match_local_types(src, binfo[0], pos)
+            var subj_parts = _split_top_level_commas(subj_raw)
+            var space: PatternSpace
+            var is_finite = False
+            if len(subj_parts) > 1:
+                var elem_spaces = List[PatternSpace]()
+                var all_ok = True
+                for si in range(len(subj_parts)):
+                    var st = _lookup_local_type(locals_list, subj_parts[si])
+                    var ep = _resolve_pattern_space_for_type(
+                        st, tree, item_tree, interner
+                    )
+                    if not ep[1]:
+                        all_ok = False
+                    elem_spaces.append(ep[0].copy())
+                if all_ok:
+                    space = PatternSpace.tuple_space(elem_spaces)
+                    is_finite = True
+                else:
+                    space = PatternSpace.too_complex()
+            else:
+                var subj_ty = _lookup_local_type(locals_list, subj_raw)
+                if subj_ty.byte_length() == 0:
+                    subj_ty = subj_raw.copy()
+                var rp = _resolve_pattern_space_for_type(
+                    subj_ty, tree, item_tree, interner
+                )
+                space = rp[0].copy()
+                is_finite = rp[1]
+
+            out.append(
+                _ParsedMatchStmt(
+                    header_range,
+                    match_kw_range,
+                    ins_pos,
+                    match_ind,
+                    space^,
+                    is_finite,
+                    cases^,
+                )
             )
-            if _ranges_overlap(match_range, req_range) and not has_wildcard:
-                var locals_list = scan_block_locals(src, 0, pos, String(""))
-                var subj_type = _strip_generic_args(_lookup_local_type(locals_list, subj))
-                if subj_type.byte_length() == 0:
-                    subj_type = _strip_generic_args(subj)
-                var variants = _collect_enum_variants_local(
-                    item_tree, interner, subj_type
-                )
-                var missing = List[String]()
-                for vi in range(len(variants)):
-                    if variants[vi] not in covered:
-                        missing.append(variants[vi].copy())
-                var pad = String("")
-                for _ in range(case_ind):
-                    pad.write(" ")
-                var body_pad = String(pad, "    ")
-                var ins_pos = line_index.utf16_pos(src, UInt32(end_byte))
-                var needs_nl = end_byte == n and n > 0 and bs[n - 1] != UInt8(ord("\n"))
-
-                if len(missing) > 0:
-                    var ins = String("\n") if needs_nl else String("")
-                    for mi in range(len(missing)):
-                        ins.write(pad)
-                        ins.write("case .")
-                        ins.write(missing[mi])
-                        ins.write(":\n")
-                        ins.write(body_pad)
-                        ins.write("pass\n")
-                    var edit = LspWorkspaceEdit()
-                    edit.add_edit(uri, LspTextEdit(LspRange(ins_pos, ins_pos), ins^))
-                    actions.append(
-                        LspCodeAction(
-                            title=String("Add missing match cases for '", subj_type, "'"),
-                            kind=String(CODE_ACTION_QUICKFIX),
-                            is_preferred=True,
-                            edit=Optional(edit^),
-                        )
-                    )
-
-                var wild_ins = String("\n") if needs_nl else String("")
-                wild_ins.write(pad)
-                wild_ins.write("case _:\n")
-                wild_ins.write(body_pad)
-                wild_ins.write("pass\n")
-                var wedit = LspWorkspaceEdit()
-                wedit.add_edit(uri, LspTextEdit(LspRange(ins_pos, ins_pos), wild_ins^))
-                actions.append(
-                    LspCodeAction(
-                        title=String("Add wildcard catch-all case"),
-                        kind=String(CODE_ACTION_QUICKFIX),
-                        is_preferred=len(missing) == 0,
-                        edit=Optional(wedit^),
-                    )
-                )
         pos = nl + 1
         line_no += UInt32(1)
+    return out^
+
+
+def collect_match_diagnostics(
+    file_path: String,
+    src: String,
+    line_index: FileLineIndex,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+) -> List[LspDiagnostic]:
+    """Emit upstream-compatible empty/non-exhaustive `match` diagnostics via `mo_v4.lifetimes`."""
+    var out = List[LspDiagnostic]()
+    var stmts = _scan_match_statements(src, line_index, tree, item_tree, interner)
+    for i in range(len(stmts)):
+        ref ms = stmts[i]
+        # Skip non-empty open/unknown subjects to avoid false positives; always flag empty match.
+        if len(ms.cases) > 0 and not ms.space_finite:
+            continue
+        var mres = check_match_exhaustiveness(
+            ms.space,
+            ms.cases,
+            match_span=TextSpan(
+                file_path,
+                UInt32(0),
+                UInt32(0),
+                ms.match_kw_range.start.line + UInt32(1),
+                ms.match_kw_range.start.col + UInt32(1),
+            ),
+            match_indent=ms.match_indent,
+            emit_diagnostics=True,
+        )
+        for di in range(len(mres.diagnostics)):
+            ref d = mres.diagnostics[di]
+            if d.code == "E_EMPTY_MATCH":
+                out.append(
+                    LspDiagnostic(
+                        file_path,
+                        ms.match_kw_range,
+                        Severity.ERROR,
+                        d.code,
+                        d.message,
+                        source=String("mojo"),
+                        category=String("Parse Error"),
+                    )
+                )
+            elif d.code == "W_NON_EXHAUSTIVE_MATCH":
+                out.append(
+                    LspDiagnostic(
+                        file_path,
+                        ms.match_kw_range,
+                        Severity.WARNING,
+                        d.code,
+                        d.message,
+                        source=String("mojo"),
+                        category=String("Warning"),
+                    )
+                )
+    return out^
+
+
+def _add_match_exhaustive_actions(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    req_range: LspRange,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut actions: List[LspCodeAction],
+):
+    """Emit upstream `"Add missing cases"` (`kind: "refactor"`) via `mo_v4.lifetimes` when cursor is on a `match` header."""
+    var stmts = _scan_match_statements(src, line_index, tree, item_tree, interner)
+    for i in range(len(stmts)):
+        ref ms = stmts[i]
+        # Upstream MojoServer.cpp:1201-1203: cursor must fall within the match header span.
+        if not _ranges_overlap(ms.header_range, req_range):
+            continue
+        var mres = check_match_exhaustiveness(
+            ms.space,
+            ms.cases,
+            match_indent=ms.match_indent,
+            emit_diagnostics=False,
+        )
+        if mres.fix_it_new_text.byte_length() == 0:
+            continue
+        var edit = LspWorkspaceEdit()
+        edit.add_edit(
+            uri,
+            LspTextEdit(
+                LspRange(ms.insert_pos, ms.insert_pos),
+                mres.fix_it_new_text,
+            ),
+        )
+        actions.append(
+            LspCodeAction(
+                title=String(MATCH_CODE_ACTION_TITLE),
+                kind=String(MATCH_CODE_ACTION_KIND),
+                is_preferred=False,
+                edit=Optional(edit^),
+            )
+        )
 
 
 def _suggest_near_miss_ident(
@@ -1999,198 +2610,226 @@ def compute_code_actions(
     item_tree: ItemTree,
     interner: StringInterner,
     only_kinds: List[String] = List[String](),
+    match_client_diags_any_range: Bool = False,
 ) -> List[LspCodeAction]:
-    """Generate LSP quick-fix code actions mirroring upstream `--experimental-fixit`."""
+    """Generate LSP quick-fix and refactor code actions matching upstream Mojo 1.3.0."""
     var actions = List[LspCodeAction]()
-    if not _wants_kind(only_kinds, CODE_ACTION_QUICKFIX):
-        return actions^
-
-    # 1. Exhaustive `match` missing-case scaffold & wildcard quickfix.
-    _add_match_exhaustive_actions(
-        uri, src, line_index, req_range, item_tree, interner, actions
-    )
-
-    # 2. Line-level syntax / migration fix-its mirroring upstream MojoParser FixIts.
+    var want_quickfix = _wants_kind(only_kinds, CODE_ACTION_QUICKFIX)
+    var want_refactor = _wants_kind(only_kinds, CODE_ACTION_REFACTOR)
     var bs = src.as_bytes()
     var n = len(bs)
-    var pos = 0
-    var line_no: UInt32 = 0
-    while pos < n:
-        var nl = pos
-        while nl < n and bs[nl] != UInt8(ord("\n")):
-            nl += 1
-        if line_no >= req_range.start.line and line_no <= req_range.end.line:
-            var trimmed = _trim_ws(String(src[byte = pos : nl]))
-            # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:2294 / ParserExprs.cpp:1427
-            if trimmed.startswith("fn "):
-                _replace_word_on_line(
-                    uri, src, line_index, pos, nl, String("fn"), String("def"),
-                    String("Replace deprecated 'fn' with 'def'"), True, actions,
-                )
-            # Mojo 1.3.0: `alias` -> `comptime`
-            if trimmed.startswith("alias "):
-                _replace_word_on_line(
-                    uri, src, line_index, pos, nl, String("alias"), String("comptime"),
-                    String("Replace 'alias' with 'comptime'"), True, actions,
-                )
-            # upstream: Mojo/lib/MojoParser/Signatures.cpp:295,301,1597
-            if "borrowed " in trimmed:
-                _replace_word_on_line(
-                    uri, src, line_index, pos, nl, String("borrowed"), String("read"),
-                    String("Replace deprecated 'borrowed' with 'read'"), True, actions,
-                )
-            if "owned " in trimmed:
-                _replace_word_on_line(
-                    uri, src, line_index, pos, nl, String("owned"), String("var"),
-                    String("Replace deprecated 'owned' with 'var'"), True, actions,
-                )
-            if "inout " in trimmed:
-                _replace_word_on_line(
-                    uri, src, line_index, pos, nl, String("inout"), String("mut"),
-                    String("Replace deprecated 'inout' with 'mut'"), True, actions,
-                )
-        pos = nl + 1
-        line_no += UInt32(1)
 
-    # 3. Diagnostic-driven fix-its (`use of unknown declaration`, `unused`, `copy`/`^`, `var`, `comptime`).
-    for di in range(len(diagnostics)):
-        ref d = diagnostics[di]
-        if not _ranges_overlap(d.range, req_range):
-            continue
-        var msg = d.message
-        var s_off = Int(line_index.byte_offset_from_utf16(src, d.range.start))
-        var e_off = Int(line_index.byte_offset_from_utf16(src, d.range.end))
-        if e_off < s_off:
-            e_off = s_off
-        if e_off > n:
-            e_off = n
-        var span_txt = String(src[byte = s_off : e_off])
+    if want_quickfix:
+        # 1. Line-level syntax / migration fix-its mirroring upstream MojoParser FixIts.
+        var pos = 0
+        var line_no: UInt32 = 0
+        while pos < n:
+            var nl = pos
+            while nl < n and bs[nl] != UInt8(ord("\n")):
+                nl += 1
+            if line_no >= req_range.start.line and line_no <= req_range.end.line:
+                var trimmed = _trim_ws(String(src[byte = pos : nl]))
+                # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:2294 / ParserExprs.cpp:1427
+                if trimmed.startswith("fn "):
+                    _replace_word_on_line(
+                        uri, src, line_index, pos, nl, String("fn"), String("def"),
+                        String("Replace deprecated 'fn' with 'def'"), True, actions,
+                    )
+                # Mojo 1.3.0: `alias` -> `comptime`
+                if trimmed.startswith("alias "):
+                    _replace_word_on_line(
+                        uri, src, line_index, pos, nl, String("alias"), String("comptime"),
+                        String("Replace 'alias' with 'comptime'"), True, actions,
+                    )
+                # upstream: Mojo/lib/MojoParser/Signatures.cpp:295,301,1597
+                if "borrowed " in trimmed:
+                    _replace_word_on_line(
+                        uri, src, line_index, pos, nl, String("borrowed"), String("read"),
+                        String("Replace deprecated 'borrowed' with 'read'"), True, actions,
+                    )
+                if "owned " in trimmed:
+                    _replace_word_on_line(
+                        uri, src, line_index, pos, nl, String("owned"), String("var"),
+                        String("Replace deprecated 'owned' with 'var'"), True, actions,
+                    )
+                if "inout " in trimmed:
+                    _replace_word_on_line(
+                        uri, src, line_index, pos, nl, String("inout"), String("mut"),
+                        String("Replace deprecated 'inout' with 'mut'"), True, actions,
+                    )
+            pos = nl + 1
+            line_no += UInt32(1)
 
-        # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1036-1045 (near-miss typo fixit)
-        if (
-            "unknown declaration" in msg
-            or "use of undefined" in msg
-            or "not defined" in msg
-            or "has no attribute" in msg
-        ):
-            var bad = span_txt.copy()
-            if bad.byte_length() == 0:
-                bad = _extract_ident_span_at_byte(src, s_off)[0]
-            if bad.byte_length() > 0:
-                if case .some(sugg) = _suggest_near_miss_ident(
-                    bad, src, s_off, item_tree, interner
-                ):
-                    var edit = LspWorkspaceEdit()
-                    edit.add_edit(uri, LspTextEdit(d.range, sugg))
-                    var dlist = List[LspDiagnostic]()
-                    dlist.append(d.copy())
-                    actions.append(
-                        LspCodeAction(
-                            title=String("Did you mean '", sugg, "'?"),
-                            kind=String(CODE_ACTION_QUICKFIX),
-                            is_preferred=True,
-                            edit=Optional(edit^),
-                            diagnostics=dlist,
-                        )
-                    )
-                # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1481 (insert `var `)
-                if "unknown declaration" in msg:
-                    var vedit = LspWorkspaceEdit()
-                    vedit.add_edit(
-                        uri,
-                        LspTextEdit(LspRange(d.range.start, d.range.start), String("var ")),
-                    )
-                    actions.append(
-                        LspCodeAction(
-                            title=String("Declare with 'var'"),
-                            kind=String(CODE_ACTION_QUICKFIX),
-                            is_preferred=False,
-                            edit=Optional(vedit^),
-                        )
-                    )
+        # 2. Diagnostic-driven quick-fix-its.
+        for di in range(len(diagnostics)):
+            ref d = diagnostics[di]
+            if not match_client_diags_any_range and not _ranges_overlap(
+                d.range, req_range
+            ):
+                continue
+            var msg = d.message
+            var s_off = Int(line_index.byte_offset_from_utf16(src, d.range.start))
+            var e_off = Int(line_index.byte_offset_from_utf16(src, d.range.end))
+            if e_off < s_off:
+                e_off = s_off
+            if e_off > n:
+                e_off = n
+            var span_txt = String(src[byte = s_off : e_off])
 
-        # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:839 (unused variable / discard)
-        if "unused" in msg:
-            var target_txt = span_txt.copy()
-            if target_txt.byte_length() == 0:
-                target_txt = _extract_ident_span_at_byte(src, s_off)[0]
-            if target_txt.byte_length() > 0 and not target_txt.startswith("_"):
+            # upstream: Mojo/tools/mojo-lsp-server/MojoServer.cpp:1175-1192
+            # Exact quickfix for unused expression result: "'T' value is unused; assign to '_' to discard the result".
+            if "value is unused; assign to '_' to discard the result" in msg:
                 var edit = LspWorkspaceEdit()
                 edit.add_edit(
                     uri,
-                    LspTextEdit(LspRange(d.range.start, d.range.start), String("_")),
+                    LspTextEdit(
+                        LspRange(d.range.start, d.range.start), String("_ = ")
+                    ),
                 )
                 var dlist = List[LspDiagnostic]()
                 dlist.append(d.copy())
                 actions.append(
                     LspCodeAction(
-                        title=String("Prefix unused '", target_txt, "' with '_'"),
+                        title=msg.copy(),
                         kind=String(CODE_ACTION_QUICKFIX),
                         is_preferred=True,
                         edit=Optional(edit^),
                         diagnostics=dlist,
                     )
                 )
-            else:
-                var edit = LspWorkspaceEdit()
-                edit.add_edit(
-                    uri,
-                    LspTextEdit(LspRange(d.range.start, d.range.start), String("_ = ")),
+                continue
+
+            # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1036-1045 (near-miss typo fixit)
+            if (
+                "unknown declaration" in msg
+                or "use of undefined" in msg
+                or "not defined" in msg
+                or "has no attribute" in msg
+            ):
+                var bad = span_txt.copy()
+                if bad.byte_length() == 0:
+                    bad = _extract_ident_span_at_byte(src, s_off)[0]
+                if bad.byte_length() > 0:
+                    if case .some(sugg) = _suggest_near_miss_ident(
+                        bad, src, s_off, item_tree, interner
+                    ):
+                        var edit = LspWorkspaceEdit()
+                        edit.add_edit(uri, LspTextEdit(d.range, sugg))
+                        var dlist = List[LspDiagnostic]()
+                        dlist.append(d.copy())
+                        actions.append(
+                            LspCodeAction(
+                                title=String("Did you mean '", sugg, "'?"),
+                                kind=String(CODE_ACTION_QUICKFIX),
+                                is_preferred=True,
+                                edit=Optional(edit^),
+                                diagnostics=dlist,
+                            )
+                        )
+                    # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1481 (insert `var `)
+                    if "unknown declaration" in msg:
+                        var vedit = LspWorkspaceEdit()
+                        vedit.add_edit(
+                            uri,
+                            LspTextEdit(LspRange(d.range.start, d.range.start), String("var ")),
+                        )
+                        actions.append(
+                            LspCodeAction(
+                                title=String("Declare with 'var'"),
+                                kind=String(CODE_ACTION_QUICKFIX),
+                                is_preferred=False,
+                                edit=Optional(vedit^),
+                            )
+                        )
+
+            # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:839 (unused variable)
+            if "unused" in msg:
+                var target_txt = span_txt.copy()
+                if target_txt.byte_length() == 0:
+                    target_txt = _extract_ident_span_at_byte(src, s_off)[0]
+                if target_txt.byte_length() > 0 and not target_txt.startswith("_"):
+                    var edit = LspWorkspaceEdit()
+                    edit.add_edit(
+                        uri,
+                        LspTextEdit(LspRange(d.range.start, d.range.start), String("_")),
+                    )
+                    var dlist = List[LspDiagnostic]()
+                    dlist.append(d.copy())
+                    actions.append(
+                        LspCodeAction(
+                            title=String("Prefix unused '", target_txt, "' with '_'"),
+                            kind=String(CODE_ACTION_QUICKFIX),
+                            is_preferred=True,
+                            edit=Optional(edit^),
+                            diagnostics=dlist,
+                        )
+                    )
+                else:
+                    var edit = LspWorkspaceEdit()
+                    edit.add_edit(
+                        uri,
+                        LspTextEdit(LspRange(d.range.start, d.range.start), String("_ = ")),
+                    )
+                    actions.append(
+                        LspCodeAction(
+                            title=String("Discard unused value with '_ = '"),
+                            kind=String(CODE_ACTION_QUICKFIX),
+                            is_preferred=False,
+                            edit=Optional(edit^),
+                        )
+                    )
+
+            # upstream: Mojo/lib/MojoParser/IREmitter.cpp:1278,1287 (insert `^` or `.copy()`)
+            if "implicitly copied" in msg or "cannot be copied" in msg or "transfer" in msg:
+                var c_edit = LspWorkspaceEdit()
+                c_edit.add_edit(
+                    uri, LspTextEdit(LspRange(d.range.end, d.range.end), String(".copy()"))
                 )
                 actions.append(
                     LspCodeAction(
-                        title=String("Discard unused value with '_ = '"),
+                        title=String("Insert '.copy()'"),
+                        kind=String(CODE_ACTION_QUICKFIX),
+                        is_preferred=True,
+                        edit=Optional(c_edit^),
+                    )
+                )
+                var t_edit = LspWorkspaceEdit()
+                t_edit.add_edit(
+                    uri, LspTextEdit(LspRange(d.range.end, d.range.end), String("^"))
+                )
+                actions.append(
+                    LspCodeAction(
+                        title=String("Transfer ownership with '^'"),
                         kind=String(CODE_ACTION_QUICKFIX),
                         is_preferred=False,
-                        edit=Optional(edit^),
+                        edit=Optional(t_edit^),
                     )
                 )
 
-        # upstream: Mojo/lib/MojoParser/IREmitter.cpp:1278,1287 (insert `^` or `.copy()`)
-        if "implicitly copied" in msg or "cannot be copied" in msg or "transfer" in msg:
-            var c_edit = LspWorkspaceEdit()
-            c_edit.add_edit(
-                uri, LspTextEdit(LspRange(d.range.end, d.range.end), String(".copy()"))
-            )
-            actions.append(
-                LspCodeAction(
-                    title=String("Insert '.copy()'"),
-                    kind=String(CODE_ACTION_QUICKFIX),
-                    is_preferred=True,
-                    edit=Optional(c_edit^),
+            # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1938 (wrap in `comptime(...)`)
+            if "comptime" in msg or "compile-time" in msg:
+                var comp_edit = LspWorkspaceEdit()
+                comp_edit.add_edit(
+                    uri,
+                    LspTextEdit(LspRange(d.range.start, d.range.start), String("comptime(")),
                 )
-            )
-            var t_edit = LspWorkspaceEdit()
-            t_edit.add_edit(
-                uri, LspTextEdit(LspRange(d.range.end, d.range.end), String("^"))
-            )
-            actions.append(
-                LspCodeAction(
-                    title=String("Transfer ownership with '^'"),
-                    kind=String(CODE_ACTION_QUICKFIX),
-                    is_preferred=False,
-                    edit=Optional(t_edit^),
+                comp_edit.add_edit(
+                    uri,
+                    LspTextEdit(LspRange(d.range.end, d.range.end), String(")")),
                 )
-            )
+                actions.append(
+                    LspCodeAction(
+                        title=String("Wrap expression in 'comptime(...)'"),
+                        kind=String(CODE_ACTION_QUICKFIX),
+                        is_preferred=False,
+                        edit=Optional(comp_edit^),
+                    )
+                )
 
-        # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1938 (wrap in `comptime(...)`)
-        if "comptime" in msg or "compile-time" in msg:
-            var comp_edit = LspWorkspaceEdit()
-            comp_edit.add_edit(
-                uri,
-                LspTextEdit(LspRange(d.range.start, d.range.start), String("comptime(")),
-            )
-            comp_edit.add_edit(
-                uri,
-                LspTextEdit(LspRange(d.range.end, d.range.end), String(")")),
-            )
-            actions.append(
-                LspCodeAction(
-                    title=String("Wrap expression in 'comptime(...)'"),
-                    kind=String(CODE_ACTION_QUICKFIX),
-                    is_preferred=False,
-                    edit=Optional(comp_edit^),
-                )
-            )
+    # 3. Exhaustive `match` missing-case scaffold (plain `"refactor"` action, no quickfix duplicate).
+    if want_refactor:
+        _add_match_exhaustive_actions(
+            uri, src, line_index, req_range, tree, item_tree, interner, actions
+        )
 
     return actions^

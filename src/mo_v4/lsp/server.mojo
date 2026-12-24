@@ -28,7 +28,7 @@ from mo_v4.base import (
     Severity,
     StringInterner,
 )
-from mo_v4.engine import load_or_build_base_image
+from mo_v4.engine import CheckerConfig, CheckerEngine, load_or_build_base_image
 from mo_v4.lsp.completion import (
     CompletionCache,
     CompletionHooks,
@@ -114,6 +114,7 @@ from mo_v4.lsp.scheduler import (
 from mo_v4.lsp.semantic_features import (
     WorkspaceFileDoc,
     build_mention_index_snapshot,
+    collect_match_diagnostics,
     compute_code_actions,
     compute_document_highlight,
     compute_implementation,
@@ -507,6 +508,7 @@ struct LspServerV4(Deinitable, not Movable):
 
     var scheduler: LspScheduler
     var rctx: ResolverContext
+    var diag_engine: CheckerEngine
     var base_image: Optional[FrozenBaseImage]
     var sem_cache: SemanticTokensCache
     var comp_cache: CompletionCache
@@ -519,6 +521,7 @@ struct LspServerV4(Deinitable, not Movable):
     var shutdown_requested: Bool
     var exit_requested: Bool
     var exit_code: Int
+    var _pending_payload: String
 
     def __init__(
         out self,
@@ -551,6 +554,12 @@ struct LspServerV4(Deinitable, not Movable):
             String(""),
             config.disable_prebuilt_packages,
         )
+        var ecfg = CheckerConfig()
+        ecfg.include_roots = config.include_roots.copy()
+        ecfg.disable_prebuilt_packages = True
+        self.diag_engine = CheckerEngine(
+            ecfg^, VfsStore(OsFileSystem()), bimg
+        )
         self.sem_cache = SemanticTokensCache()
         self.comp_cache = CompletionCache()
         self.last_completion_uri = String("")
@@ -561,11 +570,120 @@ struct LspServerV4(Deinitable, not Movable):
         self.shutdown_requested = False
         self.exit_requested = False
         self.exit_code = 1
+        self._pending_payload = String("")
 
     def _uri_to_path(self, uri: String) -> String:
         if case .some(p) = uri_to_fs_path(uri):
             return p
+        # upstream: Mojo/tools/mojo-lsp-server/MojoServer.cpp:2569 (accept `test://` URIs)
+        if uri.startswith("test:///"):
+            return String(uri[byte = 7 :])
+        if uri.startswith("test://"):
+            return String(uri[byte = 7 :])
         return uri
+
+    def _resolve_doc_uri(self, req_uri: String) -> Optional[String]:
+        if req_uri in self.docs:
+            return Optional(req_uri.copy())
+        # upstream: Mojo/tools/mojo-lsp-server/MojoServer.cpp:2541,3079 — match by URI path.
+        var req_path = self._uri_to_path(req_uri)
+        for i in range(len(self.doc_order)):
+            var u = self.doc_order[i]
+            if case .some(doc) = self.docs.find(u):
+                if doc.file_path == req_path:
+                    return Optional(u.copy())
+        return None
+
+    def _refresh_doc_diagnostics(mut self, uri: String) raises:
+        if uri not in self.docs:
+            return
+        var doc = self.docs[uri].copy()
+        var combined = List[LspDiagnostic]()
+        var sdiags = collect_syntax_diagnostics(
+            doc.file_path, doc.tree, doc.text, doc.line_index
+        )
+        for i in range(len(sdiags)):
+            ref sd = sdiags[i]
+            # Aligned `case` arms can trigger a stale syntax E_EMPTY_MATCH; let
+            # `collect_match_diagnostics` (mo_v4.lifetimes) report true empty matches.
+            if sd.code == "E_EMPTY_MATCH":
+                continue
+            combined.append(
+                LspDiagnostic(
+                    sd.file_path,
+                    sd.range,
+                    sd.severity,
+                    sd.code,
+                    sd.message,
+                    source=String("mojo"),
+                    category=String("Parse Error"),
+                )
+            )
+        var efid = self.diag_engine.file_id_for_path(doc.file_path)
+        var rev = UInt64(doc.version.or_else(Int64(0)))
+        var fres = self.diag_engine.check_single_file_text(
+            efid, doc.text, rev, doc.file_path
+        )
+        var order = fres.diags.ordered_deduplicated_indices()
+        for oi in range(len(order)):
+            ref rec = fres.diags.records[order[oi]]
+            if rec.severity == Severity.NOTE:
+                continue
+            var rng: LspRange
+            if rec.span.end_byte > rec.span.start_byte:
+                rng = doc.line_index.utf16_range(
+                    doc.text, rec.span.start_byte, rec.span.end_byte
+                )
+            else:
+                var ln = rec.span.line - UInt32(1) if rec.span.line > UInt32(0) else UInt32(0)
+                var cl = rec.span.col - UInt32(1) if rec.span.col > UInt32(0) else UInt32(0)
+                rng = LspRange(LspPosition(ln, cl), LspPosition(ln, cl))
+            var dup = False
+            for ci in range(len(combined)):
+                if (
+                    combined[ci].range.start.line == rng.start.line
+                    and combined[ci].message == rec.message
+                ):
+                    dup = True
+                    break
+            if dup:
+                continue
+            var cat = (
+                String("Parse Error")
+                if rec.severity == Severity.ERROR
+                else String("Warning")
+            )
+            combined.append(
+                LspDiagnostic(
+                    doc.file_path,
+                    rng,
+                    rec.severity,
+                    rec.code,
+                    rec.message,
+                    source=String("mojo"),
+                    category=cat,
+                )
+            )
+        # Emit upstream-compatible match diagnostics via mo_v4.lifetimes without duplicating engine output.
+        var mdiags = collect_match_diagnostics(
+            doc.file_path, doc.text, doc.line_index, doc.tree, doc.item_tree, doc.interner
+        )
+        for mi in range(len(mdiags)):
+            ref md = mdiags[mi]
+            var dup = False
+            for ci in range(len(combined)):
+                if (
+                    combined[ci].range.start.line == md.range.start.line
+                    and combined[ci].message == md.message
+                ):
+                    dup = True
+                    break
+            if not dup:
+                combined.append(md.copy())
+        doc.last_diag_result = build_diagnostics_result(
+            doc.file_path, doc.text, combined
+        )
+        self.docs[uri] = doc^
 
     def _collect_workspace_file_docs(mut self) -> List[WorkspaceFileDoc]:
         var out = List[WorkspaceFileDoc]()
@@ -630,9 +748,17 @@ struct LspServerV4(Deinitable, not Movable):
                 else (Severity.WARNING if sev_i == 2 else Severity.NOTE)
             )
             var code = doc.obj_get_string(item, "code").or_else(String(""))
+            var source = doc.obj_get_string(item, "source").or_else(String("mojo"))
+            var category = doc.obj_get_string(item, "category").or_else(String(""))
             out.append(
                 LspDiagnostic(
-                    fallback_path, rng_opt.value(), sev, code, msg_opt.value()
+                    fallback_path,
+                    rng_opt.value(),
+                    sev,
+                    code,
+                    msg_opt.value(),
+                    source=source,
+                    category=category,
                 )
             )
         return out^
@@ -672,6 +798,7 @@ struct LspServerV4(Deinitable, not Movable):
         if p.uri not in self.docs:
             self.doc_order.append(p.uri)
         self.docs[p.uri] = doc^
+        self._refresh_doc_diagnostics(p.uri)
         _ = self.scheduler.publish_snapshot(
             p.uri, fid, p.version.or_else(Int64(0)), p.text
         )
@@ -696,6 +823,7 @@ struct LspServerV4(Deinitable, not Movable):
         _ = self.rctx.update_overlay(doc.file_id, updated)
         var fid = doc.file_id
         self.docs[p.uri] = doc^
+        self._refresh_doc_diagnostics(p.uri)
         _ = self.scheduler.publish_snapshot(p.uri, fid, ver_i64, updated)
         _ = self.scheduler.schedule_diag_debounce(p.uri, ver_i64)
         self._maybe_push_diagnostics(p.uri, outgoing)
@@ -715,6 +843,7 @@ struct LspServerV4(Deinitable, not Movable):
                 _ = self.rctx.update_overlay(doc.file_id, txt)
                 var fid = doc.file_id
                 self.docs[p.uri] = doc^
+                self._refresh_doc_diagnostics(p.uri)
                 _ = self.scheduler.publish_snapshot(p.uri, fid, Int64(0), txt)
             self._maybe_push_diagnostics(p.uri, outgoing)
 
@@ -786,11 +915,15 @@ struct LspServerV4(Deinitable, not Movable):
             for i in range(len(roots)):
                 if isdir(roots[i]):
                     self.rctx.add_include_root(roots[i])
+                    self.diag_engine.resolver.add_include_root(roots[i])
                     self.include_roots.append(roots[i].copy())
             self.initialized = True
             outgoing.append(
                 encode_response_result(
-                    msg.id, encode_initialize_result("mo-lsp", String(MO_LSP_V4_VERSION))
+                    msg.id,
+                    encode_initialize_result(
+                        "mojo-lsp-server", String(MO_LSP_V4_VERSION)
+                    ),
                 )
             )
             return
@@ -1505,26 +1638,41 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var ca = ca_opt.value().copy()
-            if ca.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(ca.uri)
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var doc = self.docs[ca.uri].copy()
-            var diags = doc.last_diag_result.diagnostics.copy()
+            var doc_uri = resolved_opt.value()
+            var doc = self.docs[doc_uri].copy()
             var client_diags = self._decode_client_diagnostics(
                 msg.doc, msg.params_node, doc.file_path
             )
-            for ci in range(len(client_diags)):
-                diags.append(client_diags[ci].copy())
-            var actions = compute_code_actions(
-                ca.uri,
-                doc.text,
-                doc.line_index,
-                ca.range,
-                diags,
-                doc.tree,
-                doc.item_tree,
-                doc.interner,
-                ca.only_kinds,
+            var actions = (
+                compute_code_actions(
+                    doc_uri,
+                    doc.text,
+                    doc.line_index,
+                    ca.range,
+                    client_diags,
+                    doc.tree,
+                    doc.item_tree,
+                    doc.interner,
+                    ca.only_kinds,
+                    match_client_diags_any_range=True,
+                )
+                if len(client_diags) > 0
+                else compute_code_actions(
+                    doc_uri,
+                    doc.text,
+                    doc.line_index,
+                    ca.range,
+                    doc.last_diag_result.diagnostics,
+                    doc.tree,
+                    doc.item_tree,
+                    doc.interner,
+                    ca.only_kinds,
+                    match_client_diags_any_range=False,
+                )
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_code_actions(actions))
@@ -1662,7 +1810,15 @@ struct LspServerV4(Deinitable, not Movable):
                     writer.write_message(io, err_reply)
                     continue
                 rec_ptr[].record_payload(res.payload)
-                var outgoing = srv_ptr[].handle_message(res.payload)
+                srv_ptr[]._pending_payload = res.payload.copy()
+
+                def _dispatch() {imm srv_ptr} -> List[String]:
+                    var p = srv_ptr[]._pending_payload.copy()
+                    return srv_ptr[].handle_message(p)
+
+                # Run semantic/overload checks on an OS thread stack rather than
+                # the 64 KiB fiber stack while awaiting completion synchronously.
+                var outgoing = io.spawn_blocking(_dispatch)
                 for i in range(len(outgoing)):
                     writer.write_message(io, outgoing[i])
             return srv_ptr[].exit_code

@@ -35,6 +35,65 @@ from mo_v4.lifetimes.access_contract import (
 # ===-----------------------------------------------------------------------===#
 
 
+def _split_place_segments(path: String) -> List[String]:
+    """Splits dotted and subscripted place paths (`a.b[0]` -> `['a', 'b', '[0]']`).
+
+    Preserves disjointness of sibling fields (`pair.first` vs `pair.second`)
+    and concrete element indices (`tuple[0]` vs `tuple[1]`), while overlapping
+    indexed accesses with their owning container (`tuple[0]` vs `tuple`).
+    """
+    var out = List[String]()
+    var bs = path.as_bytes()
+    var n = len(bs)
+    var seg_start = 0
+    var in_bracket = False
+    for i in range(n):
+        var b = bs[i]
+        if b == 0x5B:  # '['
+            if i > seg_start and not in_bracket:
+                var seg = String(StringSpan(unsafe_from_utf8=bs[seg_start:i]))
+                if seg.byte_length() > 0:
+                    out.append(seg^)
+                seg_start = i
+            in_bracket = True
+        elif b == 0x5D and in_bracket:  # ']'
+            var seg = String(StringSpan(unsafe_from_utf8=bs[seg_start : i + 1]))
+            if seg.byte_length() > 0:
+                out.append(seg^)
+            seg_start = i + 1
+            in_bracket = False
+        elif b == 0x2E and not in_bracket:  # '.'
+            if i > seg_start:
+                var seg = String(StringSpan(unsafe_from_utf8=bs[seg_start:i]))
+                if seg.byte_length() > 0:
+                    out.append(seg^)
+            seg_start = i + 1
+    if seg_start < n:
+        var seg = String(StringSpan(unsafe_from_utf8=bs[seg_start:n]))
+        if seg.byte_length() > 0:
+            out.append(seg^)
+    return out^
+
+
+def _rewrite_contract_path(
+    ent_path: String, ent_root: String, arg_name: String, arg_path: String
+) -> String:
+    """Rewrites a formal callee `__accesses` path onto the caller argument path."""
+    if (
+        arg_name.byte_length() == 0
+        or arg_path.byte_length() == 0
+        or ent_root != arg_name
+        or ent_root == arg_path
+    ):
+        return ent_path
+    var ebs = ent_path.as_bytes()
+    var rlen = ent_root.byte_length()
+    if len(ebs) <= rlen:
+        return arg_path
+    var suffix = String(StringSpan(unsafe_from_utf8=ebs[rlen:len(ebs)]))
+    return String(t"{arg_path}{suffix}")
+
+
 def _paths_overlap(a: List[String], b: List[String]) -> Bool:
     """True if `a` and `b` denote the same place or one is a prefix of the other.
 
@@ -93,7 +152,7 @@ struct ActiveBorrow(Copyable, Movable):
     ):
         self.arg_idx = arg_idx
         self.place_key = place_key
-        self.segments = _split_dotted_path(place_key)
+        self.segments = _split_place_segments(place_key)
         self.origin = origin
         self.is_mut = is_mut
         self.is_leaf = is_leaf
@@ -288,7 +347,7 @@ struct ExclusivityChecker(Copyable, Movable):
         if self.nested_read_none and not arg_idx:
             return True
 
-        var segs = _split_dotted_path(place_path)
+        var segs = _split_place_segments(place_path)
         if len(segs) == 0:
             return True
 
@@ -580,16 +639,22 @@ struct ExclusivityChecker(Copyable, Movable):
             )
         var any_override = False
         var ok = True
-        var arg_segs = _split_dotted_path(arg_path)
+        var arg_segs = _split_place_segments(arg_path)
         for i in range(len(contract.entries)):
             ref ent = contract.entries[i]
+            var ent_root = ent.root()
+            var eff_path = _rewrite_contract_path(
+                ent.path, ent_root, arg_name, arg_path
+            )
+            var eff_segs = _split_place_segments(eff_path)
             var matched = (
-                ent.root() == arg_path
-                or (arg_name.byte_length() > 0 and ent.root() == arg_name)
+                ent_root == arg_path
+                or (arg_name.byte_length() > 0 and ent_root == arg_name)
                 or (
                     len(arg_segs) > 0
                     and (
-                        _paths_overlap(arg_segs, ent.segments)
+                        _paths_overlap(arg_segs, eff_segs)
+                        or _paths_overlap(arg_segs, ent.segments)
                     )
                 )
             )
@@ -600,7 +665,7 @@ struct ExclusivityChecker(Copyable, Movable):
                 continue
             if not self.check_access_kind(
                 Optional(arg_idx),
-                ent.path,
+                eff_path,
                 ent.kind,
                 span,
                 arg_name,

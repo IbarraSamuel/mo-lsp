@@ -525,8 +525,25 @@ struct InteriorOriginTracker(Copyable, Movable):
                 continue
             any_override = True
             if ent.kind.is_mutating():
+                var eff_path = ent.path
+                var ent_root = ent.root()
+                if (
+                    arg_name.byte_length() > 0
+                    and arg_path.byte_length() > 0
+                    and ent_root == arg_name
+                    and ent_root != arg_path
+                ):
+                    var ebs = ent.path.as_bytes()
+                    var rlen = ent_root.byte_length()
+                    if len(ebs) <= rlen:
+                        eff_path = arg_path
+                    else:
+                        var suffix = String(
+                            StringSpan(unsafe_from_utf8=ebs[rlen:len(ebs)])
+                        )
+                        eff_path = String(t"{arg_path}{suffix}")
                 self.invalidate_on_mutation(
-                    ent.path, op_id, span, "", is_indeterminate
+                    eff_path, op_id, span, "", is_indeterminate
                 )
         if not any_override and default_mutating:
             self.invalidate_on_mutation(

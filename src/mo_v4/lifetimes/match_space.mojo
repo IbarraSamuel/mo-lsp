@@ -422,6 +422,13 @@ struct MatchPattern(Copyable, Movable):
                 ord(".")
             )
             var name = _strip_leading_dot(head)
+            if not has_dot:
+                var qdot = _last_char(name.as_bytes(), Byte(ord(".")))
+                if qdot >= 0 and qdot + 1 < len(name.as_bytes()):
+                    var stripped = _slice_str(
+                        name.as_bytes(), qdot + 1, len(name.as_bytes())
+                    )
+                    name = stripped^
             var args = List[MatchPattern]()
             var fnames = List[String]()
             if body.byte_length() > 0:
@@ -949,7 +956,13 @@ struct MatchCoveringSpace(Copyable, Movable):
                 total += 1
                 if len(names) < max_count:
                     self._decode_cell(cell, indices)
-                    names.append(self._spell_product_cell(indices))
+                    # upstream: Mojo/lib/MojoParser/ExprPatterns.cpp:2579-2591 (formatProductWitness)
+                    var witness = String("")
+                    for d in range(len(self.dims)):
+                        if d > 0:
+                            witness += ", "
+                        witness += self.dims[d].case_names[indices[d]]
+                    names.append(witness^)
         return (names^, total)
 
     def missing_case_patterns(
@@ -1015,9 +1028,29 @@ def _is_binding_wildcard_node(n: MatchPatternNode) -> Bool:
         n.kind == MatchPatternKind.LITERAL
         and n.text != "True"
         and n.text != "False"
+        and n.text != "None"
         and not _looks_like_literal(n.text)
     ):
         return True
+    return False
+
+
+def _subpat_is_irrefutable(pat: MatchPattern, idx: Int) -> Bool:
+    if idx < 0 or idx >= len(pat.nodes):
+        return False
+    ref n = pat.nodes[idx]
+    if _is_binding_wildcard_node(n):
+        return True
+    if n.kind == MatchPatternKind.TUPLE:
+        for i in range(len(n.children)):
+            if not _subpat_is_irrefutable(pat, n.children[i]):
+                return False
+        return True
+    if n.kind == MatchPatternKind.OR:
+        for i in range(len(n.children)):
+            if _subpat_is_irrefutable(pat, n.children[i]):
+                return True
+        return False
     return False
 
 
@@ -1025,7 +1058,7 @@ def _all_subpatterns_irrefutable(
     pat: MatchPattern, n: MatchPatternNode
 ) -> Bool:
     for i in range(len(n.children)):
-        if not _pat_is_irrefutable(pat, n.children[i]):
+        if not _subpat_is_irrefutable(pat, n.children[i]):
             return False
     return True
 
@@ -1310,6 +1343,40 @@ struct MatchExhaustivenessResult(Copyable, Movable):
         self.diagnostics = List[Diagnostic]()
 
 
+def _unreachable_arm_message(
+    covering: MatchCoveringSpace, pattern: MatchPattern
+) -> String:
+    """Upstream: Mojo/lib/MojoParser/ExprPatterns.cpp:3036-3063."""
+    var root_idx = pattern.root
+    if root_idx >= 0 and root_idx < len(pattern.nodes):
+        ref rn = pattern.nodes[root_idx]
+        if rn.kind != MatchPatternKind.OR:
+            if (
+                covering.kind == MatchCoveringSpaceKind.FINITE_CTORS
+                or covering.kind == MatchCoveringSpaceKind.OPEN_CTORS
+            ):
+                var cname = _strip_leading_dot(rn.text)
+                if cname.byte_length() > 0 and _find_str(
+                    covering.case_names, cname
+                ) >= 0:
+                    return String(
+                        t"case is unreachable; '{cname}' is already covered by a previous case"
+                    )
+            elif covering.kind == MatchCoveringSpaceKind.LITERAL_SET:
+                if rn.kind == MatchPatternKind.LITERAL and (
+                    rn.text == "True"
+                    or rn.text == "False"
+                    or _looks_like_literal(rn.text)
+                ):
+                    return String(
+                        t"case is unreachable; '{rn.text}' is already covered by a previous case"
+                    )
+    return String(
+        "case is unreachable; previous cases cover every "
+        "value of the match subject"
+    )
+
+
 def check_match_exhaustiveness(
     space: PatternSpace,
     cases: List[MatchCaseInput],
@@ -1400,10 +1467,7 @@ def check_match_exhaustiveness(
                         DiagId.INVALID,
                         Severity.WARNING,
                         String("W_UNREACHABLE_MATCH_ARM"),
-                        String(
-                            "case is unreachable; previous cases cover every "
-                            "value of the match subject"
-                        ),
+                        _unreachable_arm_message(covering, cases[i].pattern),
                         cspan,
                     )
                 )

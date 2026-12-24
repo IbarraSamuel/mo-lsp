@@ -11,7 +11,7 @@ from _harness import (
     assert_false,
     assert_true,
 )
-from mo_v4.base import CancelToken, TextSpan
+from mo_v4.base import CancelToken, Diagnostic, INVALID_RAW_ID, TextSpan
 from mo_v4.cli import (
     CliConfig,
     parse_cli_args,
@@ -27,6 +27,7 @@ from mo_v4.engine import (
     load_or_build_base_image,
 )
 from mo_v4.mojoc_base import posix_getpid
+from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
 
 def _tmp_root(tag: String) -> String:
@@ -387,12 +388,39 @@ def test_base_image_cache_and_hello_world_timing() raises:
             "def main():\n    print(\"hello world\")\n",
         )
 
-        # 1. Cold build into fresh cache directory.
+        # 1. Cold build into fresh cache directory (schema mov4-base-v2).
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")
         assert_false(cold.cache_hit)
         assert_true(exists(cold.cache_path), "expected .moimg file written")
+        assert_true(cold.cache_path.endswith(".moimg"), cold.cache_path)
+
+        # Verify v2 cache image carries populated body operands/callee_decl/param_expr/sub-regions.
+        ref cold_img = cold.image.value()
+        assert_true(len(cold_img.operands()) > 0, "expected populated SEC_OPERANDS")
+        assert_true(cold_img.op_count() > 0, "expected populated SEC_OPS")
+        assert_true(
+            cold_img.param_expr_count() > 0, "expected populated SEC_PARAM_EXPRS"
+        )
+        assert_true(cold_img.region_count() > 0, "expected populated SEC_REGIONS")
+        var saw_callee = False
+        var saw_param_expr = False
+        var saw_subregion = False
+        var ops_span = cold_img.ops()
+        for oi in range(len(ops_span)):
+            var op = ops_span[oi]
+            if op.callee_decl != INVALID_RAW_ID:
+                saw_callee = True
+            if op.param_expr != INVALID_RAW_ID:
+                saw_param_expr = True
+            if op.region_count > UInt32(0):
+                saw_subregion = True
+            if saw_callee and saw_param_expr and saw_subregion:
+                break
+        assert_true(saw_callee, "expected BaseImage op with callee_decl")
+        assert_true(saw_param_expr, "expected BaseImage op with param_expr")
+        assert_true(saw_subregion, "expected BaseImage op with sub-region")
 
         # 2. Warm mmap reuse (< 1 ms typical).
         var warm = load_or_build_base_image(cache_dir=cache_dir)
@@ -428,6 +456,349 @@ def test_base_image_cache_and_hello_world_timing() raises:
         _rm_tree_shallow(root)
 
 
+def _has_diag_code(records: List[Diagnostic], code: StaticString) -> Bool:
+    for i in range(len(records)):
+        if records[i].code == code:
+            return True
+    return False
+
+
+def _count_diag_code(records: List[Diagnostic], code: StaticString) -> Int:
+    var n = 0
+    for i in range(len(records)):
+        if records[i].code == code:
+            n += 1
+    return n
+
+
+def _has_diag_msg(records: List[Diagnostic], substr: StaticString) -> Bool:
+    for i in range(len(records)):
+        if substr in records[i].message:
+            return True
+    return False
+
+
+def _dump_diags(records: List[Diagnostic]) -> String:
+    var out = String("")
+    for i in range(len(records)):
+        if i > 0:
+            out += " | "
+        out += String(
+            records[i].span.line,
+            ":",
+            records[i].span.col,
+            " [",
+            records[i].code,
+            "] ",
+            records[i].message,
+        )
+    return out^
+
+
+def test_lifetimes_and_match_end_to_end() raises:
+    var cfg = CheckerConfig()
+    cfg.disable_prebuilt_packages = True
+    var engine = CheckerEngine(cfg^)
+
+    # 1. Exclusivity conflict: mut+mut on same var.
+    var f1 = engine.file_id_for_path(String("/mem/excl_bad.mojo"))
+    var r1 = engine.check_single_file_text(
+        f1,
+        String(
+            "def take_two(mut x: Int, mut y: Int):\n"
+            "    x += 1\n"
+            "    y += 1\n"
+            "def main():\n"
+            "    var v = 5\n"
+            "    take_two(v, v)\n"
+        ),
+        UInt64(1),
+        String("/mem/excl_bad.mojo"),
+    )
+    assert_true(
+        _has_diag_code(r1.diags.records, "E_EXCLUSIVITY_CONFLICT"),
+        String("expected E_EXCLUSIVITY_CONFLICT, got: ", _dump_diags(r1.diags.records)),
+    )
+
+    # 2. Disjoint field mut+mut and dual read -> 0 errors.
+    var f2 = engine.file_id_for_path(String("/mem/excl_ok.mojo"))
+    var r2 = engine.check_single_file_text(
+        f2,
+        String(
+            "struct TwoFields:\n"
+            "    var a: Int\n"
+            "    var b: Int\n"
+            "    def __init__(out self, a: Int, b: Int):\n"
+            "        self.a = a\n"
+            "        self.b = b\n"
+            "def swap_two(mut x: Int, mut y: Int):\n"
+            "    var t = x\n"
+            "    x = y\n"
+            "    y = t\n"
+            "def read_two(x: Int, y: Int):\n"
+            "    _ = x + y\n"
+            "def main():\n"
+            "    var a = 1\n"
+            "    var b = 2\n"
+            "    swap_two(a, b)\n"
+            "    read_two(a, a)\n"
+            "    var tf = TwoFields(3, 4)\n"
+            "    swap_two(tf.a, tf.b)\n"
+        ),
+        UInt64(1),
+        String("/mem/excl_ok.mojo"),
+    )
+    assert_equal(r2.errors, 0, _dump_diags(r2.diags.records))
+
+    # 3. Use-before-init -> E_USE_UNINIT.
+    var f3 = engine.file_id_for_path(String("/mem/uninit.mojo"))
+    var r3 = engine.check_single_file_text(
+        f3,
+        String(
+            "def main():\n"
+            "    var x: Int\n"
+            "    print(x)\n"
+        ),
+        UInt64(1),
+        String("/mem/uninit.mojo"),
+    )
+    assert_true(
+        _has_diag_code(r3.diags.records, "E_USE_UNINIT"),
+        String("expected E_USE_UNINIT, got: ", _dump_diags(r3.diags.records)),
+    )
+
+    # 4. Diamond if/else initializing x on both arms -> 0 errors.
+    var f4 = engine.file_id_for_path(String("/mem/diamond_ok.mojo"))
+    var r4 = engine.check_single_file_text(
+        f4,
+        String(
+            "def f(c: Bool) -> Int:\n"
+            "    var x: Int\n"
+            "    if c:\n"
+            "        x = 1\n"
+            "    else:\n"
+            "        x = 2\n"
+            "    return x\n"
+        ),
+        UInt64(1),
+        String("/mem/diamond_ok.mojo"),
+    )
+    assert_equal(r4.errors, 0, _dump_diags(r4.diags.records))
+
+    # 5. Use-after-move -> E_USE_AFTER_MOVE.
+    var f5 = engine.file_id_for_path(String("/mem/uam.mojo"))
+    var r5 = engine.check_single_file_text(
+        f5,
+        String(
+            "def main():\n"
+            "    var s = String(\"hi\")\n"
+            "    var t = s^\n"
+            "    _ = len(s.bytes()) + len(t.bytes())\n"
+        ),
+        UInt64(1),
+        String("/mem/uam.mojo"),
+    )
+    assert_true(
+        _has_diag_code(r5.diags.records, "E_USE_AFTER_MOVE"),
+        String("expected E_USE_AFTER_MOVE, got: ", _dump_diags(r5.diags.records)),
+    )
+
+    # 6. Linear type abandoned vs consumed.
+    var f6a = engine.file_id_for_path(String("/mem/linear_bad.mojo"))
+    var r6a = engine.check_single_file_text(
+        f6a,
+        String(
+            "struct Handle(not Deinitable else \"must close\", Movable):\n"
+            "    var fd: Int\n"
+            "    def __init__(out self, fd: Int):\n"
+            "        self.fd = fd\n"
+            "    def close(deinit self):\n"
+            "        pass\n"
+            "def main():\n"
+            "    var h = Handle(1)\n"
+        ),
+        UInt64(1),
+        String("/mem/linear_bad.mojo"),
+    )
+    assert_true(
+        _has_diag_code(r6a.diags.records, "E_LINEAR_ABANDONED"),
+        String("expected E_LINEAR_ABANDONED, got: ", _dump_diags(r6a.diags.records)),
+    )
+    assert_true(
+        _has_diag_msg(r6a.diags.records, "must close"),
+        String("expected custom else message, got: ", _dump_diags(r6a.diags.records)),
+    )
+
+    var f6b = engine.file_id_for_path(String("/mem/linear_ok.mojo"))
+    var r6b = engine.check_single_file_text(
+        f6b,
+        String(
+            "struct Handle(not Deinitable else \"must close\", Movable):\n"
+            "    var fd: Int\n"
+            "    def __init__(out self, fd: Int):\n"
+            "        self.fd = fd\n"
+            "    def close(deinit self):\n"
+            "        pass\n"
+            "def main():\n"
+            "    var h = Handle(1)\n"
+            "    h.close()\n"
+        ),
+        UInt64(1),
+        String("/mem/linear_ok.mojo"),
+    )
+    assert_equal(r6b.errors, 0, _dump_diags(r6b.diags.records))
+
+    # 7. Non-exhaustive match warning vs exhaustive match.
+    var f7a = engine.file_id_for_path(String("/mem/match_warn.mojo"))
+    var r7a = engine.check_single_file_text(
+        f7a,
+        String(
+            "enum Tri:\n"
+            "    case A\n"
+            "    case B\n"
+            "    case C\n"
+            "def f(t: Tri) -> Int:\n"
+            "    match t:\n"
+            "        case .A:\n"
+            "            return 1\n"
+            "        case .B:\n"
+            "            return 2\n"
+            "    return 0\n"
+        ),
+        UInt64(1),
+        String("/mem/match_warn.mojo"),
+    )
+    assert_true(
+        _has_diag_code(r7a.diags.records, "W_NON_EXHAUSTIVE_MATCH"),
+        String("expected W_NON_EXHAUSTIVE_MATCH, got: ", _dump_diags(r7a.diags.records)),
+    )
+
+    var f7b = engine.file_id_for_path(String("/mem/match_ok.mojo"))
+    var r7b = engine.check_single_file_text(
+        f7b,
+        String(
+            "enum Tri:\n"
+            "    case A\n"
+            "    case B\n"
+            "    case C\n"
+            "def f(t: Tri) -> Int:\n"
+            "    match t:\n"
+            "        case .A:\n"
+            "            return 1\n"
+            "        case .B:\n"
+            "            return 2\n"
+            "        case .C:\n"
+            "            return 3\n"
+        ),
+        UInt64(1),
+        String("/mem/match_ok.mojo"),
+    )
+    assert_equal(r7b.warnings, 0, _dump_diags(r7b.diags.records))
+    assert_equal(r7b.errors, 0, _dump_diags(r7b.diags.records))
+
+    # 8. Missing return at end of non-None function (diagnostics.test parity).
+    var f8 = engine.file_id_for_path(String("/mem/missing_ret.mojo"))
+    var r8 = engine.check_single_file_text(
+        f8,
+        String("def foo() -> Int:\n  var _i = 10\n"),
+        UInt64(1),
+        String("/mem/missing_ret.mojo"),
+    )
+    assert_true(
+        _has_diag_msg(r8.diags.records, "return expected at end of function with results"),
+        String("expected missing return diag, got: ", _dump_diags(r8.diags.records)),
+    )
+
+    # 9. Empty match emits single verbatim E_EMPTY_MATCH.
+    var f9 = engine.file_id_for_path(String("/mem/empty_match.mojo"))
+    var r9 = engine.check_single_file_text(
+        f9,
+        String("def f(x: Bool):\n    match x:\n        pass\n"),
+        UInt64(1),
+        String("/mem/empty_match.mojo"),
+    )
+    assert_equal(
+        _count_diag_code(r9.diags.records, "E_EMPTY_MATCH"),
+        1,
+        _dump_diags(r9.diags.records),
+    )
+    assert_true(
+        _has_diag_msg(r9.diags.records, "'match' statement must have at least one 'case' block"),
+        _dump_diags(r9.diags.records),
+    )
+
+
+def test_relative_and_sibling_include_resolution() raises:
+    var cfg = CheckerConfig()
+    assert_false(cfg.strict_origins)
+    assert_false(cfg.strict_generic_exclusivity)
+    cfg.disable_prebuilt_packages = True
+    cfg.include_roots.append(String("./libs"))
+    cfg.include_roots.append(String("../shared"))
+
+    var mem = InMemoryFileSystem(working_dir="/proj", fallback_to_os=False)
+    mem.write_file(
+        String("/proj/app/helper.mojo"),
+        String("def helper_val() -> Int:\n    return 42\n"),
+    )
+    mem.write_file(
+        String("/proj/libs/ext_mod.mojo"),
+        String("def ext_val() -> Int:\n    return 7\n"),
+    )
+    mem.write_file(
+        String("/shared/common_mod.mojo"),
+        String("def common_val() -> Int:\n    return 9\n"),
+    )
+    var main_src = String(
+        "import helper\n"
+        "import ext_mod\n"
+        "import common_mod\n"
+        "@deprecated(\"old\")\n"
+        "def old_fn():\n"
+        "    pass\n"
+        "def main():\n"
+        "    old_fn()\n"
+        "    _ = helper.helper_val() + ext_mod.ext_val() + common_mod.common_val()\n"
+    )
+    mem.write_file(String("/proj/app/main.mojo"), main_src)
+
+    var vfs = VfsStore.in_memory(mem^)
+    var engine = CheckerEngine(cfg^, vfs^, None)
+    var fid = engine.file_id_for_path(String("/proj/app/main.mojo"))
+    var res = engine.check_single_file_text(
+        fid, main_src, UInt64(1), String("/proj/app/main.mojo")
+    )
+    assert_false(res.cancelled)
+    assert_equal(res.imports_checked, 3)
+    assert_equal(res.errors, 0, _dump_diags(res.diags.records))
+    assert_equal(res.warnings, 0, _dump_diags(res.diags.records))
+
+    # On-disk sibling import without -I flag via CLI.
+    var root = _tmp_root("sibling")
+    _rm_tree_shallow(root)
+    _mkdir_p(root)
+    try:
+        _write_text(
+            join(root, "sib.mojo"),
+            "def answer() -> Int:\n    return 42\n",
+        )
+        var entry = join(root, "entry.mojo")
+        _write_text(
+            entry,
+            "import sib\ndef main():\n    _ = sib.answer()\n",
+        )
+        var args = List[String]()
+        args.append("--disable-prebuilt-packages")
+        args.append("--output-format=json")
+        args.append(entry)
+        var out = run_cli_with_args(args)
+        assert_equal(out.exit_code, 0, out.stdout_text + "\n" + out.stderr_text)
+        assert_true('"errors":0' in out.stdout_text, out.stdout_text)
+        assert_true('"warnings":0' in out.stdout_text, out.stdout_text)
+    finally:
+        _rm_tree_shallow(root)
+
+
 def main() raises:
     var runner = TestRunner("cli_v4")
     runner.run("test_cli_flag_parsing", test_cli_flag_parsing)
@@ -447,5 +818,13 @@ def main() raises:
     runner.run(
         "test_base_image_cache_and_hello_world_timing",
         test_base_image_cache_and_hello_world_timing,
+    )
+    runner.run(
+        "test_lifetimes_and_match_end_to_end",
+        test_lifetimes_and_match_end_to_end,
+    )
+    runner.run(
+        "test_relative_and_sibling_include_resolution",
+        test_relative_and_sibling_include_resolution,
     )
     runner.finish()

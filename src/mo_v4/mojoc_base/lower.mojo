@@ -50,6 +50,7 @@ from mo_v4.core_ir import (
     FIELD_SPEC_NONE,
     FIELD_SPEC_PUBLIC,
     FieldSpec,
+    OpId,
     OriginMutability,
     OriginRecord,
     OriginRef,
@@ -159,6 +160,12 @@ comptime _DECL_FLAG_SYNTHETIC: UInt32 = UInt32(1 << 15)
 comptime _DECL_FLAG_TRIVIAL: UInt32 = UInt32(1 << 16)
 comptime _PARAM_SPEC_SYNTHETIC: UInt32 = UInt32(1 << 6)
 comptime _PARAM_SPEC_POSONLY: UInt32 = UInt32(1 << 7)
+
+# Free bits on CoreOp.flags matching mo_v4.lifetimes.init_deinit.LIFE_FLAG_*.
+comptime _OP_FLAG_CONSUME: UInt8 = UInt8(1 << 0)
+comptime _OP_FLAG_EXPLICIT_DEINIT: UInt8 = UInt8(1 << 1)
+comptime _OP_FLAG_NO_INIT: UInt8 = UInt8(1 << 3)
+comptime _MAX_BODY_REGION_DEPTH: Int = 8
 
 # Non-TableGen MLIR dialect IDs (local to decoder)
 comptime _LOCAL_DIALECT_M: UInt8 = 100
@@ -719,7 +726,7 @@ def _map_core_op_kind(dialect_id: UInt8, full_name: StringSpan[_]) -> CoreOpKind
         if t == LitOpTag.ALIAS_DECL:
             return CoreOpKind.LIT_ALIAS
         if t == LitOpTag.VAR_DECL:
-            return CoreOpKind.LIT_GLOBAL
+            return CoreOpKind.LIT_ALLOCA
         if t == LitOpTag.EXTENSION_DECL:
             return CoreOpKind.LIT_EXTENSION
         if t == LitOpTag.CALL or t == LitOpTag.CALL_INDIRECT or t == LitOpTag.ASYNC_CALL:
@@ -2602,6 +2609,11 @@ struct _MojocLowerer(Movable):
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("param_expr")
                 )
+            if rec.tag == KgenAttrTag.DEFERRED_ATTR:
+                var af = self._field_at(rec, 0)
+                if af.ref_idx >= 0:
+                    return self._lower_param_attr_to_expr(bc, Int(af.ref_idx), depth + 1)
+                return ParamExprId.INVALID
             if rec.tag == KgenAttrTag.TYPE_GENERATOR_REF_ATTR or rec.tag == KgenAttrTag.TYPE_INSTANCE_REF_ATTR:
                 var sf = self._field_at(rec, 0)
                 var parts = self._get_symbol_ref_parts(bc, Int(sf.ref_idx))
@@ -2631,6 +2643,15 @@ struct _MojocLowerer(Movable):
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("struct")
                 )
+            if rec.tag == LitAttrTag.WRAPPED_STRUCT_EXTRACT_ATTR:
+                var ff = self._field_at(rec, 1)
+                if ff.ref_idx >= 0:
+                    var fname = self._get_string_attr(bc, Int(ff.ref_idx))
+                    if fname.byte_length() > 0:
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(fname)
+                        )
+                return ParamExprId.INVALID
             if rec.tag == LitAttrTag.ANY_ORIGIN_ATTR:
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("AnyOrigin")
@@ -3701,8 +3722,268 @@ struct _MojocLowerer(Movable):
         self.mod.attach_body_to_decl(d_id, reg_id)
         self.stats.regions += 1
 
+    def _resolve_callee_attr_to_decl(
+        mut self, bc: MLIRBytecodeFile, attr_idx: Int, depth: Int = 0
+    ) raises -> DeclId:
+        if attr_idx < 0 or attr_idx >= len(self.attrs) or depth > 8:
+            return DeclId.INVALID
+        self.decode_attr(bc, attr_idx)
+        var rec = self.attrs[attr_idx].copy()
+        if rec.dialect_id == DIALECT_ID_KGEN:
+            if rec.tag == KgenAttrTag.GENERATOR_ATTR:
+                var bf = self._field_at(rec, 1)
+                if bf.ref_idx >= 0:
+                    return self._resolve_callee_attr_to_decl(
+                        bc, Int(bf.ref_idx), depth + 1
+                    )
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.BIND_PARAMS_ATTR:
+                var gf = self._field_at(rec, 0)
+                if gf.ref_idx >= 0:
+                    return self._resolve_callee_attr_to_decl(
+                        bc, Int(gf.ref_idx), depth + 1
+                    )
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.DEFERRED_ATTR:
+                var af = self._field_at(rec, 0)
+                if af.ref_idx >= 0:
+                    return self._resolve_callee_attr_to_decl(
+                        bc, Int(af.ref_idx), depth + 1
+                    )
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.SUGAR_ATTR:
+                var exp_f = self._field_at(rec, 3)
+                if exp_f.ref_idx >= 0:
+                    var d = self._resolve_callee_attr_to_decl(
+                        bc, Int(exp_f.ref_idx), depth + 1
+                    )
+                    if d.is_valid():
+                        return d
+                var sug_f = self._field_at(rec, 2)
+                if sug_f.ref_idx >= 0:
+                    return self._resolve_callee_attr_to_decl(
+                        bc, Int(sug_f.ref_idx), depth + 1
+                    )
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.UPCAST_ATTR or rec.tag == KgenAttrTag.DOWNCAST_ATTR:
+                var f0 = self._field_at(rec, 0)
+                if f0.ref_idx >= 0:
+                    return self._resolve_callee_attr_to_decl(
+                        bc, Int(f0.ref_idx), depth + 1
+                    )
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.FUNC_SYMBOL_ATTR:
+                var sf = self._field_at(rec, 0)
+                var parts = self._get_symbol_ref_parts(bc, Int(sf.ref_idx))
+                var fq = self._join_parts(parts)
+                if fq.byte_length() > 0:
+                    if case .some(did) = self.sym_to_decl.find(fq):
+                        return did
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.CLOSURE_SYMBOL_ATTR:
+                var psf = self._field_at(rec, 0)
+                var nff = self._field_at(rec, 1)
+                var parts = self._get_symbol_ref_parts(bc, Int(psf.ref_idx))
+                var nested = self._get_string_attr(bc, Int(nff.ref_idx))
+                if nested.byte_length() > 0:
+                    parts.append(nested^)
+                var fq = self._join_parts(parts)
+                if fq.byte_length() > 0:
+                    if case .some(did) = self.sym_to_decl.find(fq):
+                        return did
+                return DeclId.INVALID
+            if rec.tag == KgenAttrTag.GET_WITNESS_ATTR:
+                var tsf = self._field_at(rec, 1)
+                var wnf = self._field_at(rec, 2)
+                if tsf.ref_idx >= 0 and wnf.ref_idx >= 0:
+                    self.decode_attr(bc, Int(tsf.ref_idx))
+                    var ts_rec = self.attrs[Int(tsf.ref_idx)].copy()
+                    var parts: List[String]
+                    if ts_rec.dialect_id == DIALECT_ID_KGEN and ts_rec.tag == KgenAttrTag.TRAIT_SYMBOL_ATTR:
+                        parts = self._get_symbol_ref_parts(
+                            bc, Int(self._field_at(ts_rec, 0).ref_idx)
+                        )
+                    else:
+                        parts = self._get_symbol_ref_parts(bc, Int(tsf.ref_idx))
+                    var wn = self._get_string_attr(bc, Int(wnf.ref_idx))
+                    if len(parts) > 0 and wn.byte_length() > 0:
+                        parts.append(wn^)
+                        var fq = self._join_parts(parts)
+                        if case .some(did) = self.sym_to_decl.find(fq):
+                            return did
+                return DeclId.INVALID
+        if (
+            (
+                rec.dialect_id == DIALECT_ID_BUILTIN
+                and (
+                    rec.tag == _BUILTIN_ATTR_FLAT_SYMBOL_REF
+                    or rec.tag == _BUILTIN_ATTR_SYMBOL_REF
+                )
+            )
+            or (rec.dialect_id == DIALECT_ID_LIT and rec.tag == LitAttrTag.SYMBOL_ATTR)
+        ):
+            var parts = self._get_symbol_ref_parts(bc, attr_idx)
+            var fq = self._join_parts(parts)
+            if fq.byte_length() > 0:
+                if case .some(did) = self.sym_to_decl.find(fq):
+                    return did
+        return DeclId.INVALID
+
+    def _read_body_op_props(
+        mut self, bc: MLIRBytecodeFile, op_name: StaticString, prop_idx: Int
+    ) raises -> _DecodedProps:
+        if prop_idx < 0:
+            return _DecodedProps.empty()
+        var pc = bc.prop_cursor(prop_idx)
+        try:
+            return _read_props_for_op(op_name, pc)
+        except:
+            self.stats.decode_warnings += 1
+            return _DecodedProps.empty()
+
+    def _populate_body_op_metadata(
+        mut self,
+        bc: MLIRBytecodeFile,
+        d_id: UInt8,
+        full_name: String,
+        prop_idx: Int,
+        mut core_op: CoreOp,
+    ) raises:
+        if d_id == DIALECT_ID_LIT:
+            var t = lit_op_tag_from_name(full_name)
+            if t == LitOpTag.VAR_DECL:
+                core_op.flags |= _OP_FLAG_NO_INIT
+                var props = self._read_body_op_props(bc, "lit.var.decl", prop_idx)
+                var n_idx = props.get_attr("lit.var.decl", "name")
+                if n_idx >= 0:
+                    var nm = self._get_string_attr(bc, n_idx)
+                    if nm.byte_length() > 0:
+                        core_op.name_sym = self.mod.intern_str(nm)
+            elif t == LitOpTag.LOAD_CONSUME or t == LitOpTag.OWNERSHIP_MARK_CONSUMED:
+                core_op.flags |= _OP_FLAG_CONSUME
+            elif t == LitOpTag.OWNERSHIP_MARK_DESTROYED:
+                core_op.flags |= _OP_FLAG_EXPLICIT_DEINIT
+            elif t == LitOpTag.CALL:
+                var props = self._read_body_op_props(bc, "lit.call", prop_idx)
+                var ca = props.get_attr("lit.call", "callee")
+                if ca >= 0:
+                    core_op.callee_decl = self._resolve_callee_attr_to_decl(bc, ca)
+            elif t == LitOpTag.ASYNC_CALL:
+                var props = self._read_body_op_props(bc, "lit.async.call", prop_idx)
+                var ca = props.get_attr("lit.async.call", "callee")
+                if ca >= 0:
+                    core_op.callee_decl = self._resolve_callee_attr_to_decl(bc, ca)
+            elif t == LitOpTag.STRUCT_EXTRACT:
+                var props = self._read_body_op_props(bc, "lit.struct.extract", prop_idx)
+                var f_idx = props.get_attr("lit.struct.extract", "field")
+                if f_idx >= 0:
+                    var fnm = self._get_string_attr(bc, f_idx)
+                    if fnm.byte_length() > 0:
+                        core_op.name_sym = self.mod.intern_str(fnm)
+            elif t == LitOpTag.STRUCT_INSERT:
+                var props = self._read_body_op_props(bc, "lit.struct.insert", prop_idx)
+                var f_idx = props.get_attr("lit.struct.insert", "field")
+                if f_idx >= 0:
+                    var fnm = self._get_string_attr(bc, f_idx)
+                    if fnm.byte_length() > 0:
+                        core_op.name_sym = self.mod.intern_str(fnm)
+            elif t == LitOpTag.REF_STRUCT_GER:
+                var props = self._read_body_op_props(bc, "lit.ref.struct.ger", prop_idx)
+                var f_idx = props.get_attr("lit.ref.struct.ger", "field")
+                if f_idx >= 0:
+                    var fnm = self._get_string_attr(bc, f_idx)
+                    if fnm.byte_length() > 0:
+                        core_op.name_sym = self.mod.intern_str(fnm)
+                var i_idx = props.get_attr("lit.ref.struct.ger", "index")
+                if i_idx >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, i_idx)
+        elif d_id == DIALECT_ID_KGEN:
+            var t = kgen_op_tag_from_name(full_name)
+            if t == KgenOpTag.PARAM_CONSTANT:
+                var props = self._read_body_op_props(bc, "kgen.param.constant", prop_idx)
+                var va = props.get_attr("kgen.param.constant", "value")
+                if va >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, va)
+            elif t == KgenOpTag.PARAM_MATERIALIZE:
+                var props = self._read_body_op_props(bc, "kgen.param.materialize", prop_idx)
+                var va = props.get_attr("kgen.param.materialize", "value")
+                if va >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, va)
+            elif t == KgenOpTag.PARAM_DECLARE:
+                var props = self._read_body_op_props(bc, "kgen.param.declare", prop_idx)
+                var va = props.get_attr("kgen.param.declare", "value")
+                if va >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, va)
+                if not core_op.param_expr.is_valid():
+                    var pda = props.get_attr("kgen.param.declare", "paramDecl")
+                    if pda >= 0:
+                        self.decode_attr(bc, pda)
+                        var pdr = self.attrs[pda].copy()
+                        var nf = self._field_at(pdr, 0)
+                        if nf.ref_idx >= 0:
+                            var pname = _demangle_param_name(
+                                self._get_string_attr(bc, Int(nf.ref_idx))
+                            )
+                            if pname.byte_length() > 0:
+                                core_op.param_expr = self.mod.param_exprs.param_ref(
+                                    DeclId.INVALID, self.mod.intern_str(pname)
+                                )
+            elif t == KgenOpTag.PARAM_APPLY:
+                var props = self._read_body_op_props(bc, "kgen.param.apply", prop_idx)
+                var ca = props.get_attr("kgen.param.apply", "callee")
+                if ca >= 0:
+                    core_op.callee_decl = self._resolve_callee_attr_to_decl(bc, ca)
+                var oa = props.get_attr("kgen.param.apply", "operands")
+                if oa >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, oa)
+            elif t == KgenOpTag.PARAM_ASSERT:
+                var props = self._read_body_op_props(bc, "kgen.param.assert", prop_idx)
+                var ca = props.get_attr("kgen.param.assert", "cond")
+                if ca >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, ca)
+            elif t == KgenOpTag.CALL:
+                var props = self._read_body_op_props(bc, "kgen.call", prop_idx)
+                var ca = props.get_attr("kgen.call", "callee")
+                if ca >= 0:
+                    core_op.callee_decl = self._resolve_callee_attr_to_decl(bc, ca)
+            elif t == KgenOpTag.CALL_PARAM:
+                var props = self._read_body_op_props(bc, "kgen.call_param", prop_idx)
+                var ca = props.get_attr("kgen.call_param", "callee")
+                if ca >= 0:
+                    core_op.callee_decl = self._resolve_callee_attr_to_decl(bc, ca)
+        elif d_id == DIALECT_ID_HLCF:
+            var t = hlcf_op_tag_from_name(full_name)
+            if t == HlcfOpTag.COMPTIME_IF:
+                var props = self._read_body_op_props(bc, "hlcf.comptime.if", prop_idx)
+                var ca = props.get_attr("hlcf.comptime.if", "conds")
+                if ca >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, ca)
+            elif t == HlcfOpTag.COMPTIME_FOR:
+                var props = self._read_body_op_props(bc, "hlcf.comptime.for", prop_idx)
+                var ia = props.get_attr("hlcf.comptime.for", "initial")
+                if ia >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, ia)
+        elif d_id == DIALECT_ID_POP:
+            var t = pop_op_tag_from_name(full_name)
+            if t == PopOpTag.EXTERNAL_CALL:
+                var props = self._read_body_op_props(bc, "pop.external_call", prop_idx)
+                var fa = props.get_attr("pop.external_call", "func")
+                if fa >= 0:
+                    var fnm = self._get_string_attr(bc, fa)
+                    if fnm.byte_length() > 0:
+                        core_op.name_sym = self.mod.intern_str(fnm)
+            elif t == PopOpTag.CALL_LLVM_INTRINSIC:
+                var props = self._read_body_op_props(bc, "pop.call_llvm_intrinsic", prop_idx)
+                var ia = props.get_attr("pop.call_llvm_intrinsic", "intrin")
+                if ia >= 0:
+                    var inm = self._get_string_attr(bc, ia)
+                    if inm.byte_length() > 0:
+                        core_op.name_sym = self.mod.intern_str(inm)
+
     def _lower_ir_region_into(
-        mut self, bc: MLIRBytecodeFile,reg_id: RegionId,
+        mut self,
+        bc: MLIRBytecodeFile,
+        reg_id: RegionId,
         start: Int,
         end: Int,
         depth: Int,
@@ -3710,20 +3991,67 @@ struct _MojocLowerer(Movable):
         if depth > 32 or start >= end:
             return
         var c = bc.cursor_at(start, end)
+        var ssa_stack = List[ValueId]()
+        self._lower_ir_region_cursor(bc, reg_id, c, depth, ssa_stack)
+
+    def _lower_ir_region_cursor(
+        mut self,
+        bc: MLIRBytecodeFile,
+        reg_id: RegionId,
+        mut c: ByteSpanCursor[_],
+        depth: Int,
+        mut ssa_stack: List[ValueId],
+    ) raises:
+        if depth > 32:
+            return
         var reg = MLIRBytecodeFile.read_region_header(c)
+
+        # MLIR bytecode v6 pre-reserves `reg.num_values` SSA slots for direct block args
+        # and direct op results before descending into any non-isolated child region.
+        var saved_ssa_len = len(ssa_stack)
+        var next_slot = saved_ssa_len
+        for _ in range(reg.num_values):
+            ssa_stack.append(ValueId.INVALID)
+        var reg_ssa_end = len(ssa_stack)
+
+        # Pre-allocate all blocks of `reg_id` so `self.mod.region_blocks` stays contiguous
+        # even when ops inside earlier blocks recurse into child regions.
+        var blk_ids = List[BlockId](capacity=reg.num_blocks)
         for _ in range(reg.num_blocks):
-            var blk_hdr = MLIRBytecodeFile.read_block_header(c)
-            var blk_id = self.mod.new_block(reg_id)
+            blk_ids.append(self.mod.new_block(reg_id))
             self.stats.blocks += 1
+
+        for bi in range(reg.num_blocks):
+            var blk_id = blk_ids[bi]
+            var blk_hdr = MLIRBytecodeFile.read_block_header(c)
             for ba in range(len(blk_hdr.args)):
                 var ty = self._lower_type_to_id(bc, blk_hdr.args[ba].type_idx)
-                _ = self.mod.add_block_arg(blk_id, ty)
+                var arg_vid = self.mod.add_block_arg(blk_id, ty)
                 self.stats.values += 1
+                if next_slot < reg_ssa_end:
+                    ssa_stack[next_slot] = arg_vid
+                else:
+                    ssa_stack.append(arg_vid)
+                next_slot += 1
+
+            # Buffer block ops so child regions finish before parent ops append to `block_ops`,
+            # preserving strict per-block contiguity in `CoreModule.block_ops`.
+            var pending_ops = List[CoreOp](capacity=blk_hdr.num_ops)
+            var pending_operands = List[ValueId]()
+            var pending_op_ranges = List[Tuple[UInt32, UInt32]](
+                capacity=blk_hdr.num_ops
+            )
+            var pending_res_vids = List[ValueId]()
+            var pending_res_ranges = List[Tuple[UInt32, UInt32]](
+                capacity=blk_hdr.num_ops
+            )
+            var pending_sub_regs = List[RegionId]()
+            var pending_reg_ranges = List[Tuple[UInt32, UInt32]](
+                capacity=blk_hdr.num_ops
+            )
+
             for _ in range(blk_hdr.num_ops):
                 var op_hdr = bc.read_op_header(c)
-                var sub_start = op_hdr.region_payload_start
-                var sub_len = op_hdr.region_payload_len
-                bc.skip_op_regions(c, op_hdr)
                 var op_idx = op_hdr.op_name_idx
                 var d_idx = Int(bc.ops[op_idx].dialect_idx)
                 var d_id = (
@@ -3733,35 +4061,125 @@ struct _MojocLowerer(Movable):
                 )
                 var full_name = self.op_full_names[op_idx]
                 var core_kind = _map_core_op_kind(d_id, full_name)
-                var res_types = List[TypeId](capacity=len(op_hdr.results))
-                for ri in range(len(op_hdr.results)):
-                    res_types.append(self._lower_type_to_id(bc, op_hdr.results[ri]))
                 var core_op = CoreOp.make(
                     kind=core_kind,
                     name_sym=self.mod.intern_str(full_name),
                 )
-                var sub_regions = List[RegionId]()
-                if (
-                    op_hdr.num_regions > 0
-                    and op_hdr.is_isolated_from_above
-                    and sub_len > 0
-                    and depth < 8
-                ):
-                    var sreg = self.mod.new_region()
-                    self._lower_ir_region_into(bc, 
-                        sreg, sub_start, sub_start + sub_len, depth + 1
-                    )
-                    sub_regions.append(sreg)
-                    self.stats.regions += 1
-                _ = self.mod.add_op(
-                    blk_id,
-                    core_op,
-                    List[ValueId](),
-                    res_types,
-                    sub_regions,
+                self._populate_body_op_metadata(
+                    bc, d_id, full_name, op_hdr.prop_idx, core_op
                 )
-                self.stats.ops += 1
-                self.stats.values += len(res_types)
+
+                var op_start = UInt32(len(pending_operands))
+                for oi in range(len(op_hdr.operands)):
+                    var ssa_idx = op_hdr.operands[oi]
+                    if ssa_idx >= 0 and ssa_idx < len(ssa_stack):
+                        pending_operands.append(ssa_stack[ssa_idx])
+                    else:
+                        pending_operands.append(ValueId.INVALID)
+                var op_cnt = UInt32(len(op_hdr.operands))
+
+                var r_start = UInt32(len(pending_res_vids))
+                for ri in range(len(op_hdr.results)):
+                    var rty = self._lower_type_to_id(bc, op_hdr.results[ri])
+                    if ri == 0 and not core_op.type_id.is_valid():
+                        core_op.type_id = rty
+                    var rvid = self.mod.new_value(rty, core_op.origin)
+                    pending_res_vids.append(rvid)
+                    self.stats.values += 1
+                    if next_slot < reg_ssa_end:
+                        ssa_stack[next_slot] = rvid
+                    else:
+                        ssa_stack.append(rvid)
+                    next_slot += 1
+                var r_cnt = UInt32(len(op_hdr.results))
+
+                var sr_start = UInt32(len(pending_sub_regs))
+                if op_hdr.num_regions > 0:
+                    if depth < _MAX_BODY_REGION_DEPTH:
+                        if op_hdr.is_isolated_from_above:
+                            if op_hdr.region_payload_len > 0:
+                                var sc = bc.cursor_at(
+                                    op_hdr.region_payload_start,
+                                    op_hdr.region_payload_start
+                                    + op_hdr.region_payload_len,
+                                )
+                                for _ in range(op_hdr.num_regions):
+                                    if sc.remaining() <= 0:
+                                        break
+                                    var sreg = self.mod.new_region()
+                                    var child_ssa = List[ValueId]()
+                                    self._lower_ir_region_cursor(
+                                        bc, sreg, sc, depth + 1, child_ssa
+                                    )
+                                    pending_sub_regs.append(sreg)
+                                    self.stats.regions += 1
+                            c.pos = (
+                                op_hdr.region_payload_start
+                                + op_hdr.region_payload_len
+                            )
+                        else:
+                            for _ in range(op_hdr.num_regions):
+                                var sreg = self.mod.new_region()
+                                self._lower_ir_region_cursor(
+                                    bc, sreg, c, depth + 1, ssa_stack
+                                )
+                                pending_sub_regs.append(sreg)
+                                self.stats.regions += 1
+                    else:
+                        bc.skip_op_regions(c, op_hdr)
+                var sr_cnt = UInt32(len(pending_sub_regs)) - sr_start
+
+                pending_ops.append(core_op)
+                pending_op_ranges.append((op_start, op_cnt))
+                pending_res_ranges.append((r_start, r_cnt))
+                pending_reg_ranges.append((sr_start, sr_cnt))
+
+            if len(pending_ops) > 0:
+                var blk_op_start = UInt32(len(self.mod.block_ops))
+                for pi in range(len(pending_ops)):
+                    var op = pending_ops[pi]
+                    op.dialect = op.kind.dialect()
+                    var opr = pending_op_ranges[pi]
+                    if opr[1] > UInt32(0):
+                        op.operand_start = UInt32(len(self.mod.operands))
+                        op.operand_count = opr[1]
+                        var base = Int(opr[0])
+                        for i in range(Int(opr[1])):
+                            self.mod.operands.append(pending_operands[base + i])
+                    var rr = pending_res_ranges[pi]
+                    if rr[1] > UInt32(0):
+                        op.result_start = UInt32(len(self.mod.result_values))
+                        op.result_count = rr[1]
+                        var base = Int(rr[0])
+                        for i in range(Int(rr[1])):
+                            self.mod.result_values.append(
+                                pending_res_vids[base + i]
+                            )
+                    var srr = pending_reg_ranges[pi]
+                    if srr[1] > UInt32(0):
+                        op.region_start = UInt32(len(self.mod.op_regions))
+                        op.region_count = srr[1]
+                        var base = Int(srr[0])
+                        for i in range(Int(srr[1])):
+                            self.mod.op_regions.append(
+                                pending_sub_regs[base + i]
+                            )
+                    var op_id = OpId(UInt32(len(self.mod.ops)))
+                    self.mod.ops.append(op)
+                    if srr[1] > UInt32(0):
+                        var base = Int(srr[0])
+                        for i in range(Int(srr[1])):
+                            var sr = pending_sub_regs[base + i]
+                            self.mod.regions[Int(sr.raw)].parent_op = op_id
+                    self.mod.block_ops.append(op_id)
+                    self.stats.ops += 1
+                self.mod.blocks[Int(blk_id.raw)].op_start = blk_op_start
+                self.mod.blocks[Int(blk_id.raw)].op_count = UInt32(
+                    len(pending_ops)
+                )
+
+        while len(ssa_stack) > saved_ssa_len:
+            _ = ssa_stack.pop()
 
     def _populate_all_decls(mut self, bc: MLIRBytecodeFile,lower_bodies: Bool) raises:
         for i in range(len(self.nodes)):

@@ -26,7 +26,14 @@ from mo_v4.base import (
     TextSpan,
 )
 from mo_v4.core_ir import CoreOpKind, OpId, ValueId
-from mo_v4.lifetimes.cfg import CfgBlockId, CfgOpRef, CfgTerminatorKind, SemanticCFG
+from mo_v4.lifetimes.cfg import (
+    CfgBlockId,
+    CfgOpRef,
+    CfgTerminatorKind,
+    LIFE_FLAG_INFINITE_LOOP,
+    LIFE_FLAG_TRY_HAS_FINALLY,
+    SemanticCFG,
+)
 from mo_v4.sema_expr import TypedBody
 
 
@@ -576,6 +583,26 @@ def _resolve_sym_place(
     return _PlaceRef(-1, -1)
 
 
+def _resolve_dotted_sym_place(
+    sym: SymId,
+    body: TypedBody,
+    slots: List[_SlotInfo],
+    name_to_slot: Dict[String, Int],
+) -> _PlaceRef:
+    if not sym.is_valid():
+        return _PlaceRef(-1, -1)
+    var raw = body.ir.resolve_str(sym)
+    var bs = raw.as_bytes()
+    var has_dot = False
+    for i in range(len(bs)):
+        if bs[i] == Byte(ord(".")):
+            has_dot = True
+            break
+    if not has_dot:
+        return _PlaceRef(-1, -1)
+    return _resolve_sym_place(sym, body, slots, name_to_slot)
+
+
 def _resolve_value_place(
     vid: ValueId, val_to_place: Dict[UInt32, _PlaceRef]
 ) -> _PlaceRef:
@@ -638,8 +665,8 @@ def _build_place_map_and_write_only_refs(
                         var fnm = body.ir.resolve_str(op_ref.name_sym)
                         var fidx = slots[base.slot_idx].find_field(fnm)
                         p = _PlaceRef(base.slot_idx, fidx)
-                if not p.is_valid():
-                    p = _resolve_sym_place(
+                else:
+                    p = _resolve_dotted_sym_place(
                         op_ref.name_sym, body, slots, name_to_slot
                     )
                 if p.is_valid() and res_v.is_valid():
@@ -962,6 +989,44 @@ def _handle_exit_slot_cleanup(
             state.mark_range_deinited(s.start_bit, s.end_bit)
             continue
 
+        # Whole-object destructible value with some field moved/deinited out of the middle.
+        # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:3953-3968
+        if (
+            not all_live
+            and any_live
+            and s.destroy_mode.needs_deinit()
+            and len(s.field_names) > 1
+            and (
+                state.is_any_moved(s.start_bit, s.end_bit)
+                or state.is_any_deinited(s.start_bit, s.end_bit)
+            )
+        ):
+            if emit_diags:
+                var bad_bit = s.start_bit
+                for b in range(s.start_bit, s.end_bit):
+                    var bst = state.state_at(b)
+                    if bst == SlotLifeState.MOVED or bst == SlotLifeState.DEINITED:
+                        bad_bit = b
+                        break
+                var lbl = _place_label_for_bit(slots, si, bad_bit)
+                var dspan = (
+                    s.decl_span.copy()
+                    if s.decl_span.file_path.byte_length() > 0
+                    else span.copy()
+                )
+                _emit_life_diag(
+                    res,
+                    String("E_PARTIAL_MOVE_DTOR"),
+                    String("field '")
+                    + lbl
+                    + "' destroyed out of the middle of a value, preventing the overall value from being destroyed",
+                    dspan,
+                    List[DiagNote](),
+                    depends_on_indet or s.is_indeterminate,
+                )
+            state.mark_range_deinited(s.start_bit, s.end_bit)
+            continue
+
         # Partial field-sensitive cleanup or field-level linear abandonment.
         for b in range(s.start_bit, s.end_bit):
             if not state.is_may_live(b):
@@ -1060,15 +1125,24 @@ def _compute_op_used_bits(
         )
         if is_addr_only:
             return used^
-        var p = _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
-        if not p.is_valid() and res_v.is_valid():
-            p = _resolve_value_place(res_v, val_to_place)
+        var p = _PlaceRef(-1, -1)
+        if k == CoreOpKind.LIT_REF:
+            p = _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
+            if not p.is_valid() and res_v.is_valid():
+                p = _resolve_value_place(res_v, val_to_place)
+        else:
+            if res_v.is_valid():
+                p = _resolve_value_place(res_v, val_to_place)
+            if not p.is_valid() and len(operands) == 0:
+                p = _resolve_dotted_sym_place(
+                    op_ref.name_sym, body, slots, name_to_slot
+                )
         if p.is_valid():
             var r = slots[p.slot_idx].range_for_field(p.field_idx)
             for b in range(r[0], r[1]):
                 used.append(b)
         return used^
-    if k == CoreOpKind.LIT_LOAD:
+    if k == CoreOpKind.LIT_LOAD or k == CoreOpKind.LIT_DROP:
         var p = _resolve_op_target(
             op_ref, operands, body, slots, name_to_slot, val_to_place
         )
@@ -1351,8 +1425,8 @@ def _transfer_block(
             else:
                 if res_v.is_valid():
                     target = _resolve_value_place(res_v, val_to_place)
-                if not target.is_valid():
-                    target = _resolve_sym_place(
+                if not target.is_valid() and len(operands) == 0:
+                    target = _resolve_dotted_sym_place(
                         op_ref.name_sym, body, slots, name_to_slot
                     )
             if target.is_valid():
@@ -1397,7 +1471,7 @@ def _transfer_block(
             )
             _check_deinit_op(state, slots, target, span, indet, res, emit_diags)
 
-        elif k == CoreOpKind.LIT_CALL:
+        elif k == CoreOpKind.LIT_CALL or k == CoreOpKind.POP_CALL:
             var handled = False
             for ai in range(len(operands)):
                 var arg_p = _resolve_value_place(operands[ai], val_to_place)
@@ -1433,6 +1507,11 @@ def _transfer_block(
                             named.field_idx
                         )
                         state.mark_range_moved(nr[0], nr[1])
+            if (
+                blk.terminator.kind == CfgTerminatorKind.UNREACHABLE
+                and blk.terminator.op_id == op_ref.op_id
+            ):
+                exited = True
 
         elif k == CoreOpKind.LIT_RETURN or k == CoreOpKind.HLCF_RAISE:
             var is_raise = k == CoreOpKind.HLCF_RAISE
@@ -1503,6 +1582,10 @@ def _transfer_block(
                     state.mark_range_deinited(s.start_bit, s.end_bit)
                     continue
                 # Otherwise emit field-level ASAP points immediately after last use.
+                # Whole-destructible structs (explicit __deinit__/__del__) must not
+                # have individual fields destroyed out of the middle before exit.
+                if s.destroy_mode.needs_deinit() and len(s.field_names) > 0:
+                    continue
                 for b in range(s.start_bit, s.end_bit):
                     if (
                         not state.is_may_live(b)
@@ -1535,7 +1618,12 @@ def _transfer_block(
                     state.mark_deinited(b)
 
     # Implicit exit cleanup when a block exits without an explicit return/raise op.
-    if not exited and (blk.is_exit or len(blk.succs) == 0):
+    # Diverging UNREACHABLE exits (e.g. abort/trap) never run destructors or abandon linear values.
+    if (
+        not exited
+        and blk.terminator.kind != CfgTerminatorKind.UNREACHABLE
+        and (blk.is_exit or len(blk.succs) == 0)
+    ):
         var is_raise = blk.terminator.kind == CfgTerminatorKind.RAISE
         var exit_span = _make_span(
             body, blk.terminator.span_start, blk.terminator.span_end, line_index

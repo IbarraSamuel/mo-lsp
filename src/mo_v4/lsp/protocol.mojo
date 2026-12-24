@@ -395,6 +395,7 @@ struct LspDiagnostic(Copyable, Equatable, Movable):
     var notes: List[LspDiagnosticNote]
     var source: String
     var tags: List[Int]
+    var category: String
 
     def __init__(
         out self,
@@ -406,6 +407,7 @@ struct LspDiagnostic(Copyable, Equatable, Movable):
         notes: List[LspDiagnosticNote] = List[LspDiagnosticNote](),
         source: String = "mo-lsp",
         tags: List[Int] = List[Int](),
+        category: String = "",
     ):
         self.file_path = file_path.copy()
         self.range = range
@@ -415,6 +417,7 @@ struct LspDiagnostic(Copyable, Equatable, Movable):
         self.notes = notes.copy()
         self.source = source.copy()
         self.tags = tags.copy()
+        self.category = category.copy()
 
     def __eq__(self, rhs: Self) -> Bool:
         if (
@@ -424,6 +427,7 @@ struct LspDiagnostic(Copyable, Equatable, Movable):
             or self.code != rhs.code
             or self.message != rhs.message
             or self.source != rhs.source
+            or self.category != rhs.category
             or len(self.notes) != len(rhs.notes)
             or len(self.tags) != len(rhs.tags)
         ):
@@ -1673,9 +1677,9 @@ def decode_selection_range_params(
 
 def encode_response_result(id: JsonRpcId, result_json: String) -> String:
     var w = JsonWriter(capacity=result_json.byte_length() + 48)
-    w.write_raw_lit('{"jsonrpc":"2.0","id":')
+    w.write_raw_lit('{"id":')
     id.write_json(w)
-    w.write_raw_lit(',"result":')
+    w.write_raw_lit(',"jsonrpc":"2.0","result":')
     w.write_raw(result_json)
     w.write_raw_lit("}")
     return w^.take()
@@ -1687,16 +1691,16 @@ def encode_response_error(
     var w = JsonWriter(
         capacity=message.byte_length() + data_json.byte_length() + 96
     )
-    w.write_raw_lit('{"jsonrpc":"2.0","id":')
-    id.write_json(w)
-    w.write_raw_lit(',"error":{"code":')
+    w.write_raw_lit('{"error":{"code":')
     w.write_int(code)
-    w.write_raw_lit(',"message":')
-    w.write_str(message)
     if data_json.byte_length() > 0:
         w.write_raw_lit(',"data":')
         w.write_raw(data_json)
-    w.write_raw_lit("}}")
+    w.write_raw_lit(',"message":')
+    w.write_str(message)
+    w.write_raw_lit('},"id":')
+    id.write_json(w)
+    w.write_raw_lit(',"jsonrpc":"2.0"}')
     return w^.take()
 
 
@@ -1731,9 +1735,9 @@ def encode_server_request(
     var w = JsonWriter(
         capacity=method.byte_length() + params_json.byte_length() + 64
     )
-    w.write_raw_lit('{"jsonrpc":"2.0","id":')
+    w.write_raw_lit('{"id":')
     id.write_json(w)
-    w.write_raw_lit(',"method":"')
+    w.write_raw_lit(',"jsonrpc":"2.0","method":"')
     w.write_raw_lit(method)
     w.write_raw_lit('","params":')
     w.write_raw(params_json)
@@ -1742,34 +1746,34 @@ def encode_server_request(
 
 
 def _write_position(mut w: JsonWriter, pos: LspPosition):
-    w.write_raw_lit('{"line":')
-    w.write_uint(pos.line)
-    w.write_raw_lit(',"character":')
+    w.write_raw_lit('{"character":')
     w.write_uint(pos.col)
+    w.write_raw_lit(',"line":')
+    w.write_uint(pos.line)
     w.write_raw_lit("}")
 
 
 def _write_range(mut w: JsonWriter, rng: LspRange):
-    w.write_raw_lit('{"start":')
-    _write_position(w, rng.start)
-    w.write_raw_lit(',"end":')
+    w.write_raw_lit('{"end":')
     _write_position(w, rng.end)
+    w.write_raw_lit(',"start":')
+    _write_position(w, rng.start)
     w.write_raw_lit("}")
 
 
 def _write_location(mut w: JsonWriter, loc: LspLocation):
-    w.write_raw_lit('{"uri":')
-    w.write_str(fs_path_to_uri(loc.file_path))
-    w.write_raw_lit(',"range":')
+    w.write_raw_lit('{"range":')
     _write_range(w, loc.range)
+    w.write_raw_lit(',"uri":')
+    w.write_str(fs_path_to_uri(loc.file_path))
     w.write_raw_lit("}")
 
 
 def _write_text_edit(mut w: JsonWriter, edit: LspTextEdit):
-    w.write_raw_lit('{"range":')
-    _write_range(w, edit.range)
-    w.write_raw_lit(',"newText":')
+    w.write_raw_lit('{"newText":')
     w.write_str(edit.new_text)
+    w.write_raw_lit(',"range":')
+    _write_range(w, edit.range)
     w.write_raw_lit("}")
 
 
@@ -1797,53 +1801,53 @@ def encode_workspace_edit(edit: LspWorkspaceEdit) -> String:
 
 def encode_semantic_tokens_legend(legend: SemanticTokensLegend) -> String:
     var w = JsonWriter(capacity=256)
-    w.write_raw_lit('{"tokenTypes":[')
-    for i in range(len(legend.token_types)):
-        if i > 0:
-            w.write_raw_lit(",")
-        w.write_str(legend.token_types[i])
-    w.write_raw_lit('],"tokenModifiers":[')
+    w.write_raw_lit('{"tokenModifiers":[')
     for i in range(len(legend.token_modifiers)):
         if i > 0:
             w.write_raw_lit(",")
         w.write_str(legend.token_modifiers[i])
+    w.write_raw_lit('],"tokenTypes":[')
+    for i in range(len(legend.token_types)):
+        if i > 0:
+            w.write_raw_lit(",")
+        w.write_str(legend.token_types[i])
     w.write_raw_lit("]}")
     return w^.take()
 
 
 def encode_initialize_result(
-    server_name: String = "mo-lsp",
+    server_name: String = "mojo-lsp-server",
     server_version: String = "0.4.0",
     legend: SemanticTokensLegend = default_semantic_tokens_legend(),
 ) -> String:
-    var w = JsonWriter(capacity=1024)
-    w.write_raw_lit('{"capabilities":{"positionEncoding":"utf-16",')
+    var w = JsonWriter(capacity=1280)
+    w.write_raw_lit('{"capabilities":{')
+    w.write_raw_lit('"codeActionProvider":true,')
     w.write_raw_lit(
-        '"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},'
+        '"completionProvider":{"resolveProvider":true,"triggerCharacters":[".","("]},'
     )
-    w.write_raw_lit('"hoverProvider":true,')
     w.write_raw_lit('"definitionProvider":true,')
-    w.write_raw_lit('"typeDefinitionProvider":true,')
-    w.write_raw_lit('"implementationProvider":true,')
-    w.write_raw_lit('"referencesProvider":true,')
+    w.write_raw_lit(
+        '"diagnosticProvider":{"identifier":"mo-lsp","interFileDependencies":true,"workspaceDiagnostics":true},'
+    )
     w.write_raw_lit('"documentHighlightProvider":true,')
     w.write_raw_lit('"documentSymbolProvider":true,')
-    w.write_raw_lit('"workspaceSymbolProvider":true,')
-    w.write_raw_lit('"codeActionProvider":true,')
-    w.write_raw_lit('"inlayHintProvider":true,')
     w.write_raw_lit('"foldingRangeProvider":true,')
-    w.write_raw_lit('"selectionRangeProvider":true,')
+    w.write_raw_lit('"hoverProvider":true,')
+    w.write_raw_lit('"implementationProvider":true,')
+    w.write_raw_lit('"inlayHintProvider":true,')
+    w.write_raw_lit(
+        '"notebookDocumentSync":{"notebookSelector":[{"cells":[{"language":"mojo"}],"notebook":{"notebookType":"jupyter-notebook","scheme":"file"}}]},'
+    )
+    w.write_raw_lit('"positionEncoding":"utf-16",')
+    w.write_raw_lit('"referencesProvider":true,')
     w.write_raw_lit('"renameProvider":{"prepareProvider":true},')
-    w.write_raw_lit(
-        '"completionProvider":{"triggerCharacters":[".","("],"resolveProvider":true},'
-    )
-    w.write_raw_lit('"signatureHelpProvider":{"triggerCharacters":["(",","]},')
-    w.write_raw_lit('"semanticTokensProvider":{"legend":')
+    w.write_raw_lit('"selectionRangeProvider":true,')
+    w.write_raw_lit('"semanticTokensProvider":{"full":{"delta":true},"legend":')
     w.write_raw(encode_semantic_tokens_legend(legend))
-    w.write_raw_lit(',"range":true,"full":{"delta":true}},')
-    w.write_raw_lit(
-        '"diagnosticProvider":{"identifier":"mo-lsp","interFileDependencies":true,"workspaceDiagnostics":true}'
-    )
+    w.write_raw_lit(',"range":true},')
+    w.write_raw_lit('"signatureHelpProvider":{"triggerCharacters":["(",","]},')
+    w.write_raw_lit('"textDocumentSync":{"change":2,"openClose":true,"save":true}')
     w.write_raw_lit('},"serverInfo":{"name":')
     w.write_str(server_name)
     w.write_raw_lit(',"version":')
@@ -2034,38 +2038,47 @@ def _lsp_severity_code(sev: Severity) -> Int64:
     return 3
 
 
-def _write_diagnostic(mut w: JsonWriter, d: LspDiagnostic):
-    w.write_raw_lit('{"range":')
-    _write_range(w, d.range)
-    w.write_raw_lit(',"severity":')
-    w.write_int(_lsp_severity_code(d.severity))
-    if d.code.byte_length() > 0:
-        w.write_raw_lit(',"code":')
+def _write_diagnostic(
+    mut w: JsonWriter, d: LspDiagnostic, include_code: Bool = True
+):
+    w.write_raw_lit("{")
+    var first = True
+    if d.category.byte_length() > 0:
+        w.write_key("category", first=first)
+        first = False
+        w.write_str(d.category)
+    if include_code and d.code.byte_length() > 0:
+        w.write_key("code", first=first)
+        first = False
         w.write_str(d.code)
-    w.write_raw_lit(',"source":')
-    w.write_str(d.source if d.source.byte_length() > 0 else String("mo-lsp"))
-    w.write_raw_lit(',"message":')
+    w.write_key("message", first=first)
     w.write_str(d.message)
-    if len(d.tags) > 0:
-        w.write_raw_lit(',"tags":[')
-        for ti in range(len(d.tags)):
-            if ti > 0:
-                w.write_raw_lit(",")
-            w.write_int_val(d.tags[ti])
-        w.write_raw_lit("]")
+    w.write_raw_lit(',"range":')
+    _write_range(w, d.range)
     if len(d.notes) > 0:
         w.write_raw_lit(',"relatedInformation":[')
         for ni in range(len(d.notes)):
             if ni > 0:
                 w.write_raw_lit(",")
             ref note = d.notes[ni]
-            w.write_raw_lit('{"location":{"uri":')
-            w.write_str(fs_path_to_uri(note.file_path))
-            w.write_raw_lit(',"range":')
+            w.write_raw_lit('{"location":{"range":')
             _write_range(w, note.range)
+            w.write_raw_lit(',"uri":')
+            w.write_str(fs_path_to_uri(note.file_path))
             w.write_raw_lit('},"message":')
             w.write_str(note.message)
             w.write_raw_lit("}")
+        w.write_raw_lit("]")
+    w.write_raw_lit(',"severity":')
+    w.write_int(_lsp_severity_code(d.severity))
+    w.write_raw_lit(',"source":')
+    w.write_str(d.source if d.source.byte_length() > 0 else String("mojo"))
+    if len(d.tags) > 0:
+        w.write_raw_lit(',"tags":[')
+        for ti in range(len(d.tags)):
+            if ti > 0:
+                w.write_raw_lit(",")
+            w.write_int_val(d.tags[ti])
         w.write_raw_lit("]")
     w.write_raw_lit("}")
 
@@ -2074,19 +2087,20 @@ def encode_publish_diagnostics(
     uri: String,
     diags: List[LspDiagnostic],
     version: Optional[Int64] = None,
+    include_code: Bool = False,
 ) -> String:
     var w = JsonWriter(capacity=len(diags) * 160 + uri.byte_length() + 64)
-    w.write_raw_lit('{"uri":')
+    w.write_raw_lit('{"diagnostics":[')
+    for i in range(len(diags)):
+        if i > 0:
+            w.write_raw_lit(",")
+        _write_diagnostic(w, diags[i], include_code=include_code)
+    w.write_raw_lit('],"uri":')
     w.write_str(uri)
     if case .some(ver) = version:
         w.write_raw_lit(',"version":')
         w.write_int(ver)
-    w.write_raw_lit(',"diagnostics":[')
-    for i in range(len(diags)):
-        if i > 0:
-            w.write_raw_lit(",")
-        _write_diagnostic(w, diags[i])
-    w.write_raw_lit("]}")
+    w.write_raw_lit("}")
     return encode_notification("textDocument/publishDiagnostics", w^.take())
 
 
@@ -2373,29 +2387,39 @@ def encode_code_actions(actions: List[LspCodeAction]) -> String:
         if i > 0:
             w.write_raw_lit(",")
         ref a = actions[i]
-        w.write_raw_lit('{"title":')
-        w.write_str(a.title)
-        if a.kind.byte_length() > 0:
-            w.write_raw_lit(',"kind":')
-            w.write_str(a.kind)
-        if a.is_preferred:
-            w.write_raw_lit(',"isPreferred":true')
+        w.write_raw_lit("{")
+        var first = True
+        if a.command_name.byte_length() > 0:
+            w.write_key("command", first=first)
+            first = False
+            w.write_raw_lit('{"command":')
+            w.write_str(a.command_name)
+            w.write_raw_lit(',"title":')
+            w.write_str(a.command_title)
+            w.write_raw_lit("}")
         if len(a.diagnostics) > 0:
-            w.write_raw_lit(',"diagnostics":[')
+            w.write_key("diagnostics", first=first)
+            first = False
+            w.write_raw_lit("[")
             for di in range(len(a.diagnostics)):
                 if di > 0:
                     w.write_raw_lit(",")
                 _write_diagnostic(w, a.diagnostics[di])
             w.write_raw_lit("]")
         if case .some(ref edit) = a.edit:
-            w.write_raw_lit(',"edit":')
+            w.write_key("edit", first=first)
+            first = False
             _write_workspace_edit(w, edit)
-        if a.command_name.byte_length() > 0:
-            w.write_raw_lit(',"command":{"title":')
-            w.write_str(a.command_title)
-            w.write_raw_lit(',"command":')
-            w.write_str(a.command_name)
-            w.write_raw_lit("}")
+        if a.is_preferred:
+            w.write_key("isPreferred", first=first)
+            first = False
+            w.write_raw_lit("true")
+        if a.kind.byte_length() > 0:
+            w.write_key("kind", first=first)
+            first = False
+            w.write_str(a.kind)
+        w.write_key("title", first=first)
+        w.write_str(a.title)
         w.write_raw_lit("}")
     w.write_raw_lit("]")
     return w^.take()

@@ -14,7 +14,7 @@ Architectural invariants (`docs/v4/wave7_contracts.md`):
 # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp
 """
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional
 
 from mo_v4.base import (
     AnalysisResult,
@@ -25,8 +25,12 @@ from mo_v4.base import (
     IndeterminateReason,
 )
 from mo_v4.core_ir import OriginTable
+from mo_v4.lifetimes.access_contract import AccessContract
 from mo_v4.lifetimes.cfg import SemanticCFG, build_semantic_cfg
-from mo_v4.lifetimes.check_lifetimes import check_lifetimes_cfg
+from mo_v4.lifetimes.check_lifetimes import (
+    check_lifetimes_cfg,
+    check_lifetimes_cfg_with_contracts,
+)
 from mo_v4.lifetimes.init_deinit import (
     AsapDeinitPoint,
     VarLifeMeta,
@@ -79,13 +83,18 @@ def check_body_lifetimes(
         MatchExhaustivenessResult
     ](),
     line_index: Optional[FileLineIndex] = None,
+    fn_contract: AccessContract = AccessContract(),
+    callee_contracts: Dict[String, AccessContract] = Dict[
+        String, AccessContract
+    ](),
 ) -> AnalysisResult[LifetimeResult]:
     """Run the full Wave 7 lifetime pipeline on one `TypedBody` CoreIR region.
 
     1. Fork a query-local `BodyOriginArena` over read-only `base_origins`.
     2. Build `SemanticCFG` once directly from `body` CoreIR.
-    3. Run `check_lifetimes_cfg` (exclusivity, access contracts, interior
-       invalidation, escaping-reference checks).
+    3. Run `check_lifetimes_cfg` (or `check_lifetimes_cfg_with_contracts` when
+       `fn_contract` or `callee_contracts` is non-empty) for exclusivity,
+       access contracts, interior invalidation, and escaping-reference checks.
     4. Run `check_init_deinit_and_asap` (field-sensitive init/uninit/move/deinit,
        linear abandonment with `not Deinitable [else "..."]`, ASAP `__deinit__`
        schedule).
@@ -112,14 +121,27 @@ def check_body_lifetimes(
             IndeterminateReason.CANCELLED
         )
 
-    var check_diags = check_lifetimes_cfg(
-        result.cfg,
-        body,
-        local_origins,
-        strict_origins=opts.strict_origins,
-        strict_generic_exclusivity=opts.strict_generic_exclusivity,
-        line_index=line_index,
-    )
+    var check_diags: List[Diagnostic]
+    if not fn_contract.is_empty() or len(callee_contracts) > 0:
+        check_diags = check_lifetimes_cfg_with_contracts(
+            result.cfg,
+            body,
+            local_origins,
+            fn_contract,
+            callee_contracts,
+            strict_origins=opts.strict_origins,
+            strict_generic_exclusivity=opts.strict_generic_exclusivity,
+            line_index=line_index,
+        )
+    else:
+        check_diags = check_lifetimes_cfg(
+            result.cfg,
+            body,
+            local_origins,
+            strict_origins=opts.strict_origins,
+            strict_generic_exclusivity=opts.strict_generic_exclusivity,
+            line_index=line_index,
+        )
     if cancel.is_cancelled():
         return AnalysisResult[LifetimeResult].indeterminate(
             IndeterminateReason.CANCELLED

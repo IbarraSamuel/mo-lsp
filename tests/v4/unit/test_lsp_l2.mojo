@@ -783,19 +783,20 @@ def test_code_actions_and_match_quickfix() raises:
         String("file:///fix.mojo"), src, li, req, diags, tree, itree, interner
     )
 
-    # Check missing `match` cases quickfix inserts Green & Blue!
+    # Check missing `match` cases refactor action inserts Green & Blue (kind == "refactor")!
     var saw_match_fix = False
     for i in range(len(actions)):
-        if "Add missing match cases" in actions[i].title:
+        if actions[i].title == "Add missing cases":
             saw_match_fix = True
+            assert_equal(actions[i].kind, String("refactor"))
             var edit = actions[i].edit.value().copy()
             assert_true(len(edit.edits) == 1 and len(edit.edits[0]) == 1)
             var txt = edit.edits[0][0].new_text
             assert_true("case .Green:" in txt, "missing .Green in scaffold")
             assert_true("case .Blue:" in txt, "missing .Blue in scaffold")
             assert_false("case .Red:" in txt, "must not duplicate .Red")
-    assert_true(saw_match_fix, "expected missing match cases quickfix")
-    assert_true(_has_action_title_substr(actions, String("wildcard catch-all")))
+            assert_false(txt.endswith("\n"), "upstream scaffold omits trailing newline")
+    assert_true(saw_match_fix, "expected missing match cases refactor action")
     assert_true(_has_action_title_substr(actions, String("alias")))
     assert_true(_has_action_title_substr(actions, String("fn")))
     assert_true(_has_action_title_substr(actions, String("borrowed")))
@@ -806,13 +807,281 @@ def test_code_actions_and_match_quickfix() raises:
     assert_true(_has_action_title_substr(actions, String(".copy()")))
     assert_true(_has_action_title_substr(actions, String("^")))
 
-    # `only_kinds` filter excludes quickfixes when requesting `refactor`.
+    # `only_kinds: ["refactor"]` returns only the match refactor (excludes all quickfixes).
     var only_ref = List[String]()
     only_ref.append(String("refactor"))
-    var none_actions = compute_code_actions(
+    var ref_actions = compute_code_actions(
         String("file:///fix.mojo"), src, li, req, diags, tree, itree, interner, only_ref
     )
-    assert_equal(len(none_actions), 0, "refactor filter must exclude quickfix actions")
+    assert_equal(len(ref_actions), 1, "refactor filter must return only match refactor")
+    assert_equal(ref_actions[0].title, String("Add missing cases"))
+    assert_equal(ref_actions[0].kind, String("refactor"))
+
+
+def test_upstream_initialize_and_diagnostics() raises:
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+
+    var init_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":0,"method":"initialize",'
+            '"params":{"processId":123,"rootUri":"test:///workspace","capabilities":{},"trace":"off"}}'
+        )
+    )
+    assert_equal(len(init_out), 1)
+    assert_true(init_out[0].startswith('{"id":0,"jsonrpc":"2.0","result":'), init_out[0])
+    assert_true('"notebookDocumentSync"' in init_out[0], init_out[0])
+    assert_true('"notebookType":"jupyter-notebook"' in init_out[0], init_out[0])
+    assert_true('"scheme":"file"' in init_out[0], init_out[0])
+    assert_true('"language":"mojo"' in init_out[0], init_out[0])
+    assert_true('"textDocumentSync":{"change":2,"openClose":true,"save":true}' in init_out[0], init_out[0])
+    assert_true('"name":"mojo-lsp-server"' in init_out[0], init_out[0])
+    assert_false('"typeDefinitionProvider"' in init_out[0], init_out[0])
+    assert_false('"workspaceSymbolProvider"' in init_out[0], init_out[0])
+
+    # publishDiagnostics emits "diagnostics" before "uri" and "version".
+    var open_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///empty.mojo","languageId":"mojo","version":1,'
+            '"text":"def foo(flag: Bool):\\n    match flag:\\n    print(flag)\\n"}}}'
+        )
+    )
+    assert_equal(len(open_out), 1)
+    assert_true('"params":{"diagnostics":[{' in open_out[0], open_out[0])
+    assert_true('"category":"Parse Error"' in open_out[0], open_out[0])
+    assert_true(
+        "'match' statement must have at least one 'case' block" in open_out[0],
+        open_out[0],
+    )
+    assert_true('"source":"mojo"' in open_out[0], open_out[0])
+    assert_true('"uri":"test:///empty.mojo","version":1' in open_out[0], open_out[0])
+    assert_false('"code":' in open_out[0], open_out[0])
+
+    # Missing return diagnostic matches upstream diagnostics.test verbatim.
+    var open_mr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///foo.mojo","languageId":"mojo","version":1,'
+            '"text":"def foo() -> Int:\\n  var _i = 10"}}}'
+        )
+    )
+    assert_equal(len(open_mr), 1)
+    assert_true('"category":"Parse Error"' in open_mr[0], open_mr[0])
+    assert_false('"code":' in open_mr[0], open_mr[0])
+    assert_true(
+        '"message":"return expected at end of function with results"' in open_mr[0],
+        open_mr[0],
+    )
+    assert_true(
+        '"range":{"end":{"character":7,"line":0},"start":{"character":4,"line":0}}'
+        in open_mr[0],
+        open_mr[0],
+    )
+    assert_true('"severity":1,"source":"mojo"' in open_mr[0], open_mr[0])
+    assert_true('"uri":"test:///foo.mojo","version":1' in open_mr[0], open_mr[0])
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+    assert_equal(srv.exit_code, 0)
+
+
+def test_upstream_unused_value_quickfix_and_uri_match() raises:
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}')
+    )
+    # Opens test:///foo.mojo, requests codeAction with file:///foo.mojo!
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///foo.mojo","languageId":"mojo","version":1,'
+            '"text":"from std.simd import Int\\ndef foo():\\n Int()\\n"}}}'
+        )
+    )
+    var ca = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"file:///foo.mojo"},'
+            '"range":{"start":{"line":0,"character":8},"end":{"line":0,"character":10}},'
+            '"context":{"diagnostics":[{"range":{"start":{"line":2,"character":1},"end":{"line":2,"character":6}},'
+            '"message":"\'Int\' value is unused; assign to \'_\' to discard the result",'
+            '"severity":2,"source":"mojo"}],"only":["quickfix"],"triggerKind":1}}}'
+        )
+    )
+    assert_equal(len(ca), 1)
+    assert_true('"test:///foo.mojo"' in ca[0], ca[0])
+    assert_true('"newText":"_ = "' in ca[0], ca[0])
+    assert_true('"isPreferred":true' in ca[0], ca[0])
+    assert_true('"kind":"quickfix"' in ca[0], ca[0])
+    assert_true(
+        '"title":"\'Int\' value is unused; assign to \'_\' to discard the result"' in ca[0],
+        ca[0],
+    )
+    assert_false('"category"' in ca[0], ca[0])
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
+def test_upstream_match_exhaustiveness_and_styles() raises:
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}')
+    )
+
+    # 1. Optional[Int]: warning on line 1 col 4..9, refactor .none (no parens), no body hit.
+    var d_opt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///foo.mojo","languageId":"mojo","version":1,'
+            '"text":"def foo(x: Optional[Int]):\\n    match x:\\n    case .some(_):\\n        pass\\n"}}}'
+        )
+    )
+    assert_true(
+        "'match' is not exhaustive; missing case for 'none'" in d_opt[0], d_opt[0]
+    )
+    var ca_opt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///foo.mojo"},'
+            '"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},'
+            '"context":{"diagnostics":[{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},'
+            '"message":"\'match\' is not exhaustive; missing case for \'none\'","severity":2,"source":"mojo"}],"triggerKind":1}}}'
+        )
+    )
+    assert_true('"newText":"\\n    case .none:\\n        pass"' in ca_opt[0], ca_opt[0])
+    assert_true('"kind":"refactor"' in ca_opt[0], ca_opt[0])
+    assert_false('"quickfix"' in ca_opt[0], ca_opt[0])
+
+    # Cursor inside case body -> []
+    var ca_body = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///foo.mojo"},'
+            '"range":{"start":{"line":3,"character":8},"end":{"line":3,"character":8}},'
+            '"context":{"diagnostics":[],"triggerKind":1}}}'
+        )
+    )
+    assert_true('"result":[]' in ca_body[0], ca_body[0])
+
+    # 2. Union payload arities (.eof(), .word(_), .span(_, _))
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///union.mojo","languageId":"mojo","version":1,'
+            '"text":"union Tok:\\n    case eof()\\n    case word(String)\\n    case span(Int, Int)\\n\\ndef foo(t: Tok):\\n    match t:\\n    print(1)\\n"}}}'
+        )
+    )
+    var ca_u = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///union.mojo"},'
+            '"range":{"start":{"line":6,"character":4},"end":{"line":6,"character":9}},'
+            '"context":{"diagnostics":[],"only":["refactor"],"triggerKind":1}}}'
+        )
+    )
+    assert_true(
+        '\\n    case .eof():\\n        pass\\n    case .word(_):\\n        pass\\n    case .span(_, _):\\n        pass'
+        in ca_u[0],
+        ca_u[0],
+    )
+
+    # 3. Incomplete comptime match
+    var d_ct = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///comptime.mojo","languageId":"mojo","version":1,'
+            '"text":"def foo[flag: Bool]():\\n    comptime match flag:\\n"}}}'
+        )
+    )
+    assert_true(
+        "'match' statement must have at least one 'case' block" in d_ct[0], d_ct[0]
+    )
+    var ca_ct = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///comptime.mojo"},'
+            '"range":{"start":{"line":1,"character":16},"end":{"line":1,"character":16}},'
+            '"context":{"diagnostics":[],"triggerKind":1}}}'
+        )
+    )
+    assert_true(
+        '"newText":"\\n    case False:\\n        pass\\n    case True:\\n        pass"'
+        in ca_ct[0],
+        ca_ct[0],
+    )
+    assert_true('"character":24,"line":1' in ca_ct[0], ca_ct[0])
+
+    # 4. Large Tuple[Bool, Bool, Bool, Bool] capped at 8 cases
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///large.mojo","languageId":"mojo","version":1,'
+            '"text":"def foo(flags: Tuple[Bool, Bool, Bool, Bool]):\\n    match flags:\\n    print(flags)\\n"}}}'
+        )
+    )
+    var ca_lg = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///large.mojo"},'
+            '"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":11}},'
+            '"context":{"diagnostics":[],"only":["refactor"],"triggerKind":1}}}'
+        )
+    )
+    assert_true("case False, False, False, False:" in ca_lg[0], ca_lg[0])
+    assert_true("case False, True, True, True:" in ca_lg[0], ca_lg[0])
+    assert_false("case True, False, False, False:" in ca_lg[0], ca_lg[0])
+
+    # 5. Styles: same-line body, bare tuple, struct keyword patterns
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///styles.mojo","languageId":"mojo","version":1,'
+            '"text":"@fieldwise_init\\nstruct Flags:\\n    var a: Bool\\n    var b: Bool\\n\\ndef foo(flag: Bool, f: Flags):\\n    match flag:\\n        case True: pass\\n\\n    match flag, flag:\\n    case True, _: pass\\n\\n    match f:\\n    case Flags(a=True, b=True): pass\\n"}}}'
+        )
+    )
+    var ca_s1 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///styles.mojo"},'
+            '"range":{"start":{"line":6,"character":10},"end":{"line":6,"character":10}},'
+            '"context":{"diagnostics":[],"triggerKind":1}}}'
+        )
+    )
+    assert_true('"newText":"\\n        case False:\\n            pass"' in ca_s1[0], ca_s1[0])
+    var ca_s2 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///styles.mojo"},'
+            '"range":{"start":{"line":9,"character":10},"end":{"line":9,"character":10}},'
+            '"context":{"diagnostics":[],"triggerKind":1}}}'
+        )
+    )
+    assert_true(
+        '"newText":"\\n    case False, False:\\n        pass\\n    case False, True:\\n        pass"'
+        in ca_s2[0],
+        ca_s2[0],
+    )
+    var ca_s3 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"textDocument/codeAction","params":{'
+            '"textDocument":{"uri":"test:///styles.mojo"},'
+            '"range":{"start":{"line":12,"character":10},"end":{"line":12,"character":10}},'
+            '"context":{"diagnostics":[],"triggerKind":1}}}'
+        )
+    )
+    assert_true(
+        '"newText":"\\n    case Flags(a=False, b=False):\\n        pass\\n    case Flags(a=False, b=True):\\n        pass\\n    case Flags(a=True, b=False):\\n        pass"'
+        in ca_s3[0],
+        ca_s3[0],
+    )
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":9,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
 def test_server_l2_dispatch() raises:
@@ -993,5 +1262,8 @@ def main() raises:
     r.run("references_rename_and_highlight", test_references_rename_and_highlight)
     r.run("type_definition_and_implementation", test_type_definition_and_implementation)
     r.run("code_actions_and_match_quickfix", test_code_actions_and_match_quickfix)
+    r.run("upstream_initialize_and_diagnostics", test_upstream_initialize_and_diagnostics)
+    r.run("upstream_unused_value_quickfix_and_uri_match", test_upstream_unused_value_quickfix_and_uri_match)
+    r.run("upstream_match_exhaustiveness_and_styles", test_upstream_match_exhaustiveness_and_styles)
     r.run("server_l2_dispatch", test_server_l2_dispatch)
     r.finish()

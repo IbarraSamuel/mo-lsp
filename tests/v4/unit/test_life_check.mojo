@@ -19,6 +19,7 @@ from _harness import TestRunner, assert_equal, assert_false, assert_true
 from mo_v4.base import (
     DeclId,
     FileId,
+    FileLineIndex,
     SymId,
     TextSpan,
     TypeId,
@@ -39,6 +40,7 @@ from mo_v4.core_ir import (
     OriginRef,
     OriginTable,
     ParamExprId,
+    RegionId,
     TYPE_FLAG_MUT,
     TYPE_FLAG_NONE,
     ValueId,
@@ -50,13 +52,27 @@ from mo_v4.lifetimes.access_contract import (
     check_access_contract_origin,
     parse_accesses_contract,
 )
-from mo_v4.lifetimes.cfg import build_semantic_cfg
+from mo_v4.lifetimes.cfg import CfgTerminatorKind, build_semantic_cfg
 from mo_v4.lifetimes.check_lifetimes import (
     check_lifetimes_cfg,
     check_lifetimes_cfg_with_contracts,
 )
 from mo_v4.lifetimes.exclusivity import ExclusivityChecker
+from mo_v4.lifetimes.init_deinit import (
+    DestroyMode,
+    FieldLifeMeta,
+    LIFE_FLAG_CONSUME,
+    LIFE_FLAG_HAS_INIT,
+    VarLifeMeta,
+    check_init_deinit_and_asap,
+)
 from mo_v4.lifetimes.interior import InteriorOriginTracker
+from mo_v4.lifetimes.match_space import (
+    MatchCaseInput,
+    PatternSpace,
+    UnionVariantSpec,
+    check_match_exhaustiveness,
+)
 from mo_v4.lifetimes.origins import BodyOriginArena, create_interior_origin
 from mo_v4.sema_expr import LocalBinding, TypedBody
 
@@ -653,6 +669,331 @@ def test_indeterminate_suppression() raises:
     assert_equal(diags[0].code, String("E_ESCAPING_LOCAL_REF"))
 
 
+def _intern_simd_type(mut body: TypedBody) -> TypeId:
+    var rec = CoreTypeRecord()
+    rec.kind = CoreTypeKind.SIMD
+    return body.ir.types.intern(rec)
+
+
+def _intern_never_type(mut body: TypedBody) -> TypeId:
+    var rec = CoreTypeRecord()
+    rec.kind = CoreTypeKind.NEVER
+    return body.ir.types.intern(rec)
+
+
+def _add_typed_fn_decl(
+    mut body: TypedBody,
+    name: String,
+    conventions: List[ArgConvention],
+    arg_types: List[TypeId],
+    arg_names: List[String],
+    ret_type: TypeId = TypeId.INVALID,
+) -> DeclId:
+    var arg_start = UInt32(len(body.ir.args))
+    for i in range(len(conventions)):
+        var aname = body.ir.intern_str(arg_names[i])
+        _ = body.ir.add_arg(
+            ArgSpec(
+                name=aname,
+                type_id=arg_types[i],
+                convention=conventions[i],
+                flags=UInt8(0),
+                reserved=UInt16(0),
+                origin=OriginRef.INVALID,
+                default_expr=ParamExprId.INVALID,
+                index=UInt32(i),
+            )
+        )
+    var d = CoreDecl()
+    d.kind = CoreDeclKind.FN
+    d.name = body.ir.intern_str(name)
+    d.arg_start = arg_start
+    d.arg_count = UInt32(len(conventions))
+    d.return_type = ret_type
+    return body.ir.add_decl(d)
+
+
+def test_call_diag_lparen_span_and_imm_reg_simd() raises:
+    var base = _make_base_table()
+    var arena = BodyOriginArena(base)
+    var src = String("def f():\n    take_two(v, v)\n    mma(d_reg, a, b, d_reg)\n")
+    var li = FileLineIndex(src)
+    var body = TypedBody(FileId(UInt32(0)), "ex.mojo", UInt32(0), "f")
+    var int_ty = _intern_int_type(body)
+    var simd_ty = _intern_simd_type(body)
+    var v_sym = body.ir.intern_str("v")
+    var d_sym = body.ir.intern_str("d_reg")
+    var a_sym = body.ir.intern_str("a")
+    var b_sym = body.ir.intern_str("b")
+
+    var va = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=int_ty, name_sym=v_sym, span_start=UInt32(13), span_end=UInt32(14)),
+        List[ValueId](),
+        [int_ty],
+    )
+    var vv = body.ir.get_op_result(va, 0)
+    # "    take_two(v, v)" starts at byte 9; "take_two" starts at 13, '(' at 21 (line 2, col 13).
+    var fn_two = _add_fn_decl(body, "take_two", [ArgConvention.MUT, ArgConvention.MUT])
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_CALL, callee_decl=fn_two, name_sym=body.ir.intern_str("take_two"), span_start=UInt32(13), span_end=UInt32(27)),
+        [vv, vv],
+    )
+
+    # mma(mut d: SIMD, a: SIMD, b: SIMD, c: SIMD) -> c is ImmReg, must NOT alias mut d.
+    var da = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=simd_ty, name_sym=d_sym, span_start=UInt32(32), span_end=UInt32(37)),
+        List[ValueId](),
+        [simd_ty],
+    )
+    var aa = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=simd_ty, name_sym=a_sym, span_start=UInt32(39), span_end=UInt32(40)),
+        List[ValueId](),
+        [simd_ty],
+    )
+    var ba = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=simd_ty, name_sym=b_sym, span_start=UInt32(42), span_end=UInt32(43)),
+        List[ValueId](),
+        [simd_ty],
+    )
+    var dv = body.ir.get_op_result(da, 0)
+    var av = body.ir.get_op_result(aa, 0)
+    var bv = body.ir.get_op_result(ba, 0)
+    var mma_convs = List[ArgConvention]()
+    mma_convs.append(ArgConvention.MUT)
+    mma_convs.append(ArgConvention.READ)
+    mma_convs.append(ArgConvention.READ)
+    mma_convs.append(ArgConvention.READ)
+    var mma_tys = List[TypeId]()
+    mma_tys.append(simd_ty)
+    mma_tys.append(simd_ty)
+    mma_tys.append(simd_ty)
+    mma_tys.append(simd_ty)
+    var mma_names = List[String]()
+    mma_names.append(String("d"))
+    mma_names.append(String("a"))
+    mma_names.append(String("b"))
+    mma_names.append(String("c"))
+    var fn_mma = _add_typed_fn_decl(body, "mma", mma_convs, mma_tys, mma_names)
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_CALL, callee_decl=fn_mma, name_sym=body.ir.intern_str("mma"), span_start=UInt32(32), span_end=UInt32(55)),
+        [dv, av, bv, dv],
+    )
+
+    var cfg = build_semantic_cfg(body)
+    var diags = check_lifetimes_cfg(cfg, body, arena, line_index=Optional(li^))
+    assert_equal(len(diags), 1, "expected only take_two conflict, not ImmReg SIMD mma")
+    assert_equal(diags[0].code, String("E_EXCLUSIVITY_CONFLICT"))
+    assert_equal(diags[0].span.line, UInt32(2))
+    assert_equal(diags[0].span.col, UInt32(13), "exclusivity diag must point at '(' token")
+
+
+def test_subscript_overlap_and_contract_root_rewrite() raises:
+    # Subscript element vs container overlaps; distinct indices remain disjoint.
+    var ex = ExclusivityChecker(callee_name="mutate_two")
+    assert_true(ex.check_place_access(Optional(UInt32(0)), "tuple[0]", True, _span("t.mojo", 0, 8), "a"))
+    assert_true(ex.check_place_access(Optional(UInt32(1)), "tuple[1]", True, _span("t.mojo", 10, 18), "b"))
+    assert_equal(len(ex.violations), 0)
+
+    ex.reset_for_call("mutate_two")
+    assert_true(ex.check_place_access(Optional(UInt32(0)), "tuple", True, _span("t.mojo", 0, 5), "a"))
+    assert_false(ex.check_place_access(Optional(UInt32(1)), "tuple[0]", True, _span("t.mojo", 7, 15), "b"))
+    assert_equal(len(ex.violations), 1)
+
+    # Contract root rewriting: read_first_field(fields, fields.a) conflicts on fields.a,
+    # whereas read_first_field(fields, fields.b) is disjoint.
+    var contract = parse_accesses_contract("__accesses(imm value.a)")
+    var ex_ok = ExclusivityChecker(callee_name="read_first_field")
+    assert_true(ex_ok.check_contract_filtered_arg(contract, UInt32(0), "fields", AccessKind.MUT, _span("t.mojo", 0, 6), "value"))
+    assert_true(ex_ok.check_contract_filtered_arg(contract, UInt32(1), "fields.b", AccessKind.MUT, _span("t.mojo", 8, 16), "other"))
+    assert_equal(len(ex_ok.violations), 0)
+
+    var ex_bad = ExclusivityChecker(callee_name="read_first_field")
+    assert_true(ex_bad.check_contract_filtered_arg(contract, UInt32(0), "fields", AccessKind.MUT, _span("t.mojo", 0, 6), "value"))
+    assert_false(ex_bad.check_contract_filtered_arg(contract, UInt32(1), "fields.a", AccessKind.MUT, _span("t.mojo", 8, 16), "other"))
+    assert_equal(len(ex_bad.violations), 1)
+
+    # Interior invalidation rewrites formal root (`x.first` -> `lists.first`).
+    var base = _make_base_table()
+    var arena = BodyOriginArena(base)
+    var o1 = arena.intern_binding(OriginMutability.MUT, UInt32(20), UInt32(0))
+    var i1 = create_interior_origin(arena.table, o1, SymId(UInt32(21)), UInt32(0), OriginMutability.MUT)
+    var o2 = arena.intern_binding(OriginMutability.MUT, UInt32(22), UInt32(1))
+    var i2 = create_interior_origin(arena.table, o2, SymId(UInt32(23)), UInt32(0), OriginMutability.MUT)
+    var tracker = InteriorOriginTracker()
+    tracker.bind_ref("r1", tracker.register_interior(i1, o1, 'lists.first["element"]', "lists.first"))
+    tracker.bind_ref("r2", tracker.register_interior(i2, o2, 'lists.second["element"]', "lists.second"))
+    var mut_x_first = parse_accesses_contract("__accesses(mut x.first)")
+    tracker.invalidate_for_call_arg(mut_x_first, "lists", True, OpId(UInt32(1)), _span("t.mojo", 1, 10), "x")
+    assert_true(tracker.is_binding_invalidated("r1"))
+    assert_true(tracker.is_binding_valid("r2"))
+
+
+def test_diverging_calls_and_partial_move_dtor() raises:
+    # 1. abort() terminates the err branch so post-if take does not double-deinit.
+    var body = TypedBody(FileId(UInt32(0)), "view.mojo", UInt32(0), "get")
+    var int_ty = _intern_int_type(body)
+    var never_ty = _intern_never_type(body)
+    var res_sym = body.ir.intern_str("res")
+    var abort_sym = body.ir.intern_str("abort")
+    var tok_sym = body.ir.intern_str("tok")
+    _ = body.record_binding(LocalBinding(res_sym, "res", int_ty, "Result", is_mut=True))
+    _ = body.record_binding(LocalBinding(tok_sym, "tok", int_ty, "Token", is_mut=True))
+
+    var metas = List[VarLifeMeta]()
+    metas.append(VarLifeMeta(name=String("res"), type_name=String("Result"), destroy_mode=DestroyMode.EXPLICIT))
+    metas.append(VarLifeMeta(name=String("tok"), type_name=String("Token"), destroy_mode=DestroyMode.LINEAR_NON_DEINITABLE))
+
+    var then_reg = body.ir.new_region()
+    var then_blk = body.ir.new_block(then_reg)
+    var else_reg = body.ir.new_region()
+    _ = body.ir.new_block(else_reg)
+    var regs = List[RegionId]()
+    regs.append(then_reg)
+    regs.append(else_reg)
+
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=int_ty, name_sym=res_sym, span_start=UInt32(0), span_end=UInt32(10), flags=LIFE_FLAG_HAS_INIT),
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=int_ty, name_sym=tok_sym, span_start=UInt32(11), span_end=UInt32(20), flags=LIFE_FLAG_HAS_INIT),
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.HLCF_RUNTIME_IF, span_start=UInt32(21), span_end=UInt32(40)),
+        List[ValueId](),
+        List[TypeId](),
+        regs,
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_REF, type_id=int_ty, name_sym=res_sym, span_start=UInt32(41), span_end=UInt32(45), flags=LIFE_FLAG_CONSUME),
+    )
+    # In then-branch: consume res, then call abort() (Never-returning).
+    _ = body.emit_op(
+        then_blk,
+        CoreOp.make(CoreOpKind.LIT_REF, type_id=int_ty, name_sym=res_sym, span_start=UInt32(25), span_end=UInt32(29), flags=LIFE_FLAG_CONSUME),
+    )
+    _ = body.emit_op(
+        then_blk,
+        CoreOp.make(CoreOpKind.LIT_CALL, type_id=never_ty, name_sym=abort_sym, span_start=UInt32(30), span_end=UInt32(37)),
+    )
+    var cfg = build_semantic_cfg(body)
+    var saw_unreachable = False
+    for bi in range(cfg.block_count()):
+        if cfg.blocks[bi].terminator.kind == CfgTerminatorKind.UNREACHABLE:
+            saw_unreachable = True
+    assert_true(saw_unreachable, "abort() must emit UNREACHABLE CFG terminator")
+
+    var ires = check_init_deinit_and_asap(cfg, body, metas)
+    for di in range(len(ires.diagnostics)):
+        assert_false(ires.diagnostics[di].code == "E_DOUBLE_DEINIT", "aborted branch must not cause E_DOUBLE_DEINIT")
+        assert_false(ires.diagnostics[di].code == "E_USE_AFTER_MOVE", "aborted branch must not cause E_USE_AFTER_MOVE")
+
+    # 2. Partial move out of whole-destructible struct emits E_PARTIAL_MOVE_DTOR.
+    var pbody = TypedBody(FileId(UInt32(0)), "pm.mojo", UInt32(0), "main")
+    var str_ty = _intern_int_type(pbody)
+    var p_sym = pbody.ir.intern_str("p")
+    var pa_sym = pbody.ir.intern_str("p.a")
+    var p_fields = List[FieldLifeMeta]()
+    p_fields.append(FieldLifeMeta(String("a"), DestroyMode.EXPLICIT))
+    p_fields.append(FieldLifeMeta(String("b"), DestroyMode.EXPLICIT))
+    var p_metas = List[VarLifeMeta]()
+    p_metas.append(
+        VarLifeMeta(
+            name=String("p"),
+            type_name=String("PairStr"),
+            destroy_mode=DestroyMode.EXPLICIT,
+            fields=p_fields,
+            decl_span=_span("pm.mojo", 10, 20, 11, 20),
+        )
+    )
+    _ = pbody.emit_op(
+        pbody.entry_block,
+        CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=str_ty, name_sym=p_sym, span_start=UInt32(0), span_end=UInt32(10), flags=LIFE_FLAG_HAS_INIT),
+    )
+    _ = pbody.emit_op(
+        pbody.entry_block,
+        CoreOp.make(CoreOpKind.LIT_REF, type_id=str_ty, name_sym=pa_sym, span_start=UInt32(12), span_end=UInt32(16), flags=LIFE_FLAG_CONSUME),
+    )
+    var pcfg = build_semantic_cfg(pbody)
+    var pres = check_init_deinit_and_asap(pcfg, pbody, p_metas)
+    assert_equal(len(pres.diagnostics), 1)
+    assert_equal(pres.diagnostics[0].code, String("E_PARTIAL_MOVE_DTOR"))
+    assert_equal(
+        pres.diagnostics[0].message,
+        String("field 'p.a' destroyed out of the middle of a value, preventing the overall value from being destroyed"),
+    )
+
+
+def test_match_union_and_unreachable_messages() raises:
+    var sp = _span("match_union.mojo", 0, 10, 10, 5)
+    var variants = List[UnionVariantSpec]()
+    variants.append(UnionVariantSpec(String("eof"), 0))
+    variants.append(UnionVariantSpec(String("word"), 1))
+    variants.append(UnionVariantSpec(String("span"), 2))
+    var tok_space = PatternSpace.union_space(String("Tok"), variants)
+
+    # Qualified ctor Tok.span(a, _) and bare binding .word(w) cover all variants.
+    var full_cases = List[MatchCaseInput]()
+    full_cases.append(MatchCaseInput.from_text(String(".eof()")))
+    full_cases.append(MatchCaseInput.from_text(String(".word(w)")))
+    full_cases.append(MatchCaseInput.from_text(String(".span(0, b)")))
+    full_cases.append(MatchCaseInput.from_text(String("Tok.span(a, _)")))
+    var full_res = check_match_exhaustiveness(tok_space, full_cases, match_span=sp)
+    assert_true(full_res.is_exhaustive)
+    assert_equal(len(full_res.diagnostics), 0)
+
+    # Duplicate ctor before full coverage emits specific message.
+    var dup_cases = List[MatchCaseInput]()
+    dup_cases.append(MatchCaseInput.from_text(String(".eof()")))
+    dup_cases.append(MatchCaseInput.from_text(String(".eof()")))
+    var dup_res = check_match_exhaustiveness(tok_space, dup_cases, match_span=sp)
+    assert_equal(len(dup_res.unreachable_arm_indices), 1)
+    assert_equal(
+        dup_res.diagnostics[0].message,
+        String("case is unreachable; 'eof' is already covered by a previous case"),
+    )
+
+    # Product witness omits leading dots and parens (matches ExprPatterns.cpp:2579-2591).
+    var pair_elems = List[PatternSpace]()
+    pair_elems.append(tok_space.copy())
+    pair_elems.append(tok_space.copy())
+    var pair_cases = List[MatchCaseInput]()
+    pair_cases.append(MatchCaseInput.from_text(String(".eof(), .eof()")))
+    var pair_res = check_match_exhaustiveness(
+        PatternSpace.tuple_space(pair_elems), pair_cases, match_span=sp
+    )
+    assert_false(pair_res.is_exhaustive)
+    assert_equal(
+        pair_res.diagnostics[0].message,
+        String(
+            "'match' is not exhaustive; missing cases for 'eof, word', 'eof, span',"
+            " 'word, eof', 'word, word', 'word, span', 'span, eof', 'span, word',"
+            " and 'span, span'"
+        ),
+    )
+
+    # Duplicate literal emits specific message.
+    var lit_cases = List[MatchCaseInput]()
+    lit_cases.append(MatchCaseInput.from_text(String("0")))
+    lit_cases.append(MatchCaseInput.from_text(String("0")))
+    var lit_res = check_match_exhaustiveness(
+        PatternSpace.int_space(), lit_cases, match_span=sp
+    )
+    assert_equal(
+        lit_res.diagnostics[0].message,
+        String("case is unreachable; '0' is already covered by a previous case"),
+    )
+
+
 def main() raises:
     var filter = String("")
     var args = argv()
@@ -667,4 +1008,8 @@ def main() raises:
     runner.run("access_contract_violations", test_access_contract_violations)
     runner.run("escaping_local_ref", test_escaping_local_ref)
     runner.run("indeterminate_suppression", test_indeterminate_suppression)
+    runner.run("call_diag_lparen_span_and_imm_reg_simd", test_call_diag_lparen_span_and_imm_reg_simd)
+    runner.run("subscript_overlap_and_contract_root_rewrite", test_subscript_overlap_and_contract_root_rewrite)
+    runner.run("diverging_calls_and_partial_move_dtor", test_diverging_calls_and_partial_move_dtor)
+    runner.run("match_union_and_unreachable_messages", test_match_union_and_unreachable_messages)
     runner.finish()

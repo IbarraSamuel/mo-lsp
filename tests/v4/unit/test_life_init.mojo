@@ -1,6 +1,6 @@
 """Wave 7 unit tests for `init_deinit`, `match_space`, and `pipeline`."""
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional
 
 from _harness import (
     TestRunner,
@@ -26,6 +26,10 @@ from mo_v4.core_ir import (
     ValueId,
 )
 from mo_v4.lifetimes import (
+    AccessContract,
+    AccessKind,
+    AsapDeinitPoint,
+    CfgTerminatorKind,
     DestroyMode,
     FieldLifeMeta,
     InitBitvectorState,
@@ -45,6 +49,10 @@ from mo_v4.lifetimes import (
     check_file_lifetimes,
     check_init_deinit_and_asap,
     check_match_exhaustiveness,
+)
+from mo_v4.lifetimes.cfg import (
+    LIFE_FLAG_INFINITE_LOOP,
+    LIFE_FLAG_TRY_HAS_FINALLY,
 )
 from mo_v4.sema_expr import LocalBinding, TypedBody
 
@@ -810,6 +818,565 @@ def body_empty() -> TypedBody:
     )
 
 
+def _test_getattr_unrelated_field_same_name_local() raises:
+    # Mirrors syntax_features.mojo:576:
+    #   var line = line_index.utf16_pos(src, end_byte).line
+    var body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("syntax_features.mojo"),
+        body_name=String("_block_last_nonblank_line"),
+    )
+    var sym_line = body.ir.intern_str("line")
+    var int_ty = TypeId(UInt32(1))
+    _ = body.record_binding(
+        LocalBinding(sym_line, String("line"), int_ty, String("UInt32"))
+    )
+    # 1. Unrelated call returning a temporary with no local slot.
+    var call_op = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_CALL,
+            type_id=int_ty,
+            span_start=UInt32(10),
+            span_end=UInt32(30),
+        ),
+        List[ValueId](),
+        [int_ty],
+    )
+    var call_val = body.ir.get_op_result(call_op, 0)
+    # 2. `.line` field access on that temporary (base invalid, len(operands) == 1).
+    var ga_op = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_GETATTR,
+            type_id=int_ty,
+            name_sym=sym_line,
+            span_start=UInt32(10),
+            span_end=UInt32(35),
+        ),
+        [call_val],
+        [int_ty],
+    )
+    var ga_val = body.ir.get_op_result(ga_op, 0)
+    # 3. Also test bare `.line` with len(operands) == 0 (must not match local `line`).
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_GETATTR,
+            type_id=int_ty,
+            name_sym=sym_line,
+            span_start=UInt32(36),
+            span_end=UInt32(41),
+        ),
+        List[ValueId](),
+        [int_ty],
+    )
+    # 4. Initialize `var line = <ga_val>`.
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_ALLOCA,
+            type_id=int_ty,
+            name_sym=sym_line,
+            span_start=UInt32(0),
+            span_end=UInt32(35),
+            flags=LIFE_FLAG_HAS_INIT,
+        ),
+        [ga_val],
+    )
+    # 5. Read initialized `line`.
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_LOAD,
+            type_id=int_ty,
+            name_sym=sym_line,
+            span_start=UInt32(45),
+            span_end=UInt32(49),
+        ),
+    )
+
+    var cfg = build_semantic_cfg(body)
+    var res = check_init_deinit_and_asap(cfg, body)
+    assert_false(
+        _has_code(res.diagnostics, String("E_USE_UNINIT")),
+        "unrelated .line getattr must not alias uninitialized local `line`",
+    )
+
+
+def _test_infinite_while_init_before_break() raises:
+    # Mirrors grouped_matmul_tile_scheduler.mojo:243-273 & sm90/mha.mojo:1854-1874.
+    var body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("sched.mojo"),
+        body_name=String("next"),
+    )
+    var sym_x = body.ir.intern_str("x")
+    var int_ty = TypeId(UInt32(1))
+    _ = body.record_binding(
+        LocalBinding(sym_x, String("x"), int_ty, String("UInt32"), is_mut=True)
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_ALLOCA,
+            type_id=int_ty,
+            name_sym=sym_x,
+            span_start=UInt32(0),
+            span_end=UInt32(8),
+            flags=LIFE_FLAG_NO_INIT,
+        ),
+    )
+    var loop_reg = body.ir.new_region()
+    var loop_blk = body.ir.new_block(loop_reg)
+    var lregs = List[RegionId]()
+    lregs.append(loop_reg)
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.HLCF_RUNTIME_WHILE,
+            span_start=UInt32(10),
+            span_end=UInt32(40),
+            flags=LIFE_FLAG_INFINITE_LOOP,
+        ),
+        List[ValueId](),
+        List[TypeId](),
+        lregs,
+    )
+    # Use x after loop exits via break.
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_LOAD,
+            type_id=int_ty,
+            name_sym=sym_x,
+            span_start=UInt32(45),
+            span_end=UInt32(46),
+        ),
+    )
+    # Inside while True: initialize x, then if cond: break.
+    _ = body.emit_op(
+        loop_blk,
+        CoreOp.make(
+            CoreOpKind.LIT_STORE,
+            type_id=int_ty,
+            name_sym=sym_x,
+            span_start=UInt32(15),
+            span_end=UInt32(22),
+        ),
+    )
+    var then_reg = body.ir.new_region()
+    var then_blk = body.ir.new_block(then_reg)
+    var else_reg = body.ir.new_region()
+    _ = body.ir.new_block(else_reg)
+    var iregs = List[RegionId]()
+    iregs.append(then_reg)
+    iregs.append(else_reg)
+    _ = body.emit_op(
+        loop_blk,
+        CoreOp.make(
+            CoreOpKind.HLCF_RUNTIME_IF,
+            span_start=UInt32(24),
+            span_end=UInt32(36),
+        ),
+        List[ValueId](),
+        List[TypeId](),
+        iregs,
+    )
+    _ = body.emit_op(
+        then_blk,
+        CoreOp.make(
+            CoreOpKind.HLCF_BREAK,
+            span_start=UInt32(28),
+            span_end=UInt32(33),
+        ),
+    )
+
+    var cfg = build_semantic_cfg(body)
+    var res = check_init_deinit_and_asap(cfg, body)
+    assert_false(
+        _has_code(res.diagnostics, String("E_USE_UNINIT")),
+        "while True with init before break must not emit E_USE_UNINIT",
+    )
+
+    # Also verify no-break infinite while marks after_bb dead.
+    var nb_body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("spin.mojo"),
+        body_name=String("spin"),
+    )
+    var nb_reg = nb_body.ir.new_region()
+    _ = nb_body.ir.new_block(nb_reg)
+    var nb_regs = List[RegionId]()
+    nb_regs.append(nb_reg)
+    _ = nb_body.emit_op(
+        nb_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.HLCF_RUNTIME_WHILE,
+            span_start=UInt32(0),
+            span_end=UInt32(10),
+            flags=LIFE_FLAG_INFINITE_LOOP,
+        ),
+        List[ValueId](),
+        List[TypeId](),
+        nb_regs,
+    )
+    var load_op = nb_body.emit_op(
+        nb_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_CALL,
+            span_start=UInt32(15),
+            span_end=UInt32(20),
+        ),
+    )
+    var nb_cfg = build_semantic_cfg(nb_body)
+    var after_bid = nb_cfg.find_block_for_op(load_op)
+    assert_true(nb_cfg.is_dead(after_bid), "after_bb of no-break while True must be dead")
+    assert_false(nb_cfg.is_reachable(after_bid), "after_bb of no-break while True must be unreachable")
+
+
+def _test_partial_move_dtor_and_explicit_drop() raises:
+    var ty_s = TypeId(UInt32(10))
+    var ty_f = TypeId(UInt32(11))
+
+    # 1. Default memberwise struct (DestroyMode.TRIVIAL) moving one field is valid.
+    var mw_body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("mw.mojo"),
+        body_name=String("f"),
+    )
+    var mw_p = mw_body.ir.intern_str("p")
+    var mw_pa = mw_body.ir.intern_str("p.a")
+    var mw_fields = List[FieldLifeMeta]()
+    mw_fields.append(FieldLifeMeta(String("a"), DestroyMode.EXPLICIT))
+    mw_fields.append(FieldLifeMeta(String("b"), DestroyMode.EXPLICIT))
+    var mw_metas = List[VarLifeMeta]()
+    mw_metas.append(
+        VarLifeMeta(
+            name=String("p"),
+            type_name=String("PairMemberwise"),
+            destroy_mode=DestroyMode.TRIVIAL,
+            fields=mw_fields,
+        )
+    )
+    _ = mw_body.emit_op(
+        mw_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_ALLOCA,
+            type_id=ty_s,
+            name_sym=mw_p,
+            flags=LIFE_FLAG_HAS_INIT,
+        ),
+    )
+    _ = mw_body.emit_op(
+        mw_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_REF,
+            type_id=ty_f,
+            name_sym=mw_pa,
+            flags=LIFE_FLAG_CONSUME,
+        ),
+    )
+    var mw_res = check_init_deinit_and_asap(
+        build_semantic_cfg(mw_body), mw_body, mw_metas
+    )
+    assert_false(
+        _has_code(mw_res.diagnostics, String("E_PARTIAL_MOVE_DTOR")),
+        "default memberwise struct must allow partial move",
+    )
+
+    # 2. Explicit __deinit__/__del__ struct moving one field emits E_PARTIAL_MOVE_DTOR.
+    var ex_body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("ex.mojo"),
+        body_name=String("f"),
+    )
+    var ex_p = ex_body.ir.intern_str("p")
+    var ex_pa = ex_body.ir.intern_str("p.a")
+    var ex_fields = List[FieldLifeMeta]()
+    ex_fields.append(FieldLifeMeta(String("a"), DestroyMode.EXPLICIT))
+    ex_fields.append(FieldLifeMeta(String("b"), DestroyMode.EXPLICIT))
+    var ex_metas = List[VarLifeMeta]()
+    ex_metas.append(
+        VarLifeMeta(
+            name=String("p"),
+            type_name=String("PairExplicit"),
+            destroy_mode=DestroyMode.EXPLICIT,
+            fields=ex_fields,
+        )
+    )
+    _ = ex_body.emit_op(
+        ex_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_ALLOCA,
+            type_id=ty_s,
+            name_sym=ex_p,
+            flags=LIFE_FLAG_HAS_INIT,
+        ),
+    )
+    _ = ex_body.emit_op(
+        ex_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_REF,
+            type_id=ty_f,
+            name_sym=ex_pa,
+            flags=LIFE_FLAG_CONSUME,
+        ),
+    )
+    var ex_res = check_init_deinit_and_asap(
+        build_semantic_cfg(ex_body), ex_body, ex_metas
+    )
+    assert_true(
+        _has_code(ex_res.diagnostics, String("E_PARTIAL_MOVE_DTOR")),
+        "explicit __del__/__deinit__ struct must reject partial move",
+    )
+
+    # 3. Mirrors device_graph.mojo:2343: explicit __deinit__ struct reading only
+    #    self._handle must NOT trigger field-level ASAP deinit / E_PARTIAL_MOVE_DTOR.
+    var dg_body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("device_graph.mojo"),
+        body_name=String("instantiate"),
+    )
+    var dg_self = dg_body.ir.intern_str("self")
+    var dg_handle = dg_body.ir.intern_str("self._handle")
+    var dg_fields = List[FieldLifeMeta]()
+    dg_fields.append(FieldLifeMeta(String("_handle"), DestroyMode.TRIVIAL))
+    dg_fields.append(FieldLifeMeta(String("_ctx"), DestroyMode.TRIVIAL))
+    var dg_metas = List[VarLifeMeta]()
+    dg_metas.append(
+        VarLifeMeta(
+            name=String("self"),
+            type_name=String("LegacyDeviceGraphBuilder"),
+            destroy_mode=DestroyMode.EXPLICIT,
+            fields=dg_fields,
+            initially_initialized=True,
+        )
+    )
+    _ = dg_body.emit_op(
+        dg_body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_f, name_sym=dg_handle),
+    )
+    _ = dg_body.emit_op(
+        dg_body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_RETURN),
+    )
+    var dg_res = check_init_deinit_and_asap(
+        build_semantic_cfg(dg_body), dg_body, dg_metas
+    )
+    assert_equal(len(dg_res.diagnostics), 0, "device_graph read-only field must not emit E_PARTIAL_MOVE_DTOR")
+    assert_equal(len(dg_res.asap_deinit_points), 1, "expected whole-object ASAP deinit for self")
+    assert_equal(dg_res.asap_deinit_points[0].field_name, String(""))
+
+    # 4. Mirrors _swisstable.mojo:463: explicit LIT_DROP after last read must NOT
+    #    be preceded by premature ASAP deinit (0 E_DOUBLE_DEINIT).
+    var sw_body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("_swisstable.mojo"),
+        body_name=String("deinit_with"),
+    )
+    var sw_self = sw_body.ir.intern_str("self")
+    var sw_fields = List[FieldLifeMeta]()
+    sw_fields.append(FieldLifeMeta(String("_ctrl"), DestroyMode.TRIVIAL))
+    sw_fields.append(FieldLifeMeta(String("_slots"), DestroyMode.TRIVIAL))
+    var sw_metas = List[VarLifeMeta]()
+    sw_metas.append(
+        VarLifeMeta(
+            name=String("self"),
+            type_name=String("SwissTable"),
+            destroy_mode=DestroyMode.EXPLICIT,
+            fields=sw_fields,
+            initially_initialized=True,
+        )
+    )
+    _ = sw_body.emit_op(
+        sw_body.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_s, name_sym=sw_self),
+    )
+    _ = sw_body.emit_op(
+        sw_body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_DROP,
+            type_id=ty_s,
+            name_sym=sw_self,
+            flags=LIFE_FLAG_EXPLICIT_DEINIT,
+        ),
+    )
+    var sw_res = check_init_deinit_and_asap(
+        build_semantic_cfg(sw_body), sw_body, sw_metas
+    )
+    assert_false(
+        _has_code(sw_res.diagnostics, String("E_DOUBLE_DEINIT")),
+        "explicit LIT_DROP after last read must not emit E_DOUBLE_DEINIT",
+    )
+    _ = dg_self
+
+
+def _build_try_finally_body(inner_flags: UInt8) -> TypedBody:
+    # Mirrors unix.mojo:666-673 / 684-709:
+    #   try: ...
+    #   except e:
+    #     try: fd^.close()
+    #     finally: raise e
+    #   return fd^
+    var body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("unix.mojo"),
+        body_name=String("accept_socket"),
+    )
+    var sym_fd = body.ir.intern_str("fd")
+    var ty = TypeId(UInt32(1))
+    _ = body.record_binding(
+        LocalBinding(sym_fd, String("fd"), ty, String("FileDescriptor"), is_mut=True)
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_ALLOCA,
+            type_id=ty,
+            name_sym=sym_fd,
+            flags=LIFE_FLAG_HAS_INIT,
+        ),
+    )
+    var outer_try_reg = body.ir.new_region()
+    _ = body.ir.new_block(outer_try_reg)
+    var outer_exc_reg = body.ir.new_region()
+    var outer_exc_blk = body.ir.new_block(outer_exc_reg)
+    var outer_regs = List[RegionId]()
+    outer_regs.append(outer_try_reg)
+    outer_regs.append(outer_exc_reg)
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(CoreOpKind.HLCF_TRY),
+        List[ValueId](),
+        List[TypeId](),
+        outer_regs,
+    )
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_LOAD,
+            type_id=ty,
+            name_sym=sym_fd,
+            flags=LIFE_FLAG_CONSUME,
+        ),
+    )
+    var inner_try_reg = body.ir.new_region()
+    var inner_try_blk = body.ir.new_block(inner_try_reg)
+    var inner_fin_reg = body.ir.new_region()
+    var inner_fin_blk = body.ir.new_block(inner_fin_reg)
+    var inner_regs = List[RegionId]()
+    inner_regs.append(inner_try_reg)
+    inner_regs.append(inner_fin_reg)
+    _ = body.emit_op(
+        outer_exc_blk,
+        CoreOp.make(CoreOpKind.HLCF_TRY, flags=inner_flags),
+        List[ValueId](),
+        List[TypeId](),
+        inner_regs,
+    )
+    _ = body.emit_op(
+        inner_try_blk,
+        CoreOp.make(
+            CoreOpKind.LIT_DROP,
+            type_id=ty,
+            name_sym=sym_fd,
+            flags=LIFE_FLAG_EXPLICIT_DEINIT,
+        ),
+    )
+    _ = body.emit_op(
+        inner_fin_blk,
+        CoreOp.make(CoreOpKind.HLCF_RAISE),
+    )
+    return body^
+
+
+def _test_try_finally_raise() raises:
+    var metas = List[VarLifeMeta]()
+    metas.append(
+        VarLifeMeta(
+            name=String("fd"),
+            type_name=String("FileDescriptor"),
+            destroy_mode=DestroyMode.EXPLICIT,
+        )
+    )
+    # With LIFE_FLAG_TRY_HAS_FINALLY: finally raises, so outer except never falls through.
+    var fin_body = _build_try_finally_body(LIFE_FLAG_TRY_HAS_FINALLY)
+    var fin_cfg = build_semantic_cfg(fin_body)
+    var fin_res = check_init_deinit_and_asap(fin_cfg, fin_body, metas)
+    assert_false(
+        _has_code(fin_res.diagnostics, String("E_USE_AFTER_MOVE")),
+        "try/finally: raise must not leak destroyed fd into continuation",
+    )
+
+    # Without LIFE_FLAG_TRY_HAS_FINALLY (try/except: raise): normal path can fall through.
+    var exc_body = _build_try_finally_body(UInt8(0))
+    var exc_cfg = build_semantic_cfg(exc_body)
+    var exc_res = check_init_deinit_and_asap(exc_cfg, exc_body, metas)
+    assert_true(
+        _has_code(exc_res.diagnostics, String("E_USE_AFTER_MOVE")),
+        "try/except: raise must still report E_USE_AFTER_MOVE on fallthrough",
+    )
+
+
+def _test_pipeline_forwards_access_contracts() raises:
+    var base = _frozen_origin_table()
+    var body = TypedBody(
+        file_id=FileId(UInt32(0)),
+        file_path=String("contract.mojo"),
+        body_name=String("bad_write"),
+    )
+    var sym_x = body.ir.intern_str("x")
+    var ty = TypeId(UInt32(1))
+    _ = body.record_binding(
+        LocalBinding(sym_x, String("x"), ty, String("Int"), is_param=True)
+    )
+    var ref_op = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_REF,
+            type_id=ty,
+            name_sym=sym_x,
+            span_start=UInt32(0),
+            span_end=UInt32(1),
+        ),
+        List[ValueId](),
+        [ty],
+    )
+    var ref_v = body.ir.get_op_result(ref_op, 0)
+    _ = body.emit_op(
+        body.entry_block,
+        CoreOp.make(
+            CoreOpKind.LIT_STORE,
+            type_id=ty,
+            name_sym=sym_x,
+            span_start=UInt32(0),
+            span_end=UInt32(5),
+        ),
+        [ref_v],
+    )
+    var fn_contract = AccessContract(has_contract=True)
+    fn_contract.add_entry(String("x"), AccessKind.READ)
+    var callees = Dict[String, AccessContract]()
+    var out = check_body_lifetimes(
+        body,
+        base,
+        LifetimeOptions(),
+        CancelToken.none(),
+        List[VarLifeMeta](),
+        List[MatchExhaustivenessResult](),
+        None,
+        fn_contract,
+        callees,
+    )
+    assert_true(out.is_known())
+    if case .some(ref lr) = out.value:
+        assert_true(
+            _has_code(lr.diagnostics, String("E_ACCESS_CONTRACT_VIOLATION")),
+            "expected pipeline to forward fn_contract to check_lifetimes_cfg_with_contracts",
+        )
+
+
 def main() raises:
     var r = TestRunner("lifetimes_init")
     r.run("use_before_init", _test_use_before_init)
@@ -820,4 +1387,9 @@ def main() raises:
     r.run("asap_deinit_placement", _test_asap_deinit_placement)
     r.run("match_exhaustiveness_upstream_parity", _test_match_exhaustiveness_upstream_parity)
     r.run("pipeline_end_to_end", _test_pipeline_end_to_end)
+    r.run("getattr_unrelated_field_same_name_local", _test_getattr_unrelated_field_same_name_local)
+    r.run("infinite_while_init_before_break", _test_infinite_while_init_before_break)
+    r.run("partial_move_dtor_and_explicit_drop", _test_partial_move_dtor_and_explicit_drop)
+    r.run("try_finally_raise", _test_try_finally_raise)
+    r.run("pipeline_forwards_access_contracts", _test_pipeline_forwards_access_contracts)
     r.finish()

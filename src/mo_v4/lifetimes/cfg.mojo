@@ -20,11 +20,20 @@ from mo_v4.core_ir import (
     BlockId,
     CoreOp,
     CoreOpKind,
+    CoreTypeKind,
     OpId,
     OriginRef,
     RegionId,
 )
 from mo_v4.sema_expr import TypedBody
+
+
+# ===-----------------------------------------------------------------------===#
+# CoreOp.flags bits consumed by CFG lowering (mirror of typed_body.mojo)
+# ===-----------------------------------------------------------------------===#
+
+comptime LIFE_FLAG_INFINITE_LOOP: UInt8 = UInt8(1 << 5)
+comptime LIFE_FLAG_TRY_HAS_FINALLY: UInt8 = UInt8(1 << 6)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1241,6 +1250,49 @@ struct _CfgBuilder:
                 self.cur_bb = next_bb
             self._lower_block_ops(body, core_blk, region_id)
 
+    def _is_never_type(self, body: TypedBody, ty: TypeId) -> Bool:
+        if not ty.is_valid() or Int(ty.raw) >= len(body.ir.types):
+            return False
+        return body.ir.types.get(ty).kind == CoreTypeKind.NEVER
+
+    def _is_diverging_name(self, name: String) -> Bool:
+        return (
+            name == "abort"
+            or name == "trap"
+            or name == "llvm.trap"
+            or name == "os.abort"
+            or name == "std.os.abort"
+            or name == "_abort"
+            or name == "__builtin_trap"
+            or name == "__mlir_op.kgen.unreachable"
+        )
+
+    def _is_diverging_call(
+        self, body: TypedBody, op_id: OpId, op: CoreOp
+    ) -> Bool:
+        # upstream: Mojo/lib/LowerLIT/LowerSemanticCF.cpp:261 (handleSemanticTerminatorOp)
+        if self._is_never_type(body, op.type_id):
+            return True
+        var res_v = body.ir.get_op_result(op_id, 0)
+        if res_v.is_valid() and Int(res_v.raw) < len(body.ir.value_types):
+            if self._is_never_type(body, body.ir.value_types[Int(res_v.raw)]):
+                return True
+        if op.name_sym.is_valid():
+            if self._is_diverging_name(body.ir.resolve_str(op.name_sym)):
+                return True
+        if op.callee_decl.is_valid():
+            for di in range(len(body.ir.decls)):
+                ref d = body.ir.decls[di]
+                if d.decl_id != op.callee_decl:
+                    continue
+                if self._is_never_type(body, d.return_type):
+                    return True
+                if d.name.is_valid():
+                    if self._is_diverging_name(body.ir.resolve_str(d.name)):
+                        return True
+                break
+        return False
+
     def _lower_block_ops(
         mut self, body: TypedBody, core_blk: BlockId, region_id: RegionId
     ):
@@ -1382,6 +1434,27 @@ struct _CfgBuilder:
                 var regs = self._op_regions(body, op)
                 for ri in range(len(regs)):
                     self._lower_region(body, regs[ri])
+                continue
+
+            # Diverging calls (`abort`, `trap`, `llvm.trap`, `os.abort`, `Never` return)
+            # terminate the block so aborted branches do not merge into continuations.
+            if (
+                k == CoreOpKind.LIT_CALL or k == CoreOpKind.POP_CALL
+            ) and self._is_diverging_call(body, op_id, op):
+                self._record_op(op_id, core_blk, region_id, op)
+                self.cfg.terminate(
+                    self.cur_bb,
+                    CfgTerminator.unreachable(
+                        op_id, op.span_start, op.span_end
+                    ),
+                )
+                self._start_dead_block(
+                    core_blk,
+                    region_id,
+                    "diverging call",
+                    op.span_start,
+                    op.span_end,
+                )
                 continue
 
             # Nested functions & type declarations are separate CFGs
@@ -1577,6 +1650,10 @@ struct _CfgBuilder:
         var regs = self._op_regions(body, op)
         var saved_dead = self.dead_reason
         var saved_ct_dead = self.is_comptime_dead
+        var is_infinite_while = (
+            op.kind == CoreOpKind.HLCF_RUNTIME_WHILE
+            and (op.flags & LIFE_FLAG_INFINITE_LOOP) != UInt8(0)
+        )
 
         var header_bb = self.cfg.add_block(core_blk, region_id)
         var body_entry = (
@@ -1593,18 +1670,28 @@ struct _CfgBuilder:
 
         var false_dst = after_bb
         var else_entry = CfgBlockId.INVALID
-        if len(regs) >= 2:
+        if not is_infinite_while and len(regs) >= 2:
             else_entry = self.cfg.add_block(
                 _first_block_of(body, regs[1]), regs[1]
             )
             false_dst = else_entry
 
-        self.cfg.terminate(
-            header_bb,
-            CfgTerminator.branch(
-                op_id, body_entry, false_dst, op.span_start, op.span_end
-            ),
-        )
+        if is_infinite_while:
+            # `while True:` never exits through the loop header; exits occur
+            # only via `break`/`return`/`raise`.
+            self.cfg.terminate(
+                header_bb,
+                CfgTerminator.fallthrough(
+                    body_entry, op_id, op.span_start, op.span_end
+                ),
+            )
+        else:
+            self.cfg.terminate(
+                header_bb,
+                CfgTerminator.branch(
+                    op_id, body_entry, false_dst, op.span_start, op.span_end
+                ),
+            )
 
         self.loop_stack.append(_LoopFrame(header_bb, after_bb, False))
         self.cur_bb = body_entry
@@ -1616,7 +1703,7 @@ struct _CfgBuilder:
             self.cfg.terminate(
                 self.cur_bb, CfgTerminator.fallthrough(header_bb)
             )
-        _ = self.loop_stack.pop()
+        var popped = self.loop_stack.pop()
 
         if else_entry.is_valid():
             self.cur_bb = else_entry
@@ -1629,8 +1716,16 @@ struct _CfgBuilder:
                 )
 
         self.cur_bb = after_bb
-        self.dead_reason = saved_dead
-        self.is_comptime_dead = saved_ct_dead
+        if is_infinite_while and not popped.saw_break and saved_dead == "":
+            self.cfg.blocks[after_bb.index()].is_dead = True
+            self.cfg.blocks[after_bb.index()].dead_reason = (
+                "infinite loop without break"
+            )
+            self.dead_reason = "infinite loop without break"
+            self.is_comptime_dead = False
+        else:
+            self.dead_reason = saved_dead
+            self.is_comptime_dead = saved_ct_dead
 
     def _lower_try(
         mut self,
@@ -1640,7 +1735,7 @@ struct _CfgBuilder:
         region_id: RegionId,
         op: CoreOp,
     ):
-        """Lower `HLCF_TRY` into protected try body, optional handlers, and join block.
+        """Lower `HLCF_TRY` into protected try body, optional handlers, finally, and join block.
 
         # upstream: Mojo/lib/LowerLIT/LowerSemanticCF.cpp:775 (LIT::TryOp)
         """
@@ -1661,11 +1756,23 @@ struct _CfgBuilder:
                 self.cur_bb, CfgTerminator.fallthrough(try_entry)
             )
 
-        var has_handler = len(regs) > 1
+        var has_finally = (
+            (op.flags & LIFE_FLAG_TRY_HAS_FINALLY) != UInt8(0)
+            and len(regs) >= 2
+        )
+        var handler_end = (len(regs) - 1) if has_finally else len(regs)
+        var has_handler = handler_end > 1
+        var finally_entry = CfgBlockId.INVALID
+        if has_finally:
+            var finally_reg = regs[len(regs) - 1]
+            finally_entry = self.cfg.add_block(
+                _first_block_of(body, finally_reg), finally_reg
+            )
+
         var dispatch_bb = CfgBlockId.INVALID
         var handler_entries = List[CfgBlockId]()
         if has_handler:
-            for ri in range(1, len(regs)):
+            for ri in range(1, handler_end):
                 handler_entries.append(
                     self.cfg.add_block(_first_block_of(body, regs[ri]), regs[ri])
                 )
@@ -1683,28 +1790,67 @@ struct _CfgBuilder:
                         op.span_end,
                     ),
                 )
+        elif has_finally:
+            dispatch_bb = finally_entry
 
-        self.try_stack.append(_TryFrame(dispatch_bb, has_handler))
+        var normal_dst = finally_entry if has_finally else join_bb
+        self.try_stack.append(
+            _TryFrame(dispatch_bb, has_handler or has_finally)
+        )
         self.cur_bb = try_entry
         self.dead_reason = saved_dead
         self.is_comptime_dead = saved_ct_dead
         self._lower_region(body, regs[0])
         if self._is_live_open():
-            self.cfg.terminate(self.cur_bb, CfgTerminator.fallthrough(join_bb))
+            self.cfg.terminate(
+                self.cur_bb, CfgTerminator.fallthrough(normal_dst)
+            )
         _ = self.try_stack.pop()
 
-        # Connect handlers as reachable via potential raise inside try body.
+        # Connect handlers/finally as reachable via potential raise inside try body.
+        if (has_handler or has_finally) and dispatch_bb.is_valid():
+            self.cfg.add_edge(try_entry, dispatch_bb, CfgEdgeKind.EXCEPT)
         for hi in range(len(handler_entries)):
-            if has_handler and dispatch_bb.is_valid():
-                self.cfg.add_edge(try_entry, dispatch_bb, CfgEdgeKind.EXCEPT)
+            if has_finally:
+                self.try_stack.append(_TryFrame(finally_entry, True))
             self.cur_bb = handler_entries[hi]
             self.dead_reason = saved_dead
             self.is_comptime_dead = saved_ct_dead
             self._lower_region(body, regs[hi + 1])
             if self._is_live_open():
                 self.cfg.terminate(
+                    self.cur_bb, CfgTerminator.fallthrough(normal_dst)
+                )
+            if has_finally:
+                self.cfg.add_edge(
+                    handler_entries[hi], finally_entry, CfgEdgeKind.EXCEPT
+                )
+                _ = self.try_stack.pop()
+
+        if has_finally:
+            var finally_reg = regs[len(regs) - 1]
+            self.cur_bb = finally_entry
+            self.dead_reason = saved_dead
+            self.is_comptime_dead = saved_ct_dead
+            self._lower_region(body, finally_reg)
+            var finally_falls_through = False
+            if self._is_live_open():
+                self.cfg.terminate(
                     self.cur_bb, CfgTerminator.fallthrough(join_bb)
                 )
+                finally_falls_through = True
+            self.cur_bb = join_bb
+            if not finally_falls_through and saved_dead == "":
+                self.cfg.blocks[join_bb.index()].is_dead = True
+                self.cfg.blocks[join_bb.index()].dead_reason = (
+                    "finally block does not fall through"
+                )
+                self.dead_reason = "finally block does not fall through"
+                self.is_comptime_dead = False
+            else:
+                self.dead_reason = saved_dead
+                self.is_comptime_dead = saved_ct_dead
+            return
 
         self.cur_bb = join_bb
         self.dead_reason = saved_dead

@@ -298,6 +298,200 @@ struct BodyRef(Copyable, Movable):
 
 
 # ===-----------------------------------------------------------------------===#
+# Plain lifetime & match metadata (no `mo_v4.lifetimes` import — DAG invariant)
+# ===-----------------------------------------------------------------------===#
+
+# Mirror of `mo_v4.lifetimes.init_deinit.LIFE_FLAG_*`.
+comptime LIFE_FLAG_CONSUME: UInt8 = UInt8(1 << 0)
+comptime LIFE_FLAG_EXPLICIT_DEINIT: UInt8 = UInt8(1 << 1)
+comptime LIFE_FLAG_HAS_INIT: UInt8 = UInt8(1 << 2)
+comptime LIFE_FLAG_NO_INIT: UInt8 = UInt8(1 << 3)
+comptime LIFE_FLAG_DEPENDS_INDET: UInt8 = UInt8(1 << 4)
+comptime LIFE_FLAG_INFINITE_LOOP: UInt8 = UInt8(1 << 5)
+comptime LIFE_FLAG_TRY_HAS_FINALLY: UInt8 = UInt8(1 << 6)
+
+# Mirror of `mo_v4.lifetimes.init_deinit.DestroyMode` codes.
+comptime BODY_DESTROY_TRIVIAL: UInt8 = UInt8(0)
+comptime BODY_DESTROY_EXPLICIT: UInt8 = UInt8(1)
+comptime BODY_DESTROY_CONDITIONAL: UInt8 = UInt8(2)
+comptime BODY_DESTROY_LINEAR: UInt8 = UInt8(3)
+
+# Mirror of `mo_v4.lifetimes.match_space.PatternSpaceKind` codes.
+comptime BODY_PSPACE_CLOSED: UInt8 = UInt8(0)
+comptime BODY_PSPACE_UNIT: UInt8 = UInt8(1)
+comptime BODY_PSPACE_BOOL: UInt8 = UInt8(2)
+comptime BODY_PSPACE_ENUM: UInt8 = UInt8(3)
+comptime BODY_PSPACE_UNION: UInt8 = UInt8(4)
+comptime BODY_PSPACE_STRUCT: UInt8 = UInt8(5)
+comptime BODY_PSPACE_TUPLE: UInt8 = UInt8(6)
+comptime BODY_PSPACE_OPEN_CTORS: UInt8 = UInt8(7)
+comptime BODY_PSPACE_LITERAL_SET: UInt8 = UInt8(8)
+comptime BODY_PSPACE_TOO_COMPLEX: UInt8 = UInt8(9)
+
+
+struct BodyFieldMeta(Copyable, Movable):
+    """Plain per-field lifetime hint stored on `BodyVarMeta`."""
+
+    var name: String
+    var destroy_mode: UInt8
+    var custom_else_message: Optional[String]
+    var initially_initialized: Bool
+
+    def __init__(
+        out self,
+        name: String,
+        destroy_mode: UInt8 = BODY_DESTROY_TRIVIAL,
+        custom_else_message: Optional[String] = None,
+        initially_initialized: Bool = False,
+    ):
+        self.name = name
+        self.destroy_mode = destroy_mode
+        self.custom_else_message = custom_else_message.copy()
+        self.initially_initialized = initially_initialized
+
+
+struct BodyVarMeta(Copyable, Movable):
+    """Plain per-variable lifetime metadata converted to `VarLifeMeta` in `engine`."""
+
+    var name: String
+    var decl_id: DeclId
+    var type_name: String
+    var destroy_mode: UInt8
+    var custom_else_message: Optional[String]
+    var deinit_methods: List[String]
+    var fields: List[BodyFieldMeta]
+    var initially_initialized: Bool
+    var is_linear_obligation: Bool
+    var is_indeterminate: Bool
+    var decl_offset: UInt32
+    var decl_len: UInt32
+
+    def __init__(
+        out self,
+        name: String,
+        decl_id: DeclId = DeclId.INVALID,
+        type_name: String = "",
+        destroy_mode: UInt8 = BODY_DESTROY_TRIVIAL,
+        custom_else_message: Optional[String] = None,
+        deinit_methods: List[String] = List[String](),
+        fields: List[BodyFieldMeta] = List[BodyFieldMeta](),
+        initially_initialized: Bool = False,
+        is_linear_obligation: Bool = False,
+        is_indeterminate: Bool = False,
+        decl_offset: UInt32 = UInt32(0),
+        decl_len: UInt32 = UInt32(0),
+    ):
+        self.name = name
+        self.decl_id = decl_id
+        self.type_name = type_name
+        self.destroy_mode = destroy_mode
+        self.custom_else_message = custom_else_message.copy()
+        self.deinit_methods = deinit_methods.copy()
+        self.fields = fields.copy()
+        self.initially_initialized = initially_initialized
+        self.is_linear_obligation = (
+            is_linear_obligation or destroy_mode == BODY_DESTROY_LINEAR
+        )
+        self.is_indeterminate = is_indeterminate
+        self.decl_offset = decl_offset
+        self.decl_len = decl_len
+
+
+struct BodyPatternSpaceHint(Copyable, Movable):
+    """Flat recursive-free pattern-space node mirroring `PatternSpaceNode`."""
+
+    var kind: UInt8
+    var type_name: String
+    var case_names: List[String]
+    var payload_arities: List[Int]
+    var field_names: List[String]
+    var children: List[Int]
+    var is_exhaustive: Bool
+
+    def __init__(
+        out self,
+        kind: UInt8 = BODY_PSPACE_OPEN_CTORS,
+        type_name: String = "",
+        is_exhaustive: Bool = True,
+    ):
+        self.kind = kind
+        self.type_name = type_name
+        self.case_names = List[String]()
+        self.payload_arities = List[Int]()
+        self.field_names = List[String]()
+        self.children = List[Int]()
+        self.is_exhaustive = is_exhaustive
+
+
+struct BodyMatchCaseInfo(Copyable, Movable):
+    """One `case` arm collected from a `match` / `comptime match` statement."""
+
+    var pattern_text: String
+    var has_guard: Bool
+    var abs_start: UInt32
+    var abs_end: UInt32
+    var case_indent: Int
+    var body_indent: Int
+    var is_same_line_body: Bool
+
+    def __init__(
+        out self,
+        pattern_text: String,
+        has_guard: Bool = False,
+        abs_start: UInt32 = UInt32(0),
+        abs_end: UInt32 = UInt32(0),
+        case_indent: Int = 4,
+        body_indent: Int = 8,
+        is_same_line_body: Bool = False,
+    ):
+        self.pattern_text = pattern_text
+        self.has_guard = has_guard
+        self.abs_start = abs_start
+        self.abs_end = abs_end
+        self.case_indent = case_indent
+        self.body_indent = body_indent
+        self.is_same_line_body = is_same_line_body
+
+
+struct BodyMatchInfo(Copyable, Movable):
+    """Plain `match` / `comptime match` exhaustiveness input recorded on `TypedBody`."""
+
+    var abs_start: UInt32
+    var abs_end: UInt32
+    var match_indent: Int
+    var is_comptime: Bool
+    var subject_type_name: String
+    var space_root: Int
+    var space_nodes: List[BodyPatternSpaceHint]
+    var cases: List[BodyMatchCaseInfo]
+    var is_indeterminate: Bool
+
+    def __init__(
+        out self,
+        abs_start: UInt32 = UInt32(0),
+        abs_end: UInt32 = UInt32(0),
+        match_indent: Int = 4,
+        is_comptime: Bool = False,
+        subject_type_name: String = "",
+        space_root: Int = 0,
+        var space_nodes: List[BodyPatternSpaceHint] = List[
+            BodyPatternSpaceHint
+        ](),
+        var cases: List[BodyMatchCaseInfo] = List[BodyMatchCaseInfo](),
+        is_indeterminate: Bool = False,
+    ):
+        self.abs_start = abs_start
+        self.abs_end = abs_end
+        self.match_indent = match_indent
+        self.is_comptime = is_comptime
+        self.subject_type_name = subject_type_name
+        self.space_root = space_root
+        self.space_nodes = space_nodes^
+        self.cases = cases^
+        self.is_indeterminate = is_indeterminate
+
+
+# ===-----------------------------------------------------------------------===#
 # TypedBody (owns per-body CoreRegion IR + side tables + diagnostics)
 # ===-----------------------------------------------------------------------===#
 
@@ -307,7 +501,7 @@ struct TypedBody(Copyable, Movable):
 
     Owns its per-body `CoreModule` IR (root region `region_id`), body-relative
     `TypedExprInfo` table, local bindings, retained LSP references, diagnostics,
-    and optional completion-point snapshot.
+    lifetime/match metadata, and optional completion-point snapshot.
     """
 
     var file_id: FileId
@@ -323,6 +517,9 @@ struct TypedBody(Copyable, Movable):
     var bindings: List[LocalBinding]
     var refs: List[BodyRef]
     var diagnostics: List[Diagnostic]
+    var var_metas: List[BodyVarMeta]
+    var match_infos: List[BodyMatchInfo]
+    var access_contract_text: String
     var suppressed_diag_count: Int
     var has_indeterminate: Bool
     var indeterminate_reason: IndeterminateReason
@@ -358,6 +555,9 @@ struct TypedBody(Copyable, Movable):
         self.bindings = List[LocalBinding]()
         self.refs = List[BodyRef]()
         self.diagnostics = List[Diagnostic]()
+        self.var_metas = List[BodyVarMeta]()
+        self.match_infos = List[BodyMatchInfo]()
+        self.access_contract_text = String("")
         self.suppressed_diag_count = 0
         self.has_indeterminate = False
         self.indeterminate_reason = IndeterminateReason.NONE

@@ -131,6 +131,14 @@ def _root_of_path(path: String) -> String:
     return path
 
 
+def _has_dot(path: String) -> Bool:
+    var bs = path.as_bytes()
+    for i in range(len(bs)):
+        if bs[i] == 0x2E:  # '.'
+            return True
+    return False
+
+
 def _peel_origin_to_root(table: OriginTable, oid: OriginRef) -> OriginRef:
     var cur = oid
     for _ in range(32):
@@ -229,6 +237,58 @@ def _arg_convention_to_access_kind(conv: ArgConvention) -> AccessKind:
     return AccessKind.READ
 
 
+def _call_diag_span(
+    body: TypedBody,
+    op_ref: CfgOpRef,
+    callee_name: String,
+    call_span: TextSpan,
+    line_index: Optional[FileLineIndex],
+) -> TextSpan:
+    """Positions call exclusivity diagnostics at the call's `(` token.
+
+    # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1684
+    """
+    var rel_s = op_ref.span_start
+    var rel_e = op_ref.span_end
+    if rel_e <= rel_s:
+        return call_span.copy()
+    var best_end = rel_s
+    var found_expr = False
+    for ei in range(len(body.exprs)):
+        ref ex = body.exprs[ei]
+        if ex.node_offset == rel_s and ex.node_len > UInt32(0):
+            var ee = ex.node_offset + ex.node_len
+            if ee < rel_e and ee > best_end:
+                best_end = ee
+                found_expr = True
+    var lparen_rel = rel_s
+    if found_expr:
+        lparen_rel = best_end
+    elif callee_name.byte_length() > 0:
+        var candidate = rel_s + UInt32(callee_name.byte_length())
+        if candidate < rel_e:
+            lparen_rel = candidate
+    if lparen_rel > rel_s and lparen_rel < rel_e:
+        var abs_lp = body.anchor_offset + lparen_rel
+        var abs_end = body.anchor_offset + rel_e
+        var path = (
+            body.file_path
+            if body.file_path.byte_length() > 0
+            else String("<unknown>")
+        )
+        if case .some(ref li) = line_index:
+            var lc = li.line_col(abs_lp)
+            return TextSpan(path, abs_lp, abs_end, lc[0], lc[1])
+        return TextSpan(
+            path,
+            abs_lp,
+            abs_end,
+            call_span.line,
+            call_span.col + (lparen_rel - rel_s),
+        )
+    return call_span.copy()
+
+
 def _lookup_call_arg_info(
     body: TypedBody,
     table: BodyOriginArena,
@@ -236,8 +296,8 @@ def _lookup_call_arg_info(
     arg_idx: Int,
     arg_vid: ValueId,
     arg_orig: OriginRef,
-) -> Tuple[AccessKind, String]:
-    """Infers `(AccessKind, arg_name)` for argument `arg_idx` of a `LIT_CALL`."""
+) -> Tuple[AccessKind, String, Bool]:
+    """Infers `(AccessKind, arg_name, is_imm_reg)` for arg `arg_idx` of `LIT_CALL`."""
     # 1. Callee `CoreDecl` signature if lowered inside `body.ir.decls`.
     if op_ref.callee_decl.is_valid():
         for di in range(len(body.ir.decls)):
@@ -253,7 +313,18 @@ def _lookup_call_arg_info(
                         if spec.name.is_valid()
                         else String("")
                     )
-                    return (_arg_convention_to_access_kind(spec.convention), name)
+                    # upstream: Signatures.cpp:2395 (RegisterPassableTrivial -> ImmReg)
+                    # upstream: OriginTrackable.cpp:347 (!hasAddress(ImmReg) -> no alias borrow)
+                    var is_imm_reg = (
+                        spec.convention == ArgConvention.READ
+                        and spec.type_id.is_valid()
+                        and _is_value_type(body, spec.type_id)
+                    )
+                    return (
+                        _arg_convention_to_access_kind(spec.convention),
+                        name,
+                        is_imm_reg,
+                    )
             break
 
     # 2. Operand `REF`/`POINTER` type mutability flag.
@@ -262,6 +333,7 @@ def _lookup_call_arg_info(
         return (
             AccessKind.MUT if mut_ty.value() else AccessKind.READ,
             String(""),
+            False,
         )
 
     # 3. Operand origin mutability in `BodyOriginArena`.
@@ -269,9 +341,10 @@ def _lookup_call_arg_info(
         return (
             AccessKind.MUT if table.is_mutable(arg_orig) else AccessKind.READ,
             String(""),
+            False,
         )
 
-    return (AccessKind.READ, String(""))
+    return (AccessKind.READ, String(""), False)
 
 
 def _append_unique_diag(
@@ -580,7 +653,7 @@ def check_lifetimes_cfg_with_contracts(
                         value_to_path[res_vid.raw] = String(
                             t"{base_path}.{op_name}"
                         )
-                    elif op_name.byte_length() > 0:
+                    elif len(ops) == 0 and _has_dot(op_name):
                         value_to_path[res_vid.raw] = op_name
                     if base_local:
                         value_is_local.add(res_vid.raw)
@@ -1005,6 +1078,10 @@ def check_lifetimes_cfg_with_contracts(
                         callee_contract.nested_read_none,
                     )
 
+                    var call_diag_span = _call_diag_span(
+                        body, op_ref, callee_name, op_span, line_index
+                    )
+
                     # 3a. Pre-call checks: interior use, fn contract, exclusivity.
                     for ai in range(len(ops)):
                         var av = ops[ai]
@@ -1029,6 +1106,7 @@ def check_lifetimes_cfg_with_contracts(
                         )
                         var akind = arg_info[0]
                         var aname = arg_info[1]
+                        var is_imm_reg = arg_info[2]
 
                         var d_int = tracker.check_value_use(
                             av, op_span, a_indet
@@ -1075,7 +1153,7 @@ def check_lifetimes_cfg_with_contracts(
                                         dcfo.value().copy(),
                                     )
 
-                        if is_final_pass and not a_indet:
+                        if is_final_pass and not a_indet and not is_imm_reg:
                             var checked_via_origin = False
                             if aorig.is_valid() and not callee_contract.has_contract:
                                 checked_via_origin = True
@@ -1084,7 +1162,7 @@ def check_lifetimes_cfg_with_contracts(
                                     Optional(UInt32(ai)),
                                     aorig,
                                     akind.is_mutating(),
-                                    op_span,
+                                    call_diag_span,
                                     aname,
                                     apath,
                                     False,
@@ -1095,7 +1173,7 @@ def check_lifetimes_cfg_with_contracts(
                                     UInt32(ai),
                                     apath,
                                     akind,
-                                    op_span,
+                                    call_diag_span,
                                     aname,
                                     aorig,
                                     False,
