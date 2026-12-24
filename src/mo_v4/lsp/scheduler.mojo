@@ -30,7 +30,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.sys import inlined_assembly
+from std.sys import inlined_assembly, stderr
 
 from mo_v4.base import CancelToken, FileId, FrozenArc, fnv1a_64_str
 from perno import (
@@ -92,6 +92,19 @@ def _pin_keep_alive(p: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
     ](p)
+
+
+@inline(.never)
+def _log_scheduler_warn(op: StaticString, detail: String):
+    print(
+        "[mo-lsp-v4] level=warn method=scheduler.",
+        op,
+        " id=- detail=",
+        detail,
+        sep="",
+        file=stderr,
+        flush=True,
+    )
 
 
 @inline(.always)
@@ -249,13 +262,16 @@ struct SnapshotStore(Deinitable, not Movable, Sync):
         return out^
 
     def remove(mut self, uri: String):
+        var err_msg = String("")
         self._lock[].lock()
         if uri in self._snaps:
             try:
                 _ = self._snaps.pop(uri)
             except err:
-                _ = err
+                err_msg = String("pop failed for ", uri, ": ", err)
         self._lock[].unlock()
+        if err_msg.byte_length() > 0:
+            _log_scheduler_warn("SnapshotStore.remove", err_msg)
 
     def uris(self) -> List[String]:
         self._lock[].lock()
@@ -457,7 +473,10 @@ struct CancelledIdSet(Copyable, Movable):
                 try:
                     _ = self._kinds.pop(oldest)
                 except err:
-                    _ = err
+                    _log_scheduler_warn(
+                        "CancelledIdSet._evict_oldest",
+                        String("pop failed for ", oldest, ": ", err),
+                    )
 
     def mark(mut self, req_id: String, kind: UInt8 = CANCEL_REQUESTED):
         if req_id.byte_length() == 0:
@@ -480,7 +499,10 @@ struct CancelledIdSet(Copyable, Movable):
         try:
             _ = self._kinds.pop(req_id)
         except err:
-            _ = err
+            _log_scheduler_warn(
+                "CancelledIdSet.clear",
+                String("pop failed for ", req_id, ": ", err),
+            )
         var out = List[String](capacity=len(self._order))
         for i in range(len(self._order)):
             if self._order[i] != req_id:
@@ -568,12 +590,13 @@ struct ActiveRequestTable(Deinitable, not Movable):
             dead_tok.cancel()
             return (dead_tok^, pre_kind)
 
+        var dup_err = String("")
         if req_id in self._active:
             try:
                 var old = self._active.pop(req_id)
                 _free_stop_source(old.stop_src_ptr)
             except err:
-                _ = err
+                dup_err = String("pop existing failed for ", req_id, ": ", err)
 
         var sp = _alloc_stop_source()
         var tok = CancelToken.from_stop_and_rev(
@@ -581,6 +604,8 @@ struct ActiveRequestTable(Deinitable, not Movable):
         )
         self._active[req_id] = _ActiveReqEntry(req_id, uri, priority, sp)
         self._lock.unlock()
+        if dup_err.byte_length() > 0:
+            _log_scheduler_warn("ActiveRequestTable.begin_request", dup_err)
         return (tok^, CANCEL_NONE)
 
     def cancel_request(
@@ -602,8 +627,9 @@ struct ActiveRequestTable(Deinitable, not Movable):
                 _ = sp[].request_stop(worker)
                 return True
             except err:
-                _ = err
+                var emsg = String("cancel failed for ", req_id, ": ", err)
                 self._lock.unlock()
+                _log_scheduler_warn("ActiveRequestTable.cancel_request", emsg)
                 return False
         self._cancelled.mark(req_id, kind)
         self._lock.unlock()
@@ -618,6 +644,7 @@ struct ActiveRequestTable(Deinitable, not Movable):
     ) -> Int:
         """Cancel active requests targeting `uri` at priority >= `min_priority`."""
         var to_stop = List[MutPointer[StopSource, MutUnsafeUntrackedOrigin]]()
+        var errs = List[String]()
         self._lock.lock()
         var keys = List[String]()
         for kv in self._active.items():
@@ -632,8 +659,10 @@ struct ActiveRequestTable(Deinitable, not Movable):
                 self._cancelled.mark(k, kind)
                 to_stop.append(entry.stop_src_ptr)
             except err:
-                _ = err
+                errs.append(String("cancel_for_uri failed for ", k, ": ", err))
         self._lock.unlock()
+        for i in range(len(errs)):
+            _log_scheduler_warn("ActiveRequestTable.cancel_for_uri", errs[i])
         for i in range(len(to_stop)):
             _ = to_stop[i][].request_stop(worker)
         return len(to_stop)
@@ -645,6 +674,7 @@ struct ActiveRequestTable(Deinitable, not Movable):
         var old_ptr: Optional[
             MutPointer[StopSource, MutUnsafeUntrackedOrigin]
         ] = None
+        var err_msg = String("")
         if req_id in self._active:
             try:
                 var entry = self._active.pop(req_id)
@@ -652,9 +682,11 @@ struct ActiveRequestTable(Deinitable, not Movable):
                     kind = entry.cancel_kind
                 old_ptr = Optional(entry.stop_src_ptr)
             except err:
-                _ = err
+                err_msg = String("pop failed for ", req_id, ": ", err)
         self._cancelled.clear(req_id)
         self._lock.unlock()
+        if err_msg.byte_length() > 0:
+            _log_scheduler_warn("ActiveRequestTable.finish_request", err_msg)
         if case .some(sp) = old_ptr:
             _free_stop_source(sp)
         return kind

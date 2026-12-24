@@ -18,11 +18,13 @@ Every diagnostic depending on `Indeterminate` bindings, values, origins, or
 from std.collections import Dict, List, Optional, Set
 
 from mo_v4.base import (
+    AnalysisResult,
     DeclId,
     DiagId,
     DiagNote,
     Diagnostic,
     FileLineIndex,
+    IndeterminateReason,
     Severity,
     TextSpan,
     TypeId,
@@ -162,22 +164,44 @@ def _origin_contains_local(
     local_origins: Set[UInt32],
     param_origins: Set[UInt32],
     depth: Int = 0,
-) -> Tuple[Bool, Optional[OriginRef]]:
-    """Checks if `oid` (or any union member) is rooted at a local binding."""
-    if depth > 24 or not oid.is_valid():
-        return (False, None)
+) -> AnalysisResult[Optional[OriginRef]]:
+    """Checks if `oid` (or any union member) is rooted at a local binding.
+
+    Returns `KNOWN(Optional(local_oid))` when rooted at a local binding,
+    `KNOWN(None)` when definitely non-local, and `INDETERMINATE` when depth
+    fuel is exhausted or the origin reference is invalid/missing.
+    """
+    if depth > 24:
+        return AnalysisResult[Optional[OriginRef]].indeterminate(
+            IndeterminateReason.FUEL_EXHAUSTED
+        )
+    if not oid.is_valid():
+        return AnalysisResult[Optional[OriginRef]].indeterminate(
+            IndeterminateReason.SYMBOLIC_PARAM
+        )
     if oid.raw in local_origins:
-        return (True, Optional(oid))
+        return AnalysisResult[Optional[OriginRef]].known(Optional(oid))
     if case .some(rec) = table.get(oid):
         if rec.kind == OriginKind.UNION:
             var mems = table.get_members(oid)
+            var saw_indet = False
+            var indet_reason = IndeterminateReason.NONE
             for i in range(len(mems)):
                 var sub = _origin_contains_local(
                     table, mems[i], local_origins, param_origins, depth + 1
                 )
-                if sub[0]:
-                    return sub
-            return (False, None)
+                if sub.is_indeterminate():
+                    saw_indet = True
+                    indet_reason = sub.reason
+                elif sub.is_known():
+                    if case .some(ref inner_opt) = sub.value:
+                        if inner_opt:
+                            return sub.copy()
+            if saw_indet:
+                return AnalysisResult[Optional[OriginRef]].indeterminate(
+                    indet_reason
+                )
+            return AnalysisResult[Optional[OriginRef]].known(None)
         if (
             rec.kind == OriginKind.EMPTY
             or rec.kind == OriginKind.STATIC
@@ -186,11 +210,11 @@ def _origin_contains_local(
             or rec.kind == OriginKind.ANY
             or rec.kind == OriginKind.PARAM
         ):
-            return (False, None)
+            return AnalysisResult[Optional[OriginRef]].known(None)
         if rec.kind == OriginKind.BINDING:
             if oid.raw in param_origins:
-                return (False, None)
-            return (True, Optional(oid))
+                return AnalysisResult[Optional[OriginRef]].known(None)
+            return AnalysisResult[Optional[OriginRef]].known(Optional(oid))
         if (
             rec.kind == OriginKind.INTERIOR
             or rec.kind == OriginKind.ORIGIN_ELEMENT
@@ -199,7 +223,9 @@ def _origin_contains_local(
             return _origin_contains_local(
                 table, rec.parent, local_origins, param_origins, depth + 1
             )
-    return (False, None)
+    return AnalysisResult[Optional[OriginRef]].indeterminate(
+        IndeterminateReason.UNRESOLVED_IMPORT
+    )
 
 
 def _find_callee_name(body: TypedBody, op_ref: CfgOpRef) -> String:
@@ -1157,7 +1183,7 @@ def check_lifetimes_cfg_with_contracts(
                             var checked_via_origin = False
                             if aorig.is_valid() and not callee_contract.has_contract:
                                 checked_via_origin = True
-                                _ = excl.check_origin_access(
+                                var orig_res = excl.check_origin_access_result(
                                     table.table,
                                     Optional(UInt32(ai)),
                                     aorig,
@@ -1167,6 +1193,9 @@ def check_lifetimes_cfg_with_contracts(
                                     apath,
                                     False,
                                 )
+                                if orig_res.is_indeterminate():
+                                    # Suppress fallback/dependent checks on indeterminate origin walks.
+                                    continue
                             if not checked_via_origin and apath.byte_length() > 0:
                                 _ = excl.check_contract_filtered_arg(
                                     callee_contract,
@@ -1337,7 +1366,12 @@ def check_lifetimes_cfg_with_contracts(
                                     local_origins,
                                     param_origins,
                                 )
-                                var is_local_escape = esc_check[0] or (
+                                var esc_is_indet = esc_check.is_indeterminate()
+                                var esc_has_local = False
+                                if esc_check.is_known():
+                                    if case .some(ref inner_opt) = esc_check.value:
+                                        esc_has_local = Bool(inner_opt)
+                                var is_local_escape = esc_has_local or (
                                     rv.raw in value_is_local
                                     and not (rroot in param_names)
                                 ) or (
@@ -1384,7 +1418,7 @@ def check_lifetimes_cfg_with_contracts(
                                         next_diag_id,
                                         esc_diag^,
                                     )
-                                elif strict_origins and rorig.is_valid():
+                                elif not esc_is_indet and strict_origins and rorig.is_valid():
                                     if case .some(rr) = table.get(rorig):
                                         if rr.kind == OriginKind.ANY:
                                             var w_diag = Diagnostic(

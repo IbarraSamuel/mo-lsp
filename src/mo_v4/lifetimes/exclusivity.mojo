@@ -15,10 +15,12 @@ Suppresses any conflict depending on `Indeterminate`, `UNTRACKED`, or `ANY`.
 from std.collections import Dict, List, Optional
 
 from mo_v4.base import (
+    AnalysisResult,
     DiagId,
     DiagNote,
     Diagnostic,
     INVALID_RAW_ID,
+    IndeterminateReason,
     Severity,
     TextSpan,
 )
@@ -426,7 +428,7 @@ struct ExclusivityChecker(Copyable, Movable):
                     return ra.kind == OriginKind.PARAM or ra.kind == OriginKind.EXTERNAL
         return False
 
-    def check_origin_access(
+    def check_origin_access_result(
         mut self,
         table: OriginTable,
         arg_idx: Optional[UInt32],
@@ -437,30 +439,48 @@ struct ExclusivityChecker(Copyable, Movable):
         place_label: String = "",
         is_indeterminate: Bool = False,
         depth: Int = 0,
-    ) -> Bool:
+    ) -> AnalysisResult[Bool]:
         """Checks a two-tier `OriginRef` access using upward projection walking.
+
+        Returns `AnalysisResult[Bool].indeterminate(FUEL_EXHAUSTED)` on
+        `depth > 24` or step-cap exhaustion, and propagates `INDETERMINATE`
+        for indeterminate/invalid/missing origins rather than silently passing.
 
         # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1555-1651
         """
-        if is_indeterminate or depth > 24 or not raw_origin.is_valid():
-            return True
+        if depth > 24:
+            return AnalysisResult[Bool].indeterminate(
+                IndeterminateReason.FUEL_EXHAUSTED
+            )
+        if is_indeterminate:
+            return AnalysisResult[Bool].indeterminate(
+                IndeterminateReason.UPSTREAM_ERROR
+            )
+        if not raw_origin.is_valid():
+            return AnalysisResult[Bool].indeterminate(
+                IndeterminateReason.SYMBOLIC_PARAM
+            )
         if self.nested_read_none and not arg_idx:
-            return True
+            return AnalysisResult[Bool].known(True)
         var eff_mut = is_mut
         if self.nested_read_only and not arg_idx:
             eff_mut = False
 
         var rec_opt = table.get(raw_origin)
         if not rec_opt:
-            return True
+            return AnalysisResult[Bool].indeterminate(
+                IndeterminateReason.UNRESOLVED_IMPORT
+            )
         var rec = rec_opt.value()
 
         # Union distributes over all members.
         if rec.kind == OriginKind.UNION:
             var mems = table.get_members(raw_origin)
             var ok = True
+            var saw_indet = False
+            var indet_reason = IndeterminateReason.NONE
             for i in range(len(mems)):
-                if not self.check_origin_access(
+                var sub = self.check_origin_access_result(
                     table,
                     arg_idx,
                     mems[i],
@@ -470,25 +490,33 @@ struct ExclusivityChecker(Copyable, Movable):
                     place_label,
                     False,
                     depth + 1,
-                ):
+                )
+                if sub.is_indeterminate():
+                    saw_indet = True
+                    indet_reason = sub.reason
+                elif sub.is_known() and not sub.value.or_else(True):
                     ok = False
-            return ok
+            if not ok:
+                return AnalysisResult[Bool].known(False)
+            if saw_indet:
+                return AnalysisResult[Bool].indeterminate(indet_reason)
+            return AnalysisResult[Bool].known(True)
 
         if rec.kind == OriginKind.ANY:
             self.state.has_any_origin_access = True
-            return True
+            return AnalysisResult[Bool].known(True)
         if (
             rec.kind == OriginKind.UNTRACKED
             or rec.kind == OriginKind.EMPTY
             or rec.kind == OriginKind.STATIC
             or rec.kind == OriginKind.EXTERNAL
         ):
-            return True
+            return AnalysisResult[Bool].known(True)
 
         var cur_origin = raw_origin
         var is_leaf = True
         var steps = 0
-        var ok = True
+        var reached_root = False
 
         while steps < 64 and cur_origin.is_valid():
             steps += 1
@@ -522,7 +550,7 @@ struct ExclusivityChecker(Copyable, Movable):
                             callee_name=self.callee_name,
                         )
                     )
-                    return False
+                    return AnalysisResult[Bool].known(False)
                 # Upgrade non-conflicting record (read+read or disjoint siblings).
                 self.state.borrows[prev_idx].is_mut = (
                     self.state.borrows[prev_idx].is_mut or eff_mut
@@ -570,7 +598,7 @@ struct ExclusivityChecker(Copyable, Movable):
                                     callee_name=self.callee_name,
                                 )
                             )
-                            return False
+                            return AnalysisResult[Bool].known(False)
                 elif len(self.state.witness_indices) > 0:
                     for wi in range(len(self.state.witness_indices)):
                         var w_idx = self.state.witness_indices[wi]
@@ -601,7 +629,7 @@ struct ExclusivityChecker(Copyable, Movable):
                                     callee_name=self.callee_name,
                                 )
                             )
-                            return False
+                            return AnalysisResult[Bool].known(False)
 
             # Move upward to parent projection base; ancestors are non-leaf.
             is_leaf = False
@@ -611,9 +639,50 @@ struct ExclusivityChecker(Copyable, Movable):
             ):
                 cur_origin = crecord.parent
                 continue
+            reached_root = True
             break
 
-        return ok
+        if not reached_root and cur_origin.is_valid():
+            var reason = (
+                IndeterminateReason.FUEL_EXHAUSTED
+                if steps >= 64
+                else IndeterminateReason.UNRESOLVED_IMPORT
+            )
+            return AnalysisResult[Bool].indeterminate(reason)
+        return AnalysisResult[Bool].known(True)
+
+    def check_origin_access(
+        mut self,
+        table: OriginTable,
+        arg_idx: Optional[UInt32],
+        raw_origin: OriginRef,
+        is_mut: Bool,
+        span: TextSpan = TextSpan.unknown(),
+        arg_name: String = "",
+        place_label: String = "",
+        is_indeterminate: Bool = False,
+        depth: Int = 0,
+    ) -> Bool:
+        """Boolean compatibility wrapper over `check_origin_access_result`.
+
+        Returns `False` only on a definite exclusivity violation; callers that
+        need to distinguish `INDETERMINATE` from proven-safe must call
+        `check_origin_access_result` directly.
+        """
+        var res = self.check_origin_access_result(
+            table,
+            arg_idx,
+            raw_origin,
+            is_mut,
+            span,
+            arg_name,
+            place_label,
+            is_indeterminate,
+            depth,
+        )
+        if res.is_known():
+            return res.value.or_else(True)
+        return True
 
     def check_contract_filtered_arg(
         mut self,

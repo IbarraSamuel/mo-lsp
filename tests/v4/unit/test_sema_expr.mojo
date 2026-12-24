@@ -1288,6 +1288,41 @@ def test_wave7_subwave2_regressions() raises:
     assert_true("did you mean 'foo" not in dn, dn)
 
 
+def test_non_ascii_string_literal_regression() raises:
+    var src = String(
+        "def ret_eacute() -> String:\n"
+        '    return "é"\n'
+        "def var_eacute():\n"
+        '    var s: String = "é"\n'
+        "    _ = s\n"
+        "def ret_mixed_utf8() -> String:\n"
+        '    return "héllo 🚀 world"\n'
+        "def var_mixed_utf8():\n"
+        '    var s: String = "héllo 🚀 world"\n'
+        "    _ = s\n"
+    )
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/utf8_repro.mojo", src)
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var fid = ctx.open_overlay("/ws/utf8_repro.mojo", src)
+    var res = check_file_bodies(
+        ctx,
+        fid,
+        src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path="/ws/utf8_repro.mojo"),
+    )
+    assert_equal(_count_errors(res[1]), 0, _dump_diags(res[1]))
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -1350,6 +1385,10 @@ def main() raises:
     runner.run(
         "wave7_subwave2_regressions",
         test_wave7_subwave2_regressions,
+    )
+    runner.run(
+        "non_ascii_string_literal_regression",
+        test_non_ascii_string_literal_regression,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

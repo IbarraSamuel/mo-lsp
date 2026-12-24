@@ -13,6 +13,7 @@ Implements:
 """
 
 from std.collections import Dict, List, Optional
+from std.sys import stderr
 
 from mo_v4.base import (
     DeclId,
@@ -1093,6 +1094,19 @@ struct _SemTokenHistory(Copyable, Movable):
         self.revs = copy.revs.copy()
 
 
+@inline(.never)
+def _log_syntax_warn(op: StaticString, detail: String):
+    print(
+        "[mo-lsp-v4] level=warn method=syntax_features.",
+        op,
+        " id=- detail=",
+        detail,
+        sep="",
+        file=stderr,
+        flush=True,
+    )
+
+
 struct SemanticTokensCache(Copyable, Movable):
     """Bounded per-URI cache supporting `full`, `full/delta`, and `range`."""
 
@@ -1124,7 +1138,10 @@ struct SemanticTokensCache(Copyable, Movable):
                 try:
                     _ = self._by_uri.pop(oldest)
                 except err:
-                    _ = err
+                    _log_syntax_warn(
+                        "SemanticTokensCache._evict_uri_if_full",
+                        String("pop failed for ", oldest, ": ", err),
+                    )
 
     def _record(mut self, uri: String, rid: String, data: List[UInt32]):
         if uri not in self._by_uri:
@@ -1141,7 +1158,10 @@ struct SemanticTokensCache(Copyable, Movable):
             hist.revs.append(_SemTokenRev(rid, data.copy()))
             self._by_uri[uri] = hist^
         except err:
-            _ = err
+            _log_syntax_warn(
+                "SemanticTokensCache._record",
+                String("record failed for ", uri, ": ", err),
+            )
 
     def compute_full(
         mut self,
@@ -1202,7 +1222,10 @@ struct SemanticTokensCache(Copyable, Movable):
         try:
             _ = self._by_uri.pop(uri)
         except err:
-            _ = err
+            _log_syntax_warn(
+                "SemanticTokensCache.remove_uri",
+                String("pop failed for ", uri, ": ", err),
+            )
         var next_order = List[String](capacity=len(self._uri_order))
         for i in range(len(self._uri_order)):
             if self._uri_order[i] != uri:

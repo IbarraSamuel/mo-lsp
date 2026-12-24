@@ -8,6 +8,9 @@ requiring on-disk stdlib sources. (Upstream `mojoc_base/lower.mojo` currently
 omits `lit.import` ops when lowering `.mojoc` archives.)
 
 Layer: `mo_v4.resolve`.
+
+# upstream: Mojo/lib/MojoParser/SharedState.cpp:1184 (importBuiltinModules)
+# upstream: Mojo/stdlib/std/*/__init__.mojo
 """
 
 from std.collections import List

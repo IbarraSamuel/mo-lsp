@@ -7,10 +7,10 @@ Layer: `mo_v4.engine` (depends on `base`, `syntax`, `vfs`, `query_db`, `core_ir`
 from std.collections import Dict, ImmSpan, List, Optional
 from std.memory import Pointer
 from std.os.path import dirname, isfile
+from std.sys.info import num_logical_cores
 from std.time import perf_counter_ns
 
 from mo_v4.base import (
-    AnalysisStatus,
     CancelToken,
     DeclId,
     DiagNote,
@@ -56,8 +56,8 @@ from mo_v4.mojoc_base import (
     parse_mpkg_header,
 )
 from mo_v4.resolve import (
+    ParsedImport,
     ResolverContext,
-    load_module_item_tree,
     module_scope,
     parse_imports_from_cst,
 )
@@ -73,7 +73,9 @@ from mo_v4.sig import (
     build_struct_layout_from_cst,
 )
 from mo_v4.syntax import (
+    GreenTree,
     ItemKind,
+    ItemTree,
     PARSE_FULL,
     extract_item_tree_from_tree,
     parse_source,
@@ -85,6 +87,10 @@ from perno.sched import ComputePool, compute_pool_config
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
 comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v2"
+comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
+comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
+comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
+comptime _MAX_ENGINE_CACHED_MEMOS: Int = 16384
 
 
 # ===-----------------------------------------------------------------------===#
@@ -604,30 +610,221 @@ def _resolve_file_working_dir(vfs: VfsStore, file_path: String) -> String:
     return vfs.normalize_path(fdir)
 
 
-def _check_file_with_context(
+def _reset_resolver_for_file(mut ctx: ResolverContext, cancel: CancelToken):
+    """Reset per-file fuel budget and stale resolve diagnostics before checking."""
+    ctx.db.fuel.reset()
+    ctx.db.diagnostics.records.clear()
+    ctx.set_cancel_token(cancel)
+
+
+def _drain_resolver_diags(mut ctx: ResolverContext, mut out: FileDiagnostics):
+    """Copy diagnostics emitted for the current file and clear the resolver buffer."""
+    for di in range(len(ctx.db.diagnostics.records)):
+        _ = out.diags.emit(ctx.db.diagnostics.records[di].copy())
+    ctx.db.diagnostics.records.clear()
+
+
+def _is_under_root(path: String, root: String) -> Bool:
+    if root.byte_length() == 0:
+        return False
+    if root == "/":
+        return path.startswith("/")
+    if path == root:
+        return True
+    if not path.startswith(root):
+        return False
+    var rlen = root.byte_length()
+    return path.byte_length() > rlen and path.as_bytes()[rlen] == UInt8(ord("/"))
+
+
+def _is_under_any_root(path: String, resolved_roots: List[String]) -> Bool:
+    for i in range(len(resolved_roots)):
+        if _is_under_root(path, resolved_roots[i]):
+            return True
+    return False
+
+
+def _first_dotted_segment(dotted: String) -> String:
+    var dot = dotted.find(".")
+    if case .some(idx) = dot:
+        return String(dotted[byte=:idx])
+    return dotted.copy()
+
+
+def _has_sibling_import_conflict(
+    vfs: VfsStore,
+    file_path: String,
+    fdir: String,
+    resolved_roots: List[String],
+    imports: List[ParsedImport],
+) -> Bool:
+    """Return True if a file relies on directory-local `working_dir` resolution.
+
+    Standalone files outside all `-I` roots, and files under an `-I` root that
+    have a non-relative import matching a sibling file/dir in `fdir`, are checked
+    with an isolated per-file `ResolverContext` so sibling names never collide
+    across directories in a reused worker cache.
+    """
+    if fdir.byte_length() == 0:
+        return False
+    if not _is_under_any_root(file_path, resolved_roots):
+        return True
+    for i in range(len(resolved_roots)):
+        if fdir == resolved_roots[i]:
+            return False
+    if len(imports) == 0:
+        return False
+    var prefix = fdir if fdir == "/" else String(fdir, "/")
+    for i in range(len(imports)):
+        ref imp = imports[i]
+        if imp.module_path.relative_level > 0:
+            continue
+        var mod_name = imp.module_path.to_dotted_string()
+        if mod_name.byte_length() == 0:
+            continue
+        var seg = _first_dotted_segment(mod_name)
+        if seg.byte_length() == 0:
+            continue
+        if (
+            vfs.exists(String(prefix, seg, ".mojo"))
+            or vfs.exists(String(prefix, seg, ".🔥"))
+            or vfs.is_dir(String(prefix, seg))
+        ):
+            return True
+    return False
+
+
+def _cmp_ascii_str(a: String, b: String) -> Int:
+    var ab = a.as_bytes()
+    var bb = b.as_bytes()
+    var na = len(ab)
+    var nb = len(bb)
+    var lim = na if na < nb else nb
+    for i in range(lim):
+        if ab[i] < bb[i]:
+            return -1
+        if ab[i] > bb[i]:
+            return 1
+    if na < nb:
+        return -1
+    if na > nb:
+        return 1
+    return 0
+
+
+def _sort_indices_by_path(paths: List[String]) -> List[Int]:
+    var n = len(paths)
+    var order = List[Int](capacity=n)
+    for i in range(n):
+        order.append(i)
+    if n <= 1:
+        return order^
+    var stack_lo = List[Int]()
+    var stack_hi = List[Int]()
+    stack_lo.append(0)
+    stack_hi.append(n - 1)
+    while len(stack_lo) > 0:
+        var lo = stack_lo.pop()
+        var hi = stack_hi.pop()
+        if hi - lo <= 16:
+            for i in range(lo + 1, hi + 1):
+                var key = order[i]
+                var j = i - 1
+                while j >= lo and _cmp_ascii_str(paths[order[j]], paths[key]) > 0:
+                    order[j + 1] = order[j]
+                    j -= 1
+                order[j + 1] = key
+            continue
+        var mid = lo + (hi - lo) // 2
+        var pivot = order[mid]
+        var i = lo
+        var j = hi
+        while i <= j:
+            while _cmp_ascii_str(paths[order[i]], paths[pivot]) < 0:
+                i += 1
+            while _cmp_ascii_str(paths[order[j]], paths[pivot]) > 0:
+                j -= 1
+            if i <= j:
+                var tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+                i += 1
+                j -= 1
+        if lo < j:
+            stack_lo.append(lo)
+            stack_hi.append(j)
+        if i < hi:
+            stack_lo.append(i)
+            stack_hi.append(hi)
+    return order^
+
+
+def _build_byte_balanced_buckets(
+    sorted_indices: List[Int],
+    file_texts: List[String],
+    num_buckets: Int,
+) -> List[List[Int]]:
+    """Partition path-sorted file indices into contiguous byte-balanced buckets."""
+    var n = len(sorted_indices)
+    var buckets = List[List[Int]]()
+    if n == 0:
+        return buckets^
+    var k = num_buckets if num_buckets > 0 else 1
+    if k > n:
+        k = n
+    var total_bytes: Int = 0
+    for i in range(n):
+        total_bytes += file_texts[sorted_indices[i]].byte_length()
+    var target = total_bytes // k if k > 0 else total_bytes
+    var idx = 0
+    for b in range(k):
+        var bucket = List[Int]()
+        var rem_buckets = k - b - 1
+        var acc: Int = 0
+        while idx < n:
+            if rem_buckets > 0 and len(bucket) > 0 and acc >= target:
+                break
+            var orig = sorted_indices[idx]
+            bucket.append(orig)
+            acc += file_texts[orig].byte_length()
+            idx += 1
+            if rem_buckets > 0 and (n - idx) <= rem_buckets:
+                break
+        if len(bucket) > 0:
+            buckets.append(bucket^)
+    return buckets^
+
+
+def _check_parsed_file_with_context(
     mut ctx: ResolverContext,
     file_id: FileId,
     file_path: String,
     source_text: String,
+    tree: GreenTree,
+    line_idx: FileLineIndex,
+    item_tree: ItemTree,
+    local_interner: StringInterner,
+    imports: List[ParsedImport],
     revision: UInt64,
     config: CheckerConfig,
     cancel: CancelToken,
+    t0_ns: Int,
+    use_file_working_dir: Bool = True,
 ) -> FileDiagnostics:
-    """Parse CST/ItemTree, resolve imports/names, and validate signatures for one file."""
-    var t0 = perf_counter_ns()
+    """Resolve imports, validate signatures, check bodies & lifetimes from a parsed CST."""
     var out = FileDiagnostics(file_id, file_path, revision)
     if cancel.is_cancelled():
         out.cancelled = True
-        out.elapsed_ns = UInt64(perf_counter_ns() - t0)
+        out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
         return out^
+
+    _reset_resolver_for_file(ctx, cancel)
 
     var effective_max_depth = (
         config.max_expr_nesting_depth
         if config.max_expr_nesting_depth > 0
         else DEFAULT_MAX_EXPR_NESTING_DEPTH
     )
-    var line_idx = FileLineIndex(source_text)
-    var tree = parse_source(source_text, PARSE_FULL, effective_max_depth)
     var has_expr_too_deep = False
     ref syntax_diags = tree.diagnostics[]
     for i in range(len(syntax_diags)):
@@ -656,43 +853,26 @@ def _check_file_with_context(
 
     if cancel.is_cancelled():
         out.cancelled = True
+        _drain_resolver_diags(ctx, out)
         out.refresh_counts()
         if len(out.diags.records) > 0:
             out.source_text = source_text.copy()
-        out.elapsed_ns = UInt64(perf_counter_ns() - t0)
+        out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
         return out^
 
-    # Load memoized ItemTree via mo_v4.resolve (records query_db dep + CancelToken).
-    var item_tree_res = load_module_item_tree(ctx, file_id)
-    if (
-        item_tree_res.is_indeterminate()
-        and item_tree_res.reason == IndeterminateReason.CANCELLED
-    ):
-        out.cancelled = True
-        out.refresh_counts()
-        if len(out.diags.records) > 0:
-            out.source_text = source_text.copy()
-        out.elapsed_ns = UInt64(perf_counter_ns() - t0)
-        return out^
+    out.item_count = len(item_tree.items)
 
-    var local_interner = StringInterner()
-    var item_tree = extract_item_tree_from_tree(file_id, tree, local_interner)
-    if item_tree_res.status == AnalysisStatus.KNOWN:
-        if case .some(ref it) = item_tree_res.value:
-            out.item_count = len(it.items)
-    else:
-        out.item_count = len(item_tree.items)
-
-    # Set canonical sibling directory before top-level import checks so
-    # sibling modules resolve consistently in both import and body passes.
+    # Set canonical sibling directory before top-level import checks when using
+    # a per-file/isolated context so sibling modules resolve consistently.
     var prev_wd = ctx.state.working_dir
-    if prev_wd.byte_length() == 0:
+    var changed_wd = False
+    if use_file_working_dir and prev_wd.byte_length() == 0:
         var fdir = _resolve_file_working_dir(ctx.state.vfs, file_path)
         if fdir.byte_length() > 0:
             ctx.set_working_dir(fdir)
+            changed_wd = True
 
     # Resolve top-level non-relative imports using mo_v4.resolve's CST import parser.
-    var imports = parse_imports_from_cst(tree.arena[], tree.root)
     for ii in range(len(imports)):
         if (ii & 15) == 0 and cancel.is_cancelled():
             out.cancelled = True
@@ -915,20 +1095,189 @@ def _check_file_with_context(
                     # than upstream `dead_code_warning.mojo`'s constant-condition /
                     # unreachable-match warnings; leave unemitted to avoid corpus FPs.
 
-    if prev_wd.byte_length() == 0:
+    if changed_wd:
         ctx.set_working_dir(prev_wd)
 
-    # Propagate any diagnostics recorded by `query_db` / `resolve`.
-    for di in range(len(ctx.db.diagnostics.records)):
-        _ = out.diags.emit(ctx.db.diagnostics.records[di].copy())
+    # Propagate and clear any diagnostics recorded by `query_db` / `resolve`
+    # so subsequent files or edits never inherit stale diagnostics.
+    _drain_resolver_diags(ctx, out)
 
     _ = config.strict_target_asserts
 
     out.refresh_counts()
     if len(out.diags.records) > 0:
         out.source_text = source_text.copy()
-    out.elapsed_ns = UInt64(perf_counter_ns() - t0)
+    out.elapsed_ns = UInt64(perf_counter_ns() - t0_ns)
     return out^
+
+
+def _check_file_with_context(
+    mut ctx: ResolverContext,
+    file_id: FileId,
+    file_path: String,
+    source_text: String,
+    revision: UInt64,
+    config: CheckerConfig,
+    cancel: CancelToken,
+    use_file_working_dir: Bool = True,
+) -> FileDiagnostics:
+    """Parse CST/ItemTree once and run full semantic/lifetime checking."""
+    var t0 = perf_counter_ns()
+    if cancel.is_cancelled():
+        var cancelled = FileDiagnostics(file_id, file_path, revision)
+        cancelled.cancelled = True
+        cancelled.elapsed_ns = UInt64(perf_counter_ns() - t0)
+        return cancelled^
+
+    var effective_max_depth = (
+        config.max_expr_nesting_depth
+        if config.max_expr_nesting_depth > 0
+        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
+    var line_idx = FileLineIndex(source_text)
+    var tree = parse_source(source_text, PARSE_FULL, effective_max_depth)
+    var local_interner = StringInterner()
+    var item_tree = extract_item_tree_from_tree(file_id, tree, local_interner)
+    var imports = parse_imports_from_cst(tree.arena[], tree.root)
+    return _check_parsed_file_with_context(
+        ctx,
+        file_id,
+        file_path,
+        source_text,
+        tree,
+        line_idx,
+        item_tree,
+        local_interner,
+        imports,
+        revision,
+        config,
+        cancel,
+        t0,
+        use_file_working_dir=use_file_working_dir,
+    )
+
+
+def _run_batch_bucket(
+    bucket: List[Int],
+    paths: List[String],
+    file_texts: List[String],
+    read_ok: List[Bool],
+    results_ptr: MutPointer[FileDiagnostics, MutUnsafeUntrackedOrigin],
+    base_image: Optional[FrozenBaseImage],
+    resolved_roots: List[String],
+    config: CheckerConfig,
+    cancel: CancelToken,
+):
+    """Check one path-sorted bucket reusing a bounded worker `ResolverContext`.
+
+    Recreates `worker_ctx` cleanly via lexical scope whenever its cache exceeds
+    `_MAX_WORKER_CACHED_GREEN_TREES` or `_MAX_WORKER_CACHED_MEMOS`, and isolates
+    any file with bare sibling-import sensitivity into a per-file `iso_ctx`.
+    """
+    var effective_max_depth = (
+        config.max_expr_nesting_depth
+        if config.max_expr_nesting_depth > 0
+        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
+    var pos = 0
+    var blen = len(bucket)
+    while pos < blen:
+        if cancel.is_cancelled():
+            break
+        var worker_ctx = ResolverContext(
+            VfsStore(OsFileSystem()),
+            base_image,
+            resolved_roots.copy(),
+            working_dir="",
+            disable_prebuilt=config.disable_prebuilt_packages,
+            cancel_token=cancel,
+        )
+        while pos < blen:
+            if cancel.is_cancelled():
+                break
+            var idx = bucket[pos]
+            pos += 1
+            if not read_ok[idx]:
+                continue
+            var t0 = perf_counter_ns()
+            ref file_path = paths[idx]
+            ref source_text = file_texts[idx]
+            var line_idx = FileLineIndex(source_text)
+            var tree = parse_source(
+                source_text, PARSE_FULL, effective_max_depth
+            )
+            var imports = parse_imports_from_cst(tree.arena[], tree.root)
+            var fdir = _resolve_file_working_dir(
+                worker_ctx.state.vfs, file_path
+            )
+            if _has_sibling_import_conflict(
+                worker_ctx.state.vfs,
+                file_path,
+                fdir,
+                resolved_roots,
+                imports,
+            ):
+                var iso_ctx = ResolverContext(
+                    VfsStore(OsFileSystem()),
+                    base_image,
+                    resolved_roots.copy(),
+                    working_dir=fdir,
+                    disable_prebuilt=config.disable_prebuilt_packages,
+                    cancel_token=cancel,
+                )
+                var iso_fid = iso_ctx.open_overlay(file_path, source_text)
+                var local_interner = StringInterner()
+                var item_tree = extract_item_tree_from_tree(
+                    iso_fid, tree, local_interner
+                )
+                results_ptr[unsafe_offset=idx] = (
+                    _check_parsed_file_with_context(
+                        iso_ctx,
+                        iso_fid,
+                        file_path,
+                        source_text,
+                        tree,
+                        line_idx,
+                        item_tree,
+                        local_interner,
+                        imports,
+                        UInt64(1),
+                        config,
+                        cancel,
+                        t0,
+                        use_file_working_dir=False,
+                    )
+                )
+                continue
+
+            var local_fid = worker_ctx.open_overlay(file_path, source_text)
+            var local_interner = StringInterner()
+            var item_tree = extract_item_tree_from_tree(
+                local_fid, tree, local_interner
+            )
+            results_ptr[unsafe_offset=idx] = _check_parsed_file_with_context(
+                worker_ctx,
+                local_fid,
+                file_path,
+                source_text,
+                tree,
+                line_idx,
+                item_tree,
+                local_interner,
+                imports,
+                UInt64(1),
+                config,
+                cancel,
+                t0,
+                use_file_working_dir=False,
+            )
+            if (
+                len(worker_ctx.state._green_trees)
+                > _MAX_WORKER_CACHED_GREEN_TREES
+                or len(worker_ctx.db.memos) > _MAX_WORKER_CACHED_MEMOS
+            ):
+                break
+
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1142,12 +1491,13 @@ def render_human_summary(summary: CheckSummary) -> String:
 # ===-----------------------------------------------------------------------===#
 
 
-def _keep_alive_ptr[T: AnyType, o: Origin](p: Pointer[T, o]):
+def _pin_alive[T: AnyType](ref x: T):
+    """Extend `x`'s lexical lifetime past `unsafe_origin_cast` worker spawns."""
     from std.sys import inlined_assembly
 
     inlined_assembly[
         "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](p)
+    ](Pointer(to=x))
 
 
 struct CheckerEngine(Deinitable, not Movable):
@@ -1158,6 +1508,8 @@ struct CheckerEngine(Deinitable, not Movable):
     var base_image_info: BaseImageLoadInfo
     var resolver: ResolverContext
     var diags: DiagnosticEngine
+    var _uses_os_vfs: Bool
+    var _resolved_roots: List[String]
 
     def __init__(out self, var config: CheckerConfig):
         var info = load_or_build_base_image(
@@ -1168,6 +1520,7 @@ struct CheckerEngine(Deinitable, not Movable):
         )
         var os_vfs = VfsStore(OsFileSystem())
         var roots = _resolve_include_roots(os_vfs, config.include_roots)
+        var roots_copy = roots.copy()
         var disable_pre = config.disable_prebuilt_packages
         var img = info.image
         var interp_cfg = config.to_interp_config()
@@ -1182,6 +1535,8 @@ struct CheckerEngine(Deinitable, not Movable):
             disable_prebuilt=disable_pre,
         )
         self.diags = DiagnosticEngine()
+        self._uses_os_vfs = True
+        self._resolved_roots = roots_copy^
 
     def __init__(
         out self,
@@ -1190,6 +1545,7 @@ struct CheckerEngine(Deinitable, not Movable):
         base_image: Optional[FrozenBaseImage],
     ):
         var roots = _resolve_include_roots(vfs, config.include_roots)
+        var roots_copy = roots.copy()
         var disable_pre = config.disable_prebuilt_packages
         var interp_cfg = config.to_interp_config()
         self.config = config^
@@ -1203,12 +1559,193 @@ struct CheckerEngine(Deinitable, not Movable):
             disable_prebuilt=disable_pre,
         )
         self.diags = DiagnosticEngine()
+        self._uses_os_vfs = False
+        self._resolved_roots = roots_copy^
 
     def base_image(self) -> Optional[FrozenBaseImage]:
         return self.base_image_info.image
 
     def file_id_for_path(mut self, path: String) -> FileId:
         return self.resolver.state.vfs.file_id_for_path(path)
+
+    def _resolve_memory_path(self, file_id: FileId, file_path: String) -> String:
+        if file_path.byte_length() > 0:
+            return file_path.copy()
+        if case .some(p) = self.resolver.state.vfs.path_for_file_id(file_id):
+            return p.copy()
+        return String("<memory:", file_id.raw, ">")
+
+    def check_file_with_fresh_context(
+        self,
+        file_path: String,
+        source_text: String,
+        rev: UInt64,
+        cancel: CancelToken = CancelToken.none(),
+    ) -> FileDiagnostics:
+        """Check one file in a fresh isolated `ResolverContext` (thread-safe, zero leak)."""
+        var t0 = perf_counter_ns()
+        if cancel.is_cancelled():
+            var cancelled = FileDiagnostics(FileId.INVALID, file_path, rev)
+            cancelled.cancelled = True
+            cancelled.elapsed_ns = UInt64(perf_counter_ns() - t0)
+            return cancelled^
+        var fresh_vfs = VfsStore(OsFileSystem())
+        var fresh_roots = _resolve_include_roots(
+            fresh_vfs, self.config.include_roots
+        )
+        var fresh_ctx = ResolverContext(
+            fresh_vfs^,
+            self.base_image_info.image,
+            fresh_roots^,
+            working_dir="",
+            disable_prebuilt=self.config.disable_prebuilt_packages,
+            cancel_token=cancel,
+        )
+        var fresh_fid = fresh_ctx.open_overlay(file_path, source_text)
+        return _check_file_with_context(
+            fresh_ctx,
+            fresh_fid,
+            file_path,
+            source_text,
+            rev,
+            self.config,
+            cancel,
+            use_file_working_dir=True,
+        )
+
+    def check_parsed_file_with_fresh_context(
+        self,
+        file_path: String,
+        source_text: String,
+        tree: GreenTree,
+        line_idx: FileLineIndex,
+        item_tree: ItemTree,
+        local_interner: StringInterner,
+        rev: UInt64,
+        cancel: CancelToken = CancelToken.none(),
+    ) -> FileDiagnostics:
+        """Check a pre-parsed file in a fresh isolated `ResolverContext` (thread-safe)."""
+        var t0 = perf_counter_ns()
+        if cancel.is_cancelled():
+            var cancelled = FileDiagnostics(FileId.INVALID, file_path, rev)
+            cancelled.cancelled = True
+            cancelled.elapsed_ns = UInt64(perf_counter_ns() - t0)
+            return cancelled^
+        var fresh_vfs = VfsStore(OsFileSystem())
+        var fresh_roots = _resolve_include_roots(
+            fresh_vfs, self.config.include_roots
+        )
+        var fresh_ctx = ResolverContext(
+            fresh_vfs^,
+            self.base_image_info.image,
+            fresh_roots^,
+            working_dir="",
+            disable_prebuilt=self.config.disable_prebuilt_packages,
+            cancel_token=cancel,
+        )
+        var fresh_fid = fresh_ctx.open_overlay(file_path, source_text)
+        var imports = parse_imports_from_cst(tree.arena[], tree.root)
+        return _check_parsed_file_with_context(
+            fresh_ctx,
+            fresh_fid,
+            file_path,
+            source_text,
+            tree,
+            line_idx,
+            item_tree,
+            local_interner,
+            imports,
+            rev,
+            self.config,
+            cancel,
+            t0,
+            use_file_working_dir=True,
+        )
+
+    def check_parsed_file(
+        mut self,
+        file_id: FileId,
+        file_path: String,
+        source_text: String,
+        tree: GreenTree,
+        line_idx: FileLineIndex,
+        item_tree: ItemTree,
+        local_interner: StringInterner,
+        rev: UInt64,
+        cancel: CancelToken = CancelToken.none(),
+    ) -> FileDiagnostics:
+        """Check a pre-parsed file reusing engine caches without leaking diagnostics or fuel."""
+        var t0 = perf_counter_ns()
+        var resolved_path = self._resolve_memory_path(file_id, file_path)
+        if cancel.is_cancelled():
+            var cancelled = FileDiagnostics(file_id, resolved_path, rev)
+            cancelled.cancelled = True
+            cancelled.elapsed_ns = UInt64(perf_counter_ns() - t0)
+            return cancelled^
+
+        var imports = parse_imports_from_cst(tree.arena[], tree.root)
+        if self._uses_os_vfs:
+            var fdir = _resolve_file_working_dir(
+                self.resolver.state.vfs, resolved_path
+            )
+            if (
+                len(self.resolver.state._green_trees)
+                > _MAX_ENGINE_CACHED_GREEN_TREES
+                or len(self.resolver.db.memos) > _MAX_ENGINE_CACHED_MEMOS
+                or _has_sibling_import_conflict(
+                    self.resolver.state.vfs,
+                    resolved_path,
+                    fdir,
+                    self._resolved_roots,
+                    imports,
+                )
+            ):
+                var iso_ctx = ResolverContext(
+                    VfsStore(OsFileSystem()),
+                    self.base_image_info.image,
+                    self._resolved_roots.copy(),
+                    working_dir=fdir,
+                    disable_prebuilt=self.config.disable_prebuilt_packages,
+                    cancel_token=cancel,
+                )
+                var iso_fid = iso_ctx.open_overlay(resolved_path, source_text)
+                return _check_parsed_file_with_context(
+                    iso_ctx,
+                    iso_fid,
+                    resolved_path,
+                    source_text,
+                    tree,
+                    line_idx,
+                    item_tree,
+                    local_interner,
+                    imports,
+                    rev,
+                    self.config,
+                    cancel,
+                    t0,
+                    use_file_working_dir=False,
+                )
+
+        _reset_resolver_for_file(self.resolver, cancel)
+        _ = self.resolver.update_overlay(file_id, source_text)
+        var res = _check_parsed_file_with_context(
+            self.resolver,
+            file_id,
+            resolved_path,
+            source_text,
+            tree,
+            line_idx,
+            item_tree,
+            local_interner,
+            imports,
+            rev,
+            self.config,
+            cancel,
+            t0,
+            use_file_working_dir=True,
+        )
+        self.resolver.set_cancel_token(CancelToken.none())
+        return res^
 
     def check_single_file_text(
         mut self,
@@ -1219,26 +1756,36 @@ struct CheckerEngine(Deinitable, not Movable):
         cancel: CancelToken = CancelToken.none(),
     ) -> FileDiagnostics:
         """Check an in-memory file buffer (reusable by both CLI and LSP)."""
-        var resolved_path = file_path.copy()
-        if resolved_path.byte_length() == 0:
-            if case .some(p) = self.resolver.state.vfs.path_for_file_id(file_id):
-                resolved_path = p.copy()
-            else:
-                resolved_path = String("<memory:", file_id.raw, ">")
+        var t0 = perf_counter_ns()
+        var resolved_path = self._resolve_memory_path(file_id, file_path)
+        if cancel.is_cancelled():
+            var cancelled = FileDiagnostics(file_id, resolved_path, rev)
+            cancelled.cancelled = True
+            cancelled.elapsed_ns = UInt64(perf_counter_ns() - t0)
+            return cancelled^
 
-        self.resolver.set_cancel_token(cancel)
-        _ = self.resolver.update_overlay(file_id, text)
-        var res = _check_file_with_context(
-            self.resolver,
+        var effective_max_depth = (
+            self.config.max_expr_nesting_depth
+            if self.config.max_expr_nesting_depth > 0
+            else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        )
+        var line_idx = FileLineIndex(text)
+        var tree = parse_source(text, PARSE_FULL, effective_max_depth)
+        var local_interner = StringInterner()
+        var item_tree = extract_item_tree_from_tree(
+            file_id, tree, local_interner
+        )
+        return self.check_parsed_file(
             file_id,
             resolved_path,
             text,
+            tree,
+            line_idx,
+            item_tree,
+            local_interner,
             rev,
-            self.config,
-            cancel,
+            cancel=cancel,
         )
-        self.resolver.set_cancel_token(CancelToken.none())
-        return res^
 
     def check_paths(
         mut self,
@@ -1271,37 +1818,77 @@ struct CheckerEngine(Deinitable, not Movable):
             summary.wall_ms = Float64(perf_counter_ns() - t0) / 1_000_000.0
             return summary^
 
-        # Register files and preload immutable `FrozenArc[FileText]` snapshots.
+        # Register files and preload source snapshots using a transient VFS when
+        # OS-backed so `CheckerEngine` does not retain batch file texts forever.
         var file_ids = List[FileId](capacity=n)
         var file_texts = List[String](capacity=n)
         var read_ok = List[Bool](capacity=n)
-        for i in range(n):
-            var p = paths[i]
-            var fid = self.resolver.state.vfs.file_id_for_path(p)
-            file_ids.append(fid)
-            if case .some(ft_arc) = self.resolver.state.vfs.read(fid):
-                file_texts.append(ft_arc.get().text().copy())
-                read_ok.append(True)
-            else:
-                _ = summary.diags.emit_error(
-                    String("io-read-error"),
-                    String("unable to read file '", p, "'"),
-                    TextSpan(p, UInt32(0), UInt32(0), UInt32(1), UInt32(1)),
-                )
-                file_texts.append(String(""))
-                read_ok.append(False)
+        var resolved_roots: List[String]
+        if self._uses_os_vfs:
+            var read_vfs = VfsStore(OsFileSystem())
+            resolved_roots = _resolve_include_roots(
+                read_vfs, config.include_roots
+            )
+            for i in range(n):
+                ref p = paths[i]
+                var fid = read_vfs.file_id_for_path(p)
+                file_ids.append(fid)
+                if case .some(ft_arc) = read_vfs.read(fid):
+                    file_texts.append(ft_arc.get().text().copy())
+                    read_ok.append(True)
+                else:
+                    _ = summary.diags.emit_error(
+                        String("io-read-error"),
+                        String("unable to read file '", p, "'"),
+                        TextSpan(p, UInt32(0), UInt32(0), UInt32(1), UInt32(1)),
+                    )
+                    file_texts.append(String(""))
+                    read_ok.append(False)
+        else:
+            resolved_roots = _resolve_include_roots(
+                self.resolver.state.vfs, config.include_roots
+            )
+            for i in range(n):
+                ref p = paths[i]
+                var fid = self.resolver.state.vfs.file_id_for_path(p)
+                file_ids.append(fid)
+                if case .some(ft_arc) = self.resolver.state.vfs.read(fid):
+                    file_texts.append(ft_arc.get().text().copy())
+                    read_ok.append(True)
+                else:
+                    _ = summary.diags.emit_error(
+                        String("io-read-error"),
+                        String("unable to read file '", p, "'"),
+                        TextSpan(p, UInt32(0), UInt32(0), UInt32(1), UInt32(1)),
+                    )
+                    file_texts.append(String(""))
+                    read_ok.append(False)
 
         var per_file = List[FileDiagnostics](capacity=n)
         for i in range(n):
             per_file.append(FileDiagnostics(file_ids[i], paths[i], UInt64(1)))
 
-        if n == 1 or config.jobs == 1:
-            # Fast single-file / single-threaded path avoids thread-pool spawn latency.
+        var host_cores = num_logical_cores()
+        if host_cores < 1:
+            host_cores = 1
+        var eff_threads = config.jobs if config.jobs > 0 else host_cores
+        if eff_threads < 1:
+            eff_threads = 1
+        if eff_threads > n:
+            eff_threads = n
+
+        var sorted_indices = _sort_indices_by_path(paths)
+        var results_ptr = per_file.unsafe_ptr().unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+
+        if not self._uses_os_vfs:
             self.resolver.set_cancel_token(cancel)
-            for i in range(n):
+            for si in range(n):
                 if cancel.is_cancelled():
                     summary.cancelled = True
                     break
+                var i = sorted_indices[si]
                 if read_ok[i]:
                     per_file[i] = _check_file_with_context(
                         self.resolver,
@@ -1315,11 +1902,32 @@ struct CheckerEngine(Deinitable, not Movable):
                     if per_file[i].cancelled:
                         summary.cancelled = True
             self.resolver.set_cancel_token(CancelToken.none())
+        elif n == 1 or eff_threads == 1:
+            # Single-threaded path: isolated bounded `ResolverContext` (no leak
+            # into `self.resolver`, zero fuel exhaustion, zero stale diagnostics).
+            _run_batch_bucket(
+                sorted_indices,
+                paths,
+                file_texts,
+                read_ok,
+                results_ptr,
+                self.base_image_info.image,
+                resolved_roots,
+                config,
+                cancel,
+            )
+            if cancel.is_cancelled():
+                summary.cancelled = True
         else:
             # Parallel batch execution across `perno` `ComputePool` worker threads.
-            # Each worker builds a thread-local `ResolverContext` sharing the
-            # immutable mmap `FrozenBaseImage` via zero-copy `FrozenArc`.
-            var results_ptr = per_file.unsafe_ptr().unsafe_origin_cast[
+            # Files are sorted by path and split into contiguous byte-balanced
+            # buckets so each worker reuses one bounded `ResolverContext` across
+            # its subsystem, maximizing cache hits while keeping RSS low.
+            var buckets = _build_byte_balanced_buckets(
+                sorted_indices, file_texts, eff_threads
+            )
+            var num_buckets = len(buckets)
+            var buckets_ptr = Pointer(to=buckets).unsafe_origin_cast[
                 MutUnsafeUntrackedOrigin
             ]()
             var paths_ptr = Pointer(to=paths).unsafe_origin_cast[
@@ -1340,6 +1948,9 @@ struct CheckerEngine(Deinitable, not Movable):
             var img_ptr = Pointer(
                 to=self.base_image_info.image
             ).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+            var roots_ptr = Pointer(to=resolved_roots).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
 
             var num_threads = config.jobs if config.jobs > 0 else 0
             var ran_parallel = True
@@ -1348,7 +1959,8 @@ struct CheckerEngine(Deinitable, not Movable):
                     compute_pool_config(num_threads=num_threads)
                 ) as pool:
 
-                    def _worker(idx: Int) {
+                    def _worker(bidx: Int) {
+                        imm buckets_ptr,
                         imm results_ptr,
                         imm paths_ptr,
                         imm texts_ptr,
@@ -1356,64 +1968,48 @@ struct CheckerEngine(Deinitable, not Movable):
                         imm cfg_ptr,
                         imm cancel_ptr,
                         imm img_ptr,
+                        imm roots_ptr,
                     }:
-                        if not ok_ptr[][idx]:
-                            return
-                        var local_vfs = VfsStore(OsFileSystem())
-                        var local_roots = _resolve_include_roots(
-                            local_vfs, cfg_ptr[].include_roots
-                        )
-                        var local_ctx = ResolverContext(
-                            local_vfs^,
+                        _run_batch_bucket(
+                            buckets_ptr[][bidx],
+                            paths_ptr[],
+                            texts_ptr[],
+                            ok_ptr[],
+                            results_ptr,
                             img_ptr[],
-                            local_roots^,
-                            working_dir="",
-                            disable_prebuilt=cfg_ptr[].disable_prebuilt_packages,
-                            cancel_token=cancel_ptr[],
-                        )
-                        var local_fid = local_ctx.open_overlay(
-                            paths_ptr[][idx], texts_ptr[][idx]
-                        )
-                        results_ptr[unsafe_offset=idx] = _check_file_with_context(
-                            local_ctx,
-                            local_fid,
-                            paths_ptr[][idx],
-                            texts_ptr[][idx],
-                            UInt64(1),
+                            roots_ptr[],
                             cfg_ptr[],
                             cancel_ptr[],
                         )
 
-                    pool[].parallel_for(0, n, _worker, min_chunk=1)
+                    pool[].parallel_for(0, num_buckets, _worker, min_chunk=1)
             except:
                 ran_parallel = False
 
-            _keep_alive_ptr(paths_ptr)
-            _keep_alive_ptr(texts_ptr)
-            _keep_alive_ptr(ok_ptr)
-            _keep_alive_ptr(cfg_ptr)
-            _keep_alive_ptr(cancel_ptr)
-            _keep_alive_ptr(img_ptr)
+            _pin_alive(buckets)
+            _pin_alive(per_file)
+            _pin_alive(paths)
+            _pin_alive(file_texts)
+            _pin_alive(read_ok)
+            _pin_alive(config)
+            _pin_alive(cancel)
+            _pin_alive(self.base_image_info.image)
+            _pin_alive(resolved_roots)
 
             if not ran_parallel:
-                self.resolver.set_cancel_token(cancel)
-                for i in range(n):
-                    if cancel.is_cancelled():
-                        summary.cancelled = True
-                        break
-                    if read_ok[i]:
-                        per_file[i] = _check_file_with_context(
-                            self.resolver,
-                            file_ids[i],
-                            paths[i],
-                            file_texts[i],
-                            UInt64(1),
-                            config,
-                            cancel,
-                        )
-                        if per_file[i].cancelled:
-                            summary.cancelled = True
-                self.resolver.set_cancel_token(CancelToken.none())
+                _run_batch_bucket(
+                    sorted_indices,
+                    paths,
+                    file_texts,
+                    read_ok,
+                    results_ptr,
+                    self.base_image_info.image,
+                    resolved_roots,
+                    config,
+                    cancel,
+                )
+            if cancel.is_cancelled():
+                summary.cancelled = True
 
         # Deterministic merge in sorted input order.
         for i in range(n):

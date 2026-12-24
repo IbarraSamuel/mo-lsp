@@ -11,7 +11,14 @@ from _harness import (
     assert_false,
     assert_true,
 )
-from mo_v4.base import CancelToken, Diagnostic, INVALID_RAW_ID, TextSpan
+from mo_v4.base import (
+    CancelToken,
+    Diagnostic,
+    FileLineIndex,
+    INVALID_RAW_ID,
+    StringInterner,
+    TextSpan,
+)
 from mo_v4.cli import (
     CliConfig,
     parse_cli_args,
@@ -27,6 +34,11 @@ from mo_v4.engine import (
     load_or_build_base_image,
 )
 from mo_v4.mojoc_base import posix_getpid
+from mo_v4.syntax import (
+    PARSE_FULL,
+    extract_item_tree_from_tree,
+    parse_source,
+)
 from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
 
@@ -799,6 +811,232 @@ def test_relative_and_sibling_include_resolution() raises:
         _rm_tree_shallow(root)
 
 
+def test_sequential_no_diagnostic_or_fuel_leak() raises:
+    var root = _tmp_root("seq_leak")
+    _rm_tree_shallow(root)
+    _mkdir_p(root)
+    try:
+        var dir_a = join(root, "dir_a")
+        var dir_b = join(root, "dir_b")
+        _mkdir_p(dir_a)
+        _mkdir_p(dir_b)
+
+        # Two distinct sibling modules sharing the bare name `helper`.
+        _write_text(
+            join(dir_a, "helper.mojo"),
+            "def only_a() -> Int:\n    return 1\n",
+        )
+        _write_text(
+            join(dir_b, "helper.mojo"),
+            "def only_b() -> Int:\n    return 2\n",
+        )
+        var file_a = join(dir_a, "a.mojo")
+        var file_b = join(dir_b, "b.mojo")
+        _write_text(file_a, "import helper\ndef fa() -> Int:\n    return helper.only_a()\n")
+        _write_text(file_b, "import helper\ndef fb() -> Int:\n    return helper.only_b()\n")
+
+        # File with an invalid/unresolved import followed by clean files.
+        var bad_imp = join(root, "bad_imp.mojo")
+        var clean1 = join(root, "clean1.mojo")
+        var clean2 = join(root, "clean2.mojo")
+        _write_text(bad_imp, "import nonexistent_mod_xyz_123\ndef f():\n    pass\n")
+        _write_text(clean1, "def g(x: Int) -> Int:\n    return x + 1\n")
+        _write_text(clean2, "from . import nope\ndef h():\n    pass\n")
+
+        var cfg = CheckerConfig()
+        cfg.disable_prebuilt_packages = True
+        cfg.include_roots.append(root)
+        var engine = CheckerEngine(cfg^)
+
+        # 1. Repeated `check_single_file_text`: zero leaked diagnostics & fuel reset.
+        var fid_bad = engine.file_id_for_path(bad_imp)
+        var r_bad = engine.check_single_file_text(
+            fid_bad,
+            "import nonexistent_mod_xyz_123\ndef f():\n    pass\n",
+            UInt64(1),
+            bad_imp,
+        )
+        assert_true(r_bad.errors >= 1, "expected error on unresolved import")
+        assert_equal(len(engine.resolver.db.diagnostics.records), 0)
+
+        # Simulate a stale resolve diagnostic & nearly-exhausted fuel counter.
+        engine.resolver.db.fuel.steps = UInt64(99_999)
+        var fid_c1 = engine.file_id_for_path(clean1)
+        var r_c1 = engine.check_single_file_text(
+            fid_c1,
+            "def g(x: Int) -> Int:\n    return x + 1\n",
+            UInt64(1),
+            clean1,
+        )
+        assert_equal(r_c1.errors, 0, _dump_diags(r_c1.diags.records))
+        assert_equal(len(engine.resolver.db.diagnostics.records), 0)
+        assert_false(engine.resolver.db.fuel.exhausted)
+
+        # Relative import error in clean2 must not leak into subsequent clean1 check.
+        var fid_c2 = engine.file_id_for_path(clean2)
+        _ = engine.check_single_file_text(
+            fid_c2,
+            "from . import nope\ndef h():\n    pass\n",
+            UInt64(1),
+            clean2,
+        )
+        assert_equal(len(engine.resolver.db.diagnostics.records), 0)
+        var r_c1_after = engine.check_single_file_text(
+            fid_c1,
+            "def g(x: Int) -> Int:\n    return x + 1\n",
+            UInt64(2),
+            clean1,
+        )
+        assert_equal(r_c1_after.errors, 0, _dump_diags(r_c1_after.diags.records))
+        assert_equal(len(engine.resolver.db.diagnostics.records), 0)
+
+        # 2. Sequential `-j 1` vs parallel `-j 4` with sibling-name isolation.
+        var seq_args = List[String]()
+        seq_args.append("--disable-prebuilt-packages")
+        seq_args.append("--output-format=json")
+        seq_args.append("-I")
+        seq_args.append(root)
+        seq_args.append("-j")
+        seq_args.append("1")
+        seq_args.append(dir_a)
+        seq_args.append(dir_b)
+        seq_args.append(clean1)
+        var seq_ok = run_cli_with_args(seq_args)
+        assert_equal(seq_ok.exit_code, 0, seq_ok.stdout_text)
+        assert_true('"errors":0' in seq_ok.stdout_text, seq_ok.stdout_text)
+
+        var par_args = List[String]()
+        par_args.append("--disable-prebuilt-packages")
+        par_args.append("--output-format=json")
+        par_args.append("-I")
+        par_args.append(root)
+        par_args.append("-j")
+        par_args.append("4")
+        par_args.append(dir_a)
+        par_args.append(dir_b)
+        par_args.append(clean1)
+        var par_ok = run_cli_with_args(par_args)
+        assert_equal(par_ok.exit_code, 0, par_ok.stdout_text)
+        assert_equal(
+            par_ok.stdout_text,
+            seq_ok.stdout_text,
+            "seq and parallel sibling-import JSON must match byte-for-byte",
+        )
+
+        # 3. `bad_imp` + `clean1` in `-j 1` must emit errors ONLY for `bad_imp`.
+        var mix_seq = List[String]()
+        mix_seq.append("--disable-prebuilt-packages")
+        mix_seq.append("--output-format=json")
+        mix_seq.append("-I")
+        mix_seq.append(root)
+        mix_seq.append("-j")
+        mix_seq.append("1")
+        mix_seq.append(bad_imp)
+        mix_seq.append(clean1)
+        var mix_seq_out = run_cli_with_args(mix_seq)
+
+        var mix_par = List[String]()
+        mix_par.append("--disable-prebuilt-packages")
+        mix_par.append("--output-format=json")
+        mix_par.append("-I")
+        mix_par.append(root)
+        mix_par.append("-j")
+        mix_par.append("4")
+        mix_par.append(bad_imp)
+        mix_par.append(clean1)
+        var mix_par_out = run_cli_with_args(mix_par)
+
+        assert_equal(mix_seq_out.exit_code, 1)
+        assert_equal(mix_par_out.exit_code, 1)
+        assert_equal(mix_par_out.stdout_text, mix_seq_out.stdout_text)
+        assert_false(clean1 in mix_seq_out.stdout_text, mix_seq_out.stdout_text)
+    finally:
+        _rm_tree_shallow(root)
+
+
+def test_check_parsed_file_and_fresh_context() raises:
+    var cfg = CheckerConfig()
+    cfg.disable_prebuilt_packages = True
+    var engine = CheckerEngine(cfg^)
+
+    var ok_path = String("/mem/parsed_ok.mojo")
+    var ok_src = String("def add(a: Int, b: Int) -> Int:\n    return a + b\n")
+    var ok_fid = engine.file_id_for_path(ok_path)
+    var ok_lidx = FileLineIndex(ok_src)
+    var ok_tree = parse_source(ok_src, PARSE_FULL, DEFAULT_MAX_EXPR_NESTING_DEPTH)
+    var ok_intern = StringInterner()
+    var ok_it = extract_item_tree_from_tree(ok_fid, ok_tree, ok_intern)
+
+    var p_ok = engine.check_parsed_file(
+        ok_fid, ok_path, ok_src, ok_tree, ok_lidx, ok_it, ok_intern, UInt64(1)
+    )
+    assert_false(p_ok.cancelled)
+    assert_equal(p_ok.errors, 0, _dump_diags(p_ok.diags.records))
+    assert_true(p_ok.item_count >= 1)
+
+    var f_ok = engine.check_file_with_fresh_context(ok_path, ok_src, UInt64(1))
+    assert_false(f_ok.cancelled)
+    assert_equal(f_ok.errors, 0, _dump_diags(f_ok.diags.records))
+
+    var pf_ok = engine.check_parsed_file_with_fresh_context(
+        ok_path, ok_src, ok_tree, ok_lidx, ok_it, ok_intern, UInt64(1)
+    )
+    assert_false(pf_ok.cancelled)
+    assert_equal(pf_ok.errors, 0, _dump_diags(pf_ok.diags.records))
+
+    # Error case produces errors on all helpers without leaking into ok check.
+    var bad_path = String("/mem/parsed_bad.mojo")
+    var bad_src = String("def broken(a: Int\n")
+    var bad_fid = engine.file_id_for_path(bad_path)
+    var bad_lidx = FileLineIndex(bad_src)
+    var bad_tree = parse_source(
+        bad_src, PARSE_FULL, DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
+    var bad_intern = StringInterner()
+    var bad_it = extract_item_tree_from_tree(bad_fid, bad_tree, bad_intern)
+
+    var p_bad = engine.check_parsed_file(
+        bad_fid,
+        bad_path,
+        bad_src,
+        bad_tree,
+        bad_lidx,
+        bad_it,
+        bad_intern,
+        UInt64(2),
+    )
+    assert_true(p_bad.errors >= 1)
+    var f_bad = engine.check_file_with_fresh_context(bad_path, bad_src, UInt64(2))
+    assert_true(f_bad.errors >= 1)
+    var pf_bad = engine.check_parsed_file_with_fresh_context(
+        bad_path, bad_src, bad_tree, bad_lidx, bad_it, bad_intern, UInt64(2)
+    )
+    assert_true(pf_bad.errors >= 1)
+
+    var tok = CancelToken.new(UInt64(7))
+    tok.cancel()
+    var p_can = engine.check_parsed_file(
+        ok_fid,
+        ok_path,
+        ok_src,
+        ok_tree,
+        ok_lidx,
+        ok_it,
+        ok_intern,
+        UInt64(3),
+        cancel=tok,
+    )
+    assert_true(p_can.cancelled)
+    var f_can = engine.check_file_with_fresh_context(
+        ok_path, ok_src, UInt64(3), cancel=tok
+    )
+    assert_true(f_can.cancelled)
+    var pf_can = engine.check_parsed_file_with_fresh_context(
+        ok_path, ok_src, ok_tree, ok_lidx, ok_it, ok_intern, UInt64(3), cancel=tok
+    )
+    assert_true(pf_can.cancelled)
+
+
 def main() raises:
     var runner = TestRunner("cli_v4")
     runner.run("test_cli_flag_parsing", test_cli_flag_parsing)
@@ -826,5 +1064,13 @@ def main() raises:
     runner.run(
         "test_relative_and_sibling_include_resolution",
         test_relative_and_sibling_include_resolution,
+    )
+    runner.run(
+        "test_sequential_no_diagnostic_or_fuel_leak",
+        test_sequential_no_diagnostic_or_fuel_leak,
+    )
+    runner.run(
+        "test_check_parsed_file_and_fresh_context",
+        test_check_parsed_file_and_fresh_context,
     )
     runner.finish()

@@ -1249,6 +1249,133 @@ def test_server_l2_dispatch() raises:
     assert_equal(srv.exit_code, 0)
 
 
+def test_prebuilt_packages_enabled_by_default() raises:
+    var bimg = _load_cached_base_image()
+    var cfg = LspV4CliConfig()
+    assert_false(cfg.disable_prebuilt_packages, "default CLI config must enable prebuilt packages")
+    var srv = LspServerV4(cfg^, bimg)
+    assert_false(srv.disable_prebuilt_packages, "LspServerV4 must keep prebuilt packages enabled")
+    if not bimg:
+        return
+
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var open_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///stdlib_check.mojo","languageId":"mojo","version":1,'
+            '"text":"from std.collections import Dict, List\\n'
+            'def make_list() -> List[Int]:\\n    var xs = List[Int]()\\n    return xs\\n"}}}'
+        )
+    )
+    assert_equal(len(open_out), 1)
+    assert_false(
+        "unable to resolve module 'std.collections'" in open_out[0],
+        String("unexpected std.collections error: ", open_out[0]),
+    )
+    assert_false(
+        "cannot resolve module 'std.collections'" in open_out[0],
+        String("unexpected std.collections error: ", open_out[0]),
+    )
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
+def test_isolated_per_file_diagnostics_and_edits() raises:
+    var bimg = _load_cached_base_image()
+    var cfg = LspV4CliConfig()
+    if not bimg:
+        cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+
+    # 1. File A has an unresolved import; File B must NOT inherit it.
+    var out_a = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///dir_a/a.mojo","languageId":"mojo","version":1,'
+            '"text":"from nonexistent_pkg_a import foo\\ndef a() -> Int:\\n    return 1\\n"}}}'
+        )
+    )
+    assert_equal(len(out_a), 1)
+    assert_true("nonexistent_pkg_a" in out_a[0], out_a[0])
+
+    var out_b = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///dir_b/b.mojo","languageId":"mojo","version":1,'
+            '"text":"def ok() -> Int:\\n    return 1\\n"}}}'
+        )
+    )
+    assert_equal(len(out_b), 1)
+    assert_false("nonexistent_pkg_a" in out_b[0], String("leaked diag from a.mojo: ", out_b[0]))
+    assert_true('"diagnostics":[]' in out_b[0], String("expected clean b.mojo: ", out_b[0]))
+
+    # 2. Repeated body edits (trivia, stmt, syntax error, fix) must not accumulate diagnostics.
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"test:///dir_c/c.mojo","languageId":"mojo","version":1,'
+            '"text":"def keep(x: Int) -> Int:\\n    return x\\n\\n'
+            'def edit_me() -> Int:\\n    # start\\n    return 1\\n"}}}'
+        )
+    )
+    var err_len_first = -1
+    var ver = 2
+    for i in range(5):
+        var err_out = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":',
+                ver,
+                '},"contentChanges":[{"range":{"start":{"line":4,"character":0},'
+                '"end":{"line":4,"character":60}},"text":"    var _bad = ("}]}}'
+            )
+        )
+        ver += 1
+        assert_equal(len(err_out), 1)
+        assert_false('"diagnostics":[]' in err_out[0], String("expected syntax error: ", err_out[0]))
+        var cur_diag_len = err_out[0].find(',"uri":').or_else(-1)
+        assert_true(cur_diag_len > 0, err_out[0])
+        if err_len_first < 0:
+            err_len_first = cur_diag_len
+        else:
+            assert_equal(cur_diag_len, err_len_first, "diagnostic payload grew across edits")
+
+        var fix_out = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":',
+                ver,
+                '},"contentChanges":[{"range":{"start":{"line":4,"character":0},'
+                '"end":{"line":4,"character":60}},"text":"    # clean ',
+                i,
+                '"}]}}'
+            )
+        )
+        ver += 1
+        assert_equal(len(fix_out), 1)
+        assert_true('"diagnostics":[]' in fix_out[0], String("expected clean fix: ", fix_out[0]))
+
+    # Trivia-only edit keeps clean diagnostics.
+    var ws_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+            '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":',
+            ver,
+            '},"contentChanges":[{"range":{"start":{"line":4,"character":0},'
+            '"end":{"line":4,"character":60}},"text":"    "}]}}'
+        )
+    )
+    assert_true(len(ws_out) == 0 or '"diagnostics":[]' in ws_out[0], "trivia edit must stay clean")
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -1266,4 +1393,6 @@ def main() raises:
     r.run("upstream_unused_value_quickfix_and_uri_match", test_upstream_unused_value_quickfix_and_uri_match)
     r.run("upstream_match_exhaustiveness_and_styles", test_upstream_match_exhaustiveness_and_styles)
     r.run("server_l2_dispatch", test_server_l2_dispatch)
+    r.run("prebuilt_packages_enabled_by_default", test_prebuilt_packages_enabled_by_default)
+    r.run("isolated_per_file_diagnostics_and_edits", test_isolated_per_file_diagnostics_and_edits)
     r.finish()

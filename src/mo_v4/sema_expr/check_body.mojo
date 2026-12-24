@@ -1438,16 +1438,16 @@ def _norm_type_ws(s: String) -> String:
     var bs = s.as_bytes()
     var n = len(bs)
     var out = String("")
+    var run_start = 0
     for i in range(n):
         var b = bs[i]
-        if (
+        var skip = (
             b == UInt8(ord(" "))
             or b == UInt8(ord("\t"))
             or b == UInt8(ord("\n"))
             or b == UInt8(ord("\r"))
-        ):
-            continue
-        if b == UInt8(ord(",")):
+        )
+        if not skip and b == UInt8(ord(",")):
             # Skip trailing comma before closing bracket/paren.
             var j = i + 1
             while j < n and (
@@ -1458,8 +1458,14 @@ def _norm_type_ws(s: String) -> String:
             ):
                 j += 1
             if j < n and (bs[j] == UInt8(ord("]")) or bs[j] == UInt8(ord(")"))):
-                continue
-        out += String(s[byte=i : i + 1])
+                skip = True
+        if skip:
+            # Skipped bytes are ASCII (< 0x80), so i and i+1 are valid UTF-8 boundaries.
+            if i > run_start:
+                out += String(s[byte=run_start:i])
+            run_start = i + 1
+    if run_start < n:
+        out += String(s[byte=run_start:n])
     return out^
 
 
