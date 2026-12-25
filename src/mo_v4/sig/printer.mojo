@@ -30,8 +30,14 @@ from mo_v4.core_ir import (
 )
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.sig.model import (
+    ABI_C,
     ArgSig,
+    CLOSURE_CONV_DEINIT,
+    CLOSURE_CONV_IMM,
+    CLOSURE_CONV_MUT,
+    CLOSURE_CONV_NONE,
     DeclSignature,
+    FnTypeSig,
     ParamSig,
     PassingKind,
     StructLayout,
@@ -1383,4 +1389,110 @@ def print_struct_summary(layout: StructLayout) -> String:
             out.write("\n    ", print_decl_signature(sm.signature))
             if sm.is_implicit:
                 out.write(" # implicit")
+    return out^
+
+
+# upstream: Mojo/lib/MojoParser/ASTPrinter.cpp:1559-1771
+def format_variadic_elem_type(elem_type: String) -> String:
+    """Render metatype variadic bounds `type_of(S)` as `AnyStruct[S]`."""
+    var trimmed = _trim_ws(elem_type)
+    if _starts_with(trimmed, "type_of(") and _ends_with(trimmed, ")"):
+        var inner = _trim_ws(_slice_str(trimmed, 8, trimmed.byte_length() - 1))
+        if inner.byte_length() > 0:
+            return String("AnyStruct[", inner, "]")
+    return trimmed^
+
+
+def _fn_type_conv_keyword(conv: ArgConvention) -> StaticString:
+    if conv == ArgConvention.MUT or conv == ArgConvention.MUT_REF:
+        return "mut"
+    if conv == ArgConvention.VAR or conv == ArgConvention.OWNED:
+        return "var"
+    if conv == ArgConvention.OUT:
+        return "out"
+    if conv == ArgConvention.DEINIT:
+        return "deinit"
+    if conv == ArgConvention.REF:
+        return "ref"
+    return ""
+
+
+# upstream: Mojo/lib/MojoParser/ASTPrinter.cpp:1559-1771
+def print_fn_type_sig(
+    sig: FnTypeSig,
+    include_name: Bool = True,
+    include_arg_names: Bool = True,
+) -> String:
+    """Render a `FnTypeSig` matching upstream ASTPrinter (`thin ->` vs `->`, `abi(\"C\")`, `__accesses`)."""
+    var out = String("")
+    if sig.is_async:
+        out.write("async ")
+    out.write("def")
+    if include_name and sig.name.byte_length() > 0:
+        out.write(" ", sig.name)
+    if len(sig.params) > 0:
+        _write_param_list(out, sig.params)
+    out.write("(")
+    var saw_kw_only = False
+    for i in range(len(sig.args)):
+        ref a = sig.args[i]
+        if i > 0:
+            out.write(", ")
+        if (
+            a.passing_kind == PassingKind.KW_ONLY
+            and not saw_kw_only
+            and a.variadic_kind != VariadicKind.KW_VARARG
+        ):
+            out.write("*, ")
+            saw_kw_only = True
+        var ck = _fn_type_conv_keyword(a.convention)
+        if ck.byte_length() > 0:
+            out.write(ck)
+            if a.convention == ArgConvention.REF and a.ref_prefix.byte_length() > 0:
+                out.write(a.ref_prefix)
+                if not _ends_with(a.ref_prefix, " "):
+                    out.write(" ")
+            else:
+                out.write(" ")
+        if a.variadic_kind == VariadicKind.POS_VARARG or a.variadic_kind == VariadicKind.PACK_VARARG:
+            out.write("*")
+        elif a.variadic_kind == VariadicKind.KW_VARARG:
+            out.write("**")
+        var disp_ty = a.type_name
+        if _starts_with(disp_ty, "* "):
+            disp_ty = String("*", _trim_ws(_slice_str(disp_ty, 2, disp_ty.byte_length())))
+        elif _starts_with(disp_ty, "** "):
+            disp_ty = String("**", _trim_ws(_slice_str(disp_ty, 3, disp_ty.byte_length())))
+        var display_name = a.name
+        if display_name.byte_length() > 0 and include_arg_names:
+            out.write(display_name)
+            if disp_ty.byte_length() > 0:
+                out.write(": ", disp_ty)
+        elif disp_ty.byte_length() > 0:
+            out.write(disp_ty)
+        elif display_name.byte_length() > 0:
+            out.write(display_name)
+    out.write(")")
+    if sig.raises:
+        out.write(" raises")
+        if sig.raises_type.byte_length() > 0 and sig.raises_type != "Error":
+            out.write(" ", sig.raises_type)
+    if sig.abi_kind == ABI_C:
+        out.write(' abi("C")')
+    if sig.is_thin:
+        out.write(" thin")
+    elif sig.closure_convention == CLOSURE_CONV_IMM:
+        out.write(" imm")
+    elif sig.closure_convention == CLOSURE_CONV_DEINIT:
+        out.write(" deinit")
+    # Default/MUT closure convention is elided (`def() -> Int`, not `def() mut -> Int`).
+    var ret = sig.return_type if sig.return_type.byte_length() > 0 else String("None")
+    out.write(" -> ", ret)
+    if len(sig.accesses) > 0:
+        out.write(" __accesses(")
+        for i in range(len(sig.accesses)):
+            if i > 0:
+                out.write(", ")
+            out.write(sig.accesses[i].upstream_str())
+        out.write(")")
     return out^

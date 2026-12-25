@@ -108,8 +108,20 @@ from mo_v4.sema_traits import (
     resolve_deinitability,
 )
 from mo_v4.sig import (
+    ABI_C,
+    ABI_MOJO,
+    ACCESS_STRING,
+    AccessSig,
     ArgSig,
+    CLOSURE_CONV_DEINIT,
+    CLOSURE_CONV_IMM,
+    CLOSURE_CONV_MUT,
+    CLOSURE_CONV_NONE,
     DeclSignature,
+    FnTypeSig,
+    NESTED_ORIGINS_READ_NONE,
+    NESTED_ORIGINS_READ_ONLY,
+    NESTED_ORIGINS_UNRESTRICTED,
     ParamSig,
     PassingKind,
     SigMemoCache,
@@ -117,6 +129,8 @@ from mo_v4.sig import (
     WhereClauseSig,
     build_decl_signature_from_cst,
     decl_signature_cached_idx,
+    parse_fn_type_sig,
+    print_fn_type_sig,
     struct_layout_cached_idx,
 )
 from mo_v4.syntax import (
@@ -199,6 +213,47 @@ from mo_v4.sema_expr.decorator_checks import (
     validate_pending_stmt_decorators_d2,
     validate_struct_field_decorators_d2,
     validate_type_decorators_d2,
+)
+from mo_v4.sema_expr.closure_checks import (
+    CAP_CONV_COPY,
+    CAP_CONV_IMM,
+    CAP_CONV_MOVE,
+    CAP_CONV_MUT,
+    CAP_CONV_NONE,
+    CAP_CONV_REF,
+    CAP_CONV_UNSPECIFIED,
+    ClosureProps,
+    ParsedCaptureList,
+    check_abi_c_no_captures,
+    check_explicit_fn_trait_conformance,
+    check_fn_redefinition,
+    check_legacy_closure_decorator,
+    check_nested_origins_decorator_no_effect,
+    compute_closure_props,
+    emit_capture_ambiguous_error,
+    emit_capture_mut_immut_error,
+    emit_capture_non_capturable_error,
+    emit_capture_non_copyable_errors,
+    emit_capture_non_movable_error,
+    emit_capture_param_error,
+    emit_capture_rtp_mut_error,
+    emit_capture_unknown_error,
+    emit_nested_fn_recursion_error,
+    emit_uncaptured_outer_error,
+    fn_method_sig_for_diag,
+    format_fn_arg_cannot_convert,
+    format_fn_does_not_conform,
+    format_fn_param_mismatch,
+    format_fn_trait_with_extras,
+    is_explicit_fn_trait_str,
+    is_non_concrete_some_fn_type,
+    match_fn_type_sigs,
+    parse_capture_list_d3,
+    parse_conforms_to_marker_where,
+    parse_partial_lambda_sig,
+    validate_accesses_clause,
+    validate_fn_decl_header_effects,
+    validate_fn_type_effects_and_args,
 )
 from mo_v4.sema_expr.lint import (
     DecoratorInfo,
@@ -2548,6 +2603,28 @@ def _join_tok_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> S
             ):
                 out += " "
             elif (
+                prev_k == SyntaxKind.KW_VAR
+                or prev_k == SyntaxKind.KW_MUT
+                or prev_k == SyntaxKind.KW_READ
+                or prev_k == SyntaxKind.KW_OUT
+                or prev_k == SyntaxKind.KW_DEINIT
+                or prev_k == SyntaxKind.KW_REF
+                or prev_k == SyntaxKind.KW_OWNED
+                or prev_k == SyntaxKind.KW_INOUT
+                or prev_k == SyntaxKind.KW_BORROWED
+                or prev_k == SyntaxKind.KW_ASYNC
+                or prev_k == SyntaxKind.KW_RAISES
+            ) and (
+                cur_k != SyntaxKind.L_PAREN
+                and cur_k != SyntaxKind.L_BRACKET
+                and cur_k != SyntaxKind.R_PAREN
+                and cur_k != SyntaxKind.R_BRACKET
+                and cur_k != SyntaxKind.COMMA
+                and cur_k != SyntaxKind.COLON
+                and cur_k != SyntaxKind.DOT
+            ):
+                out += " "
+            elif (
                 cur_k == SyntaxKind.ARROW
                 or cur_k == SyntaxKind.PIPE
                 or cur_k == SyntaxKind.KW_IF
@@ -2559,6 +2636,16 @@ def _join_tok_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> S
                 or prev_k == SyntaxKind.KW_WHERE
             ):
                 out += " "
+        out += _node_text(arena, toks[i].handle)
+    return _trim(out)
+
+
+def _join_tok_text_spaced(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> String:
+    """Join tokens preserving original source whitespace gaps via byte offsets."""
+    var out = String("")
+    for i in range(s, e):
+        if i > s and toks[i].abs_start > toks[i - 1].abs_end:
+            out += " "
         out += _node_text(arena, toks[i].handle)
     return _trim(out)
 
@@ -3697,24 +3784,32 @@ def _extract_header_capture_is_imm(
         var cp = _find_matching_delim(toks, i, n)
         if cp > i:
             i = cp + 1
+    while i < n and toks[i].kind != SyntaxKind.L_BRACE and toks[i].kind != SyntaxKind.ARROW and toks[i].kind != SyntaxKind.COLON and toks[i].kind != SyntaxKind.KW_WHERE:
+        if toks[i].kind == SyntaxKind.L_PAREN:
+            var cp2 = _find_matching_delim(toks, i, n)
+            if cp2 > i:
+                i = cp2 + 1
+                continue
+        i += 1
     if i < n and toks[i].kind == SyntaxKind.L_BRACE:
         var cc = _find_matching_delim(toks, i, n)
         if cc > i:
             for j in range(i + 1, cc):
-                if toks[j].kind == SyntaxKind.KW_IMM or _node_text(arena, toks[j].handle) == "imm":
+                var txt_j = _node_text(arena, toks[j].handle)
+                if toks[j].kind == SyntaxKind.KW_IMM or txt_j == "imm" or txt_j == "read":
                     return True
     return False
 
 
 def _extract_header_capture_list_text(
-    arena: GreenArena, decl_handle: GreenHandle
+    arena: GreenArena, decl_handle: GreenHandle, abs_off: UInt32 = UInt32(0)
 ) -> Tuple[Bool, String, UInt32, UInt32]:
-    """Extract raw interior text and span of `{...}` capture list on a nested `def` header."""
+    """Extract raw interior text and absolute span of `{...}` capture list on a nested `def` header."""
     var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
     if not hdr_opt:
         return (False, String(""), UInt32(0), UInt32(0))
     var toks = List[_FlatTok]()
-    _collect_leaf_non_trivia(arena, hdr_opt.value()[0], hdr_opt.value()[1], toks, True)
+    _collect_leaf_non_trivia(arena, hdr_opt.value()[0], abs_off + hdr_opt.value()[1], toks, True)
     var n = len(toks)
     var i = 0
     while i < n and (
@@ -3733,12 +3828,19 @@ def _extract_header_capture_list_text(
         var cp = _find_matching_delim(toks, i, n)
         if cp > i:
             i = cp + 1
+    while i < n and toks[i].kind != SyntaxKind.L_BRACE and toks[i].kind != SyntaxKind.ARROW and toks[i].kind != SyntaxKind.COLON and toks[i].kind != SyntaxKind.KW_WHERE:
+        if toks[i].kind == SyntaxKind.L_PAREN:
+            var cp2 = _find_matching_delim(toks, i, n)
+            if cp2 > i:
+                i = cp2 + 1
+                continue
+        i += 1
     if i < n and toks[i].kind == SyntaxKind.L_BRACE:
         var cc = _find_matching_delim(toks, i, n)
         if cc > i:
             var txt = String("")
             for j in range(i + 1, cc):
-                if j > i + 1:
+                if j > i + 1 and toks[j].abs_start > toks[j - 1].abs_end:
                     txt += " "
                 txt += _node_text(arena, toks[j].handle)
             return (True, txt^, toks[i].abs_start, toks[cc].abs_end)
@@ -4186,6 +4288,170 @@ def _compound_lead_keyword_text(
     if lead_kw == SyntaxKind.KW_WITH:
         return String("with")
     return String("")
+
+
+def _d3_is_concrete_builtin_type_head(s: String) -> Bool:
+    """True iff `s` names a concrete built-in type/value head (not an imported alias)."""
+    var t = _trim(s)
+    if t.byte_length() == 0:
+        return False
+    if t.startswith("DType.") or t.startswith("StringLiteral["):
+        return True
+    var h = _strip_type_params(t)
+    if _is_concrete_scalar_type_name(h):
+        return True
+    return (
+        h == "Int"
+        or h == "Bool"
+        or h == "String"
+        or h == "StaticString"
+        or h == "StringLiteral"
+        or h == "None"
+        or h == "NoneType"
+        or h == "Float16"
+        or h == "Float32"
+        or h == "Float64"
+        or h == "BFloat16"
+        or h == "UInt"
+        or h == "UInt8"
+        or h == "UInt16"
+        or h == "UInt32"
+        or h == "UInt64"
+        or h == "UInt128"
+        or h == "Int8"
+        or h == "Int16"
+        or h == "Int32"
+        or h == "Int64"
+        or h == "Int128"
+        or h == "Scalar"
+        or h == "SIMD"
+        or h == "List"
+        or h == "Dict"
+        or h == "Set"
+        or h == "Tuple"
+        or h == "Optional"
+        or h == "Span"
+        or h == "InlineArray"
+        or h == "StaticTuple"
+        or h == "Pointer"
+        or h == "ImmPointer"
+        or h == "MutPointer"
+        or h == "UnsafePointer"
+        or h == "DType"
+    )
+
+
+def _d3_could_differ_only_by_cross_file_alias(a_ty: String, e_ty: String) -> Bool:
+    """True iff `a_ty` and `e_ty` share outer heads and do not disagree on concrete builtin inner args."""
+    var work_a = List[String]()
+    var work_e = List[String]()
+    work_a.append(_trim(a_ty))
+    work_e.append(_trim(e_ty))
+    while len(work_a) > 0:
+        var a = work_a.pop()
+        var e = work_e.pop()
+        if a == e:
+            continue
+        var ah = _strip_type_params(a)
+        var eh = _strip_type_params(e)
+        if ah != eh:
+            return False
+        if "[" not in a or "[" not in e:
+            return False
+        var aa = _split_type_args_str(a)
+        var ea = _split_type_args_str(e)
+        if len(aa) != len(ea):
+            return False
+        for i in range(len(aa)):
+            var ai = _trim(aa[i])
+            var ei = _trim(ea[i])
+            if ai == ei:
+                continue
+            if _d3_is_concrete_builtin_type_head(ai) and _d3_is_concrete_builtin_type_head(ei):
+                if ai.byte_length() < a.byte_length() and ei.byte_length() < e.byte_length():
+                    work_a.append(ai)
+                    work_e.append(ei)
+                else:
+                    return False
+    return True
+
+
+def _d3_user_arg_type_at(
+    sig: DeclSignature, is_method: Bool, pos: Int, total_args: Int
+) -> Tuple[Bool, String]:
+    """Match non-implicit/non-self user arity (allowing defaulted tail) and return arg type at `pos`."""
+    var user_args = List[ArgSig]()
+    var skipped_self = False
+    for ai in range(len(sig.args)):
+        ref a = sig.args[ai]
+        if a.is_synthetic or a.passing_kind == PassingKind.IMPLICIT:
+            continue
+        if is_method and not skipped_self and len(user_args) == 0 and (a.is_self or a.name == "self"):
+            skipped_self = True
+            continue
+        user_args.append(a.copy())
+    if len(user_args) < total_args or pos < 0 or pos >= total_args or pos >= len(user_args):
+        return (False, String(""))
+    for ti in range(total_args, len(user_args)):
+        if user_args[ti].default_expr.byte_length() == 0:
+            return (False, String(""))
+    return (True, user_args[pos].type_name)
+
+
+def _find_top_level_capture_braces(hdr: String) -> Tuple[Int, Int]:
+    """Find top-level `{...}` capture list in a lambda header, skipping quotes and `(...)`/`[...]`."""
+    var b = hdr.as_bytes()
+    var n = len(b)
+    var paren_d = 0
+    var bracket_d = 0
+    var brace_d = 0
+    var lb = -1
+    var i = 0
+    while i < n:
+        var ch = b[i]
+        if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+            var q = ch
+            var is_triple = i + 2 < n and b[i + 1] == q and b[i + 2] == q
+            if is_triple:
+                i += 3
+                while i + 2 < n:
+                    if b[i] == UInt8(ord("\\")) and i + 1 < n:
+                        i += 2
+                        continue
+                    if b[i] == q and b[i + 1] == q and b[i + 2] == q:
+                        i += 3
+                        break
+                    i += 1
+            else:
+                i += 1
+                while i < n:
+                    if b[i] == UInt8(ord("\\")) and i + 1 < n:
+                        i += 2
+                        continue
+                    if b[i] == q:
+                        i += 1
+                        break
+                    i += 1
+            continue
+        if ch == UInt8(ord("(")):
+            paren_d += 1
+        elif ch == UInt8(ord(")")) and paren_d > 0:
+            paren_d -= 1
+        elif ch == UInt8(ord("[")):
+            bracket_d += 1
+        elif ch == UInt8(ord("]")) and bracket_d > 0:
+            bracket_d -= 1
+        elif paren_d == 0 and bracket_d == 0:
+            if ch == UInt8(ord("{")):
+                if brace_d == 0 and lb < 0:
+                    lb = i
+                brace_d += 1
+            elif ch == UInt8(ord("}")) and brace_d > 0:
+                brace_d -= 1
+                if brace_d == 0 and lb >= 0:
+                    return (lb, i)
+        i += 1
+    return (-1, -1)
 
 
 def _has_explicit_destroy_decorator(
@@ -4697,6 +4963,10 @@ struct FileSemaTables(Copyable, Movable):
     var struct_has_explicit_copyinit: Set[String]
     var struct_has_parametric_copyinit: Set[String]
     var fn_ref_arg_addr_spaces: Dict[String, List[_RefArgAddrSpaceEntry]]
+    var local_struct_raw_traits: Dict[String, List[String]]
+    var local_struct_method_sigs: Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]
+    var local_trait_method_sigs: Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]
+    var local_struct_decl_spans: Dict[String, Tuple[UInt32, UInt32]]
 
     def __init__(
         out self,
@@ -4730,6 +5000,10 @@ struct FileSemaTables(Copyable, Movable):
         self.local_struct_life_infos = Dict[String, _StructLifeInfo]()
         self.local_alias_targets = Dict[String, String]()
         self.local_struct_traits = Dict[String, List[String]]()
+        self.local_struct_raw_traits = Dict[String, List[String]]()
+        self.local_struct_method_sigs = Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]()
+        self.local_trait_method_sigs = Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]()
+        self.local_struct_decl_spans = Dict[String, Tuple[UInt32, UInt32]]()
         self.file_scope_symbols = Dict[String, LocalBinding]()
         self.file_comptime_aliases = Dict[String, _FileComptimeAliasInfo]()
         self.unresolved_import_syms = Set[String]()
@@ -4801,6 +5075,7 @@ comptime _EF_BRACE_COMP_AFTER_ITER: UInt8 = 23
 comptime _EF_BRACE_SEG_NEXT: UInt8 = 24
 comptime _EF_POP_SCOPE_RET_INDET: UInt8 = 25
 comptime _EF_RELEASE_TOK: UInt8 = 26
+comptime _EF_RESTORE_CT_RHS: UInt8 = 27
 
 
 struct _ExprFrame(Copyable, Movable):
@@ -5016,6 +5291,30 @@ struct _BodyChecker(Deinitable, not Movable):
     var _cur_var_addr_space: Tuple[Bool, UInt8, String]
     var _pending_local_var_as_set: Bool
     var _cur_fn_triv_deinit_where: String
+    var _local_closure_sigs: Dict[String, FnTypeSig]
+    var _local_closure_props: Dict[String, ClosureProps]
+    var _local_closure_var_alias: Dict[String, String]
+    var _local_fn_pack_returns: Dict[String, String]
+    var _closure_capture_list: ParsedCaptureList
+    var _closure_enclosing_fn_stack: List[Tuple[String, UInt32, UInt32]]
+    var _closure_failed_move_caps: Set[String]
+    var _closure_cap_imm_vars: Set[String]
+    var _closure_cap_mut_vars: Set[String]
+    var _closure_cap_default_conv: UInt8
+    var _closure_cur_fn_is_c_abi: Bool
+    var _closure_cur_fn_name_start: UInt32
+    var _closure_cur_fn_name_end: UInt32
+    var _closure_nested_fn_names: Set[String]
+    var _closure_capturable_nested_fns: Set[String]
+    var _closure_enter_binding_count: Int
+    var _in_comptime_if_cond: Bool
+    var _closure_unreferenced_ct_aliases: Set[String]
+    var _local_alias_raw_rhs: Dict[String, String]
+    var _local_refined_traits: Dict[Int, Set[String]]
+    var _local_fn_var_names: Set[String]
+    var _pending_lambda_sigs: List[FnTypeSig]
+    var _pending_lambda_ret_types: List[String]
+    var _cur_fn_had_parametric_fn_arg: Bool
 
     def __init__(
         out self,
@@ -5153,6 +5452,30 @@ struct _BodyChecker(Deinitable, not Movable):
         self._cur_var_addr_space = (False, UInt8(0), String(""))
         self._pending_local_var_as_set = False
         self._cur_fn_triv_deinit_where = String("")
+        self._local_closure_sigs = Dict[String, FnTypeSig]()
+        self._local_closure_props = Dict[String, ClosureProps]()
+        self._local_closure_var_alias = Dict[String, String]()
+        self._local_fn_pack_returns = Dict[String, String]()
+        self._closure_capture_list = ParsedCaptureList()
+        self._closure_enclosing_fn_stack = List[Tuple[String, UInt32, UInt32]]()
+        self._closure_failed_move_caps = Set[String]()
+        self._closure_cap_imm_vars = Set[String]()
+        self._closure_cap_mut_vars = Set[String]()
+        self._closure_cap_default_conv = CAP_CONV_NONE
+        self._closure_cur_fn_is_c_abi = False
+        self._closure_cur_fn_name_start = UInt32(0)
+        self._closure_cur_fn_name_end = UInt32(0)
+        self._closure_nested_fn_names = Set[String]()
+        self._closure_capturable_nested_fns = Set[String]()
+        self._closure_enter_binding_count = 0
+        self._in_comptime_if_cond = False
+        self._closure_unreferenced_ct_aliases = Set[String]()
+        self._local_alias_raw_rhs = Dict[String, String]()
+        self._local_refined_traits = Dict[Int, Set[String]]()
+        self._local_fn_var_names = Set[String]()
+        self._pending_lambda_sigs = List[FnTypeSig]()
+        self._pending_lambda_ret_types = List[String]()
+        self._cur_fn_had_parametric_fn_arg = False
 
     def _rewrite_ref_to_decl_ref(mut self, vid: ValueId):
         if not vid.is_valid():
@@ -6190,6 +6513,1427 @@ struct _BodyChecker(Deinitable, not Movable):
                         ),
                     )
                 )
+
+    def _d3_collect_raw_traits(self, raw_text: String) -> List[String]:
+        """Split raw trait conformance list on top-level commas preserving `def[...](...) -> ...`."""
+        var out = List[String]()
+        var bs = raw_text.as_bytes()
+        var n = len(bs)
+        var depth = 0
+        var seg_s = 0
+        for i in range(n + 1):
+            var is_end = i == n
+            var split = is_end
+            if not is_end:
+                var c = bs[i]
+                if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
+                    depth += 1
+                elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
+                    if depth > 0:
+                        depth -= 1
+                elif depth == 0 and c == UInt8(ord(",")):
+                    split = True
+            if split:
+                if i > seg_s:
+                    var part = _trim(StringSpan(unsafe_from_utf8=bs[seg_s:i]))
+                    if part.byte_length() > 0:
+                        out.append(part^)
+                seg_s = i + 1
+        return out^
+
+    def _d3_has_raw_trait_where_false(self, struct_name: String, trait_name: String) -> Bool:
+        var base = _strip_type_params(struct_name)
+        if case .some(ref rts) = self.tables_ptr[].local_struct_raw_traits.find(base):
+            for i in range(len(rts)):
+                var rt = _trim(rts[i])
+                if rt.startswith(trait_name) and "where" in rt and "False" in rt:
+                    return True
+        return False
+
+    def _d3_type_conforms_marker(
+        mut self,
+        mut ctx: ResolverContext,
+        type_name: String,
+        trait_name: String,
+    ) -> Bool:
+        """Check closure marker-trait conformance (`RP`, `TrivialRP`, `Copyable`, `IC`, `Movable`, `DevicePassable`)."""
+        var tn = _strip_ref_prefix(_strip_outer_parens(type_name))
+        if tn.byte_length() == 0:
+            return True
+        var base = _strip_type_params(tn)
+        var is_prim = (
+            base == "Int"
+            or base == "Bool"
+            or base == "Float64"
+            or base == "Float32"
+            or base == "Float16"
+            or base == "UInt"
+            or base == "Int32"
+            or base == "Int64"
+        )
+        var is_marker_trait = (
+            trait_name == "RegisterPassable"
+            or trait_name == "TrivialRegisterPassable"
+            or trait_name == "Copyable"
+            or trait_name == "ImplicitlyCopyable"
+            or trait_name == "Movable"
+            or trait_name == "DevicePassable"
+        )
+        if is_prim and is_marker_trait:
+            return True
+        if self._d3_has_raw_trait_where_false(base, trait_name):
+            return False
+        # Check if `base` is a generic type parameter in lexical scope.
+        var lidx = self._lookup_local_idx(base)
+        if lidx >= 0 and self.body.bindings[lidx].is_param and self.body.bindings[lidx].is_comptime:
+            var bound = _trim(self.body.bindings[lidx].type_name)
+            if bound.byte_length() == 0 or bound == "AnyType":
+                return True
+            if bound == trait_name:
+                return True
+            if bound == "NotImplicitlyCopyable" and (trait_name == "ImplicitlyCopyable" or trait_name == "Copyable"):
+                return False
+            if bound == "NotMovable" and trait_name == "Movable":
+                return False
+            var bbase = _strip_type_params(bound)
+            if (
+                bbase in self.tables_ptr[].local_struct_traits
+                or bbase in self.tables_ptr[].local_struct_decl_spans
+            ):
+                if trait_name == "Movable" or trait_name == "ImplicitlyCopyable" or trait_name == "Copyable":
+                    var cr_p = conforms_by_name(ctx, self.tables_ptr[].scope, bbase, trait_name, InferenceState(fuel_limit=UInt32(256)))
+                    if cr_p.is_definite():
+                        return cr_p.is_conforms()
+                    if case .some(ref bts) = self.tables_ptr[].local_struct_traits.find(bbase):
+                        for bi in range(len(bts)):
+                            if _strip_type_params(bts[bi]) == trait_name:
+                                return True
+                        return False
+                elif bbase != trait_name:
+                    if is_subtrait_by_name(ctx, self.tables_ptr[].scope, bbase, trait_name):
+                        return True
+                    return False
+            return True
+        # Local struct/type definition.
+        if case .some(ref rts) = self.tables_ptr[].local_struct_traits.find(base):
+            var has_rp = False
+            var has_trp = False
+            var has_ic = False
+            var has_copy = False
+            var has_mov = False
+            var has_dp = False
+            for i in range(len(rts)):
+                var rn = _strip_type_params(rts[i])
+                if rn == "RegisterPassable":
+                    has_rp = True
+                elif rn == "TrivialRegisterPassable":
+                    has_trp = True
+                    has_rp = True
+                    has_ic = True
+                    has_copy = True
+                    has_mov = True
+                elif rn == "ImplicitlyCopyable":
+                    has_ic = True
+                    has_copy = True
+                elif rn == "Copyable":
+                    has_copy = True
+                elif rn == "Movable":
+                    has_mov = True
+                elif rn == "DevicePassable":
+                    has_dp = True
+            if has_rp and not has_trp:
+                if base not in self.tables_ptr[].struct_has_explicit_copyinit:
+                    has_trp = True
+            if trait_name == "RegisterPassable":
+                return has_rp
+            if trait_name == "TrivialRegisterPassable":
+                return has_trp
+            if trait_name == "Copyable":
+                return has_copy or has_ic or has_trp
+            if trait_name == "ImplicitlyCopyable":
+                return has_ic or has_trp
+            if trait_name == "Movable":
+                if self._d3_has_raw_trait_where_false(base, "Movable"):
+                    return False
+                return has_mov or has_trp
+            if trait_name == "DevicePassable":
+                return has_dp and has_trp
+            for i in range(len(rts)):
+                if _strip_type_params(rts[i]) == trait_name:
+                    return True
+                if is_subtrait_by_name(ctx, self.tables_ptr[].scope, _strip_type_params(rts[i]), trait_name):
+                    return True
+            return False
+        if trait_name == "Movable" and base in self.tables_ptr[].local_struct_life_infos:
+            if not self._d3_has_raw_trait_where_false(base, "Movable"):
+                return True
+        var cr = conforms_by_name(ctx, self.tables_ptr[].scope, base, trait_name, InferenceState(fuel_limit=UInt32(256)))
+        if cr.is_definite():
+            return cr.is_conforms()
+        if is_prim and not is_marker_trait:
+            var tr_res = self._resolve_symbol_in_scope(ctx, trait_name)
+            if len(tr_res[0]) > 0 and tr_res[0][0].decl_kind == CoreDeclKind.TRAIT.code:
+                return False
+        return True
+
+    def _d3_has_implicit_init_conversion(
+        mut self,
+        mut ctx: ResolverContext,
+        act_pt: String,
+        exp_pt: String,
+    ) -> Bool:
+        """Check whether `exp_pt` declares an `@implicit __init__` accepting `act_pt`."""
+        var exp_base = _strip_type_params(_strip_ref_prefix(_strip_outer_parens(exp_pt)))
+        var act_norm = _strip_ref_prefix(_strip_outer_parens(act_pt))
+        var inits = List[DeclSignature]()
+        if case .some(ref lis) = self.tables_ptr[].local_init_sigs.find(exp_base):
+            for ii in range(len(lis)):
+                inits.append(lis[ii].copy())
+        elif case .some(ref sms) = self.tables_ptr[].local_struct_method_sigs.find(exp_base):
+            for si in range(len(sms)):
+                if sms[si][0].is_init:
+                    inits.append(sms[si][0].copy())
+        for ii in range(len(inits)):
+            ref isig = inits[ii]
+            if not isig.is_implicit_conversion:
+                continue
+            var req_args = List[ArgSig]()
+            var extra_ok = True
+            for ai in range(len(isig.args)):
+                ref a = isig.args[ai]
+                if a.is_synthetic or a.passing_kind == PassingKind.IMPLICIT:
+                    continue
+                if a.is_self or a.name == "self":
+                    continue
+                if len(req_args) == 0:
+                    req_args.append(a.copy())
+                elif a.default_expr.byte_length() == 0:
+                    extra_ok = False
+                    break
+            if not extra_ok or len(req_args) != 1:
+                continue
+            var a0_ty = _trim(req_args[0].type_name)
+            if a0_ty.byte_length() == 0:
+                continue
+            if a0_ty == act_norm or _strip_type_params(a0_ty) == _strip_type_params(act_norm):
+                return True
+            if can_implicitly_convert_names(act_norm, a0_ty).is_convertible():
+                return True
+            var matched_param = False
+            for pi in range(len(isig.params)):
+                if isig.params[pi].name == a0_ty:
+                    matched_param = True
+                    var bt = _trim(isig.params[pi].type_name)
+                    if bt.byte_length() > 0 and bt != "AnyType":
+                        if self._d3_type_conforms_marker(ctx, act_norm, bt):
+                            return True
+                    break
+            if not matched_param:
+                if case .some(ref ops) = self.tables_ptr[].local_struct_params.find(exp_base):
+                    for opi in range(len(ops)):
+                        if ops[opi].name == a0_ty:
+                            var obt = _trim(ops[opi].type_name)
+                            if obt.byte_length() > 0 and obt != "AnyType":
+                                if self._d3_type_conforms_marker(ctx, act_norm, obt):
+                                    return True
+                            break
+        return False
+
+    def _d3_resolve_non_fn_alias_name(self, name: String) -> String:
+        """Follow local/file comptime aliases (bounded) to a base type name."""
+        var cur = _trim(name)
+        for _ in range(8):
+            if cur.byte_length() == 0 or cur.startswith("def(") or cur.startswith("def["):
+                return cur
+            if case .some(ref la) = self._local_alias_raw_rhs.find(cur):
+                var nxt = _strip_type_params(_trim(la))
+                if nxt == cur or nxt.byte_length() == 0:
+                    break
+                cur = nxt
+                continue
+            if case .some(ref fa) = self.tables_ptr[].file_alias_rhs_names.find(cur):
+                var nxt = _strip_type_params(_trim(fa))
+                if nxt == cur or nxt.byte_length() == 0:
+                    break
+                cur = nxt
+                continue
+            break
+        return cur
+
+    def _d3_is_refinable_type_name(mut self, mut ctx: ResolverContext, raw_ty: String) -> Bool:
+        """True iff `raw_ty` is abstract/generic/`Some[...]` (never concrete structs/primitives)."""
+        var bt = _strip_ref_prefix(_strip_outer_parens(raw_ty))
+        if bt.byte_length() == 0:
+            return False
+        if bt.startswith("Some[") or bt == "AnyType":
+            return True
+        var bbase = _strip_type_params(bt)
+        if (
+            bbase in self.tables_ptr[].local_struct_traits
+            or bbase in self.tables_ptr[].local_struct_decl_spans
+            or bbase in self.tables_ptr[].local_struct_life_infos
+        ):
+            return False
+        var plidx = self._lookup_local_idx(bbase)
+        if plidx >= 0 and self.body.bindings[plidx].is_param and self.body.bindings[plidx].is_comptime:
+            return True
+        if bbase in self.tables_ptr[].local_trait_method_sigs:
+            return True
+        var tr_res = self._resolve_symbol_in_scope(ctx, bbase)
+        if len(tr_res[0]) > 0 and tr_res[0][0].decl_kind == CoreDeclKind.TRAIT.code:
+            return True
+        return False
+
+    def _d3_subst_param_tokens(self, text: String, p_map: Dict[String, String]) -> String:
+        if len(p_map) == 0 or text.byte_length() == 0:
+            return text
+        if case .some(exact) = p_map.find(text):
+            return exact
+        var b = text.as_bytes()
+        var n = len(b)
+        var out = String("")
+        var i = 0
+        while i < n:
+            var c = b[i]
+            var is_id_s = (
+                (c >= UInt8(ord("a")) and c <= UInt8(ord("z")))
+                or (c >= UInt8(ord("A")) and c <= UInt8(ord("Z")))
+                or c == UInt8(ord("_"))
+            )
+            if is_id_s:
+                var s = i
+                while i < n and (
+                    (b[i] >= UInt8(ord("a")) and b[i] <= UInt8(ord("z")))
+                    or (b[i] >= UInt8(ord("A")) and b[i] <= UInt8(ord("Z")))
+                    or (b[i] >= UInt8(ord("0")) and b[i] <= UInt8(ord("9")))
+                    or b[i] == UInt8(ord("_"))
+                ):
+                    i += 1
+                var tok = String(StringSpan(unsafe_from_utf8=b[s:i]))
+                var j_eq = i
+                while j_eq < n and (
+                    b[j_eq] == UInt8(ord(" ")) or b[j_eq] == UInt8(ord("\t"))
+                ):
+                    j_eq += 1
+                var is_kwarg_name = (
+                    j_eq < n
+                    and b[j_eq] == UInt8(ord("="))
+                    and not (j_eq + 1 < n and b[j_eq + 1] == UInt8(ord("=")))
+                )
+                if not is_kwarg_name:
+                    if case .some(rep) = p_map.find(tok):
+                        out.write(rep)
+                    else:
+                        out.write(tok)
+                else:
+                    out.write(tok)
+            else:
+                out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+                i += 1
+        return out^
+
+    def _d3_is_c_abi_arg(self, raw_arg: String) -> Bool:
+        var cur = _trim(raw_arg)
+        for _ in range(8):
+            if (
+                cur == ".c"
+                or cur == "CallingConvention.c"
+                or cur == '"C"'
+                or cur == "'C'"
+                or cur == '"c"'
+                or cur == "'c'"
+            ):
+                return True
+            if case .some(ref la) = self._local_alias_raw_rhs.find(cur):
+                var nxt = _trim(la)
+                if nxt == cur or nxt.byte_length() == 0:
+                    break
+                cur = nxt
+                continue
+            if case .some(ref fa) = self.tables_ptr[].file_alias_rhs_names.find(cur):
+                var nxt = _trim(fa)
+                if nxt == cur or nxt.byte_length() == 0:
+                    break
+                cur = nxt
+                continue
+            break
+        return False
+
+    def _d3_resolve_fn_type_from_str(self, raw_s: String) -> Optional[FnTypeSig]:
+        var s = _trim(raw_s)
+        var depth = 0
+        while s.byte_length() > 0 and depth < 8:
+            depth += 1
+            if s.startswith("type_of(") and s.endswith(")"):
+                var inner = _trim(String(s[byte = 8 : s.byte_length() - 1]))
+                if case .some(ref cs) = self._local_closure_sigs.find(inner):
+                    return Optional(cs.copy())
+                if case .some(ref alias_nm) = self._local_closure_var_alias.find(inner):
+                    if case .some(ref cs2) = self._local_closure_sigs.find(alias_nm):
+                        return Optional(cs2.copy())
+                if case .some(ref fl) = self.tables_ptr[].local_fn_sigs.find(inner):
+                    if len(fl) == 1:
+                        return Optional(FnTypeSig.from_decl_signature(fl[0], is_thin=True, include_name=True))
+                break
+            if case .some(ref alias_rhs) = self._local_alias_raw_rhs.find(s):
+                var ps = parse_fn_type_sig(alias_rhs)
+                if ps:
+                    return ps^
+                s = _trim(alias_rhs)
+                continue
+            if case .some(ref file_rhs) = self.tables_ptr[].file_alias_rhs_names.find(s):
+                var ps2 = parse_fn_type_sig(file_rhs)
+                if ps2:
+                    return ps2^
+                s = _trim(file_rhs)
+                continue
+            if case .some(ref fl2) = self.tables_ptr[].local_fn_sigs.find(s):
+                if len(fl2) == 1:
+                    return Optional(FnTypeSig.from_decl_signature(fl2[0], is_thin=True, include_name=True))
+            var base_s = _strip_type_params(s)
+            if base_s.byte_length() < s.byte_length():
+                if case .some(ref fl3) = self.tables_ptr[].local_fn_sigs.find(base_s):
+                    if len(fl3) == 1:
+                        var fs_inst = FnTypeSig.from_decl_signature(fl3[0], is_thin=True, include_name=True)
+                        # Explicit `[...]` instantiation binds the function's compile-time params.
+                        fs_inst.params = List[ParamSig]()
+                        return Optional(fs_inst^)
+            if case .some(ref cs3) = self._local_closure_sigs.find(s):
+                return Optional(cs3.copy())
+            return parse_fn_type_sig(s)
+        return parse_fn_type_sig(s)
+
+    def _d3_validate_header_fn_types(
+        mut self,
+        arena: GreenArena,
+        decl_handle: GreenHandle,
+        abs_off: UInt32,
+    ):
+        """Validate `def(...)` annotations inside a `def` header's `[params]` and `(args)`."""
+        var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+        if not hdr_opt:
+            return
+        var htoks = List[_FlatTok]()
+        _collect_leaf_non_trivia(arena, hdr_opt.value()[0], abs_off + hdr_opt.value()[1], htoks, True)
+        var hn = len(htoks)
+        var hi = 0
+        while hi < hn and (
+            htoks[hi].kind == SyntaxKind.KW_DEF
+            or htoks[hi].kind == SyntaxKind.KW_FN
+            or htoks[hi].kind == SyntaxKind.KW_ASYNC
+        ):
+            hi += 1
+        if hi < hn and _is_ident_token_kind(htoks[hi].kind):
+            hi += 1
+        # Check `[params]` then `(args)`.
+        for pass_idx in range(2):
+            var open_k = SyntaxKind.L_BRACKET if pass_idx == 0 else SyntaxKind.L_PAREN
+            var is_rt_arg = pass_idx == 1
+            if hi < hn and htoks[hi].kind == open_k:
+                var close_i = _find_matching_delim(htoks, hi, hn)
+                if close_i > hi:
+                    var segs = _split_top_level_commas(htoks, hi + 1, close_i)
+                    for si in range(len(segs)):
+                        var s0 = segs[si][0]
+                        var e0 = segs[si][1]
+                        var col_i = _find_top_level_tok(htoks, s0, e0, SyntaxKind.COLON)
+                        if col_i >= 0 and col_i + 1 < e0:
+                            var ty_s = col_i + 1
+                            if htoks[ty_s].kind == SyntaxKind.KW_DEF or htoks[ty_s].kind == SyntaxKind.KW_FN:
+                                var ty_txt = _join_tok_text_spaced(arena, htoks, ty_s, e0)
+                                var eq_cut = ty_txt.find(" =")
+                                if eq_cut:
+                                    ty_txt = _trim(String(ty_txt[byte = 0 : eq_cut.value()]))
+                                if case .some(fs) = parse_fn_type_sig(ty_txt):
+                                    if is_rt_arg and len(fs.params) > 0:
+                                        self._cur_fn_had_parametric_fn_arg = True
+                                    validate_fn_type_effects_and_args(
+                                        fs,
+                                        is_rt_arg,
+                                        htoks[ty_s].abs_start,
+                                        htoks[e0 - 1].abs_end,
+                                        self.line_index_ptr[],
+                                        self.body,
+                                    )
+                                    if "__accesses(" in ty_txt:
+                                        var acc_s = htoks[ty_s].abs_start
+                                        for ati in range(ty_s, e0):
+                                            if _node_text(arena, htoks[ati].handle) == "__accesses":
+                                                acc_s = htoks[ati].abs_start
+                                                break
+                                        var acc_pos = ty_txt.find("__accesses(")
+                                        if acc_pos:
+                                            validate_accesses_clause(
+                                                String(ty_txt[byte = acc_pos.value() :]),
+                                                acc_s,
+                                                fs.args,
+                                                fs.params,
+                                                self.line_index_ptr[],
+                                                self.body,
+                                            )
+                    hi = close_i + 1
+
+    def _d3_check_header_legacy_decorators(
+        mut self,
+        arena: GreenArena,
+        decl_handle: GreenHandle,
+        abs_off: UInt32,
+    ) -> Tuple[Bool, Bool, UInt32, UInt32]:
+        """Always-on check for removed legacy closure decorators and nested-origins flags."""
+        var has_nro = False
+        var has_nrn = False
+        var nr_s = UInt32(0)
+        var nr_e = UInt32(0)
+        var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+        if case .some(hp) = hdr_opt:
+            var hc = arena.node_child_count(hp[0])
+            var off = abs_off + hp[1]
+            for i in range(hc):
+                var ch = arena.node_child_at(hp[0], i)
+                var clen = arena.child_text_len(ch)
+                if arena.child_kind(ch) == SyntaxKind.DECORATOR:
+                    var dinfo = parse_decorator_line_info(_node_text(arena, ch), off)
+                    _ = check_legacy_closure_decorator(
+                        dinfo.name, dinfo.at_off, dinfo.name_end, self.line_index_ptr[], self.body
+                    )
+                    if dinfo.name == "__unsafe_nested_origins_read_only":
+                        has_nro = True
+                        nr_s = dinfo.at_off
+                        nr_e = dinfo.name_end
+                    elif dinfo.name == "__unsafe_nested_origins_read_none":
+                        has_nrn = True
+                        nr_s = dinfo.at_off
+                        nr_e = dinfo.name_end
+                off += clen
+        return (has_nro, has_nrn, nr_s, nr_e)
+
+    def _d3_collect_transitive_raw_traits(
+        self,
+        struct_name: String,
+    ) -> List[String]:
+        var out = List[String]()
+        var seen = Set[String]()
+        var queue = List[String]()
+        if case .some(ref rts) = self.tables_ptr[].local_struct_raw_traits.find(struct_name):
+            for i in range(len(rts)):
+                queue.append(rts[i])
+        var qi = 0
+        while qi < len(queue) and qi < 64:
+            var cur = _trim(queue[qi])
+            qi += 1
+            if cur.byte_length() == 0 or cur in seen:
+                continue
+            seen.add(cur)
+            out.append(cur)
+            var cbase = _strip_type_params(cur)
+            if not is_explicit_fn_trait_str(cur):
+                if case .some(ref prts) = self.tables_ptr[].local_struct_raw_traits.find(cbase):
+                    for pi in range(len(prts)):
+                        queue.append(prts[pi])
+        return out^
+
+    def _d3_check_explicit_fn_traits_and_trait_methods(
+        mut self,
+        struct_name: String,
+        struct_display_name: String,
+        decl_start: UInt32,
+        decl_end: UInt32,
+    ):
+        var all_traits = self._d3_collect_transitive_raw_traits(struct_name)
+        if len(all_traits) == 0:
+            return
+        var call_sigs = List[DeclSignature]()
+        var call_spans = List[Tuple[UInt32, UInt32]]()
+        if case .some(ref sms) = self.tables_ptr[].local_struct_method_sigs.find(struct_name):
+            for i in range(len(sms)):
+                if sms[i][0].name == "__call__":
+                    call_sigs.append(sms[i][0].copy())
+                    call_spans.append((sms[i][1], sms[i][2]))
+        for ti in range(len(all_traits)):
+            var rt = all_traits[ti]
+            if is_explicit_fn_trait_str(rt):
+                _ = check_explicit_fn_trait_conformance(
+                    struct_name,
+                    struct_display_name,
+                    rt,
+                    call_sigs,
+                    decl_start,
+                    decl_end,
+                    call_spans,
+                    self.line_index_ptr[],
+                    self.body,
+                )
+            else:
+                var tbase = _strip_type_params(rt)
+                if case .some(ref tms) = self.tables_ptr[].local_trait_method_sigs.find(tbase):
+                    for mi in range(len(tms)):
+                        ref tm_sig = tms[mi][0]
+                        if tm_sig.nested_origin_access == NESTED_ORIGINS_UNRESTRICTED:
+                            continue
+                        var t_s = tms[mi][1]
+                        var t_e = tms[mi][2]
+                        var found_ok = False
+                        var cands = List[Tuple[DeclSignature, UInt32, UInt32]]()
+                        if case .some(ref sms2) = self.tables_ptr[].local_struct_method_sigs.find(struct_name):
+                            for si in range(len(sms2)):
+                                if sms2[si][0].name == tm_sig.name:
+                                    cands.append(sms2[si].copy())
+                                    if sms2[si][0].nested_origin_access >= tm_sig.nested_origin_access:
+                                        found_ok = True
+                        if not found_ok and len(cands) > 0:
+                            var exp_fs = fn_method_sig_for_diag(tm_sig, struct_display_name, True)
+                            if len(exp_fs.accesses) == 0:
+                                if tm_sig.nested_origin_access == NESTED_ORIGINS_READ_ONLY:
+                                    exp_fs.accesses.append(AccessSig(ACCESS_STRING, String('"__unsafe_nested_origins_read_only"')))
+                                elif tm_sig.nested_origin_access == NESTED_ORIGINS_READ_NONE:
+                                    exp_fs.accesses.append(AccessSig(ACCESS_STRING, String('"__unsafe_nested_origins_read_none"')))
+                            var exp_str = print_fn_type_sig(exp_fs, include_name=False, include_arg_names=True)
+                            var tr_span = (decl_start, decl_end)
+                            if case .some(tsp) = self.tables_ptr[].local_struct_decl_spans.find(tbase):
+                                tr_span = tsp
+                            var tr_lc = self.line_index_ptr[].line_col(tr_span[0])
+                            var tm_lc = self.line_index_ptr[].line_col(t_s)
+                            var notes = List[DiagNote]()
+                            notes.append(
+                                DiagNote(
+                                    String("trait '", tbase, "' declared here"),
+                                    TextSpan(self.file_path, tr_span[0], tr_span[1], tr_lc[0], tr_lc[1]),
+                                )
+                            )
+                            notes.append(
+                                DiagNote(
+                                    String("no '", tm_sig.name, "' candidates have type '", exp_str, "'"),
+                                    TextSpan(self.file_path, t_s, t_e, tm_lc[0], tm_lc[1]),
+                                )
+                            )
+                            for ci in range(len(cands)):
+                                var c_fs = fn_method_sig_for_diag(cands[ci][0], struct_display_name, True)
+                                var c_str = print_fn_type_sig(c_fs, include_name=False, include_arg_names=True)
+                                var cc_lc = self.line_index_ptr[].line_col(cands[ci][1])
+                                notes.append(
+                                    DiagNote(
+                                        String("candidate declared here with type '", c_str, "'"),
+                                        TextSpan(self.file_path, cands[ci][1], cands[ci][2], cc_lc[0], cc_lc[1]),
+                                    )
+                                )
+                            _ = self.body.emit_error(
+                                String("E_TRAIT_CONFORMANCE"),
+                                String(
+                                    "'",
+                                    struct_display_name,
+                                    "' does not implement all requirements for '",
+                                    tbase,
+                                    "'",
+                                ),
+                                decl_start,
+                                decl_end,
+                                self.line_index_ptr[],
+                                notes=notes,
+                            )
+
+    def _d3_collect_unreferenced_ct_aliases(
+        self,
+        arena: GreenArena,
+        decl_handle: GreenHandle,
+        abs_off: UInt32,
+    ) -> Set[String]:
+        """Find `comptime X = ...` names inside a nested `def` that are never referenced."""
+        var out = Set[String]()
+        var blk_opt = _find_child(arena, decl_handle, SyntaxKind.BLOCK)
+        if not blk_opt:
+            return out^
+        var blk = blk_opt.value()[0]
+        var declared = List[String]()
+        var n = arena.node_child_count(blk)
+        var all_txt = _node_text(arena, blk)
+        for i in range(n):
+            var ch = arena.node_child_at(blk, i)
+            var ck = arena.child_kind(ch)
+            if ck == SyntaxKind.DECL_COMPTIME or ck == SyntaxKind.DECL_ALIAS:
+                var hdr_opt = _find_child(arena, ch, SyntaxKind.HEADER)
+                if case .some(hp) = hdr_opt:
+                    var htoks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
+                    if len(htoks) >= 2 and _is_ident_token_kind(htoks[1].kind):
+                        var cname = _strip_backticks(_node_text(arena, htoks[1].handle))
+                        if cname.byte_length() > 0 and cname != "_":
+                            declared.append(cname)
+        if len(declared) == 0:
+            return out^
+        # Count identifier occurrences in `all_txt`; 1 means only the declaration itself.
+        var ab = all_txt.as_bytes()
+        var an = len(ab)
+        for di in range(len(declared)):
+            var nm = declared[di]
+            var nb = nm.as_bytes()
+            var nlen = len(nb)
+            var occ = 0
+            var i = 0
+            while i + nlen <= an:
+                if ab[i] == UInt8(ord("#")):
+                    while i < an and ab[i] != UInt8(ord("\n")):
+                        i += 1
+                    continue
+                var prev_ok = i == 0 or not (
+                    (ab[i - 1] >= UInt8(ord("a")) and ab[i - 1] <= UInt8(ord("z")))
+                    or (ab[i - 1] >= UInt8(ord("A")) and ab[i - 1] <= UInt8(ord("Z")))
+                    or (ab[i - 1] >= UInt8(ord("0")) and ab[i - 1] <= UInt8(ord("9")))
+                    or ab[i - 1] == UInt8(ord("_"))
+                )
+                var next_ok = i + nlen == an or not (
+                    (ab[i + nlen] >= UInt8(ord("a")) and ab[i + nlen] <= UInt8(ord("z")))
+                    or (ab[i + nlen] >= UInt8(ord("A")) and ab[i + nlen] <= UInt8(ord("Z")))
+                    or (ab[i + nlen] >= UInt8(ord("0")) and ab[i + nlen] <= UInt8(ord("9")))
+                    or ab[i + nlen] == UInt8(ord("_"))
+                )
+                if prev_ok and next_ok:
+                    var eq = True
+                    for k in range(nlen):
+                        if ab[i + k] != nb[k]:
+                            eq = False
+                            break
+                    if eq:
+                        occ += 1
+                        i += nlen
+                        continue
+                i += 1
+            if occ <= 1:
+                out.add(nm)
+        return out^
+
+    def _d3_validate_nested_capture_list(
+        mut self,
+        mut ctx: ResolverContext,
+        cap_raw: String,
+        open_off: UInt32,
+        close_off: UInt32,
+        saved_in_closure: Bool,
+        saved_cl_explicit_caps: Set[String],
+        saved_cl_default_conv: UInt8,
+        saved_cl_enter_bc: Int,
+    ) -> Tuple[ParsedCaptureList, ClosureProps]:
+        var cap_list = parse_capture_list_d3(
+            cap_raw, open_off, close_off, self.line_index_ptr[], self.body, True
+        )
+        var cap_names = List[String]()
+        var cap_rp = List[Bool]()
+        var cap_trp = List[Bool]()
+        var cap_copy = List[Bool]()
+        var cap_ic = List[Bool]()
+        var cap_dp = List[Bool]()
+        for ci in range(len(cap_list.items)):
+            ref it = cap_list.items[ci]
+            if it.is_expr or it.is_dup or it.caret_without_var:
+                continue
+            var nm = it.name
+            var eff_conv = it.conv
+            if eff_conv == CAP_CONV_UNSPECIFIED and cap_list.has_default_conv:
+                eff_conv = cap_list.default_conv
+            # Check overloaded top-level function (`ambiguous captured value`).
+            if case .some(ref fl) = self.tables_ptr[].local_fn_sigs.find(nm):
+                if len(fl) > 1 and self._lookup_local_idx(nm) < 0:
+                    emit_capture_ambiguous_error(
+                        nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                    )
+                    continue
+            var lidx = self._lookup_local_idx(nm)
+            if lidx < 0:
+                if self._lookup_file_sym(nm):
+                    emit_capture_non_capturable_error(
+                        nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                    )
+                    continue
+                if nm in self.tables_ptr[].local_struct_traits or nm in self.tables_ptr[].local_fn_sigs:
+                    emit_capture_non_capturable_error(
+                        nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                    )
+                    continue
+                emit_capture_unknown_error(
+                    nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                )
+                continue
+            # Grandparent outer variable skipping an intermediate closure.
+            if (
+                saved_in_closure
+                and saved_cl_default_conv == CAP_CONV_NONE
+                and nm not in saved_cl_explicit_caps
+            ):
+                var in_inter_outer = nm in self._closure_outer_vars
+                if in_inter_outer and lidx < saved_cl_enter_bc:
+                    emit_uncaptured_outer_error(
+                        nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                    )
+                    continue
+            ref lb = self.body.bindings[lidx]
+            if lb.is_param and lb.is_comptime:
+                emit_capture_param_error(
+                    nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                )
+                continue
+            if lb.is_comptime or lb.is_type_value or (
+                nm in self._closure_nested_fn_names
+                and nm not in self._closure_capturable_nested_fns
+            ):
+                emit_capture_non_capturable_error(
+                    nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                )
+                continue
+            var ty_nm = lb.type_name
+            var lb_is_mut = lb.is_mut
+            var lb_decl_off = lb.decl_offset
+            var lb_decl_len = lb.decl_len
+            var ty_is_non_concrete = is_non_concrete_some_fn_type(ty_nm)
+            if not ty_is_non_concrete:
+                if case .some(ref ar_c) = self._local_alias_raw_rhs.find(ty_nm):
+                    ty_is_non_concrete = is_non_concrete_some_fn_type(ar_c)
+                elif case .some(ref fr_c) = self.tables_ptr[].file_alias_rhs_names.find(ty_nm):
+                    ty_is_non_concrete = is_non_concrete_some_fn_type(fr_c)
+            var is_rp = self._d3_type_conforms_marker(ctx, ty_nm, "RegisterPassable")
+            var is_trp = self._d3_type_conforms_marker(ctx, ty_nm, "TrivialRegisterPassable")
+            var is_cp = self._d3_type_conforms_marker(ctx, ty_nm, "Copyable")
+            var is_ic = self._d3_type_conforms_marker(ctx, ty_nm, "ImplicitlyCopyable")
+            var is_dp = self._d3_type_conforms_marker(ctx, ty_nm, "DevicePassable")
+            var is_mv = self._d3_type_conforms_marker(ctx, ty_nm, "Movable")
+            # upstream: Mojo/lib/MojoParser/ClosureEmitter.cpp:2522-2531
+            # Apply scope-based `comptime assert conforms_to(type_of(nm), Trait)` refinements.
+            if case .some(ref ref_trs) = self._local_refined_traits.find(lidx):
+                if "TrivialRegisterPassable" in ref_trs:
+                    is_rp = True
+                    is_trp = True
+                    is_cp = True
+                    is_ic = True
+                    is_mv = True
+                if "RegisterPassable" in ref_trs:
+                    is_rp = True
+                    is_mv = True
+                if "ImplicitlyCopyable" in ref_trs:
+                    is_cp = True
+                    is_ic = True
+                    is_mv = True
+                if "Copyable" in ref_trs:
+                    is_cp = True
+                    is_mv = True
+                if "Movable" in ref_trs:
+                    is_mv = True
+                if "DevicePassable" in ref_trs:
+                    is_dp = True
+            if eff_conv == CAP_CONV_MUT:
+                if not lb_is_mut:
+                    if is_rp and ty_nm.byte_length() > 0:
+                        emit_capture_rtp_mut_error(
+                            nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                        )
+                    else:
+                        emit_capture_mut_immut_error(
+                            nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                        )
+            elif eff_conv == CAP_CONV_MOVE:
+                if not is_mv and not ty_is_non_concrete:
+                    emit_capture_non_movable_error(
+                        nm, it.abs_start, it.abs_end, self.line_index_ptr[], self.body
+                    )
+                    self._closure_failed_move_caps.add(nm)
+            elif eff_conv == CAP_CONV_COPY:
+                if not is_ic and not ty_is_non_concrete:
+                    var d_s = self.body.anchor_offset + lb_decl_off
+                    var d_e = d_s + max(UInt32(1), lb_decl_len)
+                    emit_capture_non_copyable_errors(
+                        nm,
+                        ty_nm,
+                        d_s,
+                        d_e,
+                        it.abs_start,
+                        it.abs_end,
+                        self.line_index_ptr[],
+                        self.body,
+                    )
+            if eff_conv == CAP_CONV_IMM:
+                self._closure_cap_imm_vars.add(nm)
+            elif eff_conv == CAP_CONV_MUT or eff_conv == CAP_CONV_COPY or eff_conv == CAP_CONV_MOVE or eff_conv == CAP_CONV_REF:
+                self._closure_cap_mut_vars.add(nm)
+            cap_names.append(nm)
+            cap_rp.append(is_rp)
+            cap_trp.append(is_trp)
+            cap_copy.append(is_cp)
+            cap_ic.append(is_ic)
+            cap_dp.append(is_dp)
+        var props = compute_closure_props(
+            cap_list, cap_names, cap_rp, cap_trp, cap_copy, cap_ic, cap_dp
+        )
+        return (cap_list^, props^)
+
+    def _d3_check_call_fn_args_and_constraints(
+        mut self,
+        mut ctx: ResolverContext,
+        callee_name: String,
+        ws: DeclSignature,
+        operands: List[CallOperand],
+        arg_metas: List[_CallArgMeta],
+        explicit_type_args: List[String],
+        call_start: UInt32,
+        call_end: UInt32,
+    ) -> Tuple[Bool, String]:
+        """Validate closure-trait / `def(...)` args, `[params]`, and `where conforms_to(...)`.
+
+        Returns `(emitted_error, inferred_return_type)`.
+        """
+        var inferred_ret = String("")
+        var has_fn_param_or_arg = False
+        for pi in range(len(ws.params)):
+            if is_explicit_fn_trait_str(ws.params[pi].type_name) or ws.params[pi].type_name == "RegisterPassable" or ws.params[pi].type_name == "TrivialRegisterPassable" or ws.params[pi].type_name == "DevicePassable":
+                has_fn_param_or_arg = True
+                break
+        if not has_fn_param_or_arg:
+            for ai in range(len(ws.args)):
+                if is_explicit_fn_trait_str(ws.args[ai].type_name):
+                    has_fn_param_or_arg = True
+                    break
+        if not has_fn_param_or_arg:
+            return (False, inferred_ret)
+
+        var decl_s = ws.decl_byte_offset
+        var decl_e = ws.decl_byte_offset + max(UInt32(1), ws.decl_byte_len)
+        var fn_lc = self.line_index_ptr[].line_col(decl_s)
+        var fn_notes = List[DiagNote]()
+        fn_notes.append(
+            DiagNote(
+                String("function declared here"),
+                TextSpan(self.file_path, decl_s, decl_e, fn_lc[0], fn_lc[1]),
+            )
+        )
+
+        # Build explicit param substitution map (`T -> ...`, `func -> ...`).
+        var p_map = Dict[String, String]()
+        var exp_p_idx = 0
+        for pi in range(len(ws.params)):
+            if ws.params[pi].passing_kind == PassingKind.INFERRED:
+                continue
+            if exp_p_idx < len(explicit_type_args):
+                p_map[ws.params[pi].name] = explicit_type_args[exp_p_idx]
+            exp_p_idx += 1
+        # If there is a single non-inferred param and 1 explicit arg passed after `//`.
+        if len(explicit_type_args) > 0 and len(p_map) == 0:
+            for pi in range(len(ws.params)):
+                if is_explicit_fn_trait_str(ws.params[pi].type_name) or ws.params[pi].type_name == "DevicePassable":
+                    p_map[ws.params[pi].name] = explicit_type_args[0]
+                    break
+
+        # 1. Check explicit `[...]` type args against `def(...)` / `DevicePassable` bounds.
+        for pi in range(len(ws.params)):
+            ref wp = ws.params[pi]
+            if case .some(passed_raw) = p_map.find(wp.name):
+                var passed_fn_opt = self._d3_resolve_fn_type_from_str(passed_raw)
+                if wp.type_name == "DevicePassable" and passed_fn_opt:
+                    var target_nm = passed_raw
+                    if target_nm.startswith("type_of(") and target_nm.endswith(")"):
+                        target_nm = _trim(String(target_nm[byte = 8 : target_nm.byte_length() - 1]))
+                    if case .some(ref cp) = self._local_closure_props.find(target_nm):
+                        if not cp.is_device_passable:
+                            _ = self.body.emit_error(
+                                String("E_FN_TYPE_MISMATCH"),
+                                format_fn_param_mismatch(
+                                    callee_name,
+                                    wp.name,
+                                    wp.type_name,
+                                    print_fn_type_sig(passed_fn_opt.value(), include_name=False),
+                                ),
+                                call_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=fn_notes,
+                            )
+                            return (True, inferred_ret)
+                if is_explicit_fn_trait_str(wp.type_name) and passed_fn_opt:
+                    if case .some(exp_fn_orig) = parse_fn_type_sig(wp.type_name):
+                        var exp_fn = exp_fn_orig.copy()
+                        # Substitute mapped generic params (`T -> Sphere`, `W -> Dog`, `rank -> 2`, `tag -> 2`).
+                        exp_fn.return_type = self._d3_subst_param_tokens(exp_fn.return_type, p_map)
+                        for ai in range(len(exp_fn.args)):
+                            if exp_fn.args[ai].type_name.byte_length() > 0:
+                                exp_fn.args[ai].type_name = self._d3_subst_param_tokens(
+                                    exp_fn.args[ai].type_name, p_map
+                                )
+                            elif exp_fn.args[ai].name.byte_length() > 0:
+                                exp_fn.args[ai].name = self._d3_subst_param_tokens(
+                                    exp_fn.args[ai].name, p_map
+                                )
+                        var act_fn = passed_fn_opt.value().copy()
+                        # Specialize variadic element conformance check.
+                        var var_confs: Optional[List[Bool]] = None
+                        for epi in range(len(ws.params)):
+                            if ws.params[epi].type_name.startswith("TypeList["):
+                                var inner_tl = _trim(ws.params[epi].type_name)
+                                var tr_pos = inner_tl.find("Trait=")
+                                if tr_pos:
+                                    var rest_tl = _trim(String(inner_tl[byte = tr_pos.value() + 6 :]))
+                                    var end_tl = rest_tl.find(",")
+                                    var elem_tr = _trim(String(rest_tl[byte = 0 : end_tl.value()])) if end_tl else _trim(String(rest_tl[byte = 0 : rest_tl.byte_length() - 1]))
+                                    if elem_tr != "AnyType":
+                                        var flags = List[Bool]()
+                                        for ai in range(len(act_fn.args)):
+                                            var aty = act_fn.args[ai].type_name if act_fn.args[ai].type_name.byte_length() > 0 else act_fn.args[ai].name
+                                            if elem_tr.startswith("type_of("):
+                                                flags.append(aty == elem_tr)
+                                            else:
+                                                flags.append(self._d3_type_conforms_marker(ctx, aty, elem_tr))
+                                        var_confs = Optional(flags^)
+                        var exp_sig_params_tmp = exp_fn.params.copy()
+                        var wild_p1 = Set[String]()
+                        for epi in range(len(ws.params)):
+                            if ws.params[epi].type_name.startswith("TypeList["):
+                                exp_fn.params.append(ws.params[epi].copy())
+                            elif ws.params[epi].name not in p_map and not is_explicit_fn_trait_str(ws.params[epi].type_name):
+                                wild_p1.add(ws.params[epi].name)
+                        var wp1_opt: Optional[Set[String]] = None
+                        if len(wild_p1) > 0:
+                            wp1_opt = Optional(wild_p1^)
+                        var mr = match_fn_type_sigs(
+                            act_fn,
+                            exp_fn,
+                            is_partially_typed=False,
+                            check_closure_conv=not exp_fn.is_thin,
+                            var_elem_conforms=var_confs,
+                            wildcard_params=wp1_opt,
+                            exp_convs_unknown=(ws.decl_file_path.byte_length() == 0),
+                        )
+                        exp_fn.params = exp_sig_params_tmp^
+                        if not mr.matched:
+                            var exp_disp = print_fn_type_sig(exp_fn, include_name=False)
+                            var act_disp = print_fn_type_sig(
+                                act_fn, include_name=act_fn.is_thin
+                            )
+                            var use_param_mm = (
+                                mr.reason == "type mismatch"
+                                or mr.reason == "return type mismatch"
+                                or mr.reason == "closure convention mismatch"
+                                or mr.reason == "trait mismatch"
+                                or (
+                                    not exp_fn.is_thin
+                                    and mr.reason.startswith("argument ")
+                                    and "convention" in mr.reason
+                                )
+                            )
+                            var msg = (
+                                format_fn_param_mismatch(
+                                    callee_name, wp.name, exp_disp, act_disp
+                                )
+                                if use_param_mm
+                                else format_fn_arg_cannot_convert(
+                                    callee_name, wp.name, act_disp, exp_disp, mr.reason
+                                )
+                            )
+                            _ = self.body.emit_error(
+                                String("E_FN_TYPE_MISMATCH"),
+                                msg,
+                                call_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=fn_notes,
+                            )
+                            return (True, inferred_ret)
+                        elif len(mr.inferred_pack_elems) > 0 and ws.return_type.endswith("[*ArgTypes]"):
+                            var rhead = _strip_type_params(ws.return_type)
+                            var pack_s = String("")
+                            for ki in range(len(mr.inferred_pack_elems)):
+                                if ki > 0:
+                                    pack_s.write(", ")
+                                pack_s.write(mr.inferred_pack_elems[ki])
+                            inferred_ret = String(rhead, "[", pack_s, "]")
+
+        # 2. Check runtime arguments against marker bounds / closure-trait / `def(...)` args.
+        var lam_q_idx = 0
+        for oi in range(min(len(operands), len(ws.args))):
+            ref wa = ws.args[oi]
+            var arg_nm = String("")
+            if oi < len(arg_metas):
+                arg_nm = (
+                    arg_metas[oi].place_label
+                    if arg_metas[oi].place_label.byte_length() > 0
+                    else arg_metas[oi].type_name
+                )
+            var arg_ty_meta = arg_metas[oi].type_name if oi < len(arg_metas) else String("")
+            # D3-H: partially typed lambda argument (`exprs/lambda_infer_diags.mojo`).
+            if arg_ty_meta == "lambda" and lam_q_idx < len(self._pending_lambda_sigs):
+                var lam_sig = self._pending_lambda_sigs[lam_q_idx].copy()
+                lam_q_idx += 1
+                var lam_bound = wa.type_name
+                var lam_param_nm = String("")
+                for pi in range(len(ws.params)):
+                    if ws.params[pi].name == wa.type_name:
+                        lam_param_nm = ws.params[pi].name
+                        lam_bound = ws.params[pi].type_name
+                        break
+                if is_explicit_fn_trait_str(lam_bound):
+                    if case .some(exp_lam) = parse_fn_type_sig(lam_bound):
+                        var wild_lam = Set[String]()
+                        for epi in range(len(ws.params)):
+                            if not is_explicit_fn_trait_str(ws.params[epi].type_name):
+                                wild_lam.add(ws.params[epi].name)
+                        var wlam_opt: Optional[Set[String]] = None
+                        if len(wild_lam) > 0:
+                            wlam_opt = Optional(wild_lam^)
+                        var mr_lam = match_fn_type_sigs(
+                            lam_sig,
+                            exp_lam,
+                            is_partially_typed=True,
+                            wildcard_params=wlam_opt,
+                            exp_convs_unknown=(ws.decl_file_path.byte_length() == 0),
+                        )
+                        if not mr_lam.matched:
+                            _ = self.body.emit_error(
+                                String("E_FN_TYPE_MISMATCH"),
+                                format_fn_arg_cannot_convert(
+                                    callee_name,
+                                    wa.name,
+                                    String("lambda expression"),
+                                    lam_param_nm if lam_param_nm.byte_length() > 0 else String("T"),
+                                    mr_lam.reason,
+                                ),
+                                call_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=fn_notes,
+                            )
+                            return (True, inferred_ret)
+                continue
+            var arg_fn_opt: Optional[FnTypeSig] = None
+            var arg_is_closure = False
+            var arg_props = ClosureProps()
+            if arg_nm.byte_length() > 0:
+                if case .some(ref cs) = self._local_closure_sigs.find(arg_nm):
+                    arg_fn_opt = Optional(cs.copy())
+                    arg_is_closure = True
+                    if case .some(ref cp) = self._local_closure_props.find(arg_nm):
+                        arg_props = cp.copy()
+                elif case .some(ref ca) = self._local_closure_var_alias.find(arg_nm):
+                    if case .some(ref cs2) = self._local_closure_sigs.find(ca):
+                        arg_fn_opt = Optional(cs2.copy())
+                        arg_is_closure = True
+                        if case .some(ref cp2) = self._local_closure_props.find(ca):
+                            arg_props = cp2.copy()
+                elif case .some(ref fl) = self.tables_ptr[].local_fn_sigs.find(arg_nm):
+                    if len(fl) == 1:
+                        arg_fn_opt = Optional(
+                            FnTypeSig.from_decl_signature(fl[0], is_thin=True, include_name=True)
+                        )
+            if not arg_fn_opt and arg_nm.byte_length() > 0:
+                var l_idx = self._lookup_local_idx(arg_nm)
+                if l_idx >= 0 and self.body.bindings[l_idx].type_name.byte_length() > 0:
+                    var pf = parse_fn_type_sig(self.body.bindings[l_idx].type_name)
+                    if pf:
+                        arg_fn_opt = pf^
+            # Find matching param bound if `wa.type_name` is a type parameter (`F`, `C`, `T`, `FuncType`).
+            var bound_str = wa.type_name
+            var bound_param_name = String("")
+            for pi in range(len(ws.params)):
+                if ws.params[pi].name == wa.type_name:
+                    bound_param_name = ws.params[pi].name
+                    if case .some(mapped_b) = p_map.find(bound_param_name):
+                        bound_str = mapped_b
+                    else:
+                        bound_str = ws.params[pi].type_name
+                    break
+            # Struct without explicit closure conformance (`NoExplicitConformance` -> `call_it`).
+            if not arg_fn_opt and is_explicit_fn_trait_str(bound_str):
+                var arg_ty_s = String("")
+                if arg_nm.byte_length() > 0:
+                    var ai_l = self._lookup_local_idx(arg_nm)
+                    if ai_l >= 0:
+                        arg_ty_s = _strip_type_params(self.body.bindings[ai_l].type_name)
+                if arg_ty_s.byte_length() > 0 and arg_ty_s in self.tables_ptr[].local_struct_traits:
+                    var has_exp_fn = False
+                    var rts = self._d3_collect_transitive_raw_traits(arg_ty_s)
+                    for rti in range(len(rts)):
+                        if is_explicit_fn_trait_str(rts[rti]):
+                            has_exp_fn = True
+                            break
+                    if not has_exp_fn:
+                        if case .some(ef_s) = parse_fn_type_sig(bound_str):
+                            var tr_disp = format_fn_trait_with_extras(ef_s)
+                            _ = self.body.emit_error(
+                                String("E_FN_TYPE_MISMATCH"),
+                                format_fn_does_not_conform(
+                                    callee_name,
+                                    wa.name,
+                                    arg_ty_s,
+                                    bound_param_name if bound_param_name.byte_length() > 0 else bound_str,
+                                    tr_disp,
+                                ),
+                                call_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=fn_notes,
+                            )
+                            return (True, inferred_ret)
+            if not arg_fn_opt:
+                continue
+            var act_fn = arg_fn_opt.value().copy()
+            # Check `where conforms_to(FuncType, Marker)` constraints (D3 Test 2).
+            if arg_is_closure and bound_param_name.byte_length() > 0:
+                for wi in range(len(ws.where_clauses)):
+                    var parsed_w = parse_conforms_to_marker_where(ws.where_clauses[wi].text)
+                    if parsed_w[0] and parsed_w[1] == bound_param_name:
+                        if not arg_props.conforms_to_marker(parsed_w[2]):
+                            var w_s = (
+                                ws.where_clauses[wi].span_start
+                                if ws.where_clauses[wi].span_start > UInt32(0)
+                                else decl_s
+                            )
+                            var w_e = (
+                                ws.where_clauses[wi].span_end
+                                if ws.where_clauses[wi].span_end > w_s
+                                else decl_e
+                            )
+                            var w_lc = self.line_index_ptr[].line_col(decl_s)
+                            var wc_lc = self.line_index_ptr[].line_col(w_s)
+                            var wnotes = List[DiagNote]()
+                            wnotes.append(
+                                DiagNote(
+                                    String("function declared here"),
+                                    TextSpan(self.file_path, decl_s, decl_e, w_lc[0], w_lc[1]),
+                                )
+                            )
+                            wnotes.append(
+                                DiagNote(
+                                    String(
+                                        "constraint declared here evaluated to False, expected 'conforms_to(",
+                                        parsed_w[1],
+                                        ", ",
+                                        parsed_w[2],
+                                        ")'",
+                                    ),
+                                    TextSpan(self.file_path, w_s, w_e, wc_lc[0], wc_lc[1]),
+                                )
+                            )
+                            _ = self.body.emit_error(
+                                String("E_CONSTRAINT_VIOLATED"),
+                                String(
+                                    "invalid call to '",
+                                    callee_name,
+                                    "': violated constraint",
+                                ),
+                                call_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=wnotes,
+                            )
+                            return (True, inferred_ret)
+            # Check marker trait param bounds (`TrivialRegisterPassable`, `RegisterPassable`, `DevicePassable`).
+            if (
+                bound_str == "TrivialRegisterPassable"
+                or bound_str == "RegisterPassable"
+                or bound_str == "DevicePassable"
+            ) and arg_is_closure:
+                if not arg_props.conforms_to_marker(bound_str):
+                    var act_disp = print_fn_type_sig(act_fn, include_name=False)
+                    _ = self.body.emit_error(
+                        String("E_FN_TYPE_MISMATCH"),
+                        format_fn_does_not_conform(
+                            callee_name,
+                            wa.name,
+                            act_disp,
+                            bound_param_name if bound_param_name.byte_length() > 0 else bound_str,
+                            bound_str,
+                        ),
+                        call_start,
+                        call_end,
+                        self.line_index_ptr[],
+                        notes=fn_notes,
+                    )
+                    return (True, inferred_ret)
+            # Check explicit `def(...)` / `Some[RegisterPassable & def() -> None]` bounds.
+            if is_explicit_fn_trait_str(bound_str) or bound_str.startswith("type_of("):
+                var exp_opt = self._d3_resolve_fn_type_from_str(bound_str)
+                if not exp_opt:
+                    continue
+                var exp_fn = exp_opt.value().copy()
+                # Check extra `& RegisterPassable` intersections (`unified_closures_diags.mojo:360`).
+                if arg_is_closure and len(exp_fn.extra_intersection_traits) > 0:
+                    for ei in range(len(exp_fn.extra_intersection_traits)):
+                        if not arg_props.conforms_to_marker(exp_fn.extra_intersection_traits[ei]):
+                            var act_disp = print_fn_type_sig(act_fn, include_name=False)
+                            _ = self.body.emit_error(
+                                String("E_FN_TYPE_MISMATCH"),
+                                format_fn_does_not_conform(
+                                    callee_name,
+                                    wa.name,
+                                    act_disp,
+                                    bound_param_name if bound_param_name.byte_length() > 0 else String("T"),
+                                    format_fn_trait_with_extras(exp_fn),
+                                ),
+                                call_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=fn_notes,
+                            )
+                            return (True, inferred_ret)
+                var wild_p2 = Set[String]()
+                var param_sub_ok = True
+                for epi in range(len(ws.params)):
+                    ref epp = ws.params[epi]
+                    if epp.name == bound_param_name or epp.name in p_map:
+                        continue
+                    if not is_explicit_fn_trait_str(epp.type_name):
+                        var e_tr = _trim(epp.type_name)
+                        var matched_arg_t = False
+                        for eai in range(min(len(exp_fn.args), len(act_fn.args))):
+                            var ea_t = exp_fn.args[eai].type_name if exp_fn.args[eai].type_name.byte_length() > 0 else exp_fn.args[eai].name
+                            if ea_t == epp.name:
+                                var aa_t = act_fn.args[eai].type_name if act_fn.args[eai].type_name.byte_length() > 0 else act_fn.args[eai].name
+                                if (
+                                    e_tr.byte_length() > 0
+                                    and e_tr != "AnyType"
+                                    and e_tr != "Movable"
+                                    and e_tr != "Copyable"
+                                    and e_tr != "ImplicitlyCopyable"
+                                    and e_tr != "Deinitable"
+                                    and e_tr != "Int"
+                                    and e_tr != "Origin"
+                                    and not e_tr.startswith("TypeList[")
+                                    and not self._d3_type_conforms_marker(ctx, aa_t, e_tr)
+                                ):
+                                    param_sub_ok = False
+                                matched_arg_t = True
+                        if not matched_arg_t or param_sub_ok:
+                            wild_p2.add(epp.name)
+                if len(self._local_alias_raw_rhs) > 0:
+                    act_fn.return_type = self._d3_subst_param_tokens(
+                        act_fn.return_type, self._local_alias_raw_rhs
+                    )
+                    for aai in range(len(act_fn.args)):
+                        if act_fn.args[aai].type_name.byte_length() > 0:
+                            act_fn.args[aai].type_name = self._d3_subst_param_tokens(
+                                act_fn.args[aai].type_name, self._local_alias_raw_rhs
+                            )
+                var is_mojoc_ws = ws.decl_file_path.byte_length() == 0
+                if is_mojoc_ws:
+                    if ws.owner_name.byte_length() > 0:
+                        if case .some(ref ow_ps) = self.tables_ptr[].local_struct_params.find(
+                            _strip_type_params(ws.owner_name)
+                        ):
+                            for opi in range(len(ow_ps)):
+                                wild_p2.add(ow_ps[opi].name)
+                    # `std.mojoc` drops `Self.` qualifier on enclosing struct type params
+                    # (e.g. `Optional.deinit_with[F: def(var Self.T)]` lowers as `def(T) -> None`).
+                    for eai_m in range(len(exp_fn.args)):
+                        var e_am = exp_fn.args[eai_m].type_name if exp_fn.args[eai_m].type_name.byte_length() > 0 else exp_fn.args[eai_m].name
+                        var is_fn_param = False
+                        for wpi_m in range(len(ws.params)):
+                            if ws.params[wpi_m].name == e_am:
+                                is_fn_param = True
+                                break
+                        if not is_fn_param and (e_am == "T" or e_am == "Self.T"):
+                            wild_p2.add(e_am)
+                var wp2_opt: Optional[Set[String]] = None
+                if len(wild_p2) > 0:
+                    wp2_opt = Optional(wild_p2^)
+                var is_cross_file_ws = (
+                    ws.decl_file_path.byte_length() > 0
+                    and ws.decl_file_path != self.file_path
+                )
+                var mr = match_fn_type_sigs(
+                    act_fn,
+                    exp_fn,
+                    is_partially_typed=False,
+                    check_closure_conv=not exp_fn.is_thin and arg_is_closure,
+                    param_subtrait_ok=param_sub_ok,
+                    wildcard_params=wp2_opt,
+                    exp_convs_unknown=is_mojoc_ws,
+                )
+                if not mr.matched and is_cross_file_ws and (
+                    mr.reason == "type mismatch" or mr.reason == "return type mismatch"
+                ):
+                    # Imported aliases inside generic args (e.g. `FiberIo[DefaultProactor]`
+                    # vs `FiberIo[_DefaultProactor]`) cannot be disproved without cross-file
+                    # alias expansion; treat matching outer heads as indeterminate only when
+                    # differing inner args are not distinct concrete builtin types.
+                    var same_heads_alias = False
+                    if len(act_fn.args) == len(exp_fn.args):
+                        var all_heads_eq = True
+                        for hai in range(len(act_fn.args)):
+                            var at_full = act_fn.args[hai].type_name if act_fn.args[hai].type_name.byte_length() > 0 else act_fn.args[hai].name
+                            var et_full = exp_fn.args[hai].type_name if exp_fn.args[hai].type_name.byte_length() > 0 else exp_fn.args[hai].name
+                            if not _d3_could_differ_only_by_cross_file_alias(at_full, et_full):
+                                all_heads_eq = False
+                                break
+                        if all_heads_eq and (
+                            _d3_could_differ_only_by_cross_file_alias(act_fn.return_type, exp_fn.return_type)
+                            or (Bool(wp2_opt) and exp_fn.return_type in wp2_opt.value())
+                        ):
+                            same_heads_alias = True
+                    if same_heads_alias:
+                        self.body.mark_indeterminate(IndeterminateReason.UNRESOLVED_IMPORT)
+                        continue
+                if not mr.matched:
+                    if mr.is_direct_reason:
+                        _ = self.body.emit_error(
+                            String("E_FN_TYPE_MISMATCH"),
+                            mr.reason,
+                            call_start,
+                            call_end,
+                            self.line_index_ptr[],
+                            notes=fn_notes,
+                        )
+                    elif mr.reason == "closure convention mismatch" or (
+                        not exp_fn.is_thin and mr.reason.startswith("compile-time parameter")
+                    ):
+                        var act_disp = print_fn_type_sig(act_fn, include_name=False)
+                        var exp_disp = print_fn_type_sig(exp_fn, include_name=False)
+                        _ = self.body.emit_error(
+                            String("E_FN_TYPE_MISMATCH"),
+                            format_fn_does_not_conform(
+                                callee_name,
+                                wa.name,
+                                act_disp,
+                                bound_param_name if bound_param_name.byte_length() > 0 else exp_disp,
+                                exp_disp,
+                            ),
+                            call_start,
+                            call_end,
+                            self.line_index_ptr[],
+                            notes=fn_notes,
+                        )
+                    elif mr.reason == "type mismatch" or mr.reason == "return type mismatch" or mr.reason == "trait mismatch":
+                        var act_disp = print_fn_type_sig(act_fn, include_name=act_fn.is_thin)
+                        var exp_disp = print_fn_type_sig(exp_fn, include_name=False)
+                        var msg = (
+                            format_fn_does_not_conform(
+                                callee_name,
+                                wa.name,
+                                act_disp,
+                                bound_param_name if bound_param_name.byte_length() > 0 else exp_disp,
+                                exp_disp,
+                            )
+                            if not exp_fn.is_thin and bound_param_name.byte_length() > 0
+                            else format_fn_param_mismatch(
+                                callee_name,
+                                bound_param_name if bound_param_name.byte_length() > 0 else wa.name,
+                                exp_disp,
+                                act_disp,
+                            )
+                        )
+                        _ = self.body.emit_error(
+                            String("E_FN_TYPE_MISMATCH"),
+                            msg,
+                            call_start,
+                            call_end,
+                            self.line_index_ptr[],
+                            notes=fn_notes,
+                        )
+                    else:
+                        var act_disp = print_fn_type_sig(act_fn, include_name=act_fn.is_thin)
+                        var exp_disp = print_fn_type_sig(exp_fn, include_name=False)
+                        _ = self.body.emit_error(
+                            String("E_FN_TYPE_MISMATCH"),
+                            format_fn_arg_cannot_convert(
+                                callee_name, wa.name, act_disp, exp_disp, mr.reason
+                            ),
+                            call_start,
+                            call_end,
+                            self.line_index_ptr[],
+                            notes=fn_notes,
+                        )
+                    return (True, inferred_ret)
+        return (False, inferred_ret)
 
     def _record_callee_contract_for_call(mut self, callee_name: String):
         if callee_name.byte_length() == 0:
@@ -7311,7 +9055,41 @@ struct _BodyChecker(Deinitable, not Movable):
         if s >= end:
             return (TypeId.INVALID, String(""), DeclId.INVALID, True)
 
-        var raw_name = _join_tok_text(arena, toks, s, end)
+        var raw_name = _join_tok_text_spaced(arena, toks, s, end)
+        if toks[s].kind == SyntaxKind.KW_DEF or toks[s].kind == SyntaxKind.KW_FN:
+            if case .some(fn_sig) = parse_fn_type_sig(raw_name):
+                validate_fn_type_effects_and_args(
+                    fn_sig,
+                    False,
+                    toks[s].abs_start,
+                    toks[end - 1].abs_end,
+                    self.line_index_ptr[],
+                    self.body,
+                )
+                if "__accesses(" in raw_name:
+                    var acc_s = toks[s].abs_start
+                    for ati in range(s, end):
+                        var t_txt = _node_text(arena, toks[ati].handle)
+                        if t_txt == "__accesses":
+                            acc_s = toks[ati].abs_start
+                            break
+                        var sub_ap = t_txt.find("__accesses(")
+                        if sub_ap:
+                            acc_s = toks[ati].abs_start + UInt32(sub_ap.value())
+                            break
+                    var acc_p = raw_name.find("__accesses(")
+                    if acc_p:
+                        validate_accesses_clause(
+                            String(raw_name[byte = acc_p.value() :]),
+                            acc_s,
+                            fn_sig.args,
+                            fn_sig.params,
+                            self.line_index_ptr[],
+                            self.body,
+                        )
+                var canon_fn = print_fn_type_sig(fn_sig, include_name=False)
+                var fty = _intern_type_for_name(self.body, canon_fn)
+                return (fty, canon_fn, DeclId.INVALID, False)
         var base_name = _strip_type_params(raw_name)
         var is_parameterized = base_name.byte_length() < raw_name.byte_length()
 
@@ -11941,7 +13719,13 @@ struct _BodyChecker(Deinitable, not Movable):
             return val.copy()
         if val.is_error or val.type_id == ERROR_TYPE_ID:
             return val.copy()
-        if val.is_indeterminate:
+        if val.is_indeterminate and not (
+            val.place_var_name.byte_length() > 0
+            and (
+                val.place_var_name in self._local_closure_sigs
+                or val.place_var_name in self._local_closure_var_alias
+            )
+        ):
             return val.copy()
 
         var src_disp = _strip_ref_prefix(val.type_name)
@@ -12180,6 +13964,120 @@ struct _BodyChecker(Deinitable, not Movable):
             if dest.expected_decl.is_valid()
             else Dict[String, String]()
         )
+        # D3-C / MOCO-4052: function-type & closure conversions (`thin` vs bare closure trait, `mut -> imm`, readable signatures).
+        if (
+            is_explicit_fn_trait_str(dst_chk)
+            or dst_chk.startswith("def(")
+            or dst_chk.startswith("def[")
+            or src_chk.startswith("def(")
+            or src_chk.startswith("def[")
+            or val.is_callable_fn
+        ):
+            var dst_fn_opt = self._d3_resolve_fn_type_from_str(dst_chk)
+            var src_fn_opt = (
+                self._d3_resolve_fn_type_from_str(src_chk)
+                if not val.is_callable_fn
+                or src_chk.startswith("def(")
+                or src_chk.startswith("def[")
+                or "[" in src_chk
+                else self._d3_resolve_fn_type_from_str(val.type_name)
+            )
+            if src_fn_opt and len(val.explicit_param_texts) > 0:
+                var inst_sf = src_fn_opt.value().copy()
+                inst_sf.params = List[ParamSig]()
+                src_fn_opt = Optional(inst_sf^)
+            if Bool(dst_fn_opt) and Bool(src_fn_opt):
+                var sf = src_fn_opt.value().copy()
+                var df = dst_fn_opt.value().copy()
+                if sf.is_thin and not df.is_thin and df.is_closure_trait:
+                    var s_disp = print_fn_type_sig(sf, include_name=True)
+                    var d_disp = print_fn_type_sig(df, include_name=False)
+                    var suffix = (
+                        String(" in comptime initializer")
+                        if dest.context == ExprContext.ALIAS_VALUE or self._in_comptime_rhs
+                        else String("")
+                    )
+                    var msg_ft = String(
+                        "cannot implicitly convert '",
+                        s_disp,
+                        "' value to '",
+                        d_disp,
+                        "'",
+                        suffix,
+                    )
+                    var did_ft = self._emit_error(
+                        String("E_IMPLICIT_CONVERT"), msg_ft, err_start, err_end
+                    )
+                    self.body.ir.error_provenance.record_node(
+                        NodeId(self.body.alloc_node_id()), did_ft
+                    )
+                    return _ExprVal.error_val(err_start, err_end)
+                var mr_c = match_fn_type_sigs(
+                    sf,
+                    df,
+                    is_partially_typed=False,
+                    check_closure_conv=not df.is_thin,
+                    allow_return_convert=True,
+                )
+                if not mr_c.matched:
+                    var s_disp = print_fn_type_sig(sf, include_name=sf.is_thin)
+                    var d_disp = print_fn_type_sig(df, include_name=False)
+                    var suffix = (
+                        String(" in comptime initializer")
+                        if dest.context == ExprContext.ALIAS_VALUE or self._in_comptime_rhs
+                        else String("")
+                    )
+                    var msg_ft = String(
+                        "cannot implicitly convert '",
+                        s_disp,
+                        "' value to '",
+                        d_disp,
+                        "'",
+                        suffix,
+                    )
+                    var did_ft = self._emit_error(
+                        String("E_IMPLICIT_CONVERT"), msg_ft, err_start, err_end
+                    )
+                    self.body.ir.error_provenance.record_node(
+                        NodeId(self.body.alloc_node_id()), did_ft
+                    )
+                    return _ExprVal.error_val(err_start, err_end)
+                return val.copy()
+            elif src_fn_opt and not dst_fn_opt and not dst_chk.startswith("Optional"):
+                var dst_base_chk = _strip_type_params(dst_chk)
+                var dst_res_chk = self._d3_resolve_non_fn_alias_name(dst_base_chk)
+                var dst_known_non_fn = (
+                    "." not in dst_chk
+                    and dst_res_chk.byte_length() > 0
+                    and "." not in dst_res_chk
+                    and not dst_res_chk.startswith("def(")
+                    and not dst_res_chk.startswith("def[")
+                    and (
+                        _is_concrete_scalar_type_name(dst_res_chk)
+                        or dst_res_chk == "Int"
+                        or dst_res_chk == "Bool"
+                        or dst_res_chk == "String"
+                        or dst_res_chk == "StaticString"
+                        or dst_res_chk in self.tables_ptr[].local_struct_traits
+                    )
+                )
+                if dst_known_non_fn:
+                    var s_disp = print_fn_type_sig(src_fn_opt.value(), include_name=False)
+                    var msg_cf = String(
+                        "cannot implicitly convert '",
+                        s_disp,
+                        "' value to '",
+                        dst_disp,
+                        "'",
+                    )
+                    var did_cf = self._emit_error(
+                        String("E_IMPLICIT_CONVERT"), msg_cf, err_start, err_end
+                    )
+                    self.body.ir.error_provenance.record_node(
+                        NodeId(self.body.alloc_node_id()), did_cf
+                    )
+                    return _ExprVal.error_val(err_start, err_end)
+
         var direct_conv = can_implicitly_convert(
             ctx,
             self.body.ir.types,
@@ -13970,6 +15868,203 @@ struct _BodyChecker(Deinitable, not Movable):
         elif len(candidates) == 1:
             selected_sig_idx = 0
             has_matched_sig = True
+        # D3-H: `Bench.run(lambda () {x}: x + 1)` — check method overloads even when `candidates` has <= 1 entry.
+        if len(self._pending_lambda_ret_types) > 0:
+            for d3_li in range(len(arg_metas)):
+                if arg_metas[d3_li].type_name == "lambda":
+                    var lret = self._pending_lambda_ret_types[0]
+                    if lret.byte_length() > 0 and lret != "None" and lret != "NoneType" and lret != "lambda":
+                        var emitted_lret = False
+                        for d3_ci in range(len(candidates)):
+                            ref d3_cs = candidates[d3_ci].signature
+                            if len(d3_cs.params) == 0:
+                                var d3_ua = _d3_user_arg_type_at(d3_cs, callee.is_method, d3_li, len(arg_metas))
+                                if d3_ua[0] and ("def() -> None" in d3_ua[1] or "def () -> None" in d3_ua[1]):
+                                    _ = self._emit_error(
+                                        String("E_IMPLICIT_CONVERT"),
+                                        String(
+                                            "cannot implicitly convert '",
+                                            lret,
+                                            "' value to 'None' in return value",
+                                        ),
+                                        callee.abs_start,
+                                        call_end,
+                                    )
+                                    emitted_lret = True
+                                    break
+                        if not emitted_lret and callee.is_method and callee.method_owner.byte_length() > 0:
+                            var mo_b = _strip_type_params(callee.method_owner)
+                            if case .some(ref oms) = self.tables_ptr[].local_struct_method_sigs.find(mo_b):
+                                var saw_none_ov = False
+                                var saw_gen_ov = False
+                                for omi in range(len(oms)):
+                                    ref om_s = oms[omi][0]
+                                    if om_s.name != callee.method_name or len(om_s.args) < 1:
+                                        continue
+                                    var d3_ua2 = _d3_user_arg_type_at(om_s, callee.is_method, d3_li, len(arg_metas))
+                                    if not d3_ua2[0]:
+                                        continue
+                                    if len(om_s.params) == 0 and (
+                                        "def() -> None" in d3_ua2[1] or "def () -> None" in d3_ua2[1]
+                                    ):
+                                        saw_none_ov = True
+                                    elif len(om_s.params) > 0 and ("def(" in d3_ua2[1] or "def (" in d3_ua2[1]):
+                                        saw_gen_ov = True
+                                if saw_none_ov and saw_gen_ov:
+                                    _ = self._emit_error(
+                                        String("E_IMPLICIT_CONVERT"),
+                                        String(
+                                            "cannot implicitly convert '",
+                                            lret,
+                                            "' value to 'None' in return value",
+                                        ),
+                                        callee.abs_start,
+                                        call_end,
+                                    )
+                    break
+        # D3-F: variadic-pack wrapper `.call(*args: *Self.ArgTypes)` (`function_types_diags.mojo:375,441,555`).
+        if callee.is_method and (callee.method_name == "call" or callee_base == "call") and callee.receiver_name.byte_length() > 0:
+            var rv_lidx = self._lookup_local_idx(callee.receiver_name)
+            if rv_lidx >= 0:
+                var rv_ty = self.body.bindings[rv_lidx].type_name
+                var rv_head = _strip_type_params(rv_ty)
+                if "[" in rv_ty and rv_head in self.tables_ptr[].local_struct_method_sigs:
+                    var rv_params = _split_type_args_str(rv_ty)
+                    if case .some(ref sms_c) = self.tables_ptr[].local_struct_method_sigs.find(rv_head):
+                        for smi in range(len(sms_c)):
+                            ref m_sig = sms_c[smi][0]
+                            if m_sig.name != "call":
+                                continue
+                            var va_arg_nm = String("")
+                            var has_self_pack = False
+                            for mai in range(len(m_sig.args)):
+                                if m_sig.args[mai].is_variadic and "ArgTypes" in m_sig.args[mai].type_name:
+                                    va_arg_nm = m_sig.args[mai].name
+                                    has_self_pack = True
+                                    break
+                            if has_self_pack and len(rv_params) == len(arg_metas):
+                                for api in range(len(rv_params)):
+                                    var exp_pt = _trim(rv_params[api])
+                                    var act_pt = _strip_ref_prefix(arg_metas[api].type_name)
+                                    if arg_metas[api].literal_text.byte_length() > 0 and act_pt == "StringLiteral":
+                                        act_pt = String('StringLiteral["', arg_metas[api].literal_text, '"]')
+                                    if act_pt.byte_length() > 0 and exp_pt.byte_length() > 0 and act_pt != exp_pt:
+                                        var conv_ok = (
+                                            can_implicitly_convert_names(act_pt, exp_pt).is_convertible()
+                                            or self._d3_has_implicit_init_conversion(ctx, act_pt, exp_pt)
+                                        )
+                                        if not conv_ok:
+                                            var cr_conv = conforms_by_name(
+                                                ctx,
+                                                self.tables_ptr[].scope,
+                                                _strip_type_params(act_pt),
+                                                String("ConvertibleTo[", exp_pt, "]"),
+                                                InferenceState(fuel_limit=UInt32(256)),
+                                            )
+                                            if cr_conv.is_definite() and cr_conv.is_conforms():
+                                                conv_ok = True
+                                        if not conv_ok:
+                                            var ms_c = sms_c[smi][1]
+                                            var me_c = sms_c[smi][2]
+                                            var mlc_c = self.line_index_ptr[].line_col(ms_c)
+                                            var c_notes = List[DiagNote]()
+                                            c_notes.append(
+                                                DiagNote(
+                                                    String("function declared here"),
+                                                    TextSpan(self.file_path, ms_c, me_c, mlc_c[0], mlc_c[1]),
+                                                )
+                                            )
+                                            _ = self.body.emit_error(
+                                                String("E_FN_TYPE_MISMATCH"),
+                                                String(
+                                                    "invalid call to 'call': value passed to '",
+                                                    va_arg_nm,
+                                                    "' cannot be converted from '",
+                                                    act_pt,
+                                                    "' to '",
+                                                    exp_pt,
+                                                    "'",
+                                                ),
+                                                callee.abs_start,
+                                                call_end,
+                                                self.line_index_ptr[],
+                                                notes=c_notes,
+                                            )
+                                            break
+                            break
+        # D3 always-on closure-trait, `def(...)`, `__accesses`, `abi("C")`, marker & pack checks.
+        if has_matched_sig and selected_sig_idx < len(candidates):
+            ref d3_msig = candidates[selected_sig_idx].signature
+            var d3_call_nm = (
+                callee.method_name
+                if (callee.is_method and callee.method_name.byte_length() > 0)
+                else (callee_base if callee_base.byte_length() > 0 else d3_msig.name)
+            )
+            # Check `imm`-captured outer var passed to `mut` argument.
+            if len(self._closure_cap_imm_vars) > 0 or self._closure_cap_default_conv == CAP_CONV_IMM:
+                for d3_oi in range(min(len(arg_metas), len(d3_msig.args))):
+                    var d3_pl = arg_metas[d3_oi].place_label
+                    var d3_is_imm_cap = (
+                        d3_pl.byte_length() > 0
+                        and (
+                            d3_pl in self._closure_cap_imm_vars
+                            or (
+                                self._closure_cap_default_conv == CAP_CONV_IMM
+                                and d3_pl in self._closure_outer_vars
+                                and d3_pl not in self._closure_cap_mut_vars
+                            )
+                        )
+                    )
+                    if d3_is_imm_cap:
+                        var d3_ai = d3_oi + (1 if (callee.is_bound_method and len(d3_msig.args) > 0 and d3_msig.args[0].name == "self") else 0)
+                        if d3_ai < len(d3_msig.args) and (
+                            d3_msig.args[d3_ai].convention == ArgConvention.MUT
+                            or d3_msig.args[d3_ai].convention == ArgConvention.MUT_REF
+                        ):
+                            var m_ds = d3_msig.decl_byte_offset
+                            var m_de = m_ds + max(UInt32(1), d3_msig.decl_byte_len)
+                            var m_lc = self.line_index_ptr[].line_col(m_ds)
+                            var m_notes = List[DiagNote]()
+                            m_notes.append(
+                                DiagNote(
+                                    String("function declared here"),
+                                    TextSpan(self.file_path, m_ds, m_de, m_lc[0], m_lc[1]),
+                                )
+                            )
+                            _ = self.body.emit_error(
+                                String("E_NOT_MUTABLE"),
+                                String(
+                                    "invalid call to '",
+                                    d3_call_nm,
+                                    "': value passed to mutable argument '",
+                                    d3_msig.args[d3_ai].name,
+                                    "' must be mutable",
+                                ),
+                                callee.abs_start,
+                                call_end,
+                                self.line_index_ptr[],
+                                notes=m_notes,
+                            )
+                            break
+            var d3_res = self._d3_check_call_fn_args_and_constraints(
+                ctx,
+                d3_call_nm,
+                d3_msig,
+                operands,
+                arg_metas,
+                callee.explicit_param_texts,
+                callee.abs_start,
+                call_end,
+            )
+            self._pending_lambda_sigs.clear()
+            self._pending_lambda_ret_types.clear()
+            if d3_res[1].byte_length() > 0:
+                ret_name = d3_res[1]
+                ret_ty = _intern_type_for_name(self.body, ret_name)
+                ret_indet = False
+        else:
+            self._pending_lambda_sigs.clear()
+            self._pending_lambda_ret_types.clear()
         var call_ir_ops = ir_ops.copy()
         var call_ir_orig_idxs = ir_arg_orig_idxs.copy()
         var formal_arg_types = List[String]()
@@ -14439,6 +16534,38 @@ struct _BodyChecker(Deinitable, not Movable):
             ti += 1
         self._pop_scope()
         var fn_ty_end = toks[end_i - 1].abs_end if end_i > idx else a_e
+        if not self._collect_deferred_type_diags and end_i > idx:
+            var fn_txt_expr = _join_tok_text_spaced(arena, toks, idx, end_i)
+            if case .some(fn_sig_e) = parse_fn_type_sig(fn_txt_expr):
+                validate_fn_type_effects_and_args(
+                    fn_sig_e,
+                    False,
+                    a_s,
+                    fn_ty_end,
+                    self.line_index_ptr[],
+                    self.body,
+                )
+                if "__accesses(" in fn_txt_expr:
+                    var acc_s_e = a_s
+                    for ati in range(idx, end_i):
+                        var tt_e = _node_text(arena, toks[ati].handle)
+                        if tt_e == "__accesses":
+                            acc_s_e = toks[ati].abs_start
+                            break
+                        var sub_ae = tt_e.find("__accesses(")
+                        if sub_ae:
+                            acc_s_e = toks[ati].abs_start + UInt32(sub_ae.value())
+                            break
+                    var acc_p_e = fn_txt_expr.find("__accesses(")
+                    if acc_p_e:
+                        validate_accesses_clause(
+                            String(fn_txt_expr[byte = acc_p_e.value() :]),
+                            acc_s_e,
+                            fn_sig_e.args,
+                            fn_sig_e.params,
+                            self.line_index_ptr[],
+                            self.body,
+                        )
         return (
             _ExprVal.indet_val(
                 IndeterminateReason.UNSUPPORTED_OP, a_s, fn_ty_end, String("def")
@@ -14943,9 +17070,45 @@ struct _BodyChecker(Deinitable, not Movable):
                         lb_emb = le.copy()
                     elif lb_ty_name.byte_length() > 0 and "[" in lb_ty_name:
                         lb_emb = self._extract_value_embedded_origins(lb_ty_name)
-                    if self._in_nested_closure and name in self._closure_outer_vars:
+                    if self._in_nested_closure:
+                        # Check recursive reference to enclosing nested `def` (`recursion.mojo`).
+                        for efi in range(len(self._closure_enclosing_fn_stack)):
+                            if self._closure_enclosing_fn_stack[efi][0] == name:
+                                emit_nested_fn_recursion_error(
+                                    name,
+                                    a_s,
+                                    a_e,
+                                    self._closure_enclosing_fn_stack[efi][1],
+                                    self._closure_enclosing_fn_stack[efi][2],
+                                    self.line_index_ptr[],
+                                    self.body,
+                                )
+                                break
+                    if (
+                        self._in_nested_closure
+                        and lb_lidx < self._closure_enter_binding_count
+                        and name in self._closure_outer_vars
+                    ):
                         self._closure_used_outer_vars.append((name, lb_orig, lb_emb.copy()))
-                        if name not in self._closure_explicit_caps and type_contains_any_origin(lb_ty_name):
+                        if (
+                            not lb_is_comptime
+                            and not lb_is_ty
+                            and not lb_is_param
+                            and name not in self._closure_nested_fn_names
+                            and name not in self._closure_explicit_caps
+                            and self._closure_cap_default_conv == CAP_CONV_NONE
+                            and not self._in_comptime_rhs
+                            and not self._in_comptime_if_cond
+                            and not self._cur_fn_had_parametric_fn_arg
+                        ):
+                            emit_uncaptured_outer_error(
+                                name, a_s, a_e, self.line_index_ptr[], self.body
+                            )
+                        if (
+                            name not in self._closure_explicit_caps
+                            and name not in self._closure_nested_fn_names
+                            and type_contains_any_origin(lb_ty_name)
+                        ):
                             _record_implicit_ao_use(
                                 name,
                                 _strip_ref_prefix(lb_ty_name),
@@ -16642,7 +18805,9 @@ struct _BodyChecker(Deinitable, not Movable):
                     var lam_end_abs = self._frame_tok(root_toks, tid, e - 1).abs_end
                     if colon_i >= 0:
                         var lam_hdr_end = self._frame_tok(root_toks, tid, colon_i).abs_end
+                        var lam_hdr_txt: String
                         if tid < 0:
+                            lam_hdr_txt = _join_tok_text_spaced(arena, root_toks, idx, colon_i)
                             self._check_lambda_any_origin_caps(
                                 arena, root_toks, idx, colon_i, a_s, lam_hdr_end
                             )
@@ -16650,9 +18815,33 @@ struct _BodyChecker(Deinitable, not Movable):
                             var hdr_cap_slice = self._copy_frame_slice(
                                 root_toks, tid, idx, colon_i
                             )
+                            lam_hdr_txt = _join_tok_text_spaced(arena, hdr_cap_slice, 0, len(hdr_cap_slice))
                             self._check_lambda_any_origin_caps(
                                 arena, hdr_cap_slice, 0, len(hdr_cap_slice), a_s, lam_hdr_end
                             )
+                        if case .some(lsig) = parse_partial_lambda_sig(lam_hdr_txt):
+                            self._pending_lambda_sigs.append(lsig.copy())
+                        # Validate explicit `{...}` capture list on `lambda` (`capture_lists_parser_diags.mojo:113`).
+                        var cap_br = _find_top_level_capture_braces(lam_hdr_txt)
+                        if cap_br[0] >= 0 and cap_br[1] > cap_br[0]:
+                            var lcap_inner = String(lam_hdr_txt[byte = cap_br[0] + 1 : cap_br[1]])
+                            var lam_saved_exp = self._closure_explicit_caps.copy()
+                            var lam_saved_imm = self._closure_cap_imm_vars.copy()
+                            var lam_saved_mut = self._closure_cap_mut_vars.copy()
+                            var lam_saved_fmove = self._closure_failed_move_caps.copy()
+                            _ = self._d3_validate_nested_capture_list(
+                                ctx,
+                                lcap_inner,
+                                a_s + UInt32(cap_br[0]),
+                                a_s + UInt32(cap_br[1] + 1),
+                                self._in_nested_closure,
+                                lam_saved_exp,
+                                self._closure_cap_default_conv,
+                                self._closure_enter_binding_count,
+                            )
+                            self._closure_cap_imm_vars = lam_saved_imm^
+                            self._closure_cap_mut_vars = lam_saved_mut^
+                            self._closure_failed_move_caps = lam_saved_fmove^
                     self._push_scope()
                     if colon_i >= 0:
                         if tid < 0:
@@ -17721,9 +19910,25 @@ struct _BodyChecker(Deinitable, not Movable):
                                     dest=frame.dest,
                                 )
                             )
+                            var _sub_is_ct_call = UInt8(0)
+                            if (
+                                pi + 1 == prefix_end
+                                and prefix_end < len(self._expr_tok_pool[ck_tid])
+                                and self._expr_tok_pool[ck_tid][prefix_end].kind == SyntaxKind.ARG_LIST
+                                and not cur.type_name.startswith("List")
+                                and not cur.type_name.startswith("Span")
+                                and not cur.type_name.startswith("Array")
+                                and not cur.type_name.startswith("Dict")
+                                and not cur.type_name.startswith("Tuple")
+                                and not cur.type_name.startswith("Pointer")
+                                and not cur.type_name.startswith("StaticTuple")
+                                and not cur.type_name.startswith("InlineArray")
+                            ):
+                                _sub_is_ct_call = UInt8(1)
                             self._expr_frames.append(
                                 _ExprFrame(
                                     kind=_EF_SUBSCRIPT_START,
+                                    flags=_sub_is_ct_call,
                                     u0=cp.abs_start,
                                     u1=cp.abs_end,
                                     h0=cp.handle,
@@ -18144,6 +20349,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         pool_id=segs_id,
                         i0=0,
                         i1=0,
+                        flags=frame.flags,
                         s_tp=s_tp,
                         s_sp=s_sp,
                         u0=frame.u0,
@@ -18202,6 +20408,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             pool_id=segs_id,
                             i0=si + 1,
                             i1=pos_type_args,
+                            flags=frame.flags,
                             s_tp=frame.s_tp,
                             s_sp=frame.s_sp,
                             u0=frame.u0,
@@ -18211,6 +20418,21 @@ struct _BodyChecker(Deinitable, not Movable):
                             val0=frame.val0,
                         )
                     )
+                    var is_ct_sub = (
+                        frame.flags != UInt8(0)
+                        or frame.val0.is_callable_fn
+                        or frame.val0.is_type_value
+                        or frame.val0.is_parametric
+                        or len(frame.val0.overload_group) > 0
+                    )
+                    if is_ct_sub:
+                        self._expr_frames.append(
+                            _ExprFrame(
+                                kind=_EF_RESTORE_CT_RHS,
+                                flags=UInt8(1 if self._in_comptime_rhs else 0),
+                            )
+                        )
+                        self._in_comptime_rhs = True
                     self._expr_frames.append(
                         _ExprFrame(
                             kind=_EF_EXPR,
@@ -18861,6 +21083,8 @@ struct _BodyChecker(Deinitable, not Movable):
                 continue
 
             if fk == _EF_POP_SCOPE_RET_INDET:
+                if frame.s0 == "lambda":
+                    self._pending_lambda_ret_types.append(res_val.type_name)
                 if (frame.flags & UInt8(1)) != UInt8(0):
                     self._pop_scope()
                 if (frame.flags & UInt8(2)) != UInt8(0):
@@ -18875,6 +21099,10 @@ struct _BodyChecker(Deinitable, not Movable):
 
             if fk == _EF_RELEASE_TOK:
                 self._expr_tok_used = frame.s_tp
+                continue
+
+            if fk == _EF_RESTORE_CT_RHS:
+                self._in_comptime_rhs = frame.flags != UInt8(0)
                 continue
 
             if fk == _EF_BINOP_LOOP:
@@ -19556,6 +21784,21 @@ struct _BodyChecker(Deinitable, not Movable):
                     if case .some(ca_pair) = _split_exact_two_top_level_args(ca_body):
                         var ca_subj = ca_pair[0]
                         var ca_tr = ca_pair[1]
+                        if ca_subj.startswith("type_of(") and ca_subj.endswith(")"):
+                            var ref_nm = _trim(String(ca_subj[byte = 8 : ca_subj.byte_length() - 1]))
+                            if ref_nm.byte_length() > 0:
+                                var ref_lidx = self._lookup_local_idx(ref_nm)
+                                if ref_lidx >= 0:
+                                    var ref_bty = self.body.bindings[ref_lidx].type_name
+                                    if self._d3_is_refinable_type_name(ctx, ref_bty):
+                                        if case .some(ref existing_rs) = self._local_refined_traits.find(ref_lidx):
+                                            var upd_rs = existing_rs.copy()
+                                            upd_rs.add(ca_tr)
+                                            self._local_refined_traits[ref_lidx] = upd_rs^
+                                        else:
+                                            var new_rs = Set[String]()
+                                            new_rs.add(ca_tr)
+                                            self._local_refined_traits[ref_lidx] = new_rs^
                         var ca_tr_d = self._resolve_type_deinitability_cached(ctx, ca_tr)
                         if (
                             ca_tr_d.is_trait
@@ -19814,9 +22057,15 @@ struct _BodyChecker(Deinitable, not Movable):
                 if is_ct or not saved_as_flag:
                     self._cur_var_addr_space = (False, UInt8(0), String(""))
                 self._pending_local_var_as_set = False
-                rhs_val = self._synth_expr_slice(
-                    ctx, arena, toks, eq_i + 1, end, init_dest
-                )
+                var skip_unreferenced_ct = False
+                if is_ct and not has_ann and self._in_nested_closure and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
+                    var uct_nm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
+                    if uct_nm in self._closure_unreferenced_ct_aliases:
+                        skip_unreferenced_ct = True
+                if not skip_unreferenced_ct:
+                    rhs_val = self._synth_expr_slice(
+                        ctx, arena, toks, eq_i + 1, end, init_dest
+                    )
                 self._in_comptime_rhs = prev_ct_rhs
                 self._cur_var_addr_space = saved_var_as
                 self._pending_local_var_as_set = saved_as_flag
@@ -19893,8 +22142,18 @@ struct _BodyChecker(Deinitable, not Movable):
                 if bl_idx >= 0:
                     var loc_rhs_ct = _join_cond_text(arena, toks, eq_i + 1, end)
                     self._local_ct_alias_vals[bl_idx] = loc_rhs_ct
+                    self._local_alias_raw_rhs[pre_bind_name_str] = loc_rhs_ct
                     if bind_name == "Bool" or rhs_val.type_name == "Bool":
                         self._local_ct_bool_vals[bl_idx] = loc_rhs_ct
+            elif (
+                not is_ct
+                and has_rhs
+                and pat_end == decl_s + 1
+                and pre_bind_name_str.byte_length() > 0
+                and rhs_val.place_var_name.byte_length() > 0
+                and rhs_val.place_var_name in self._local_closure_sigs
+            ):
+                self._local_closure_var_alias[pre_bind_name_str] = rhs_val.place_var_name
             if (
                 not has_ann
                 and pat_end == decl_s + 1
@@ -20312,11 +22571,26 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
                 var rhs_dest = ExprDest.null(ExprContext.ASSIGNMENT)
                 var lhs_idx = -1 if is_discard_lhs else self._lookup_local_idx(lhs_nm)
+                var lhs_is_imm_cap = lhs_idx >= 0 and (
+                    lhs_nm in self._closure_cap_imm_vars
+                    or (
+                        self._closure_cap_default_conv == CAP_CONV_IMM
+                        and lhs_nm in self._closure_outer_vars
+                        and lhs_nm not in self._closure_cap_mut_vars
+                    )
+                )
+                if lhs_is_imm_cap:
+                    _ = self._emit_error(
+                        String("E_NOT_MUTABLE"),
+                        String("expression must be mutable in assignment"),
+                        toks[start].abs_start,
+                        toks[start].abs_end,
+                    )
                 if lhs_idx >= 0:
                     ref lb = self.body.bindings[lhs_idx]
                     if (
                         lb.type_name.byte_length() > 0
-                        and not lb.is_indeterminate
+                        and (not lb.is_indeterminate or lhs_nm in self._local_closure_var_alias)
                     ):
                         rhs_dest = ExprDest.for_type(
                             lb.type_id,
@@ -21072,17 +23346,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var lead_ct = lead_info[1]
                 if self.options.enable_lints and len(pending_decs) > 0:
                     if not (ck == SyntaxKind.DECL_COMPTIME and lead_kw != SyntaxKind.KW_IF):
-                        var _lkw_txt = String("")
-                        if lead_kw == SyntaxKind.KW_WHILE:
-                            _lkw_txt = String("while")
-                        elif lead_kw == SyntaxKind.KW_FOR:
-                            _lkw_txt = String("for")
-                        elif lead_kw == SyntaxKind.KW_IF:
-                            _lkw_txt = String("if")
-                        elif lead_kw == SyntaxKind.KW_TRY:
-                            _lkw_txt = String("try")
-                        elif lead_kw == SyntaxKind.KW_MATCH:
-                            _lkw_txt = String("match")
+                        var _lkw_txt = _compound_lead_keyword_text(arena, ch, off)
                         var _ckw = _find_header_kw_off(arena, ch, off)
                         validate_pending_stmt_decorators_d2(
                             arena,
@@ -21269,7 +23533,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         arena,
                         pending_decs,
                         ck,
-                        String(""),
+                        _compound_lead_keyword_text(arena, ch, off) if ck == SyntaxKind.COMPOUND_STMT else String(""),
                         len(self.fn_stack) > 0,
                         len(self.type_stack) > 0,
                         _skw_p[0],
@@ -21421,8 +23685,13 @@ struct _BodyChecker(Deinitable, not Movable):
         var k = arena.child_kind(node)
         if k == SyntaxKind.TRIVIA_GROUP or k == SyntaxKind.DECORATOR:
             return
-        if k == SyntaxKind.MODULE or k == SyntaxKind.BLOCK:
+        if k == SyntaxKind.MODULE:
             self._check_node_children(ctx, arena, node, abs_off)
+            return
+        if k == SyntaxKind.BLOCK:
+            var saved_blk_refined = self._local_refined_traits.copy()
+            self._check_node_children(ctx, arena, node, abs_off)
+            self._local_refined_traits = saved_blk_refined^
             return
 
         if case .some(cursor) = self.options.completion_cursor_offset:
@@ -21692,9 +23961,13 @@ struct _BodyChecker(Deinitable, not Movable):
                         first_rt_dead = not _rt_val
                         first_rt_true = _rt_val
                 if fkw_i + 1 < fcond_e and ftoks[fkw_i + 1].kind != SyntaxKind.KW_CASE:
+                    var _saved_ct_if_cond = self._in_comptime_if_cond
+                    if f_is_ct:
+                        self._in_comptime_if_cond = True
                     var cv = self._synth_expr_slice(
                         ctx, arena, ftoks, fkw_i + 1, fcond_e, ExprDest.null(fcond_dest)
                     )
+                    self._in_comptime_if_cond = _saved_ct_if_cond
                     if cv.value_id.is_valid():
                         cond_ops.append(cv.value_id)
 
@@ -21736,8 +24009,9 @@ struct _BodyChecker(Deinitable, not Movable):
             if len(toks) == 0:
                 continue
             var k0 = toks[0].kind
-            var arm_ct = k0 == SyntaxKind.KW_COMPTIME
-            var kw_idx = 1 if (arm_ct and len(toks) > 1) else 0
+            var arm_has_ct_kw = k0 == SyntaxKind.KW_COMPTIME
+            var kw_idx = 1 if (arm_has_ct_kw and len(toks) > 1) else 0
+            var arm_ct = is_comptime or arm_has_ct_kw
             var kw = toks[kw_idx].kind
             var colon_i = _find_top_level_tok(toks, kw_idx, len(toks), SyntaxKind.COLON)
             var cond_end = colon_i if colon_i >= 0 else len(toks)
@@ -21869,18 +24143,24 @@ struct _BodyChecker(Deinitable, not Movable):
                                         self._imm_pattern_names.add(entry.key)
                                 continue
                         var _saved_ec_dead = self._in_dead_branch
+                        var _saved_ec_ct = self._in_comptime_if_cond
                         if chain_seen_true:
                             self._in_dead_branch = True
+                        if arm_ct:
+                            self._in_comptime_if_cond = True
                         _ = self._synth_expr_slice(
                             ctx, arena, toks, cs, ce, ExprDest.null(cond_dest_kind)
                         )
+                        self._in_comptime_if_cond = _saved_ec_ct
                         self._in_dead_branch = _saved_ec_dead
             if not skip_body:
                 var saved_arm_dead = self._in_dead_branch
                 if arm_dead_rt:
                     self._in_dead_branch = True
                 if colon_i >= 0 and colon_i + 1 < len(toks):
+                    var saved_if_inline_refined = self._local_refined_traits.copy()
                     self._check_single_stmt(ctx, arena, toks, colon_i + 1, len(toks))
+                    self._local_refined_traits = saved_if_inline_refined^
                 if case .some(bp) = blk_opt:
                     self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
                 self._in_dead_branch = saved_arm_dead
@@ -23181,6 +25461,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     DeclId.INVALID,
                     is_mut=True,
                     is_indet=True,
+                    is_comptime=is_comptime,
                 )
                 for fti in range(kw_idx + 1, in_i):
                     if _is_ident_token_kind(toks[fti].kind):
@@ -23894,12 +26175,47 @@ struct _BodyChecker(Deinitable, not Movable):
                         if cur_ws >= 0 and wi > cur_ws:
                             var wt = _join_cond_text(arena, wh_toks, cur_ws, wi)
                             if wt.byte_length() > 0:
-                                sig.where_clauses.append(WhereClauseSig(wt))
+                                sig.where_clauses.append(
+                                    WhereClauseSig(
+                                        wt,
+                                        span_start=abs_off + wh_toks[cur_ws].abs_start,
+                                        span_end=abs_off + wh_toks[wi - 1].abs_end,
+                                    )
+                                )
                         cur_ws = wi + 1
                 if cur_ws >= 0 and wh_end > cur_ws:
                     var wt = _join_cond_text(arena, wh_toks, cur_ws, wh_end)
                     if wt.byte_length() > 0:
-                        sig.where_clauses.append(WhereClauseSig(wt))
+                        sig.where_clauses.append(
+                            WhereClauseSig(
+                                wt,
+                                span_start=abs_off + wh_toks[cur_ws].abs_start,
+                                span_end=abs_off + wh_toks[wh_end - 1].abs_end,
+                            )
+                        )
+        # Stamp exact `where` spans even when `build_decl_signature_from_cst` already populated `where_clauses`.
+        if len(sig.where_clauses) > 0 and sig.where_clauses[0].span_start == UInt32(0):
+            if case .some(wh_sp_hp) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+                var wsp_toks = List[_FlatTok]()
+                _collect_leaf_non_trivia(arena, wh_sp_hp[0], abs_off + wh_sp_hp[1], wsp_toks, True)
+                var wc_idx = 0
+                var wsp_d = 0
+                for wsi in range(len(wsp_toks)):
+                    var wtk = wsp_toks[wsi].kind
+                    if wtk.is_open_delim():
+                        wsp_d += 1
+                    elif wtk.is_close_delim() and wsp_d > 0:
+                        wsp_d -= 1
+                    elif wsp_d == 0 and wtk == SyntaxKind.KW_WHERE:
+                        if wc_idx < len(sig.where_clauses):
+                            sig.where_clauses[wc_idx].span_start = wsp_toks[wsi].abs_start
+                            sig.where_clauses[wc_idx].span_end = wsp_toks[wsi].abs_end
+                            wc_idx += 1
+        # Resolve `abi(...)` aliases (`abi_calling_convention.mojo`) and sync `sig.abi_kind` for redef checks.
+        if case .some(ab_hp) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+            var ab_info_r = extract_abi_effect(_node_text(arena, ab_hp[0]), abs_off + ab_hp[1])
+            if ab_info_r.has_abi:
+                sig.abi_kind = ABI_C if self._d3_is_c_abi_arg(ab_info_r.arg_text) else ABI_MOJO
         var kw_info = _find_header_kw_off(arena, decl_handle, abs_off)
         dec.decl_offset = kw_info[0]
         dec.decl_len = kw_info[1]
@@ -23926,6 +26242,14 @@ struct _BodyChecker(Deinitable, not Movable):
                 if case .some(ref existing) = self.tables_ptr[].local_fn_sigs.find(
                     sig.name
                 ):
+                    _ = check_fn_redefinition(
+                        existing,
+                        sig,
+                        sig.decl_byte_offset,
+                        sig.decl_byte_offset + max(UInt32(1), sig.decl_byte_len),
+                        self.line_index_ptr[],
+                        self.body,
+                    )
                     var copy_list = existing.copy()
                     copy_list.append(sig.copy())
                     self.tables_ptr[].local_fn_sigs[sig.name] = copy_list^
@@ -24499,6 +26823,11 @@ struct _BodyChecker(Deinitable, not Movable):
                             hi = cb + 1
                             continue
                     hi += 1
+                if self._mutate_tables:
+                    self.tables_ptr[].local_struct_decl_spans[tname] = (
+                        decl_kw_start,
+                        decl_kw_end,
+                    )
                 if hi < hn and htoks[hi].kind == SyntaxKind.L_PAREN:
                     var cp = _find_matching_delim(htoks, hi, hn)
                     if cp > hi + 1:
@@ -24537,6 +26866,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                 self.tables_ptr[].local_struct_traits[tname] = traits^
                             else:
                                 self._overlay_struct_traits[tname] = traits^
+                        var raw_traits = self._d3_collect_raw_traits(raw_list_txt)
+                        if len(raw_traits) > 0 and self._mutate_tables:
+                            self.tables_ptr[].local_struct_raw_traits[tname] = raw_traits^
                         if d_clause.kind == DEINIT_CLAUSE_OPT_OUT:
                             life_info.destroy_mode = BODY_DESTROY_LINEAR
                             if d_clause.has_else_message:
@@ -24890,15 +27222,24 @@ struct _BodyChecker(Deinitable, not Movable):
                             )
                             var has_tbase = tbase.byte_length() > 0
                             self._set_file_sym_unresolved(nm, False)
+                            if is_ct and raw_rhs_pr.byte_length() > 0 and (
+                                raw_rhs_pr.startswith('"') or raw_rhs_pr.startswith("'")
+                            ):
+                                self._set_file_alias_rhs(nm, raw_rhs_pr)
                             if has_tbase:
                                 if (tbase == "Origin" or tbase == "AnyOrigin") and raw_rhs_pr.byte_length() > 0:
                                     self._set_local_alias(nm, raw_rhs_pr)
                                 else:
                                     self._set_local_alias(nm, tbase)
-                                self._set_file_alias_rhs(nm, tbase)
+                                self._set_file_alias_rhs(
+                                    nm,
+                                    raw_rhs_pr if raw_rhs_pr.startswith("Some[") else tbase,
+                                )
                             elif is_ct and not ann_is_val_ty and raw_rhs_pr.byte_length() > 0:
                                 if _is_conditional_alias_expr(raw_rhs_pr):
                                     self._set_local_alias(nm, raw_rhs_pr)
+                                elif raw_rhs_pr.startswith('"') or raw_rhs_pr.startswith("'"):
+                                    self._set_file_alias_rhs(nm, raw_rhs_pr)
                             var sym = ctx.intern_sym(nm)
                             var binding_ty_nm = ann_ty_nm if ann_is_val_ty else nm
                             var ty_nm = (
@@ -24963,13 +27304,58 @@ struct _BodyChecker(Deinitable, not Movable):
                     and len(self.fn_stack) == 0
                 ),
             )
+        if len(self.fn_stack) == 0:
+            self._cur_fn_had_parametric_fn_arg = False
         var fn_name = sig_opt.value().name if sig_opt else String("")
+        if (
+            len(self.fn_stack) == 0
+            and not is_method
+            and not self._collect_deferred_type_diags
+            and sig_opt
+            and fn_name.byte_length() > 0
+        ):
+            if case .some(ref ex_rf) = self.tables_ptr[].local_fn_sigs.find(fn_name):
+                var priors = List[DeclSignature]()
+                for pri in range(len(ex_rf)):
+                    if ex_rf[pri].decl_byte_offset < sig_opt.value().decl_byte_offset:
+                        priors.append(ex_rf[pri].copy())
+                if len(priors) > 0:
+                    _ = check_fn_redefinition(
+                        priors,
+                        sig_opt.value(),
+                        sig_opt.value().decl_byte_offset,
+                        sig_opt.value().decl_byte_offset + max(UInt32(1), sig_opt.value().decl_byte_len),
+                        self.line_index_ptr[],
+                        self.body,
+                    )
+        var d3_nested_fn_sig_str = fn_name
         if len(self.fn_stack) > 0 and fn_name.byte_length() > 0:
+            var d3_hdr_cap_chk = _extract_header_capture_list_text(arena, decl_handle, abs_off)
+            var d3_nested_is_closure = d3_hdr_cap_chk[0]
+            if case .some(ref ns_d3) = sig_opt:
+                var d3_nested_fn_ty_sig = FnTypeSig.from_decl_signature(
+                    ns_d3,
+                    is_thin=not d3_nested_is_closure,
+                    include_name=not d3_nested_is_closure,
+                )
+                if d3_nested_is_closure:
+                    d3_nested_fn_sig_str = print_fn_type_sig(
+                        d3_nested_fn_ty_sig, include_name=False, include_arg_names=True
+                    )
+                self._local_closure_sigs[fn_name] = d3_nested_fn_ty_sig.copy()
+            self._closure_nested_fn_names.add(fn_name)
+            if d3_nested_is_closure and _trim(d3_hdr_cap_chk[1]).byte_length() > 0:
+                self._closure_capturable_nested_fns.add(fn_name)
+            var d3_bind_ty = (
+                _intern_type_for_name(self.body, d3_nested_fn_sig_str)
+                if d3_nested_is_closure
+                else TypeId.INVALID
+            )
             self._bind_local(
                 ctx,
                 fn_name,
-                TypeId.INVALID,
-                fn_name,
+                d3_bind_ty,
+                d3_nested_fn_sig_str,
                 abs_offset=abs_off,
                 length=UInt32(0),
                 is_indeterminate=True,
@@ -25014,6 +27400,108 @@ struct _BodyChecker(Deinitable, not Movable):
                 self.line_index_ptr[],
                 self.body,
             )
+
+        # D3 always-on header/decorator/effect/`__accesses`/nested-origins/non-concrete-return checks.
+        var d3_fn_is_c_abi = False
+        if not self._collect_deferred_type_diags:
+            var d3_nr = self._d3_check_header_legacy_decorators(arena, decl_handle, abs_off)
+            if case .some(hp_d3) = hdr_span_opt:
+                var d3_h_txt = _node_text(arena, hp_d3[0])
+                var d3_h_off = abs_off + hp_d3[1]
+                _ = validate_fn_decl_header_effects(
+                    d3_h_txt, d3_h_off, self.line_index_ptr[], self.body
+                )
+                self._d3_validate_header_fn_types(arena, decl_handle, abs_off)
+                var d3_abi = extract_abi_effect(d3_h_txt, d3_h_off)
+                if d3_abi.has_abi:
+                    var d3_at = _trim(d3_abi.arg_text)
+                    if (
+                        d3_at == ".c"
+                        or d3_at == "CallingConvention.c"
+                        or d3_at == '"C"'
+                        or d3_at == "'C'"
+                        or d3_at == '"c"'
+                        or d3_at == "'c'"
+                    ):
+                        d3_fn_is_c_abi = True
+                if "__accesses(" in d3_h_txt and sig_opt:
+                    validate_accesses_clause(
+                        d3_h_txt,
+                        d3_h_off,
+                        sig_opt.value().args,
+                        sig_opt.value().params,
+                        self.line_index_ptr[],
+                        self.body,
+                    )
+            if (d3_nr[0] or d3_nr[1]) and sig_opt:
+                var d3_owner_is_trait = (
+                    len(self.type_stack) > 0
+                    and self.type_stack[len(self.type_stack) - 1].is_trait
+                )
+                if len(self.type_stack) > 0:
+                    var d3_owner_params = List[ParamSig]()
+                    var d3_onm = _strip_type_params(self.type_stack[len(self.type_stack) - 1].type_name)
+                    if case .some(ref d3_ops) = self.tables_ptr[].local_struct_params.find(d3_onm):
+                        d3_owner_params = d3_ops.copy()
+                    check_nested_origins_decorator_no_effect(
+                        d3_nr[0],
+                        d3_nr[1],
+                        d3_nr[2],
+                        d3_nr[3],
+                        d3_owner_is_trait,
+                        d3_owner_params,
+                        sig_opt.value(),
+                        self.line_index_ptr[],
+                        self.body,
+                    )
+                if sig_opt.value().nested_origin_access == NESTED_ORIGINS_UNRESTRICTED:
+                    var d3_ns_copy = sig_opt.value().copy()
+                    d3_ns_copy.nested_origin_access = (
+                        NESTED_ORIGINS_READ_ONLY if d3_nr[0] else NESTED_ORIGINS_READ_NONE
+                    )
+                    sig_opt = Optional(d3_ns_copy^)
+                    # Propagate nested_origin_access into local_fn_sigs for top-level call checks.
+                    if len(self.type_stack) == 0 and len(self.fn_stack) == 0 and fn_name.byte_length() > 0:
+                        if case .some(ref ex_fl) = self.tables_ptr[].local_fn_sigs.find(fn_name):
+                            var fl_cp = ex_fl.copy()
+                            for fli in range(len(fl_cp)):
+                                if fl_cp[fli].decl_byte_offset == sig_opt.value().decl_byte_offset:
+                                    fl_cp[fli].nested_origin_access = sig_opt.value().nested_origin_access
+                            self.tables_ptr[].local_fn_sigs[fn_name] = fl_cp^
+            if has_exp_ret and ret_name.byte_length() > 0:
+                var d3_ret_chk = ret_name
+                if case .some(ref arhs_d3) = self._local_alias_raw_rhs.find(ret_name):
+                    d3_ret_chk = arhs_d3
+                elif case .some(ref frhs_d3) = self.tables_ptr[].file_alias_rhs_names.find(ret_name):
+                    d3_ret_chk = frhs_d3
+                if is_non_concrete_some_fn_type(d3_ret_chk):
+                    _ = self._emit_error(
+                        String("E_NON_CONCRETE_TYPE"),
+                        String("'", ret_name, "' is not a concrete type"),
+                        fn_name_start,
+                        fn_name_end,
+                    )
+            if is_method and len(self.type_stack) > 0 and sig_opt:
+                var d3_owner_nm = _strip_type_params(self.type_stack[len(self.type_stack) - 1].type_name)
+                var d3_entry = (sig_opt.value().copy(), fn_name_start, fn_name_end)
+                if self.type_stack[len(self.type_stack) - 1].is_trait:
+                    if case .some(ref ex_tm) = self.tables_ptr[].local_trait_method_sigs.find(d3_owner_nm):
+                        var tm_cp = ex_tm.copy()
+                        tm_cp.append(d3_entry^)
+                        self.tables_ptr[].local_trait_method_sigs[d3_owner_nm] = tm_cp^
+                    else:
+                        var tm_new = List[Tuple[DeclSignature, UInt32, UInt32]]()
+                        tm_new.append(d3_entry^)
+                        self.tables_ptr[].local_trait_method_sigs[d3_owner_nm] = tm_new^
+                else:
+                    if case .some(ref ex_sm) = self.tables_ptr[].local_struct_method_sigs.find(d3_owner_nm):
+                        var sm_cp = ex_sm.copy()
+                        sm_cp.append(d3_entry^)
+                        self.tables_ptr[].local_struct_method_sigs[d3_owner_nm] = sm_cp^
+                    else:
+                        var sm_new = List[Tuple[DeclSignature, UInt32, UInt32]]()
+                        sm_new.append(d3_entry^)
+                        self.tables_ptr[].local_struct_method_sigs[d3_owner_nm] = sm_new^
 
         var ret_ty = TypeId.INVALID
         var ret_decl = DeclId.INVALID
@@ -25081,6 +27569,18 @@ struct _BodyChecker(Deinitable, not Movable):
         var saved_cl_derived = self._closure_derived_interiors.copy()
         var saved_cl_implicit_ao = self._closure_implicit_ao_uses.copy()
         var saved_cl_explicit_caps = self._closure_explicit_caps.copy()
+        var saved_cl_cap_list = self._closure_capture_list.copy()
+        var saved_cl_imm_vars = self._closure_cap_imm_vars.copy()
+        var saved_cl_mut_vars = self._closure_cap_mut_vars.copy()
+        var saved_cl_def_conv = self._closure_cap_default_conv
+        var saved_cl_c_abi = self._closure_cur_fn_is_c_abi
+        var saved_cl_fn_ns = self._closure_cur_fn_name_start
+        var saved_cl_fn_ne = self._closure_cur_fn_name_end
+        var saved_cl_unref_ct = self._closure_unreferenced_ct_aliases.copy()
+        var saved_cl_nested_fns = self._closure_nested_fn_names.copy()
+        var saved_cl_cap_nested_fns = self._closure_capturable_nested_fns.copy()
+        var saved_cl_enter_bc = self._closure_enter_binding_count
+        var saved_local_refined = self._local_refined_traits.copy()
         var parent_allow_ao = (
             self.fn_stack[len(self.fn_stack) - 1].allow_legacy_any_origin
             if len(self.fn_stack) > 0
@@ -25092,6 +27592,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var cl_is_imm = False
         if not is_top_body_root:
             self._in_nested_closure = True
+            self._closure_enter_binding_count = len(self.body.bindings)
             self._closure_outer_vars = Set[String]()
             for si in range(len(self.scopes)):
                 for kv in self.scopes[si].names.items():
@@ -25100,8 +27601,22 @@ struct _BodyChecker(Deinitable, not Movable):
             self._closure_derived_interiors = List[Tuple[UInt32, UInt32, String, OriginRef]]()
             self._closure_implicit_ao_uses = List[Tuple[String, String, UInt32, UInt32]]()
             self._closure_explicit_caps = Set[String]()
+            self._closure_capture_list = ParsedCaptureList()
+            self._closure_cap_imm_vars = Set[String]()
+            self._closure_cap_mut_vars = Set[String]()
+            self._closure_cap_default_conv = CAP_CONV_NONE
+            self._closure_cur_fn_is_c_abi = d3_fn_is_c_abi
+            self._closure_cur_fn_name_start = fn_name_start
+            self._closure_cur_fn_name_end = fn_name_end
+            if sig_opt and len(sig_opt.value().params) > 0:
+                self._closure_unreferenced_ct_aliases = self._d3_collect_unreferenced_ct_aliases(
+                    arena, decl_handle, abs_off
+                )
+            else:
+                self._closure_unreferenced_ct_aliases = Set[String]()
+            self._closure_enclosing_fn_stack.append((fn_name, fn_name_start, fn_name_end))
             cl_is_imm = _extract_header_capture_is_imm(arena, decl_handle)
-            var cap_info = _extract_header_capture_list_text(arena, decl_handle)
+            var cap_info = _extract_header_capture_list_text(arena, decl_handle, abs_off)
             if cap_info[0]:
                 # Restore temporarily so outer-propagation lands in enclosing closure list.
                 var cur_outer = self._closure_outer_vars.copy()
@@ -25119,7 +27634,24 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
                 saved_cl_implicit_ao = self._closure_implicit_ao_uses.copy()
                 self._closure_implicit_ao_uses = cur_implicit^
+                var d3_cap_res = self._d3_validate_nested_capture_list(
+                    ctx,
+                    cap_info[1],
+                    cap_info[2],
+                    cap_info[3],
+                    saved_in_closure,
+                    saved_cl_explicit_caps,
+                    saved_cl_def_conv,
+                    saved_cl_enter_bc,
+                )
+                for d3_ci in range(len(d3_cap_res[0].items)):
+                    if not d3_cap_res[0].items[d3_ci].is_expr:
+                        cur_explicit.add(d3_cap_res[0].items[d3_ci].name)
                 self._closure_explicit_caps = cur_explicit^
+                self._closure_capture_list = d3_cap_res[0].copy()
+                self._closure_cap_default_conv = d3_cap_res[0].default_conv
+                if fn_name.byte_length() > 0:
+                    self._local_closure_props[fn_name] = d3_cap_res[1].copy()
         self._has_mlir_op = False
         self._fn_has_comptime_intrinsic = False
         self._push_scope()
@@ -25903,12 +28435,40 @@ struct _BodyChecker(Deinitable, not Movable):
                             cap_unit += UInt32(1)
                 if len(caps) > 0:
                     self._local_closure_captures[fn_name] = caps^
+        if is_top_body_root and len(self._closure_failed_move_caps) > 0:
+            for vmi in range(len(self.body.var_metas)):
+                if self.body.var_metas[vmi].name in self._closure_failed_move_caps:
+                    self.body.var_metas[vmi].is_indeterminate = True
+            self._closure_failed_move_caps.clear()
+        if not is_top_body_root:
+            _ = check_abi_c_no_captures(
+                self._closure_cur_fn_is_c_abi,
+                len(self._closure_used_outer_vars) > 0 or len(self._closure_capture_list.items) > 0,
+                self._closure_cur_fn_name_start,
+                self._closure_cur_fn_name_end,
+                self.line_index_ptr[],
+                self.body,
+            )
+            if len(self._closure_enclosing_fn_stack) > 0:
+                _ = self._closure_enclosing_fn_stack.pop()
         self._in_nested_closure = saved_in_closure
         self._closure_outer_vars = saved_cl_outer^
         self._closure_used_outer_vars = saved_cl_used^
         self._closure_derived_interiors = saved_cl_derived^
         self._closure_implicit_ao_uses = saved_cl_implicit_ao^
         self._closure_explicit_caps = saved_cl_explicit_caps^
+        self._closure_capture_list = saved_cl_cap_list^
+        self._closure_cap_imm_vars = saved_cl_imm_vars^
+        self._closure_cap_mut_vars = saved_cl_mut_vars^
+        self._closure_cap_default_conv = saved_cl_def_conv
+        self._closure_cur_fn_is_c_abi = saved_cl_c_abi
+        self._closure_cur_fn_name_start = saved_cl_fn_ns
+        self._closure_cur_fn_name_end = saved_cl_fn_ne
+        self._closure_unreferenced_ct_aliases = saved_cl_unref_ct^
+        self._closure_nested_fn_names = saved_cl_nested_fns^
+        self._closure_capturable_nested_fns = saved_cl_cap_nested_fns^
+        self._closure_enter_binding_count = saved_cl_enter_bc
+        self._local_refined_traits = saved_local_refined^
         self._has_mlir_op = saved_has_mlir
         self._fn_has_comptime_intrinsic = saved_has_ct_intr
         _ = self.fn_stack.pop()
@@ -26317,6 +28877,21 @@ struct _BodyChecker(Deinitable, not Movable):
                     )
                 pending_decs.clear()
 
+        if kind == SyntaxKind.DECL_STRUCT and not self._collect_deferred_type_diags:
+            var d3_disp_nm = tname
+            if len(gparams) > 0:
+                d3_disp_nm.write("[")
+                for d3_gi in range(len(gparams)):
+                    if d3_gi > 0:
+                        d3_disp_nm.write(", ")
+                    d3_disp_nm.write(gparams[d3_gi][0])
+                d3_disp_nm.write("]")
+            var d3_sp = (abs_off, abs_off + UInt32(max(1, tname.byte_length())))
+            if case .some(sp_rec) = self.tables_ptr[].local_struct_decl_spans.find(tname):
+                d3_sp = sp_rec
+            self._d3_check_explicit_fn_traits_and_trait_methods(
+                tname, d3_disp_nm, d3_sp[0], d3_sp[1]
+            )
         if self.options.enable_lints and not self._collect_deferred_type_diags:
             var tk_str = String("struct")
             if kind == SyntaxKind.DECL_TRAIT:

@@ -448,6 +448,8 @@ def _structure_header_tokens(
     base_line: UInt32,
     mut out: List[GreenHandle],
     mut diags: List[SyntaxDiagnostic],
+    structure_inline_fn_body: Bool = False,
+    max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ):
     """Wrap decl header `[...]`/`(...)` into `PARAM_LIST` with missing-delim/colon recovery."""
     var i = start_idx
@@ -456,6 +458,9 @@ def _structure_header_tokens(
     var param_lists_seen = 0
     var stopped_params = False
     var in_params_phase = _is_decl_with_param_lists(hdr_kind)
+    var paren_d = 0
+    var bracket_d = 0
+    var brace_d = 0
 
     while i < end_idx:
         var th = tokens[i]
@@ -528,6 +533,46 @@ def _structure_header_tokens(
             )
             param_lists_seen += 1
             continue
+
+        if tk == SyntaxKind.L_PAREN:
+            paren_d += 1
+        elif tk == SyntaxKind.R_PAREN and paren_d > 0:
+            paren_d -= 1
+        elif tk == SyntaxKind.L_BRACKET:
+            bracket_d += 1
+        elif tk == SyntaxKind.R_BRACKET and bracket_d > 0:
+            bracket_d -= 1
+        elif tk == SyntaxKind.L_BRACE:
+            brace_d += 1
+        elif tk == SyntaxKind.R_BRACE and brace_d > 0:
+            brace_d -= 1
+        elif (
+            structure_inline_fn_body
+            and tk == SyntaxKind.COLON
+            and paren_d == 0
+            and bracket_d == 0
+            and brace_d == 0
+        ):
+            out.append(th)
+            off += arena.child_text_len(th)
+            line += arena.child_nl_count(th)
+            i += 1
+            if i < end_idx:
+                var expr_too_deep = False
+                _structure_expr_tokens(
+                    arena,
+                    tokens,
+                    i,
+                    end_idx,
+                    off,
+                    line,
+                    0,
+                    max_expr_nesting_depth,
+                    expr_too_deep,
+                    out,
+                    diags,
+                )
+            return
 
         out.append(th)
         off += arena.child_text_len(th)
@@ -960,6 +1005,8 @@ def _build_header_node(
             0,
             kids,
             diags,
+            structure_inline_fn_body=(mode == PARSE_FULL and hdr_kind == HDR_DECL_FUNC),
+            max_expr_nesting_depth=eff_max,
         )
     elif mode == PARSE_FULL and hdr_kind != HDR_IMPORT:
         var expr_too_deep = False

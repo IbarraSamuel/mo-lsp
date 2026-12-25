@@ -221,6 +221,23 @@ struct SynthesizedMethodKind(
 comptime ACCESS_NONE: UInt8 = 0
 comptime ACCESS_IMMUTABLE: UInt8 = 1
 comptime ACCESS_MUTABLE: UInt8 = 2
+comptime ACCESS_NONE_SPEC: UInt8 = 3
+comptime ACCESS_STRING: UInt8 = 4
+
+# upstream: Mojo/lib/MojoParser/Signatures.h:CallingConvention
+comptime ABI_MOJO: UInt8 = 0
+comptime ABI_C: UInt8 = 1
+
+# upstream: Mojo/lib/MojoParser/Signatures.h:ClosureConvention
+comptime CLOSURE_CONV_NONE: UInt8 = 0
+comptime CLOSURE_CONV_IMM: UInt8 = 1
+comptime CLOSURE_CONV_MUT: UInt8 = 2
+comptime CLOSURE_CONV_DEINIT: UInt8 = 3
+
+# upstream: Mojo/lib/MojoParser/DeclResolution.cpp:NestedOriginAccessKind
+comptime NESTED_ORIGINS_UNRESTRICTED: UInt8 = 0
+comptime NESTED_ORIGINS_READ_ONLY: UInt8 = 1
+comptime NESTED_ORIGINS_READ_NONE: UInt8 = 2
 
 
 # ===-----------------------------------------------------------------------===#
@@ -329,6 +346,7 @@ struct ArgSig(Copyable, Movable):
     var is_variadic: Bool
     var is_self: Bool
     var is_synthetic: Bool
+    var has_explicit_conv: Bool
 
     def __init__(
         out self,
@@ -343,6 +361,7 @@ struct ArgSig(Copyable, Movable):
         is_variadic: Bool = False,
         is_self: Bool = False,
         is_synthetic: Bool = False,
+        has_explicit_conv: Bool = True,
     ):
         self.name = name
         self.type_name = type_name
@@ -355,6 +374,7 @@ struct ArgSig(Copyable, Movable):
         self.is_variadic = is_variadic or variadic_kind.is_variadic()
         self.is_self = is_self
         self.is_synthetic = is_synthetic
+        self.has_explicit_conv = has_explicit_conv
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -368,6 +388,7 @@ struct ArgSig(Copyable, Movable):
         self.is_variadic = copy.is_variadic
         self.is_self = copy.is_self
         self.is_synthetic = copy.is_synthetic
+        self.has_explicit_conv = copy.has_explicit_conv
 
 
 struct FieldSig(Copyable, Movable):
@@ -434,6 +455,8 @@ struct WhereClauseSig(Copyable, Movable):
     var is_conforms_to: Bool
     var subject_name: String
     var trait_name: String
+    var span_start: UInt32
+    var span_end: UInt32
 
     def __init__(
         out self,
@@ -442,12 +465,16 @@ struct WhereClauseSig(Copyable, Movable):
         is_conforms_to: Bool = False,
         subject_name: String = "",
         trait_name: String = "",
+        span_start: UInt32 = UInt32(0),
+        span_end: UInt32 = UInt32(0),
     ):
         self.text = text
         self.message = message
         self.is_conforms_to = is_conforms_to
         self.subject_name = subject_name
         self.trait_name = trait_name
+        self.span_start = span_start
+        self.span_end = span_end
 
     def __init__(out self, *, copy: Self):
         self.text = copy.text
@@ -455,6 +482,8 @@ struct WhereClauseSig(Copyable, Movable):
         self.is_conforms_to = copy.is_conforms_to
         self.subject_name = copy.subject_name
         self.trait_name = copy.trait_name
+        self.span_start = copy.span_start
+        self.span_end = copy.span_end
 
 
 # upstream: Mojo/lib/MojoParser/Signatures.h:ParsedOriginAccess
@@ -477,6 +506,18 @@ struct AccessSig(Copyable, Movable):
             return String("read ", self.origin_name)
         if self.kind == ACCESS_MUTABLE:
             return String("mut ", self.origin_name)
+        return self.origin_name
+
+    def upstream_str(self) -> String:
+        """Format access specifier matching upstream ASTPrinter (`imm`/`mut`/`none`/quoted)."""
+        if self.kind == ACCESS_IMMUTABLE:
+            return String("imm ", self.origin_name)
+        if self.kind == ACCESS_MUTABLE:
+            return String("mut ", self.origin_name)
+        if self.kind == ACCESS_NONE_SPEC:
+            return String("none ", self.origin_name)
+        if self.kind == ACCESS_STRING:
+            return self.origin_name
         return self.origin_name
 
 
@@ -528,6 +569,13 @@ struct DeclSignature(Copyable, Movable):
     var decl_byte_len: UInt32
     var package_name: String
     var has_out_self_result: Bool
+    var is_thin: Bool
+    var abi_kind: UInt8
+    var closure_convention: UInt8
+    var nested_origin_access: UInt8
+    var has_capturing: Bool
+    var has_escaping: Bool
+    var capture_list: String
 
     def __init__(
         out self,
@@ -576,6 +624,13 @@ struct DeclSignature(Copyable, Movable):
         self.decl_byte_len = UInt32(0)
         self.package_name = String("")
         self.has_out_self_result = False
+        self.is_thin = False
+        self.abi_kind = ABI_MOJO
+        self.closure_convention = CLOSURE_CONV_NONE
+        self.nested_origin_access = NESTED_ORIGINS_UNRESTRICTED
+        self.has_capturing = False
+        self.has_escaping = False
+        self.capture_list = String("")
 
     def __init__(out self, *, copy: Self):
         self.decl_id = copy.decl_id
@@ -617,6 +672,137 @@ struct DeclSignature(Copyable, Movable):
         self.decl_byte_len = copy.decl_byte_len
         self.package_name = copy.package_name
         self.has_out_self_result = copy.has_out_self_result
+        self.is_thin = copy.is_thin
+        self.abi_kind = copy.abi_kind
+        self.closure_convention = copy.closure_convention
+        self.nested_origin_access = copy.nested_origin_access
+        self.has_capturing = copy.has_capturing
+        self.has_escaping = copy.has_escaping
+        self.capture_list = copy.capture_list
+
+
+# upstream: Mojo/lib/MojoParser/ASTPrinter.cpp:printFnGeneratorType
+# upstream: Mojo/lib/MojoParser/ParamMatcher.cpp:matchFunctionTypes
+struct FnTypeSig(Copyable, Movable):
+    """Structured function/closure type signature without altering `CoreTypeRecord` layout."""
+
+    var name: String
+    var params: List[ParamSig]
+    var args: List[ArgSig]
+    var return_type: String
+    var has_explicit_return: Bool
+    var is_ref_result: Bool
+    var is_thin: Bool
+    var is_async: Bool
+    var raises: Bool
+    var raises_type: String
+    var abi_kind: UInt8
+    var closure_convention: UInt8
+    var nested_origin_access: UInt8
+    var accesses: List[AccessSig]
+    var where_clauses: List[WhereClauseSig]
+    var has_explicit_capture_list: Bool
+    var is_partial: Bool
+    var is_closure_trait: Bool
+    var is_some_wrapped: Bool
+    var has_capturing: Bool
+    var has_escaping: Bool
+    var has_register_passable: Bool
+    var dup_thin: Bool
+    var dup_closure_conv: Bool
+    var thin_conv_conflict: Bool
+    var invalid_closure_conv_kw: String
+    var raw_accesses_text: String
+    var extra_intersection_traits: List[String]
+
+    def __init__(out self, name: String = ""):
+        self.name = name
+        self.params = List[ParamSig]()
+        self.args = List[ArgSig]()
+        self.return_type = String("None")
+        self.has_explicit_return = False
+        self.is_ref_result = False
+        self.is_thin = False
+        self.is_async = False
+        self.raises = False
+        self.raises_type = String("")
+        self.abi_kind = ABI_MOJO
+        self.closure_convention = CLOSURE_CONV_NONE
+        self.nested_origin_access = NESTED_ORIGINS_UNRESTRICTED
+        self.accesses = List[AccessSig]()
+        self.where_clauses = List[WhereClauseSig]()
+        self.has_explicit_capture_list = False
+        self.is_partial = False
+        self.is_closure_trait = False
+        self.is_some_wrapped = False
+        self.has_capturing = False
+        self.has_escaping = False
+        self.has_register_passable = False
+        self.dup_thin = False
+        self.dup_closure_conv = False
+        self.thin_conv_conflict = False
+        self.invalid_closure_conv_kw = String("")
+        self.raw_accesses_text = String("")
+        self.extra_intersection_traits = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.params = copy.params.copy()
+        self.args = copy.args.copy()
+        self.return_type = copy.return_type
+        self.has_explicit_return = copy.has_explicit_return
+        self.is_ref_result = copy.is_ref_result
+        self.is_thin = copy.is_thin
+        self.is_async = copy.is_async
+        self.raises = copy.raises
+        self.raises_type = copy.raises_type
+        self.abi_kind = copy.abi_kind
+        self.closure_convention = copy.closure_convention
+        self.nested_origin_access = copy.nested_origin_access
+        self.accesses = copy.accesses.copy()
+        self.where_clauses = copy.where_clauses.copy()
+        self.has_explicit_capture_list = copy.has_explicit_capture_list
+        self.is_partial = copy.is_partial
+        self.is_closure_trait = copy.is_closure_trait
+        self.is_some_wrapped = copy.is_some_wrapped
+        self.has_capturing = copy.has_capturing
+        self.has_escaping = copy.has_escaping
+        self.has_register_passable = copy.has_register_passable
+        self.dup_thin = copy.dup_thin
+        self.dup_closure_conv = copy.dup_closure_conv
+        self.thin_conv_conflict = copy.thin_conv_conflict
+        self.invalid_closure_conv_kw = copy.invalid_closure_conv_kw
+        self.raw_accesses_text = copy.raw_accesses_text
+        self.extra_intersection_traits = copy.extra_intersection_traits.copy()
+
+    @staticmethod
+    def from_decl_signature(
+        sig: DeclSignature,
+        is_thin: Bool = True,
+        include_name: Bool = True,
+    ) -> Self:
+        var out = Self(sig.name if include_name else String(""))
+        out.params = sig.params.copy()
+        out.args = sig.args.copy()
+        if sig.return_type.byte_length() > 0:
+            out.return_type = sig.return_type
+        else:
+            out.return_type = String("None")
+        out.has_explicit_return = sig.has_explicit_return
+        out.is_thin = is_thin
+        out.is_async = sig.is_async
+        out.raises = sig.raises
+        out.raises_type = sig.raises_type
+        out.abi_kind = sig.abi_kind
+        out.closure_convention = sig.closure_convention
+        out.nested_origin_access = sig.nested_origin_access
+        out.accesses = sig.accesses.copy()
+        out.where_clauses = sig.where_clauses.copy()
+        out.has_explicit_capture_list = sig.capture_list.byte_length() > 0
+        out.is_closure_trait = not is_thin
+        out.has_capturing = sig.has_capturing
+        out.has_escaping = sig.has_escaping
+        return out^
 
 
 struct ConformanceSummarySig(Copyable, Movable):

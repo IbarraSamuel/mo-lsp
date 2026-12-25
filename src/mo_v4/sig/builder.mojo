@@ -69,13 +69,24 @@ from mo_v4.resolve import (
     SYMBOL_ORIGIN_SOURCE,
 )
 from mo_v4.sig.model import (
+    ABI_C,
+    ABI_MOJO,
     ACCESS_IMMUTABLE,
     ACCESS_MUTABLE,
+    ACCESS_NONE_SPEC,
+    ACCESS_STRING,
     AccessSig,
     ArgSig,
+    CLOSURE_CONV_DEINIT,
+    CLOSURE_CONV_IMM,
+    CLOSURE_CONV_MUT,
+    CLOSURE_CONV_NONE,
     ConformanceSummarySig,
     DeclSignature,
     FieldSig,
+    FnTypeSig,
+    NESTED_ORIGINS_READ_NONE,
+    NESTED_ORIGINS_READ_ONLY,
     ParamSig,
     PassingKind,
     StructConvention,
@@ -1881,6 +1892,19 @@ def _parse_header_effects(
                             _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
                         )
                     )
+                elif _starts_with(ap, "none ") or _starts_with(ap, "none\t"):
+                    sig.accesses.append(
+                        AccessSig(
+                            ACCESS_NONE_SPEC,
+                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                        )
+                    )
+                elif _starts_with(ap, '"') or _starts_with(ap, "'"):
+                    sig.accesses.append(AccessSig(ACCESS_STRING, ap))
+                    if _contains(ap, "__unsafe_nested_origins_read_only"):
+                        sig.nested_origin_access = NESTED_ORIGINS_READ_ONLY
+                    elif _contains(ap, "__unsafe_nested_origins_read_none"):
+                        sig.nested_origin_access = NESTED_ORIGINS_READ_NONE
                 elif ap.byte_length() > 0:
                     sig.accesses.append(AccessSig(ACCESS_IMMUTABLE, ap))
             ei = end_p + 1
@@ -1895,8 +1919,35 @@ def _parse_header_effects(
             )
             if end_ap < 0:
                 break
+            var abi_arg = _trim(StringSpan(unsafe_from_utf8=eb[ei + 4 : end_ap]))
+            if (
+                abi_arg == ".c"
+                or abi_arg == "CallingConvention.c"
+                or abi_arg == '"C"'
+                or abi_arg == "'C'"
+                or abi_arg == '"c"'
+                or abi_arg == "'c'"
+            ):
+                sig.abi_kind = ABI_C
             ei = end_ap + 1
             continue
+        if not prev_ident and _is_ident_byte(eb[ei]):
+            var kw_end = ei
+            while kw_end < en and _is_ident_byte(eb[kw_end]):
+                kw_end += 1
+            var kw = StringSpan(unsafe_from_utf8=eb[ei:kw_end])
+            if kw == "thin":
+                sig.is_thin = True
+                ei = kw_end
+                continue
+            if kw == "capturing":
+                sig.has_capturing = True
+                ei = kw_end
+                continue
+            if kw == "escaping":
+                sig.has_escaping = True
+                ei = kw_end
+                continue
         if (
             not prev_ident
             and ei + 6 <= en
@@ -1962,6 +2013,26 @@ def _parse_header_effects(
                     ):
                         break
                     if (
+                        not prev_r_ident
+                        and _is_ident_byte(rc)
+                    ):
+                        var ek = ri
+                        while ek < en and _is_ident_byte(eb[ek]):
+                            ek += 1
+                        var rkw = StringSpan(unsafe_from_utf8=eb[ri:ek])
+                        if (
+                            rkw == "imm"
+                            or rkw == "mut"
+                            or rkw == "deinit"
+                            or rkw == "var"
+                            or rkw == "ref"
+                            or rkw == "thin"
+                            or rkw == "capturing"
+                            or rkw == "escaping"
+                            or rkw == "register_passable"
+                        ):
+                            break
+                    if (
                         rc == UInt8(ord("-"))
                         and ri + 1 < en
                         and eb[ri + 1] == UInt8(ord(">"))
@@ -1978,6 +2049,411 @@ def _parse_header_effects(
             ei = ri
             continue
         ei += 1
+
+
+def _is_effect_keyword(kw: StringSpan[_]) -> Bool:
+    return (
+        kw == "imm"
+        or kw == "mut"
+        or kw == "deinit"
+        or kw == "var"
+        or kw == "ref"
+        or kw == "thin"
+        or kw == "capturing"
+        or kw == "escaping"
+        or kw == "register_passable"
+        or kw == "raises"
+        or kw == "where"
+    )
+
+
+def _parse_accesses_into_fn_type(inner: String, mut out: FnTypeSig):
+    out.raw_accesses_text = inner
+    var acc_parts = _split_top_level(inner, UInt8(ord(",")))
+    for ai in range(len(acc_parts)):
+        var ap = acc_parts[ai]
+        if _starts_with(ap, "mut ") or _starts_with(ap, "mut\t"):
+            out.accesses.append(
+                AccessSig(
+                    ACCESS_MUTABLE,
+                    _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                )
+            )
+        elif _starts_with(ap, "read "):
+            out.accesses.append(
+                AccessSig(
+                    ACCESS_IMMUTABLE,
+                    _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                )
+            )
+        elif _starts_with(ap, "imm ") or _starts_with(ap, "imm\t"):
+            out.accesses.append(
+                AccessSig(
+                    ACCESS_IMMUTABLE,
+                    _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                )
+            )
+        elif _starts_with(ap, "none ") or _starts_with(ap, "none\t"):
+            out.accesses.append(
+                AccessSig(
+                    ACCESS_NONE_SPEC,
+                    _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                )
+            )
+        elif _starts_with(ap, '"') or _starts_with(ap, "'"):
+            out.accesses.append(AccessSig(ACCESS_STRING, ap))
+            if _contains(ap, "__unsafe_nested_origins_read_only"):
+                out.nested_origin_access = NESTED_ORIGINS_READ_ONLY
+            elif _contains(ap, "__unsafe_nested_origins_read_none"):
+                out.nested_origin_access = NESTED_ORIGINS_READ_NONE
+        elif ap.byte_length() > 0:
+            out.accesses.append(AccessSig(ACCESS_IMMUTABLE, ap))
+
+
+# upstream: Mojo/lib/MojoParser/Signatures.cpp:1719-1865
+# upstream: Mojo/lib/MojoParser/Signatures.cpp:1926-1995
+def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
+    """Parse a `def[...](...) [effects/conv] [-> Ret] [__accesses(...)]` or `Some[...]` type."""
+    var text = _trim(raw_text)
+    if text.byte_length() == 0:
+        return None
+    var is_some = False
+    var extras = List[String]()
+    # Unwrap `Some[...]` and strip trait intersection `& RegisterPassable` etc.
+    if _starts_with(text, "Some["):
+        var tb0 = text.as_bytes()
+        var close_b = _find_matching_delim_bytes(
+            tb0, 4, UInt8(ord("[")), UInt8(ord("]"))
+        )
+        if close_b == len(tb0) - 1:
+            is_some = True
+            var inner_some = _trim(StringSpan(unsafe_from_utf8=tb0[5:close_b]))
+            text = inner_some^
+    # Split top-level `&` intersections (e.g. `RegisterPassable & def() -> None`).
+    var amp_parts = _split_top_level(text, UInt8(ord("&")))
+    if len(amp_parts) > 1:
+        var found_def = -1
+        for ai in range(len(amp_parts)):
+            var p = _trim(amp_parts[ai])
+            if _starts_with_fn_type_head(p.as_bytes(), 0, p.byte_length()):
+                found_def = ai
+            elif p.byte_length() > 0:
+                extras.append(p^)
+        if found_def < 0:
+            return None
+        text = _trim(amp_parts[found_def])
+
+    var b = text.as_bytes()
+    var n = len(b)
+    var i = _skip_ws_and_comments_bytes(b, 0)
+    var out = FnTypeSig()
+    out.is_some_wrapped = is_some
+    out.extra_intersection_traits = extras^
+    var saw_def = False
+    while i < n and _is_ident_byte(b[i]):
+        var s = i
+        while i < n and _is_ident_byte(b[i]):
+            i += 1
+        var kw = StringSpan(unsafe_from_utf8=b[s:i])
+        if kw == "async":
+            out.is_async = True
+            i = _skip_ws_and_comments_bytes(b, i)
+            continue
+        if kw == "def" or kw == "fn":
+            saw_def = True
+            i = _skip_ws_and_comments_bytes(b, i)
+            break
+        return None
+    if not saw_def:
+        return None
+
+    # Optional named function type (`def foo(...)`).
+    if i < n and _is_ident_byte(b[i]):
+        var ns = i
+        while i < n and _is_ident_byte(b[i]):
+            i += 1
+        out.name = String(StringSpan(unsafe_from_utf8=b[ns:i]))
+        i = _skip_ws_and_comments_bytes(b, i)
+
+    # Optional `[params]`.
+    if i < n and b[i] == UInt8(ord("[")):
+        var cb = _find_matching_delim_bytes(b, i, UInt8(ord("[")), UInt8(ord("]")))
+        if cb < 0:
+            return None
+        var p_raw = String(StringSpan(unsafe_from_utf8=b[i : cb + 1]))
+        var parsed_p = _parse_entry_list(p_raw, is_param=True)
+        out.params = parsed_p[1].copy()
+        # Mark `*Ts` pack params accurately.
+        i = _skip_ws_and_comments_bytes(b, cb + 1)
+
+    # Optional `{captures}` (rare in header-derived strings).
+    if i < n and b[i] == UInt8(ord("{")):
+        var cc = _find_matching_delim_bytes(b, i, UInt8(ord("{")), UInt8(ord("}")))
+        if cc < 0:
+            return None
+        out.has_explicit_capture_list = True
+        i = _skip_ws_and_comments_bytes(b, cc + 1)
+
+    # Required `(args)`.
+    if i >= n or b[i] != UInt8(ord("(")):
+        return None
+    var cp = _find_matching_delim_bytes(b, i, UInt8(ord("(")), UInt8(ord(")")))
+    if cp < 0:
+        return None
+    var a_raw = String(StringSpan(unsafe_from_utf8=b[i : cp + 1]))
+    var parsed_a = _parse_entry_list(a_raw, is_param=False)
+    out.args = parsed_a[0].copy()
+    # Mark pack variadics (`*args: *Ts`).
+    for ai in range(len(out.args)):
+        if (
+            out.args[ai].variadic_kind == VariadicKind.POS_VARARG
+            and _starts_with(_trim(out.args[ai].type_name), "*")
+        ):
+            out.args[ai].variadic_kind = VariadicKind.PACK_VARARG
+    i = _skip_ws_and_comments_bytes(b, cp + 1)
+
+    # Scan effects before and after optional `-> RetType`.
+    var tail_end = n
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var ti = i
+    while ti < n:
+        var c = b[ti]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            ti = _skip_quoted_bytes(b, ti)
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif c == UInt8(ord(":")) and pd == 0 and bd == 0 and cd == 0:
+            tail_end = ti
+            break
+        ti += 1
+
+    # Walk effects from `i` to `tail_end`.
+    var saw_arrow = False
+    var ei = i
+    while ei < tail_end:
+        ei = _skip_ws_and_comments_bytes(b, ei)
+        if ei >= tail_end:
+            break
+        var ec = b[ei]
+        if ec == UInt8(ord("{")):
+            var cc = _find_matching_delim_bytes(
+                b[0:tail_end], ei, UInt8(ord("{")), UInt8(ord("}"))
+            )
+            if cc < 0:
+                break
+            out.has_explicit_capture_list = True
+            ei = cc + 1
+            continue
+        if (
+            ec == UInt8(ord("-"))
+            and ei + 1 < tail_end
+            and b[ei + 1] == UInt8(ord(">"))
+        ):
+            saw_arrow = True
+            ei = _skip_ws_and_comments_bytes(b, ei + 2)
+            var rs = ei
+            var r_pd = 0
+            var r_bd = 0
+            var r_cd = 0
+            var seg_fn = _starts_with_fn_type_head(b, rs, tail_end)
+            if _starts_with(StringSpan(unsafe_from_utf8=b[rs:tail_end]), "ref"):
+                var r3 = rs + 3
+                if r3 < tail_end and (
+                    b[r3] == UInt8(ord("["))
+                    or b[r3] == UInt8(ord(" "))
+                    or b[r3] == UInt8(ord("\t"))
+                ):
+                    out.is_ref_result = True
+            while ei < tail_end:
+                var rc = b[ei]
+                if rc == UInt8(ord('"')) or rc == UInt8(ord("'")):
+                    ei = _skip_quoted_bytes(b, ei)
+                    continue
+                if rc == UInt8(ord("(")):
+                    r_pd += 1
+                elif rc == UInt8(ord(")")) and r_pd > 0:
+                    r_pd -= 1
+                elif rc == UInt8(ord("[")):
+                    r_bd += 1
+                elif rc == UInt8(ord("]")) and r_bd > 0:
+                    r_bd -= 1
+                elif rc == UInt8(ord("{")):
+                    r_cd += 1
+                elif rc == UInt8(ord("}")) and r_cd > 0:
+                    r_cd -= 1
+                elif r_pd == 0 and r_bd == 0 and r_cd == 0:
+                    if (
+                        ei + 1 < tail_end
+                        and rc == UInt8(ord("-"))
+                        and b[ei + 1] == UInt8(ord(">"))
+                    ):
+                        seg_fn = _starts_with_fn_type_head(b, ei + 2, tail_end)
+                        ei += 2
+                        continue
+                    var prev_id = ei > rs and _is_ident_byte(b[ei - 1])
+                    if (
+                        not prev_id
+                        and ei + 11 <= tail_end
+                        and StringSpan(unsafe_from_utf8=b[ei : ei + 11])
+                        == "__accesses("
+                    ):
+                        if seg_fn:
+                            var ep = _find_matching_delim_bytes(
+                                b[0:tail_end], ei + 10, UInt8(ord("(")), UInt8(ord(")"))
+                            )
+                            if ep >= 0 and _has_top_level_arrow_after(
+                                b, ep + 1, tail_end
+                            ):
+                                ei = ep + 1
+                                continue
+                        break
+                    if (
+                        not prev_id
+                        and ei + 4 <= tail_end
+                        and StringSpan(unsafe_from_utf8=b[ei : ei + 4]) == "abi("
+                    ):
+                        if seg_fn:
+                            var ep = _find_matching_delim_bytes(
+                                b[0:tail_end], ei + 3, UInt8(ord("(")), UInt8(ord(")"))
+                            )
+                            if ep >= 0 and _has_top_level_arrow_after(
+                                b, ep + 1, tail_end
+                            ):
+                                ei = ep + 1
+                                continue
+                        break
+                    if (
+                        not prev_id
+                        and ei + 5 <= tail_end
+                        and (ei + 5 == tail_end or not _is_ident_byte(b[ei + 5]))
+                        and StringSpan(unsafe_from_utf8=b[ei : ei + 5]) == "where"
+                    ):
+                        break
+                ei += 1
+            var ret_s = _trim(StringSpan(unsafe_from_utf8=b[rs:ei]))
+            if ret_s.byte_length() > 0:
+                out.return_type = ret_s^
+                out.has_explicit_return = True
+            continue
+        if (
+            ei + 11 <= tail_end
+            and StringSpan(unsafe_from_utf8=b[ei : ei + 11]) == "__accesses("
+        ):
+            var end_ac = _find_matching_delim_bytes(
+                b[0:tail_end], ei + 10, UInt8(ord("(")), UInt8(ord(")"))
+            )
+            if end_ac < 0:
+                break
+            var inner_ac = _trim(StringSpan(unsafe_from_utf8=b[ei + 11 : end_ac]))
+            _parse_accesses_into_fn_type(inner_ac, out)
+            ei = end_ac + 1
+            continue
+        if (
+            ei + 4 <= tail_end
+            and StringSpan(unsafe_from_utf8=b[ei : ei + 4]) == "abi("
+        ):
+            var end_ab = _find_matching_delim_bytes(
+                b[0:tail_end], ei + 3, UInt8(ord("(")), UInt8(ord(")"))
+            )
+            if end_ab < 0:
+                break
+            var abi_arg = _trim(StringSpan(unsafe_from_utf8=b[ei + 4 : end_ab]))
+            if (
+                abi_arg == ".c"
+                or abi_arg == "CallingConvention.c"
+                or abi_arg == '"C"'
+                or abi_arg == "'C'"
+                or abi_arg == '"c"'
+                or abi_arg == "'c'"
+            ):
+                out.abi_kind = ABI_C
+            ei = end_ab + 1
+            continue
+        if _is_ident_byte(ec):
+            var ks = ei
+            while ei < tail_end and _is_ident_byte(b[ei]):
+                ei += 1
+            var kw = StringSpan(unsafe_from_utf8=b[ks:ei])
+            if kw == "thin":
+                if out.is_thin:
+                    out.dup_thin = True
+                if out.closure_convention != CLOSURE_CONV_NONE:
+                    out.thin_conv_conflict = True
+                out.is_thin = True
+            elif kw == "capturing":
+                out.has_capturing = True
+            elif kw == "escaping":
+                out.has_escaping = True
+            elif kw == "register_passable":
+                out.has_register_passable = True
+            elif kw == "imm":
+                if out.is_thin:
+                    out.thin_conv_conflict = True
+                if out.closure_convention != CLOSURE_CONV_NONE:
+                    out.dup_closure_conv = True
+                out.closure_convention = CLOSURE_CONV_IMM
+            elif kw == "mut":
+                if out.is_thin:
+                    out.thin_conv_conflict = True
+                if out.closure_convention != CLOSURE_CONV_NONE:
+                    out.dup_closure_conv = True
+                out.closure_convention = CLOSURE_CONV_MUT
+            elif kw == "deinit":
+                if out.is_thin:
+                    out.thin_conv_conflict = True
+                if out.closure_convention != CLOSURE_CONV_NONE:
+                    out.dup_closure_conv = True
+                out.closure_convention = CLOSURE_CONV_DEINIT
+            elif kw == "var" or kw == "ref":
+                out.invalid_closure_conv_kw = String(kw)
+            elif kw == "raises":
+                out.raises = True
+                var r_next = _skip_ws_and_comments_bytes(b, ei)
+                if r_next < tail_end and _is_ident_byte(b[r_next]):
+                    var re = r_next
+                    while re < tail_end and _is_ident_byte(b[re]):
+                        re += 1
+                    var maybe_err = StringSpan(unsafe_from_utf8=b[r_next:re])
+                    if not _is_effect_keyword(maybe_err) and maybe_err != "abi":
+                        # Include optional `[...]` on thrown type.
+                        var r_after = _skip_ws_and_comments_bytes(b, re)
+                        if r_after < tail_end and b[r_after] == UInt8(ord("[")):
+                            var rc = _find_matching_delim_bytes(
+                                b[0:tail_end], r_after, UInt8(ord("[")), UInt8(ord("]"))
+                            )
+                            if rc >= 0:
+                                re = rc + 1
+                        out.raises_type = String(StringSpan(unsafe_from_utf8=b[r_next:re]))
+                        ei = re
+                    else:
+                        out.raises_type = String("Error")
+                else:
+                    out.raises_type = String("Error")
+            elif kw == "where":
+                var wtxt = _norm_where_text(
+                    _trim(StringSpan(unsafe_from_utf8=b[ei:tail_end]))
+                )
+                if wtxt.byte_length() > 0:
+                    out.where_clauses.append(WhereClauseSig(wtxt))
+                ei = tail_end
+            continue
+        ei += 1
+    _ = saw_arrow
+    out.is_closure_trait = not out.is_thin and out.abi_kind == ABI_MOJO
+    return out^
 
 
 def _item_kind_to_core_decl_kind(ik: ItemKind) -> CoreDeclKind:
