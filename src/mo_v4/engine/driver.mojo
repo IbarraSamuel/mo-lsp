@@ -1150,6 +1150,35 @@ def _run_bodies_and_lifetimes(
                     a_lc[1],
                 ),
             )
+        var callee_contracts = Dict[String, AccessContract]()
+        if len(body.callee_contracts_text) > 0 or len(body.callee_nested_origin_access) > 0:
+            var cc_lc = line_idx.line_col(body.anchor_offset)
+            var cc_span = TextSpan(
+                file_path,
+                body.anchor_offset,
+                body.anchor_offset,
+                cc_lc[0],
+                cc_lc[1],
+            )
+            for kv in body.callee_contracts_text.items():
+                var parsed_cc = parse_accesses_contract(kv.value, cc_span)
+                if case .some(nc) = body.callee_nested_origin_access.find(kv.key):
+                    if nc == UInt8(2):
+                        parsed_cc.nested_read_none = True
+                        parsed_cc.nested_read_only = True
+                    elif nc == UInt8(1):
+                        parsed_cc.nested_read_only = True
+                callee_contracts[kv.key] = parsed_cc^
+            for kv in body.callee_nested_origin_access.items():
+                if kv.key in callee_contracts:
+                    continue
+                var cc_only = AccessContract(has_contract=False, clause_span=cc_span)
+                if kv.value == UInt8(2):
+                    cc_only.nested_read_none = True
+                    cc_only.nested_read_only = True
+                elif kv.value == UInt8(1):
+                    cc_only.nested_read_only = True
+                callee_contracts[kv.key] = cc_only^
         var life_res = check_body_lifetimes(
             body,
             base_origins,
@@ -1159,6 +1188,7 @@ def _run_bodies_and_lifetimes(
             match_results,
             opt_line_idx,
             fn_contract,
+            callee_contracts,
         )
         if life_res.is_indeterminate():
             if life_res.reason == IndeterminateReason.CANCELLED:

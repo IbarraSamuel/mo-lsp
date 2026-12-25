@@ -12,7 +12,7 @@ invalidate cached body analysis results.
 # upstream: Mojo/lib/MojoParser/ExprNodes.h
 """
 
-from std.collections import Dict, List, Optional
+from std.collections import Dict, List, Optional, Set
 
 from mo_v4.base import (
     DeclId,
@@ -514,6 +514,131 @@ struct BodyMatchInfo(Copyable, Movable):
 
 
 # ===-----------------------------------------------------------------------===#
+# Side-table origin & call metadata (keeps CoreOp binary-stable)
+# ===-----------------------------------------------------------------------===#
+
+
+struct CallEmbeddedOrigin(Copyable, Movable):
+    """Embedded origin carried by a call argument or closure capture.
+
+    # upstream: Mojo/lib/LITDialect/OriginTrackable.cpp:359-372
+    # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1662-1673
+    """
+
+    var arg_idx: UInt32
+    var origin: OriginRef
+    var is_mut: Bool
+    var is_star_unpack: Bool
+    var is_capture: Bool
+    var type_name: String
+    var place_label: String
+    var formal_origin_param: String
+
+    def __init__(
+        out self,
+        arg_idx: UInt32,
+        origin: OriginRef,
+        is_mut: Bool,
+        type_name: String = "",
+        place_label: String = "",
+        formal_origin_param: String = "",
+        is_star_unpack: Bool = False,
+        is_capture: Bool = False,
+    ):
+        self.arg_idx = arg_idx
+        self.origin = origin
+        self.is_mut = is_mut
+        self.is_star_unpack = is_star_unpack
+        self.is_capture = is_capture
+        self.type_name = type_name
+        self.place_label = place_label
+        self.formal_origin_param = formal_origin_param
+
+
+struct CallSiteOriginMeta(Copyable, Movable):
+    """Per-`LIT_CALL` metadata for embedded origins, `*` unpacks, and ByRefResult.
+
+    # upstream: Mojo/lib/LITDialect/OriginTrackable.cpp:337-373
+    """
+
+    var embedded: List[CallEmbeddedOrigin]
+    var star_arg_indices: List[UInt32]
+    var imm_reg_arg_indices: List[UInt32]
+    var by_ref_result_vid: ValueId
+    var by_ref_result_path: String
+    var by_ref_result_origin: OriginRef
+    var by_ref_result_type: String
+    var is_closure_call: Bool
+    var nested_origin_access: UInt8
+    var mutated_self_path: String
+    var mutated_self_origin: OriginRef
+
+    def __init__(out self):
+        self.embedded = List[CallEmbeddedOrigin]()
+        self.star_arg_indices = List[UInt32]()
+        self.imm_reg_arg_indices = List[UInt32]()
+        self.by_ref_result_vid = ValueId.INVALID
+        self.by_ref_result_path = String("")
+        self.by_ref_result_origin = OriginRef.INVALID
+        self.by_ref_result_type = String("")
+        self.is_closure_call = False
+        self.nested_origin_access = UInt8(0)
+        self.mutated_self_path = String("")
+        self.mutated_self_origin = OriginRef.INVALID
+
+    def has_star_arg(self, arg_idx: UInt32) -> Bool:
+        for i in range(len(self.star_arg_indices)):
+            if self.star_arg_indices[i] == arg_idx:
+                return True
+        return False
+
+    def has_imm_reg_arg(self, arg_idx: UInt32) -> Bool:
+        for i in range(len(self.imm_reg_arg_indices)):
+            if self.imm_reg_arg_indices[i] == arg_idx:
+                return True
+        return False
+
+    def is_empty(self) -> Bool:
+        return (
+            len(self.embedded) == 0
+            and len(self.star_arg_indices) == 0
+            and len(self.imm_reg_arg_indices) == 0
+            and not self.by_ref_result_vid.is_valid()
+            and not self.by_ref_result_origin.is_valid()
+            and self.by_ref_result_path.byte_length() == 0
+            and not self.is_closure_call
+            and self.nested_origin_access == UInt8(0)
+            and self.mutated_self_path.byte_length() == 0
+            and not self.mutated_self_origin.is_valid()
+        )
+
+
+struct ClosureInteriorConflict(Copyable, Movable):
+    """Conflict when a closure derives an interior origin from a captured container
+    while also capturing an interior reference to that same container.
+
+    # upstream: Mojo/lib/MojoParser/ClosureEmitter.cpp:1433-1447
+    """
+
+    var abs_start: UInt32
+    var abs_end: UInt32
+    var message: String
+    var depends_on_indeterminate: Bool
+
+    def __init__(
+        out self,
+        abs_start: UInt32,
+        abs_end: UInt32,
+        message: String,
+        depends_on_indeterminate: Bool = False,
+    ):
+        self.abs_start = abs_start
+        self.abs_end = abs_end
+        self.message = message
+        self.depends_on_indeterminate = depends_on_indeterminate
+
+
+# ===-----------------------------------------------------------------------===#
 # TypedBody (owns per-body CoreRegion IR + side tables + diagnostics)
 # ===-----------------------------------------------------------------------===#
 
@@ -542,6 +667,12 @@ struct TypedBody(Copyable, Movable):
     var var_metas: List[BodyVarMeta]
     var match_infos: List[BodyMatchInfo]
     var access_contract_text: String
+    var call_origin_metas: Dict[UInt32, CallSiteOriginMeta]
+    var closure_interior_conflicts: List[ClosureInteriorConflict]
+    var ref_alias_of: Dict[UInt32, String]
+    var callee_contracts_text: Dict[String, String]
+    var callee_nested_origin_access: Dict[String, UInt8]
+    var known_origin_params: Set[String]
     var suppressed_diag_count: Int
     var has_indeterminate: Bool
     var indeterminate_reason: IndeterminateReason
@@ -580,6 +711,12 @@ struct TypedBody(Copyable, Movable):
         self.var_metas = List[BodyVarMeta]()
         self.match_infos = List[BodyMatchInfo]()
         self.access_contract_text = String("")
+        self.call_origin_metas = Dict[UInt32, CallSiteOriginMeta]()
+        self.closure_interior_conflicts = List[ClosureInteriorConflict]()
+        self.ref_alias_of = Dict[UInt32, String]()
+        self.callee_contracts_text = Dict[String, String]()
+        self.callee_nested_origin_access = Dict[String, UInt8]()
+        self.known_origin_params = Set[String]()
         self.suppressed_diag_count = 0
         self.has_indeterminate = False
         self.indeterminate_reason = IndeterminateReason.NONE
@@ -592,6 +729,31 @@ struct TypedBody(Copyable, Movable):
         self.completion_context = ExprContext.INVALID
         self.completion_member_prefix = String("")
         self.completion_receiver_type_name = String("")
+
+    def record_call_origin_meta(
+        mut self, op_id: OpId, var meta: CallSiteOriginMeta
+    ):
+        if op_id.is_valid() and not meta.is_empty():
+            self.call_origin_metas[op_id.raw] = meta^
+
+    def get_call_origin_meta(
+        self, op_id: OpId
+    ) -> Optional[CallSiteOriginMeta]:
+        if not op_id.is_valid():
+            return None
+        if case .some(ref meta) = self.call_origin_metas.find(op_id.raw):
+            return Optional(meta.copy())
+        return None
+
+    def record_ref_alias(mut self, op_id: OpId, target_path: String):
+        if op_id.is_valid() and target_path.byte_length() > 0:
+            self.ref_alias_of[op_id.raw] = target_path
+
+    def get_ref_alias(self, op_id: OpId) -> String:
+        if op_id.is_valid():
+            if case .some(target) = self.ref_alias_of.find(op_id.raw):
+                return target
+        return String("")
 
 
     @always_inline

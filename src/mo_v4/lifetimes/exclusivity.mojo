@@ -117,6 +117,8 @@ def _format_arg_desc(is_mut: Bool, arg_idx: Optional[UInt32], arg_name: String) 
         return String(t"{adv} as an implicit closure capture")
     if arg_name.byte_length() > 0:
         return String(t"{adv} to '{arg_name}' argument")
+    if arg_idx.value() >= UInt32(0xFFFF_0000):
+        return String(t"{adv} to '' argument")
     return String(t"{adv} to argument #{arg_idx.value()}")
 
 
@@ -140,6 +142,10 @@ struct ActiveBorrow(Copyable, Movable):
     var is_indeterminate: Bool
     var arg_name: String
     var span: TextSpan
+    var is_by_ref_result: Bool
+    var is_star_unpack: Bool
+    var is_embedded: Bool
+    var embedded_type_name: String
 
     def __init__(
         out self,
@@ -151,6 +157,10 @@ struct ActiveBorrow(Copyable, Movable):
         is_leaf: Bool = True,
         is_indeterminate: Bool = False,
         arg_name: String = "",
+        is_by_ref_result: Bool = False,
+        is_star_unpack: Bool = False,
+        is_embedded: Bool = False,
+        embedded_type_name: String = "",
     ):
         self.arg_idx = arg_idx
         self.place_key = place_key
@@ -161,6 +171,10 @@ struct ActiveBorrow(Copyable, Movable):
         self.is_indeterminate = is_indeterminate
         self.arg_name = arg_name
         self.span = span.copy()
+        self.is_by_ref_result = is_by_ref_result
+        self.is_star_unpack = is_star_unpack
+        self.is_embedded = is_embedded
+        self.embedded_type_name = embedded_type_name
 
 
 struct ExclusivityViolation(Copyable, Movable):
@@ -193,9 +207,6 @@ struct ExclusivityViolation(Copyable, Movable):
         var prev_desc = _format_arg_desc(
             self.prev.is_mut, self.prev.arg_idx, self.prev.arg_name
         )
-        var cur_desc = _format_arg_desc(
-            self.cur.is_mut, self.cur.arg_idx, self.cur.arg_name
-        )
         var target = (
             String(t"call to '{self.callee_name}'")
             if self.callee_name.byte_length() > 0
@@ -207,11 +218,58 @@ struct ExclusivityViolation(Copyable, Movable):
             else String("")
         )
         # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1687-1706
-        var msg = String(
-            t"aliasing values passed {prev_desc} and passed {cur_desc} in"
-            t" {target}{place_suffix}"
-        )
+        var msg: String
+        if self.cur.is_by_ref_result:
+            msg = String(
+                t"aliasing values passed {prev_desc} and constructed as a"
+                t" result in {target}{place_suffix}"
+            )
+        else:
+            var cur_desc = _format_arg_desc(
+                self.cur.is_mut, self.cur.arg_idx, self.cur.arg_name
+            )
+            msg = String(
+                t"aliasing values passed {prev_desc} and passed {cur_desc} in"
+                t" {target}{place_suffix}"
+            )
         var notes = List[DiagNote]()
+        # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1753-1786
+        if self.cur.is_by_ref_result:
+            notes.append(
+                DiagNote(
+                    String(
+                        "introduce a temporary to avoid mutating the call"
+                        " result while accessing it through an argument"
+                    ),
+                    self.cur.span,
+                )
+            )
+        elif self.cur.is_star_unpack:
+            var conv_s = "mut" if self.cur.is_mut else "imm"
+            notes.append(
+                DiagNote(
+                    String(
+                        t"'{self.conflicting_place}' value is passed through"
+                        t" aliasing '{conv_s}' argument '{self.cur.arg_name}'"
+                        t" by a '*' unpack"
+                    ),
+                    self.cur.span,
+                )
+            )
+        elif (
+            self.cur.is_embedded
+            and self.cur.embedded_type_name.byte_length() > 0
+        ):
+            notes.append(
+                DiagNote(
+                    String(
+                        t"'{self.conflicting_place}' memory accessed through"
+                        t" reference embedded in value of type"
+                        t" '{self.cur.embedded_type_name}'"
+                    ),
+                    self.cur.span,
+                )
+            )
         if (
             self.prev.span.file_path != "<unknown>"
             or self.prev.span.start_byte != 0
@@ -335,19 +393,28 @@ struct ExclusivityChecker(Copyable, Movable):
         arg_name: String = "",
         origin: OriginRef = OriginRef.INVALID,
         is_indeterminate: Bool = False,
+        is_arg_storage: Bool = True,
+        is_by_ref_result: Bool = False,
+        is_star_unpack: Bool = False,
+        embedded_type_name: String = "",
     ) -> Bool:
         """Checks a named place access (e.g. `pair.first`).
 
         Returns True if no conflict was detected, False if a conflict was
         recorded in `self.violations`.
+
+        # upstream: Mojo/lib/LITDialect/OriginTrackable.cpp:345-372
         """
         if is_indeterminate or place_path.byte_length() == 0:
             return True
         var eff_mut = is_mut
-        if self.nested_read_only and not arg_idx:
-            eff_mut = False
-        if self.nested_read_none and not arg_idx:
+        # Nested origin access modifiers apply to embedded origins & captures,
+        # NEVER to top-level `mut` argument storage.
+        var applies_nested = (not is_arg_storage) or (not arg_idx)
+        if applies_nested and self.nested_read_none:
             return True
+        if applies_nested and self.nested_read_only:
+            eff_mut = False
 
         var segs = _split_place_segments(place_path)
         if len(segs) == 0:
@@ -362,6 +429,10 @@ struct ExclusivityChecker(Copyable, Movable):
             is_leaf=True,
             is_indeterminate=False,
             arg_name=arg_name,
+            is_by_ref_result=is_by_ref_result,
+            is_star_unpack=is_star_unpack,
+            is_embedded=not is_arg_storage,
+            embedded_type_name=embedded_type_name,
         )
 
         for i in range(len(self.state.borrows)):
@@ -439,6 +510,10 @@ struct ExclusivityChecker(Copyable, Movable):
         place_label: String = "",
         is_indeterminate: Bool = False,
         depth: Int = 0,
+        is_arg_storage: Bool = True,
+        is_by_ref_result: Bool = False,
+        is_star_unpack: Bool = False,
+        embedded_type_name: String = "",
     ) -> AnalysisResult[Bool]:
         """Checks a two-tier `OriginRef` access using upward projection walking.
 
@@ -447,6 +522,7 @@ struct ExclusivityChecker(Copyable, Movable):
         for indeterminate/invalid/missing origins rather than silently passing.
 
         # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1555-1651
+        # upstream: Mojo/lib/LITDialect/OriginTrackable.cpp:345-372
         """
         if depth > 24:
             return AnalysisResult[Bool].indeterminate(
@@ -460,10 +536,11 @@ struct ExclusivityChecker(Copyable, Movable):
             return AnalysisResult[Bool].indeterminate(
                 IndeterminateReason.SYMBOLIC_PARAM
             )
-        if self.nested_read_none and not arg_idx:
+        var applies_nested = (not is_arg_storage) or (not arg_idx)
+        if applies_nested and self.nested_read_none:
             return AnalysisResult[Bool].known(True)
         var eff_mut = is_mut
-        if self.nested_read_only and not arg_idx:
+        if applies_nested and self.nested_read_only:
             eff_mut = False
 
         var rec_opt = table.get(raw_origin)
@@ -490,6 +567,10 @@ struct ExclusivityChecker(Copyable, Movable):
                     place_label,
                     False,
                     depth + 1,
+                    is_arg_storage,
+                    is_by_ref_result,
+                    is_star_unpack,
+                    embedded_type_name,
                 )
                 if sub.is_indeterminate():
                     saw_indet = True
@@ -534,6 +615,10 @@ struct ExclusivityChecker(Copyable, Movable):
                 is_leaf=is_leaf,
                 is_indeterminate=False,
                 arg_name=arg_name,
+                is_by_ref_result=is_by_ref_result,
+                is_star_unpack=is_star_unpack,
+                is_embedded=not is_arg_storage,
+                embedded_type_name=embedded_type_name,
             )
 
             if case .some(prev_idx) = self.state.origin_index.find(
@@ -684,6 +769,28 @@ struct ExclusivityChecker(Copyable, Movable):
             return res.value.or_else(True)
         return True
 
+    def contract_override_for_embedded(
+        self,
+        contract: AccessContract,
+        formal_origin_param: String,
+        origin_label: String,
+    ) -> Optional[AccessKind]:
+        """Return explicit `__accesses(...)` override matching an embedded origin param.
+
+        Keeps argument storage separate from embedded pointee origins per
+        `OriginTrackable.cpp:276-297`.
+        """
+        if not contract.has_contract or contract.is_indeterminate:
+            return None
+        for i in range(len(contract.entries)):
+            ref ent = contract.entries[i]
+            var er = ent.root()
+            if formal_origin_param.byte_length() > 0 and er == formal_origin_param:
+                return Optional(ent.kind)
+            if origin_label.byte_length() > 0 and ent.path == origin_label:
+                return Optional(ent.kind)
+        return None
+
     def check_contract_filtered_arg(
         mut self,
         contract: AccessContract,
@@ -694,18 +801,24 @@ struct ExclusivityChecker(Copyable, Movable):
         arg_name: String = "",
         origin: OriginRef = OriginRef.INVALID,
         is_indeterminate: Bool = False,
+        is_star_unpack: Bool = False,
     ) -> Bool:
-        """Applies callee `__accesses(...)` overrides when checking a call arg."""
+        """Applies callee `__accesses(...)` overrides when checking a call arg storage.
+
+        # upstream: Mojo/lib/LITDialect/OriginTrackable.cpp:276-297
+        """
         if not contract.has_contract or contract.is_indeterminate:
-            return self.check_access_kind(
+            return self.check_place_access(
                 Optional(arg_idx),
                 arg_path,
-                default_kind,
+                default_kind.is_mutating(),
                 span,
                 arg_name,
                 origin,
                 is_indeterminate,
-            )
+                is_arg_storage=True,
+                is_star_unpack=is_star_unpack,
+            ) if default_kind != AccessKind.NONE else True
         var any_override = False
         var ok = True
         var arg_segs = _split_place_segments(arg_path)
@@ -716,41 +829,49 @@ struct ExclusivityChecker(Copyable, Movable):
                 ent.path, ent_root, arg_name, arg_path
             )
             var eff_segs = _split_place_segments(eff_path)
-            var matched = (
-                ent_root == arg_path
-                or (arg_name.byte_length() > 0 and ent_root == arg_name)
-                or (
+            # Match ONLY the argument's formal name (or caller path when unnamed),
+            # never overriding storage due to an unrelated embedded origin parameter.
+            var matched: Bool
+            if arg_name.byte_length() > 0:
+                matched = ent_root == arg_name
+            else:
+                matched = ent_root == arg_path or (
                     len(arg_segs) > 0
                     and (
                         _paths_overlap(arg_segs, eff_segs)
                         or _paths_overlap(arg_segs, ent.segments)
                     )
                 )
-            )
             if not matched:
                 continue
             any_override = True
             if ent.kind == AccessKind.NONE:
                 continue
-            if not self.check_access_kind(
+            if not self.check_place_access(
                 Optional(arg_idx),
                 eff_path,
-                ent.kind,
+                ent.kind.is_mutating(),
                 span,
                 arg_name,
-                ent.origin if ent.origin.is_valid() else origin,
+                ent.origin if ent.origin.is_valid() else (origin if eff_path == arg_path else OriginRef.INVALID),
                 is_indeterminate,
+                is_arg_storage=True,
+                is_star_unpack=is_star_unpack,
             ):
                 ok = False
         if not any_override:
-            return self.check_access_kind(
+            if default_kind == AccessKind.NONE:
+                return True
+            return self.check_place_access(
                 Optional(arg_idx),
                 arg_path,
-                default_kind,
+                default_kind.is_mutating(),
                 span,
                 arg_name,
                 origin,
                 is_indeterminate,
+                is_arg_storage=True,
+                is_star_unpack=is_star_unpack,
             )
         return ok
 

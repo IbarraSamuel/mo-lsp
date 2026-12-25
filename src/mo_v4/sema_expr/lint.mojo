@@ -66,6 +66,8 @@ struct DecoratorInfo(Copyable, Movable):
     var is_staticmethod: Bool
     var is_parameter: Bool
     var is_export: Bool
+    var is_nested_origins_read_only: Bool
+    var is_nested_origins_read_none: Bool
     var decl_offset: UInt32
     var decl_len: UInt32
 
@@ -84,8 +86,18 @@ struct DecoratorInfo(Copyable, Movable):
         self.is_staticmethod = False
         self.is_parameter = False
         self.is_export = False
+        self.is_nested_origins_read_only = False
+        self.is_nested_origins_read_none = False
         self.decl_offset = UInt32(0)
         self.decl_len = UInt32(0)
+
+    def nested_origin_access_code(self) -> UInt8:
+        """Returns 2 for read_none, 1 for read_only, 0 for unrestricted."""
+        if self.is_nested_origins_read_none:
+            return UInt8(2)
+        if self.is_nested_origins_read_only:
+            return UInt8(1)
+        return UInt8(0)
 
 
 
@@ -243,6 +255,11 @@ def parse_decorators_from_header(
             info.is_parameter = True
         elif dname == "export":
             info.is_export = True
+        elif dname == "__unsafe_nested_origins_read_only":
+            info.is_nested_origins_read_only = True
+        elif dname == "__unsafe_nested_origins_read_none":
+            info.is_nested_origins_read_none = True
+            info.is_nested_origins_read_only = True
     return info^
 
 

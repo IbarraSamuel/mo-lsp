@@ -111,8 +111,13 @@ def check_body_lifetimes(
             body.indeterminate_reason
         )
 
-    # Zero-clone two-tier fork over frozen/viewed base origin table.
-    var local_origins = BodyOriginArena(base_origins)
+    # Preserve body-local origins emitted during `check_body` when available;
+    # otherwise fork a fresh two-tier arena over `base_origins`.
+    var local_origins = (
+        BodyOriginArena.from_table(body.ir.origins.copy())
+        if body.ir.origins.is_base_frozen() and body.ir.origins.local_len() > 0
+        else BodyOriginArena(base_origins)
+    )
 
     # Build a single SemanticCFG directly from TypedBody CoreIR.
     result.cfg = build_semantic_cfg(body)

@@ -162,6 +162,7 @@ from mo_v4.core_ir.ir_ops import (
     ValueId,
 )
 from mo_v4.core_ir.origins import (
+    ORIGIN_FLAG_FIELD_PROJECTION,
     ORIGIN_INDEX_MASK,
     ORIGIN_MAX_INDEX,
     ORIGIN_TIER_MASK,

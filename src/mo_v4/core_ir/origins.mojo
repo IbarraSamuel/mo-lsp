@@ -19,6 +19,11 @@ comptime ORIGIN_TIER_SHIFT: UInt32 = UInt32(31)
 comptime ORIGIN_TIER_MASK: UInt32 = UInt32(0x8000_0000)
 comptime ORIGIN_INDEX_MASK: UInt32 = UInt32(0x7FFF_FFFF)
 comptime ORIGIN_MAX_INDEX: UInt32 = UInt32(0x7FFF_FFFE)
+# Marks `OriginKind.INTERIOR` records representing regular struct field projections
+# (`s.a`, `o.x.q`) rather than dynamic container interiors (`xs["element"]`,
+# `_get_owned_interior[...]`), keeping field projections active for exclusivity
+# without causing false `E_INTERIOR_INVALIDATED` errors on field writes.
+comptime ORIGIN_FLAG_FIELD_PROJECTION: UInt16 = UInt16(1)
 
 
 @fieldwise_init

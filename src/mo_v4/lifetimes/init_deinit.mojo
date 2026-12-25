@@ -695,10 +695,15 @@ def _resolve_sym_place(
     body: TypedBody,
     slots: List[_SlotInfo],
     name_to_slot: Dict[String, Int],
+    op_id: OpId = OpId.INVALID,
 ) -> _PlaceRef:
-    if not sym.is_valid():
-        return _PlaceRef.invalid()
-    var raw = body.ir.resolve_str(sym)
+    var raw = String("")
+    if op_id.is_valid() and len(body.ref_alias_of) > 0:
+        raw = body.get_ref_alias(op_id)
+    if raw.byte_length() == 0:
+        if not sym.is_valid():
+            return _PlaceRef.invalid()
+        raw = body.ir.resolve_str(sym)
     if raw.byte_length() == 0:
         return _PlaceRef.invalid()
     var parts = _split_var_field(raw)
@@ -747,7 +752,9 @@ def _resolve_op_target(
     name_to_slot: Dict[String, Int],
     val_to_place: Dict[UInt32, _PlaceRef],
 ) -> _PlaceRef:
-    var by_sym = _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
+    var by_sym = _resolve_sym_place(
+        op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
+    )
     if by_sym.is_valid():
         return by_sym
     if len(operands) > 0:
@@ -774,12 +781,12 @@ def _resolve_setattr_target(
                 return base
             if op_ref.name_sym.is_valid():
                 return _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
+                    op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
                 )
             return _PlaceRef.invalid()
         if op_ref.name_sym.is_valid():
             return _resolve_sym_place(
-                op_ref.name_sym, body, slots, name_to_slot
+                op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
             )
         if len(operands) == 1:
             return _resolve_value_place(operands[0], val_to_place)
@@ -788,7 +795,9 @@ def _resolve_setattr_target(
     if len(operands) >= 2:
         return _resolve_value_place(operands[0], val_to_place)
     if op_ref.name_sym.is_valid():
-        return _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
+        return _resolve_sym_place(
+            op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
+        )
     if len(operands) == 1:
         return _resolve_value_place(operands[0], val_to_place)
     return _PlaceRef.invalid()
@@ -818,7 +827,7 @@ def _build_place_map_and_write_only_refs(
             var operands = body.ir.get_op_operands(op_id)
             if op_ref.kind == CoreOpKind.LIT_REF or op_ref.kind == CoreOpKind.LIT_ALLOCA:
                 var p = _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
+                    op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
                 )
                 if p.is_valid() and res_v.is_valid():
                     val_to_place[res_v.raw] = p
@@ -1426,7 +1435,9 @@ def _compute_op_used_bits(
             return used^
         var p = _PlaceRef.invalid()
         if k == CoreOpKind.LIT_REF:
-            p = _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
+            p = _resolve_sym_place(
+                op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
+            )
             if not p.is_valid() and res_v.is_valid():
                 p = _resolve_value_place(res_v, val_to_place)
         else:
@@ -1459,7 +1470,7 @@ def _compute_op_used_bits(
                     used.append(b)
         if len(operands) == 0 and op_ref.name_sym.is_valid():
             var p = _resolve_sym_place(
-                op_ref.name_sym, body, slots, name_to_slot
+                op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
             )
             if p.is_valid():
                 var r = slots[p.slot_idx].range_for_place(p)
@@ -1520,13 +1531,19 @@ def _compute_backward_liveness(
                 if bit >= 0 and bit < total_bits and not d[bit]:
                     u[bit] = True
             if op_ref.kind == CoreOpKind.LIT_ALLOCA:
-                var p = _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
+                var is_ref_alias_def = (
+                    op_ref.op_id.is_valid()
+                    and len(body.ref_alias_of) > 0
+                    and op_ref.op_id.raw in body.ref_alias_of
                 )
-                if p.is_valid() and not p.is_opaque_subfield:
-                    var r = slots[p.slot_idx].range_for_place(p)
-                    for b in range(r[0], r[1]):
-                        d[b] = True
+                if not is_ref_alias_def:
+                    var p = _resolve_sym_place(
+                        op_ref.name_sym, body, slots, name_to_slot
+                    )
+                    if p.is_valid() and not p.is_opaque_subfield:
+                        var r = slots[p.slot_idx].range_for_place(p)
+                        for b in range(r[0], r[1]):
+                            d[b] = True
             elif op_ref.kind == CoreOpKind.LIT_STORE or op_ref.kind == CoreOpKind.LIT_SETATTR:
                 var p = _resolve_setattr_target(
                     op_ref, operands, body, slots, name_to_slot, val_to_place
@@ -1652,19 +1669,25 @@ def _transfer_block(
                     if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not rhs.is_opaque_subfield:
                         var rr = slots[rhs.slot_idx].range_for_place(rhs)
                         state.mark_range_moved(rr[0], rr[1])
-            var target = _resolve_sym_place(
-                op_ref.name_sym, body, slots, name_to_slot
+            var is_ref_alias_def = (
+                op_ref.op_id.is_valid()
+                and len(body.ref_alias_of) > 0
+                and op_ref.op_id.raw in body.ref_alias_of
             )
-            if target.is_valid() and not target.is_opaque_subfield:
-                var tr = slots[target.slot_idx].range_for_place(target)
-                var has_init = (flags & LIFE_FLAG_HAS_INIT) != UInt8(0) or (
-                    (flags & LIFE_FLAG_NO_INIT) == UInt8(0)
-                    and len(operands) > 0
+            if not is_ref_alias_def:
+                var target = _resolve_sym_place(
+                    op_ref.name_sym, body, slots, name_to_slot
                 )
-                if has_init:
-                    state.mark_range_init(tr[0], tr[1])
-                else:
-                    state.mark_range_uninit(tr[0], tr[1])
+                if target.is_valid() and not target.is_opaque_subfield:
+                    var tr = slots[target.slot_idx].range_for_place(target)
+                    var has_init = (flags & LIFE_FLAG_HAS_INIT) != UInt8(0) or (
+                        (flags & LIFE_FLAG_NO_INIT) == UInt8(0)
+                        and len(operands) > 0
+                    )
+                    if has_init:
+                        state.mark_range_init(tr[0], tr[1])
+                    else:
+                        state.mark_range_uninit(tr[0], tr[1])
 
         elif k == CoreOpKind.LIT_STORE or k == CoreOpKind.LIT_SETATTR:
             var target = _resolve_setattr_target(
@@ -1726,7 +1749,7 @@ def _transfer_block(
             )
             if k == CoreOpKind.LIT_REF:
                 target = _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
+                    op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
                 )
             else:
                 if res_v.is_valid():
@@ -1823,7 +1846,7 @@ def _transfer_block(
                         state.mark_range_moved(ar[0], ar[1])
             if not handled and op_ref.name_sym.is_valid():
                 var named = _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
+                    op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
                 )
                 if named.is_valid():
                     if (flags & LIFE_FLAG_EXPLICIT_DEINIT) != UInt8(0):

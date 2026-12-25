@@ -35,6 +35,7 @@ from mo_v4.core_ir import (
     CoreTypeKind,
     ERROR_TYPE_ID,
     OpId,
+    ORIGIN_FLAG_FIELD_PROJECTION,
     OriginKind,
     OriginRef,
     OriginTable,
@@ -96,9 +97,10 @@ def _is_mut_ref_type(body: TypedBody, ty: TypeId) -> Optional[Bool]:
 
 
 def _is_value_type(body: TypedBody, ty: TypeId) -> Bool:
-    if not ty.is_valid() or Int(ty.raw) >= len(body.ir.types):
+    var eff_ty = body.ir.types.unwrap_alias(ty)
+    if not eff_ty.is_valid() or Int(eff_ty.raw) >= len(body.ir.types):
         return False
-    var k = body.ir.types.get(ty).kind
+    var k = body.ir.types.get(eff_ty).kind
     return (
         k == CoreTypeKind.VOID
         or k == CoreTypeKind.NEVER
@@ -362,15 +364,17 @@ def _lookup_call_arg_info(
             False,
         )
 
-    # 3. Operand origin mutability in `BodyOriginArena`.
-    if arg_orig.is_valid():
-        return (
-            AccessKind.MUT if table.is_mutable(arg_orig) else AccessKind.READ,
-            String(""),
-            False,
-        )
-
-    return (AccessKind.READ, String(""), False)
+    # 3. Unresolved callee (`callee_decl` invalid) without explicit ref type:
+    #    conservatively treat as READ so `len(xs)` / `__getitem__` never
+    #    falsely invalidate interior references just because `xs` is mutable;
+    #    trivial scalar value args passed by READ have no addressable alias,
+    #    unless the operand carries an owned interior origin (e.g. `value.view()`
+    #    passed to a `ref Int` parameter of an unresolved constructor).
+    var is_val = (
+        not _is_owned_interior_origin(table.table, arg_orig)
+        and _is_value_type(body, _value_type(body, arg_vid))
+    )
+    return (AccessKind.READ, String(""), is_val)
 
 
 def _append_unique_diag(
@@ -390,11 +394,15 @@ def _append_unique_diag(
     out.append(d^)
 
 
-def _is_interior_origin(table: OriginTable, oid: OriginRef) -> Bool:
+def _is_owned_interior_origin(table: OriginTable, oid: OriginRef) -> Bool:
+    """True only for dynamic/owned container interior origins, not struct field projections."""
     if not oid.is_valid():
         return False
     if case .some(rec) = table.get(oid):
-        return rec.kind == OriginKind.INTERIOR
+        return (
+            rec.kind == OriginKind.INTERIOR
+            and (rec.flags & ORIGIN_FLAG_FIELD_PROJECTION) == UInt16(0)
+        )
     return False
 
 
@@ -568,7 +576,7 @@ def check_lifetimes_cfg_with_contracts(
                     else:
                         init_orig = _value_origin(body, ops[0])
 
-                if res_orig.is_valid() and not _is_interior_origin(
+                if res_orig.is_valid() and not _is_owned_interior_origin(
                     table.table, res_orig
                 ):
                     if case .some(rrec) = table.get(res_orig):
@@ -586,7 +594,7 @@ def check_lifetimes_cfg_with_contracts(
                 elif init_orig.is_valid():
                     if res_vid.is_valid():
                         value_to_origin[res_vid.raw] = init_orig
-                    if _is_interior_origin(table.table, init_orig):
+                    if _is_owned_interior_origin(table.table, init_orig):
                         var cpath = String("")
                         if len(ops) > 0 and ops[0].is_valid():
                             if case .some(rp) = value_to_path.find(ops[0].raw):
@@ -642,7 +650,7 @@ def check_lifetimes_cfg_with_contracts(
                         value_is_ref.add(res_vid.raw)
                     if op_indet:
                         value_is_indet.add(res_vid.raw)
-                    if res_orig.is_valid() and _is_interior_origin(
+                    if res_orig.is_valid() and _is_owned_interior_origin(
                         table.table, res_orig
                     ):
                         var cpath = _root_of_path(op_name)
@@ -658,7 +666,7 @@ def check_lifetimes_cfg_with_contracts(
                             tracker.bind_ref(
                                 op_name, iid_opt.value(), res_vid, op_indet
                             )
-                    elif op_name.byte_length() > 0:
+                    elif op_name.byte_length() > 0 and not res_orig.is_valid():
                         tracker.alias_value(op_name, res_vid)
 
             elif op_ref.kind == CoreOpKind.LIT_GETATTR:
@@ -691,7 +699,7 @@ def check_lifetimes_cfg_with_contracts(
                         value_is_ref.add(res_vid.raw)
                     if op_indet:
                         value_is_indet.add(res_vid.raw)
-                    if res_orig.is_valid() and _is_interior_origin(
+                    if res_orig.is_valid() and _is_owned_interior_origin(
                         table.table, res_orig
                     ):
                         var fp = value_to_path.find(res_vid.raw).or_else(op_name)
@@ -726,11 +734,13 @@ def check_lifetimes_cfg_with_contracts(
                 if res_vid.is_valid():
                     if res_orig.is_valid():
                         value_to_origin[res_vid.raw] = res_orig
-                        if _is_interior_origin(table.table, res_orig):
+                        if _is_owned_interior_origin(table.table, res_orig):
                             var cpath = String("")
                             if len(ops) > 0 and ops[0].is_valid():
                                 if case .some(ap) = value_to_path.find(ops[0].raw):
                                     cpath = ap
+                            if cpath.byte_length() > 0:
+                                value_to_path[res_vid.raw] = cpath
                             var lbl = (
                                 String(t'{cpath}["element"]')
                                 if cpath.byte_length() > 0
@@ -746,6 +756,16 @@ def check_lifetimes_cfg_with_contracts(
                                     res_vid,
                                     op_indet,
                                 )
+                        else:
+                            if case .some(rrec) = table.get(res_orig):
+                                if (
+                                    rrec.kind == OriginKind.ORIGIN_ELEMENT
+                                    and len(ops) > 0
+                                    and ops[0].is_valid()
+                                ):
+                                    if case .some(ap) = value_to_path.find(ops[0].raw):
+                                        if ap.byte_length() > 0:
+                                            value_to_path[res_vid.raw] = ap
                     if _is_ref_or_pointer_type(body, op_ref.type_id) or _is_ref_or_pointer_type(
                         body, _value_type(body, res_vid)
                     ):
@@ -885,7 +905,7 @@ def check_lifetimes_cfg_with_contracts(
                                 next_diag_id,
                                 d_int.value().copy(),
                             )
-                        elif src_path.byte_length() > 0:
+                        elif src_path.byte_length() > 0 and not src_orig.is_valid():
                             var d_int2 = tracker.check_use(
                                 src_path, op_span, src_indet
                             )
@@ -1034,6 +1054,17 @@ def check_lifetimes_cfg_with_contracts(
                             and dst_path in tracker.name_to_binding
                         ):
                             tracker.redefine_ref(dst_path, dst_indet)
+                    elif op_name.byte_length() > 0:
+                        var dst_indet_n = op_name in indet_names
+                        tracker.invalidate_on_mutation(
+                            op_name,
+                            op_id,
+                            op_span,
+                            String("reassigned"),
+                            dst_indet_n,
+                        )
+                        if op_name in tracker.name_to_binding:
+                            tracker.redefine_ref(op_name, dst_indet_n)
 
                 elif op_ref.kind == CoreOpKind.LIT_SETATTR:
                     if len(ops) >= 2 and ops[1].is_valid():
@@ -1098,17 +1129,72 @@ def check_lifetimes_cfg_with_contracts(
                         ):
                             callee_contract = cc.copy()
 
+                    var call_meta_opt = body.get_call_origin_meta(op_id)
+                    var nested_code = UInt8(0)
+                    if callee_name.byte_length() > 0:
+                        if case .some(nc) = body.callee_nested_origin_access.find(
+                            callee_name
+                        ):
+                            nested_code = nc
+                    if case .some(ref cm) = call_meta_opt:
+                        if cm.nested_origin_access > nested_code:
+                            nested_code = cm.nested_origin_access
+                    var eff_nested_rn = (
+                        callee_contract.nested_read_none or nested_code == UInt8(2)
+                    )
+                    var eff_nested_ro = (
+                        callee_contract.nested_read_only
+                        or eff_nested_rn
+                        or nested_code == UInt8(1)
+                    )
+                    var excl_callee_name = callee_name
+                    if case .some(ref cm) = call_meta_opt:
+                        if cm.is_closure_call:
+                            excl_callee_name = String("__call__")
+
                     excl.reset_for_call(
-                        callee_name,
-                        callee_contract.nested_read_only,
-                        callee_contract.nested_read_none,
+                        excl_callee_name,
+                        eff_nested_ro,
+                        eff_nested_rn,
                     )
 
                     var call_diag_span = _call_diag_span(
                         body, op_ref, callee_name, op_span, line_index
                     )
 
-                    # 3a. Pre-call checks: interior use, fn contract, exclusivity.
+                    # Determine whether any `__accesses(...)` entry refines a storage arg path.
+                    var has_storage_contract = False
+                    var arg_names_cache = List[String](capacity=len(ops))
+                    for ai_n in range(len(ops)):
+                        var av_n = ops[ai_n]
+                        var ao_n = (
+                            value_to_origin.find(av_n.raw).or_else(
+                                _value_origin(body, av_n)
+                            )
+                            if av_n.is_valid()
+                            else OriginRef.INVALID
+                        )
+                        var info_n = (
+                            _lookup_call_arg_info(
+                                body, table, op_ref, ai_n, av_n, ao_n
+                            )
+                            if av_n.is_valid()
+                            else (AccessKind.READ, String(""), False)
+                        )
+                        arg_names_cache.append(info_n[1])
+                        if callee_contract.has_contract and not callee_contract.is_indeterminate:
+                            for cei in range(len(callee_contract.entries)):
+                                var er = callee_contract.entries[cei].root()
+                                if info_n[1].byte_length() > 0 and er == info_n[1]:
+                                    has_storage_contract = True
+                                    break
+                                if info_n[1].byte_length() == 0 and av_n.is_valid():
+                                    var ap_n = value_to_path.find(av_n.raw).or_else(String(""))
+                                    if ap_n.byte_length() > 0 and er == ap_n:
+                                        has_storage_contract = True
+                                        break
+
+                    # 3a. Pre-call checks: interior use, fn contract, arg storage exclusivity.
                     for ai in range(len(ops)):
                         var av = ops[ai]
                         if not av.is_valid():
@@ -1133,6 +1219,30 @@ def check_lifetimes_cfg_with_contracts(
                         var akind = arg_info[0]
                         var aname = arg_info[1]
                         var is_imm_reg = arg_info[2]
+                        var excl_indet = a_indet
+                        if excl_indet and aorig.is_valid() and apath.byte_length() > 0:
+                            var ap_root = apath
+                            var ap_bs = apath.as_bytes()
+                            for api in range(len(ap_bs)):
+                                if ap_bs[api] == UInt8(ord(".")) or ap_bs[api] == UInt8(ord("[")):
+                                    ap_root = String(StringSpan(unsafe_from_utf8=ap_bs[0:api]))
+                                    break
+                            if apath in body.known_origin_params or ap_root in body.known_origin_params:
+                                excl_indet = False
+                        var is_star_arg = False
+                        if case .some(ref cm) = call_meta_opt:
+                            is_star_arg = cm.has_star_arg(UInt32(ai))
+                            if (
+                                not op_ref.callee_decl.is_valid()
+                                and not is_imm_reg
+                                and cm.has_imm_reg_arg(UInt32(ai))
+                            ):
+                                is_imm_reg = True
+                            if is_imm_reg:
+                                for ei_m in range(len(cm.embedded)):
+                                    if not cm.embedded[ei_m].is_capture and cm.embedded[ei_m].arg_idx == UInt32(ai):
+                                        is_imm_reg = False
+                                        break
 
                         var d_int = tracker.check_value_use(
                             av, op_span, a_indet
@@ -1179,24 +1289,8 @@ def check_lifetimes_cfg_with_contracts(
                                         dcfo.value().copy(),
                                     )
 
-                        if is_final_pass and not a_indet and not is_imm_reg:
-                            var checked_via_origin = False
-                            if aorig.is_valid() and not callee_contract.has_contract:
-                                checked_via_origin = True
-                                var orig_res = excl.check_origin_access_result(
-                                    table.table,
-                                    Optional(UInt32(ai)),
-                                    aorig,
-                                    akind.is_mutating(),
-                                    call_diag_span,
-                                    aname,
-                                    apath,
-                                    False,
-                                )
-                                if orig_res.is_indeterminate():
-                                    # Suppress fallback/dependent checks on indeterminate origin walks.
-                                    continue
-                            if not checked_via_origin and apath.byte_length() > 0:
+                        if is_final_pass and not excl_indet and not is_imm_reg:
+                            if has_storage_contract and apath.byte_length() > 0:
                                 _ = excl.check_contract_filtered_arg(
                                     callee_contract,
                                     UInt32(ai),
@@ -1206,9 +1300,115 @@ def check_lifetimes_cfg_with_contracts(
                                     aname,
                                     aorig,
                                     False,
+                                    is_star_unpack=is_star_arg,
+                                )
+                            elif aorig.is_valid():
+                                var orig_res = excl.check_origin_access_result(
+                                    table.table,
+                                    Optional(UInt32(ai)),
+                                    aorig,
+                                    akind.is_mutating(),
+                                    call_diag_span,
+                                    aname,
+                                    apath,
+                                    False,
+                                    0,
+                                    is_arg_storage=True,
+                                    is_by_ref_result=False,
+                                    is_star_unpack=is_star_arg,
+                                )
+                                if orig_res.is_indeterminate():
+                                    continue
+                            elif apath.byte_length() > 0:
+                                _ = excl.check_contract_filtered_arg(
+                                    callee_contract,
+                                    UInt32(ai),
+                                    apath,
+                                    akind,
+                                    call_diag_span,
+                                    aname,
+                                    aorig,
+                                    False,
+                                    is_star_unpack=is_star_arg,
                                 )
 
+                    # 3a-ii. Embedded origins, closure captures, and ByRefResult slot.
+                    # Runs outside the `ops` loop so 0-arg closures (`inner()`) are checked.
                     if is_final_pass:
+                        if case .some(ref cm) = call_meta_opt:
+                            for ei_c in range(len(cm.embedded)):
+                                ref eo = cm.embedded[ei_c]
+                                if not eo.origin.is_valid():
+                                    continue
+                                var eo_arg_idx: Optional[UInt32]
+                                var eo_arg_name = String("")
+                                var eo_mut = eo.is_mut
+                                if eo.is_capture:
+                                    # Distinct synthetic unit per captured binding so
+                                    # `values` (imm) vs `pointer`'s embedded `values[]` (mut) conflict.
+                                    eo_arg_idx = Optional(UInt32(0xFFFF_0000) + eo.arg_idx)
+                                else:
+                                    eo_arg_idx = Optional(eo.arg_idx)
+                                    if Int(eo.arg_idx) < len(arg_names_cache):
+                                        eo_arg_name = arg_names_cache[Int(eo.arg_idx)]
+                                    var ovr = excl.contract_override_for_embedded(
+                                        callee_contract,
+                                        eo.formal_origin_param,
+                                        eo.place_label,
+                                    )
+                                    if case .some(ovk) = ovr:
+                                        if ovk == AccessKind.NONE:
+                                            continue
+                                        if ovk == AccessKind.READ:
+                                            eo_mut = False
+                                        elif ovk.is_mutating():
+                                            eo_mut = True
+                                _ = excl.check_origin_access_result(
+                                    table.table,
+                                    eo_arg_idx,
+                                    eo.origin,
+                                    eo_mut,
+                                    call_diag_span,
+                                    eo_arg_name,
+                                    eo.place_label,
+                                    False,
+                                    0,
+                                    is_arg_storage=False,
+                                    is_by_ref_result=False,
+                                    is_star_unpack=eo.is_star_unpack,
+                                    embedded_type_name=eo.type_name,
+                                )
+                            if (
+                                cm.by_ref_result_origin.is_valid()
+                                or cm.by_ref_result_path.byte_length() > 0
+                            ):
+                                var res_unit = Optional(UInt32(len(ops) + 1))
+                                if cm.by_ref_result_origin.is_valid():
+                                    _ = excl.check_origin_access_result(
+                                        table.table,
+                                        res_unit,
+                                        cm.by_ref_result_origin,
+                                        True,
+                                        call_diag_span,
+                                        String("result"),
+                                        cm.by_ref_result_path,
+                                        False,
+                                        0,
+                                        is_arg_storage=True,
+                                        is_by_ref_result=True,
+                                    )
+                                else:
+                                    _ = excl.check_place_access(
+                                        res_unit,
+                                        cm.by_ref_result_path,
+                                        True,
+                                        call_diag_span,
+                                        String("result"),
+                                        OriginRef.INVALID,
+                                        False,
+                                        is_arg_storage=True,
+                                        is_by_ref_result=True,
+                                    )
                         var ex_diags = excl.drain_diagnostics(next_diag_id)
                         for ei in range(len(ex_diags)):
                             _append_unique_diag(
@@ -1249,7 +1449,7 @@ def check_lifetimes_cfg_with_contracts(
                         if (
                             is_mut
                             and aorig.is_valid()
-                            and not callee_contract.has_contract
+                            and not has_storage_contract
                         ):
                             tracker.invalidate_on_origin_mutation(
                                 table.table,
@@ -1258,6 +1458,24 @@ def check_lifetimes_cfg_with_contracts(
                                 op_span,
                                 String("mutated by call"),
                                 a_indet,
+                            )
+                    if case .some(ref cm) = call_meta_opt:
+                        if cm.mutated_self_path.byte_length() > 0:
+                            tracker.invalidate_on_mutation(
+                                cm.mutated_self_path,
+                                op_id,
+                                op_span,
+                                String("mutated by method call"),
+                                cm.mutated_self_path in indet_names,
+                            )
+                        if cm.mutated_self_origin.is_valid():
+                            tracker.invalidate_on_origin_mutation(
+                                table.table,
+                                cm.mutated_self_origin,
+                                op_id,
+                                op_span,
+                                String("mutated by method call"),
+                                cm.mutated_self_path in indet_names,
                             )
 
                     # If the call returned a new interior ref, define it valid.
@@ -1482,5 +1700,23 @@ def check_lifetimes_cfg_with_contracts(
             # Trigger a second iteration when interior bindings exist so loops/joins converge.
             if iters == 1 and len(tracker.bindings) > 0 and cfg.has_back_edge:
                 changed = True
+
+    for ci in range(len(body.closure_interior_conflicts)):
+        ref conf = body.closure_interior_conflicts[ci]
+        if conf.depends_on_indeterminate:
+            continue
+        var c_rel_s = body.rel_offset(conf.abs_start)
+        var c_rel_e = body.rel_offset(conf.abs_end)
+        var c_span = _resolve_span(body, c_rel_s, c_rel_e, line_index)
+        var c_diag = Diagnostic(
+            DiagId(next_diag_id),
+            Severity.ERROR,
+            String("E_CLOSURE_INTERIOR_CONFLICT"),
+            conf.message,
+            c_span,
+            List[DiagNote](),
+            depends_on_indeterminate=False,
+        )
+        _append_unique_diag(diags, seen_keys, next_diag_id, c_diag^)
 
     return diags^
