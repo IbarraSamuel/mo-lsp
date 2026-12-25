@@ -31,6 +31,22 @@ from mo_v4.sema_expr.conversions import (
     format_type_preserving_aliases,
     format_unknown_decl_error,
 )
+from mo_v4.sema_expr.linear_checks import (
+    DEINIT_CLAUSE_CONDITIONAL,
+    DEINIT_CLAUSE_IMPLICIT,
+    DEINIT_CLAUSE_OPT_OUT,
+    DEINIT_CLAUSE_UNCONDITIONAL,
+    DeinitMethodHint,
+    DeinitableClauseInfo,
+    ExplicitDestroyDecInfo,
+    LinearDiagSpec,
+    emit_linear_diag_spec,
+    format_synth_dtor_field_error,
+    maybe_warn_redundant_transfer,
+    parse_deinitable_clause,
+    parse_explicit_destroy_decorator,
+    validate_explicit_destroy_decl,
+)
 from mo_v4.sema_expr.lint import (
     DecoratorInfo,
     LintConfig,
@@ -66,6 +82,7 @@ from mo_v4.sema_expr.typed_body import (
     LIFE_FLAG_DEPENDS_INDET,
     LIFE_FLAG_EXPLICIT_DEINIT,
     LIFE_FLAG_HAS_INIT,
+    LIFE_FLAG_IMPLICIT_DROP,
     LIFE_FLAG_INFINITE_LOOP,
     LIFE_FLAG_NO_INIT,
     LIFE_FLAG_TRY_HAS_FINALLY,

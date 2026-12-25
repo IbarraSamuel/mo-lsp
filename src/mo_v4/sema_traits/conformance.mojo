@@ -285,6 +285,7 @@ struct ParsedConformanceEntry(Copyable, Movable):
     var is_extension: Bool
     var condition: String
     var else_message: String
+    var has_else_message: Bool
 
     def __init__(
         out self,
@@ -295,6 +296,7 @@ struct ParsedConformanceEntry(Copyable, Movable):
         is_extension: Bool = False,
         condition: String = "",
         else_message: String = "",
+        has_else_message: Bool = False,
     ):
         self.trait_name = trait_name
         self.trait_decl = trait_decl
@@ -303,6 +305,7 @@ struct ParsedConformanceEntry(Copyable, Movable):
         self.is_extension = is_extension
         self.condition = condition
         self.else_message = else_message
+        self.has_else_message = has_else_message or else_message.byte_length() > 0
 
     def __init__(out self, *, copy: Self):
         self.trait_name = copy.trait_name
@@ -312,6 +315,7 @@ struct ParsedConformanceEntry(Copyable, Movable):
         self.is_extension = copy.is_extension
         self.condition = copy.condition
         self.else_message = copy.else_message
+        self.has_else_message = copy.has_else_message
 
 
 struct ParsedNominalInfo(Copyable, Movable):
@@ -332,6 +336,7 @@ struct ParsedNominalInfo(Copyable, Movable):
     var is_trivial_register_passable: Bool
     var is_explicit_destroy: Bool
     var explicit_destroy_reason: String
+    var has_explicit_destroy_reason: Bool
     var header_where_clauses: List[String]
     var header_where_messages: List[String]
 
@@ -357,6 +362,7 @@ struct ParsedNominalInfo(Copyable, Movable):
         self.is_trivial_register_passable = False
         self.is_explicit_destroy = False
         self.explicit_destroy_reason = String("")
+        self.has_explicit_destroy_reason = False
         self.header_where_clauses = List[String]()
         self.header_where_messages = List[String]()
 
@@ -376,6 +382,7 @@ struct ParsedNominalInfo(Copyable, Movable):
         self.is_trivial_register_passable = copy.is_trivial_register_passable
         self.is_explicit_destroy = copy.is_explicit_destroy
         self.explicit_destroy_reason = copy.explicit_destroy_reason
+        self.has_explicit_destroy_reason = copy.has_explicit_destroy_reason
         self.header_where_clauses = copy.header_where_clauses.copy()
         self.header_where_messages = copy.header_where_messages.copy()
 
@@ -658,32 +665,127 @@ def _find_top_level_char(raw: String, target: UInt8) -> Int:
 
 
 def _unquote_string_literal(raw: String) -> String:
-    var s = _trim(raw)
+    """Unquote single, adjacent, or parenthesized multi-line string literals.
+
+    # upstream: Mojo/lib/MojoParser/Signatures.cpp:1499-1530
+    """
+    var s = _strip_outer_parens(raw)
     var b = s.as_bytes()
-    if len(b) < 2:
+    var n = len(b)
+    if n < 2:
         return s^
-    var q = b[0]
-    if (q != UInt8(ord('"')) and q != UInt8(ord("'"))) or b[len(b) - 1] != q:
+    var pos = 0
+    while pos < n and (
+        b[pos] == UInt8(ord(" "))
+        or b[pos] == UInt8(ord("\t"))
+        or b[pos] == UInt8(ord("\n"))
+        or b[pos] == UInt8(ord("\r"))
+    ):
+        pos += 1
+    if pos >= n or (b[pos] != UInt8(ord('"')) and b[pos] != UInt8(ord("'"))):
         return s^
     var out = String("")
-    var i = 1
-    var end = len(b) - 1
-    while i < end:
-        if b[i] == UInt8(ord("\\")) and i + 1 < end:
-            var nxt = b[i + 1]
-            if nxt == UInt8(ord("n")):
-                out.write("\n")
-            elif nxt == UInt8(ord("t")):
-                out.write("\t")
-            elif nxt == UInt8(ord("r")):
-                out.write("\r")
+    var seg_count = 0
+    while pos < n:
+        var q = b[pos]
+        if q != UInt8(ord('"')) and q != UInt8(ord("'")):
+            return s^
+        var i = pos + 1
+        var closed = False
+        while i < n:
+            if b[i] == UInt8(ord("\\")) and i + 1 < n:
+                var nxt = b[i + 1]
+                if nxt == UInt8(ord("n")):
+                    out.write("\n")
+                elif nxt == UInt8(ord("t")):
+                    out.write("\t")
+                elif nxt == UInt8(ord("r")):
+                    out.write("\r")
+                else:
+                    out.write(StringSpan(unsafe_from_utf8=b[i + 1 : i + 2]))
+                i += 2
+            elif b[i] == q:
+                closed = True
+                i += 1
+                break
             else:
-                out.write(StringSpan(unsafe_from_utf8=b[i + 1 : i + 2]))
-            i += 2
-        else:
-            out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
-            i += 1
+                out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+                i += 1
+        if not closed:
+            return s^
+        seg_count += 1
+        pos = i
+        while pos < n and (
+            b[pos] == UInt8(ord(" "))
+            or b[pos] == UInt8(ord("\t"))
+            or b[pos] == UInt8(ord("\n"))
+            or b[pos] == UInt8(ord("\r"))
+        ):
+            pos += 1
+    if seg_count == 0:
+        return s^
     return out^
+
+
+def _split_top_level_and(raw: String) -> List[String]:
+    var out = List[String]()
+    var cur = _trim(raw)
+    while cur.byte_length() > 0:
+        var ap = _find_top_level_keyword(cur, "and")
+        if ap < 0:
+            out.append(cur^)
+            break
+        var cb = cur.as_bytes()
+        var lhs = _trim(StringSpan(unsafe_from_utf8=cb[:ap]))
+        if lhs.byte_length() > 0:
+            out.append(lhs^)
+        var _rest = _trim(StringSpan(unsafe_from_utf8=cb[ap + 3 :]))
+        cur = _rest^
+    return out^
+
+
+def _is_quoted_string_expr(raw: String) -> Bool:
+    var s = _strip_outer_parens(raw)
+    var b = s.as_bytes()
+    var n = len(b)
+    if n < 2:
+        return False
+    var pos = 0
+    while pos < n and (
+        b[pos] == UInt8(ord(" "))
+        or b[pos] == UInt8(ord("\t"))
+        or b[pos] == UInt8(ord("\n"))
+        or b[pos] == UInt8(ord("\r"))
+    ):
+        pos += 1
+    if pos >= n or (b[pos] != UInt8(ord('"')) and b[pos] != UInt8(ord("'"))):
+        return False
+    while pos < n:
+        var q = b[pos]
+        if q != UInt8(ord('"')) and q != UInt8(ord("'")):
+            return False
+        var i = pos + 1
+        var closed = False
+        while i < n:
+            if b[i] == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+            elif b[i] == q:
+                closed = True
+                i += 1
+                break
+            else:
+                i += 1
+        if not closed:
+            return False
+        pos = i
+        while pos < n and (
+            b[pos] == UInt8(ord(" "))
+            or b[pos] == UInt8(ord("\t"))
+            or b[pos] == UInt8(ord("\n"))
+            or b[pos] == UInt8(ord("\r"))
+        ):
+            pos += 1
+    return True
 
 
 def _split_generic_head_args(raw: String) -> Tuple[String, List[String]]:
@@ -821,13 +923,15 @@ def _parse_single_conformance_entry(
     if s.byte_length() == 0:
         return out^
 
-    # Extract trailing `else "..."` message first.
+    # Extract trailing `else "..."` / `else ("..."\n"...")` message first.
     var else_msg = String("")
+    var has_else_msg = False
     var else_pos = _find_top_level_keyword(s, "else")
     if else_pos >= 0:
         var sb = s.as_bytes()
         var msg_raw = _trim(StringSpan(unsafe_from_utf8=sb[else_pos + 4 :]))
         else_msg = _unquote_string_literal(msg_raw)
+        has_else_msg = True
         var _t2 = _trim(StringSpan(unsafe_from_utf8=sb[:else_pos]))
         s = _t2^
 
@@ -861,6 +965,7 @@ def _parse_single_conformance_entry(
                 is_extension=is_extension,
                 condition=cond,
                 else_message=else_msg,
+                has_else_message=has_else_msg,
             )
         )
     return out^
@@ -927,6 +1032,10 @@ def _apply_decorators(
             if _contains(raw, "trivial"):
                 info.is_trivial_register_passable = True
         elif _starts_with(raw, "@explicit_destroy"):
+            var rb = raw.as_bytes()
+            var is_exact = len(rb) == 17 or not _is_ident_char(rb[17])
+            if not is_exact:
+                continue
             info.is_explicit_destroy = True
             var lp = _find_top_level_char(raw, UInt8(ord("(")))
             var rp = _find_top_level_char(raw, UInt8(ord(")")))
@@ -934,7 +1043,9 @@ def _apply_decorators(
                 var arg = _trim(
                     StringSpan(unsafe_from_utf8=raw.as_bytes()[lp + 1 : rp])
                 )
-                info.explicit_destroy_reason = _unquote_string_literal(arg)
+                if _is_quoted_string_expr(arg):
+                    info.explicit_destroy_reason = _unquote_string_literal(arg)
+                    info.has_explicit_destroy_reason = True
 
 
 def _extract_alias_binding(
@@ -1172,13 +1283,9 @@ def parse_nominal_info_from_cst(
             info.name = tgt^
         _extract_body_members(arena, item.node_handle, info)
 
-    # Apply header-level `where` constraints to conditional conformances that did
-    # not carry their own inline `where` clause (only when no inline clause).
-    if len(info.header_where_clauses) > 0 and kind != CoreDeclKind.EXTENSION:
-        var hw = info.header_where_clauses[0]
-        var hm = info.header_where_messages[0]
-        _ = hw
-        _ = hm
+    # Header-level `where` clauses are applied as assumptions during
+    # conditional conformance evaluation in `_source_info_implies_trait` and
+    # `resolve_deinitability` (`LITOps.cpp:1284-1290`).
     return info^
 
 
@@ -2154,13 +2261,23 @@ def _source_info_implies_trait(
     # Check explicit negated traits first (e.g., `not Deinitable else "..."`).
     if case .some(neg) = info.find_negated(target_leaf):
         var msg = neg.else_message
-        if msg.byte_length() == 0:
+        if not neg.has_else_message:
             msg = String(
                 "'", info.name, "' explicitly opts out of '", target_leaf, "'"
             )
         return ConformanceResult.does_not_conform(msg)
 
+    # Check whether `info.conformances` explicitly declares `Deinitable`.
+    var has_explicit_deinitable_entry = False
+    if target_leaf == "Deinitable":
+        for di in range(len(info.conformances)):
+            if _base_trait_leaf(info.conformances[di].trait_name) == "Deinitable":
+                has_explicit_deinitable_entry = True
+                break
+
     # Check implicit Mojo 1.3.0 nominal traits (`DeclResolution.cpp:4094-4283`).
+    # Implicit `Deinitable` applies ONLY when `Deinitable` is absent from both
+    # `negated_traits` and `conformances` (and not `@explicit_destroy`).
     var is_nominal = (
         info.kind == CoreDeclKind.STRUCT
         or info.kind == CoreDeclKind.ENUM
@@ -2168,14 +2285,15 @@ def _source_info_implies_trait(
     )
     if is_nominal:
         if target_leaf == "Deinitable":
-            if info.is_explicit_destroy:
+            if info.is_explicit_destroy and not has_explicit_deinitable_entry:
                 var msg = info.explicit_destroy_reason
-                if msg.byte_length() == 0:
+                if not info.has_explicit_destroy_reason:
                     msg = String(
                         "'", info.name, "' is marked @explicit_destroy and does not conform to 'Deinitable'"
                     )
                 return ConformanceResult.does_not_conform(msg)
-            return ConformanceResult.conforms()
+            if not has_explicit_deinitable_entry:
+                return ConformanceResult.conforms()
         if target_leaf == "TrivialRegisterPassable":
             # `not Deinitable` suppresses `TrivialRegisterPassable` (`DeclResolution.cpp:4118`).
             if info.is_trivial_register_passable and not info.find_negated("Deinitable") and not info.is_explicit_destroy:
@@ -2193,6 +2311,15 @@ def _source_info_implies_trait(
         if target_leaf == "Movable":
             if info.is_trivial_register_passable and not info.find_negated("Movable"):
                 return ConformanceResult.conforms()
+
+    # Forward the nominal decl's own trailing `where` clauses as assumptions
+    # so precluded conditions (e.g. `Deinitable where not (n > 0)` under
+    # `where n > 0`) evaluate as `DOES_NOT_CONFORM` (`LITOps.cpp:1284-1290`).
+    var eff_assumptions = assumptions.copy()
+    for hwi in range(len(info.header_where_clauses)):
+        var parts = _split_top_level_and(info.header_where_clauses[hwi])
+        for pi in range(len(parts)):
+            _append_unique(eff_assumptions, parts[pi])
 
     # Check explicit declared conformances & parent traits (direct + transitive).
     var best = ConformanceResult.does_not_conform(
@@ -2215,11 +2342,25 @@ def _source_info_implies_trait(
             continue
 
         if cf.condition.byte_length() == 0:
+            if target_leaf == "Deinitable" and info.is_explicit_destroy:
+                var msg = info.explicit_destroy_reason
+                if not info.has_explicit_destroy_reason:
+                    msg = String(
+                        "'", info.name, "' is marked @explicit_destroy and does not conform to 'Deinitable'"
+                    )
+                return ConformanceResult.does_not_conform(msg)
             return ConformanceResult.conforms()
 
         var rewritten = _rewrite_condition_with_map(cf.condition, arg_map)
+        var eff_else = cf.else_message
+        if (
+            not cf.has_else_message
+            and target_leaf == "Deinitable"
+            and info.has_explicit_destroy_reason
+        ):
+            eff_else = info.explicit_destroy_reason
         var cres = _eval_simple_condition_for_conformance(
-            ctx, scope, state, rewritten, cf.else_message, assumptions, visited
+            ctx, scope, state, rewritten, eff_else, eff_assumptions, visited
         )
         if cres.is_conforms():
             return ConformanceResult.conforms()
@@ -3057,3 +3198,418 @@ def check_associated_type_requirements(
             missing^,
         )
     return ConformanceResult.conforms()
+
+
+# ===-----------------------------------------------------------------------===#
+# Deinitability resolution for linear types & synthesized `__deinit__` checks
+# ===-----------------------------------------------------------------------===#
+
+
+@fieldwise_init
+struct DeinitabilityKind(
+    Copyable,
+    Equatable,
+    Hashable,
+    ImplicitlyCopyable,
+    Movable,
+    TrivialRegisterPassable,
+    Writable,
+):
+    """Classified deinitability state of a type or trait composition.
+
+    # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:621-745
+    # upstream: Mojo/lib/LITDialect/LITOps.cpp:1243-1298
+    """
+
+    var code: UInt8
+
+    comptime TRIVIAL_OR_IMPLICIT = Self(0)
+    comptime CONDITIONAL_DEINITABLE = Self(1)
+    comptime LINEAR_UNCONDITIONAL = Self(2)
+    comptime LINEAR_CONDITIONAL = Self(3)
+    comptime LINEAR_TRAIT = Self(4)
+    comptime INDETERMINATE = Self(5)
+
+    @always_inline
+    def __eq__(self, other: Self) -> Bool:
+        return self.code == other.code
+
+    @always_inline
+    def __ne__(self, other: Self) -> Bool:
+        return self.code != other.code
+
+    def __hash__[H: Hasher](self, mut hasher: H):
+        self.code.__hash__(hasher)
+
+    @always_inline
+    def is_linear(self) -> Bool:
+        return self.code == 2 or self.code == 3 or self.code == 4
+
+    def as_str(self) -> StaticString:
+        if self.code == 0:
+            return "TRIVIAL_OR_IMPLICIT"
+        if self.code == 1:
+            return "CONDITIONAL_DEINITABLE"
+        if self.code == 2:
+            return "LINEAR_UNCONDITIONAL"
+        if self.code == 3:
+            return "LINEAR_CONDITIONAL"
+        if self.code == 4:
+            return "LINEAR_TRAIT"
+        return "INDETERMINATE"
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.as_str())
+
+
+struct DeinitabilityInfo(Copyable, Movable):
+    """Resolved deinitability classification plus custom message metadata."""
+
+    var kind: DeinitabilityKind
+    var type_name: String
+    var has_custom_message: Bool
+    var custom_message: String
+    var is_conditional: Bool
+    var is_trait: Bool
+
+    def __init__(
+        out self,
+        kind: DeinitabilityKind = DeinitabilityKind.INDETERMINATE,
+        type_name: String = "",
+        has_custom_message: Bool = False,
+        custom_message: String = "",
+        is_conditional: Bool = False,
+        is_trait: Bool = False,
+    ):
+        self.kind = kind
+        self.type_name = type_name
+        self.has_custom_message = has_custom_message
+        self.custom_message = custom_message
+        self.is_conditional = is_conditional
+        self.is_trait = is_trait
+
+    def __init__(out self, *, copy: Self):
+        self.kind = copy.kind
+        self.type_name = copy.type_name
+        self.has_custom_message = copy.has_custom_message
+        self.custom_message = copy.custom_message
+        self.is_conditional = copy.is_conditional
+        self.is_trait = copy.is_trait
+
+
+def _sort_trait_names_lex(mut names: List[String]):
+    var n = len(names)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if names[j] < names[i]:
+                var tmp = names[i]
+                names[i] = names[j]
+                names[j] = tmp^
+
+
+def _trait_refines_deinitable(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    trait_name: String,
+) -> Optional[Bool]:
+    var leaf = _base_trait_leaf(trait_name)
+    if leaf == "Deinitable":
+        return Optional(True)
+    if leaf == "AnyType":
+        return Optional(False)
+    var found = _find_decl_info_by_name_in_scope(ctx, scope, leaf)
+    if not found[0]:
+        return None
+    var sym = found[0].value().copy()
+    if found[1]:
+        var info = found[1].value().copy()
+        if info.kind != CoreDeclKind.TRAIT:
+            return None
+        var visited = List[String]()
+        for i in range(len(info.conformances)):
+            var p_leaf = _base_trait_leaf(info.conformances[i].trait_name)
+            if p_leaf == "Deinitable":
+                return Optional(True)
+            if _is_subtrait_by_name_impl(
+                ctx, scope, info.conformances[i].trait_name, String("Deinitable"), visited
+            ):
+                return Optional(True)
+        return Optional(False)
+    if sym.source_kind == SYMBOL_ORIGIN_BASE and ctx.state.base_image:
+        var d_found = _find_decl_info_by_name_in_scope(
+            ctx, scope, String("Deinitable")
+        )
+        ref img = ctx.state.base_image.value()
+        var s_rec_opt = img.decl_record(sym.base_decl_idx)
+        if not s_rec_opt or s_rec_opt.value().kind != CoreDeclKind.TRAIT.code:
+            return None
+        if d_found[0] and d_found[0].value().source_kind == SYMBOL_ORIGIN_BASE:
+            var d_idx = d_found[0].value().base_decl_idx
+            if sym.base_decl_idx == d_idx or _base_decl_is_subtrait(
+                img, sym.base_decl_idx, d_idx
+            ):
+                return Optional(True)
+            return Optional(False)
+    return None
+
+
+def _resolve_trait_composition_deinitability(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    comp_parts: List[String],
+) -> DeinitabilityInfo:
+    """Resolve `DeinitabilityInfo` for one or more trait bounds (`T: A & B`).
+
+    Upstream sorts canonical trait symbols lexicographically and iterates in
+    reverse, overwriting `message` for each trait carrying a linear error msg;
+    thus the lexicographically earliest trait symbol wins.
+
+    # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:627-649
+    # upstream: Mojo/lib/LITDialect/LITUtils.cpp:908-920
+    # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:5550-5556
+    """
+    var leaves = List[String]()
+    for i in range(len(comp_parts)):
+        var lf = _base_trait_leaf(comp_parts[i])
+        if lf.byte_length() > 0:
+            _append_unique(leaves, lf)
+    if len(leaves) == 0:
+        return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE)
+    _sort_trait_names_lex(leaves)
+
+    # Iterate in reverse lexicographic order so the earliest symbol wins,
+    # matching `llvm::reverse(refinedTrait.getSymbols())`.
+    var winner_has_custom = False
+    var winner_msg = String("")
+    var winner_name = leaves[0]
+    for i in range(len(leaves) - 1, -1, -1):
+        var lf = leaves[i]
+        var ref_opt = _trait_refines_deinitable(ctx, scope, lf)
+        if not ref_opt:
+            return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE, lf)
+        if ref_opt.value():
+            return DeinitabilityInfo(
+                DeinitabilityKind.TRIVIAL_OR_IMPLICIT, lf, is_trait=True
+            )
+        var found = _find_decl_info_by_name_in_scope(ctx, scope, lf)
+        if found[1]:
+            var tinfo = found[1].value().copy()
+            if tinfo.is_explicit_destroy and tinfo.has_explicit_destroy_reason:
+                winner_has_custom = True
+                winner_msg = tinfo.explicit_destroy_reason
+                winner_name = lf
+            else:
+                winner_has_custom = False
+                winner_msg = String("")
+                winner_name = lf
+        else:
+            winner_has_custom = False
+            winner_msg = String("")
+            winner_name = lf
+    return DeinitabilityInfo(
+        DeinitabilityKind.LINEAR_TRAIT,
+        winner_name,
+        winner_has_custom,
+        winner_msg,
+        False,
+        True,
+    )
+
+
+# upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:621-745
+# upstream: Mojo/lib/LITDialect/LITOps.cpp:1243-1298
+def resolve_deinitability(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    type_name: String,
+    state: InferenceState = InferenceState(),
+    assumptions: List[String] = List[String](),
+) -> DeinitabilityInfo:
+    """Classify whether `type_name` is Deinitable, conditionally Deinitable, or linear."""
+    var t_str = _trim(_strip_outer_parens(type_name))
+    if t_str.byte_length() == 0:
+        return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE)
+
+    var comp_parts = _split_trait_composition(t_str)
+    if len(comp_parts) > 1:
+        return _resolve_trait_composition_deinitability(ctx, scope, comp_parts)
+
+    var s_parts = _split_generic_head_args(t_str)
+    var s_head = _base_trait_leaf(_trim(s_parts[0]))
+    var s_args = s_parts[1].copy()
+    if s_head.byte_length() == 0:
+        return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE)
+
+    var found = _find_decl_info_by_name_in_scope(ctx, scope, s_head)
+    if not found[0]:
+        return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE, s_head)
+    var sym = found[0].value().copy()
+
+    # Source declaration (struct, enum, union, or trait).
+    if found[1]:
+        var info = found[1].value().copy()
+        if info.kind == CoreDeclKind.TRAIT:
+            var single = List[String]()
+            single.append(s_head)
+            return _resolve_trait_composition_deinitability(ctx, scope, single)
+
+        if case .some(neg) = info.find_negated("Deinitable"):
+            var has_custom_neg = (
+                neg.has_else_message or info.has_explicit_destroy_reason
+            )
+            var custom_neg_msg = (
+                neg.else_message
+                if neg.has_else_message
+                else info.explicit_destroy_reason
+            )
+            return DeinitabilityInfo(
+                DeinitabilityKind.LINEAR_UNCONDITIONAL,
+                s_head,
+                has_custom_neg,
+                custom_neg_msg,
+                False,
+                False,
+            )
+
+        var header_assumptions = List[String]()
+        for hwi in range(len(info.header_where_clauses)):
+            var hparts = _split_top_level_and(info.header_where_clauses[hwi])
+            for pi in range(len(hparts)):
+                _append_unique(header_assumptions, hparts[pi])
+
+        var found_deinit_entry = False
+        var deinit_entry = ParsedConformanceEntry("Deinitable")
+        for i in range(len(info.conformances)):
+            if _base_trait_leaf(info.conformances[i].trait_name) == "Deinitable":
+                found_deinit_entry = True
+                deinit_entry = info.conformances[i].copy()
+                break
+
+        if not found_deinit_entry:
+            if info.is_explicit_destroy:
+                return DeinitabilityInfo(
+                    DeinitabilityKind.LINEAR_UNCONDITIONAL,
+                    s_head,
+                    info.has_explicit_destroy_reason,
+                    info.explicit_destroy_reason,
+                    False,
+                    False,
+                )
+            return DeinitabilityInfo(
+                DeinitabilityKind.TRIVIAL_OR_IMPLICIT, s_head
+            )
+
+        if deinit_entry.condition.byte_length() == 0:
+            return DeinitabilityInfo(
+                DeinitabilityKind.TRIVIAL_OR_IMPLICIT, s_head
+            )
+
+        # Check preclusion under the struct's own trailing `where` clause alone
+        # (`LITOps.cpp:1284-1290`). If already unsatisfiable, report unconditional linear.
+        var empty_state = InferenceState()
+        var precl_visited = List[String]()
+        var precl_res = _eval_simple_condition_for_conformance(
+            ctx,
+            scope,
+            empty_state,
+            deinit_entry.condition,
+            deinit_entry.else_message,
+            header_assumptions,
+            precl_visited,
+        )
+        var has_custom = (
+            deinit_entry.has_else_message or info.has_explicit_destroy_reason
+        )
+        var custom_msg = (
+            deinit_entry.else_message
+            if deinit_entry.has_else_message
+            else info.explicit_destroy_reason
+        )
+        if precl_res.is_does_not_conform():
+            return DeinitabilityInfo(
+                DeinitabilityKind.LINEAR_UNCONDITIONAL,
+                s_head,
+                has_custom,
+                custom_msg,
+                False,
+                False,
+            )
+
+        # Substitute concrete generic arguments and combine caller + header assumptions.
+        var arg_map = _bind_generic_args_into_state(
+            ctx, info.param_names, s_args, state
+        )
+        var rewritten = _rewrite_condition_with_map(deinit_entry.condition, arg_map)
+        var eff_assumptions = header_assumptions.copy()
+        for ai in range(len(assumptions)):
+            _append_unique(eff_assumptions, assumptions[ai])
+        var eval_visited = List[String]()
+        var eval_res = _eval_simple_condition_for_conformance(
+            ctx,
+            scope,
+            state,
+            rewritten,
+            custom_msg,
+            eff_assumptions,
+            eval_visited,
+        )
+        if eval_res.is_conforms():
+            return DeinitabilityInfo(
+                DeinitabilityKind.CONDITIONAL_DEINITABLE,
+                s_head,
+                has_custom,
+                custom_msg,
+                True,
+                False,
+            )
+        if eval_res.is_does_not_conform():
+            return DeinitabilityInfo(
+                DeinitabilityKind.LINEAR_CONDITIONAL,
+                s_head,
+                has_custom,
+                custom_msg,
+                True,
+                False,
+            )
+        return DeinitabilityInfo(
+            DeinitabilityKind.INDETERMINATE,
+            s_head,
+            has_custom,
+            custom_msg,
+            True,
+            False,
+        )
+
+    # BaseImage (`std.mojoc`) declaration path.
+    if sym.source_kind == SYMBOL_ORIGIN_BASE and ctx.state.base_image:
+        var d_found = _find_decl_info_by_name_in_scope(
+            ctx, scope, String("Deinitable")
+        )
+        ref img = ctx.state.base_image.value()
+        var s_rec_opt = img.decl_record(sym.base_decl_idx)
+        if not s_rec_opt:
+            return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE, s_head)
+        var s_rec = s_rec_opt.value()
+        if s_rec.kind == CoreDeclKind.TRAIT.code:
+            var single = List[String]()
+            single.append(s_head)
+            return _resolve_trait_composition_deinitability(ctx, scope, single)
+        if (
+            s_rec.kind != CoreDeclKind.STRUCT.code
+            and s_rec.kind != CoreDeclKind.ENUM.code
+            and s_rec.kind != CoreDeclKind.UNION.code
+        ):
+            return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE, s_head)
+        if d_found[0] and d_found[0].value().source_kind == SYMBOL_ORIGIN_BASE:
+            var base_res = _check_base_decl_conforms(
+                img, sym.base_decl_idx, d_found[0].value().base_decl_idx
+            )
+            if base_res.is_conforms():
+                return DeinitabilityInfo(
+                    DeinitabilityKind.TRIVIAL_OR_IMPLICIT, s_head
+                )
+            if base_res.is_does_not_conform():
+                return DeinitabilityInfo(
+                    DeinitabilityKind.LINEAR_UNCONDITIONAL, s_head
+                )
+    return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE, s_head)

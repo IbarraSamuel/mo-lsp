@@ -42,6 +42,7 @@ from mo_v4.lifetimes.init_deinit import (
     LIFE_FLAG_DEPENDS_INDET,
     LIFE_FLAG_EXPLICIT_DEINIT,
     LIFE_FLAG_HAS_INIT,
+    LIFE_FLAG_IMPLICIT_DROP,
     LIFE_FLAG_NO_INIT,
     SlotLifeState,
     VarLifeMeta,

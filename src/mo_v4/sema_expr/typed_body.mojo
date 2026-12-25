@@ -309,6 +309,7 @@ comptime LIFE_FLAG_NO_INIT: UInt8 = UInt8(1 << 3)
 comptime LIFE_FLAG_DEPENDS_INDET: UInt8 = UInt8(1 << 4)
 comptime LIFE_FLAG_INFINITE_LOOP: UInt8 = UInt8(1 << 5)
 comptime LIFE_FLAG_TRY_HAS_FINALLY: UInt8 = UInt8(1 << 6)
+comptime LIFE_FLAG_IMPLICIT_DROP: UInt8 = UInt8(1 << 7)
 
 # Mirror of `mo_v4.lifetimes.init_deinit.DestroyMode` codes.
 comptime BODY_DESTROY_TRIVIAL: UInt8 = UInt8(0)
@@ -336,6 +337,7 @@ struct BodyFieldMeta(Copyable, Movable):
     var destroy_mode: UInt8
     var custom_else_message: Optional[String]
     var initially_initialized: Bool
+    var field_type_name: String
 
     def __init__(
         out self,
@@ -343,11 +345,13 @@ struct BodyFieldMeta(Copyable, Movable):
         destroy_mode: UInt8 = BODY_DESTROY_TRIVIAL,
         custom_else_message: Optional[String] = None,
         initially_initialized: Bool = False,
+        field_type_name: String = "",
     ):
         self.name = name
         self.destroy_mode = destroy_mode
         self.custom_else_message = custom_else_message.copy()
         self.initially_initialized = initially_initialized
+        self.field_type_name = field_type_name
 
 
 struct BodyVarMeta(Copyable, Movable):
@@ -359,9 +363,15 @@ struct BodyVarMeta(Copyable, Movable):
     var destroy_mode: UInt8
     var custom_else_message: Optional[String]
     var deinit_methods: List[String]
+    var deinit_method_has_args: List[Bool]
+    var deinit_method_offsets: List[UInt32]
+    var deinit_method_lens: List[UInt32]
     var fields: List[BodyFieldMeta]
     var initially_initialized: Bool
     var is_linear_obligation: Bool
+    var is_conditional_deinitable: Bool
+    var is_trait_bound: Bool
+    var is_unnamed_target: Bool
     var is_indeterminate: Bool
     var decl_offset: UInt32
     var decl_len: UInt32
@@ -380,6 +390,12 @@ struct BodyVarMeta(Copyable, Movable):
         is_indeterminate: Bool = False,
         decl_offset: UInt32 = UInt32(0),
         decl_len: UInt32 = UInt32(0),
+        deinit_method_has_args: List[Bool] = List[Bool](),
+        deinit_method_offsets: List[UInt32] = List[UInt32](),
+        deinit_method_lens: List[UInt32] = List[UInt32](),
+        is_conditional_deinitable: Bool = False,
+        is_trait_bound: Bool = False,
+        is_unnamed_target: Bool = False,
     ):
         self.name = name
         self.decl_id = decl_id
@@ -387,11 +403,17 @@ struct BodyVarMeta(Copyable, Movable):
         self.destroy_mode = destroy_mode
         self.custom_else_message = custom_else_message.copy()
         self.deinit_methods = deinit_methods.copy()
+        self.deinit_method_has_args = deinit_method_has_args.copy()
+        self.deinit_method_offsets = deinit_method_offsets.copy()
+        self.deinit_method_lens = deinit_method_lens.copy()
         self.fields = fields.copy()
         self.initially_initialized = initially_initialized
         self.is_linear_obligation = (
             is_linear_obligation or destroy_mode == BODY_DESTROY_LINEAR
         )
+        self.is_conditional_deinitable = is_conditional_deinitable
+        self.is_trait_bound = is_trait_bound
+        self.is_unnamed_target = is_unnamed_target
         self.is_indeterminate = is_indeterminate
         self.decl_offset = decl_offset
         self.decl_len = decl_len

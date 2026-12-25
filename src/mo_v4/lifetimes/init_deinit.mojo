@@ -46,6 +46,7 @@ comptime LIFE_FLAG_EXPLICIT_DEINIT: UInt8 = UInt8(1 << 1)
 comptime LIFE_FLAG_HAS_INIT: UInt8 = UInt8(1 << 2)
 comptime LIFE_FLAG_NO_INIT: UInt8 = UInt8(1 << 3)
 comptime LIFE_FLAG_DEPENDS_INDET: UInt8 = UInt8(1 << 4)
+comptime LIFE_FLAG_IMPLICIT_DROP: UInt8 = UInt8(1 << 7)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -305,6 +306,7 @@ struct FieldLifeMeta(Copyable, Movable):
     var destroy_mode: DestroyMode
     var custom_else_message: Optional[String]
     var initially_initialized: Bool
+    var field_type_name: String
 
     def __init__(
         out self,
@@ -312,11 +314,13 @@ struct FieldLifeMeta(Copyable, Movable):
         destroy_mode: DestroyMode = DestroyMode.TRIVIAL,
         custom_else_message: Optional[String] = None,
         initially_initialized: Bool = False,
+        field_type_name: String = "",
     ):
         self.name = name
         self.destroy_mode = destroy_mode
         self.custom_else_message = custom_else_message.copy()
         self.initially_initialized = initially_initialized
+        self.field_type_name = field_type_name
 
 
 struct VarLifeMeta(Copyable, Movable):
@@ -328,9 +332,14 @@ struct VarLifeMeta(Copyable, Movable):
     var destroy_mode: DestroyMode
     var custom_else_message: Optional[String]
     var deinit_methods: List[String]
+    var deinit_method_has_args: List[Bool]
+    var deinit_method_spans: List[TextSpan]
     var fields: List[FieldLifeMeta]
     var initially_initialized: Bool
     var is_linear_obligation: Bool
+    var is_conditional_deinitable: Bool
+    var is_trait_bound: Bool
+    var is_unnamed_target: Bool
     var is_indeterminate: Bool
     var decl_span: TextSpan
 
@@ -347,6 +356,11 @@ struct VarLifeMeta(Copyable, Movable):
         is_linear_obligation: Bool = False,
         is_indeterminate: Bool = False,
         decl_span: TextSpan = TextSpan.unknown(),
+        deinit_method_has_args: List[Bool] = List[Bool](),
+        deinit_method_spans: List[TextSpan] = List[TextSpan](),
+        is_conditional_deinitable: Bool = False,
+        is_trait_bound: Bool = False,
+        is_unnamed_target: Bool = False,
     ):
         self.name = name
         self.decl_id = decl_id
@@ -354,11 +368,16 @@ struct VarLifeMeta(Copyable, Movable):
         self.destroy_mode = destroy_mode
         self.custom_else_message = custom_else_message.copy()
         self.deinit_methods = deinit_methods.copy()
+        self.deinit_method_has_args = deinit_method_has_args.copy()
+        self.deinit_method_spans = deinit_method_spans.copy()
         self.fields = fields.copy()
         self.initially_initialized = initially_initialized
         self.is_linear_obligation = (
             is_linear_obligation or destroy_mode.is_linear()
         )
+        self.is_conditional_deinitable = is_conditional_deinitable
+        self.is_trait_bound = is_trait_bound
+        self.is_unnamed_target = is_unnamed_target
         self.is_indeterminate = is_indeterminate
         self.decl_span = decl_span.copy()
 
@@ -418,6 +437,14 @@ struct InitDeinitResult(Copyable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
+def _strip_generic_suffix(tname: String) -> String:
+    var b = tname.as_bytes()
+    for i in range(len(b)):
+        if b[i] == Byte(ord("[")):
+            return String(StringSpan(unsafe_from_utf8=b[0:i]))
+    return tname
+
+
 struct _SlotInfo(Copyable, Movable):
     var name: String
     var decl_id: DeclId
@@ -425,15 +452,27 @@ struct _SlotInfo(Copyable, Movable):
     var destroy_mode: DestroyMode
     var custom_else_message: Optional[String]
     var deinit_methods: List[String]
+    var deinit_method_has_args: List[Bool]
+    var deinit_method_spans: List[TextSpan]
     var start_bit: Int
     var end_bit: Int
     var field_names: List[String]
     var field_modes: List[DestroyMode]
     var field_else_msgs: List[Optional[String]]
+    var field_type_names: List[String]
     var field_init_on_entry: List[Bool]
+    # Hierarchical contiguous leaf ranges (mirrors `ValueRef::getSubfield`,
+    # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:4053).
+    var path_names: List[String]
+    var path_ranges: List[Tuple[Int, Int]]
+    var path_to_idx: Dict[String, Int]
     var init_on_entry: Bool
     var is_linear_obligation: Bool
+    var is_conditional_deinitable: Bool
+    var is_trait_bound: Bool
+    var is_unnamed_target: Bool
     var is_indeterminate: Bool
+    var fields_truncated: Bool
     var decl_span: TextSpan
 
     def __init__(out self, meta: VarLifeMeta, start_bit: Int):
@@ -443,34 +482,80 @@ struct _SlotInfo(Copyable, Movable):
         self.destroy_mode = meta.destroy_mode
         self.custom_else_message = meta.custom_else_message.copy()
         self.deinit_methods = meta.deinit_methods.copy()
+        self.deinit_method_has_args = meta.deinit_method_has_args.copy()
+        self.deinit_method_spans = meta.deinit_method_spans.copy()
         self.start_bit = start_bit
+        self.end_bit = start_bit
         self.field_names = List[String]()
         self.field_modes = List[DestroyMode]()
         self.field_else_msgs = List[Optional[String]]()
+        self.field_type_names = List[String]()
         self.field_init_on_entry = List[Bool]()
+        self.path_names = List[String]()
+        self.path_ranges = List[Tuple[Int, Int]]()
+        self.path_to_idx = Dict[String, Int]()
         self.init_on_entry = meta.initially_initialized
         self.is_linear_obligation = meta.is_linear_obligation
+        self.is_conditional_deinitable = meta.is_conditional_deinitable
+        self.is_trait_bound = meta.is_trait_bound
+        self.is_unnamed_target = meta.is_unnamed_target
         self.is_indeterminate = meta.is_indeterminate
+        self.fields_truncated = False
         self.decl_span = meta.decl_span.copy()
         if len(meta.fields) == 0:
             self.end_bit = start_bit + 1
         else:
             for i in range(len(meta.fields)):
-                self.field_names.append(meta.fields[i].name)
+                var fnm = meta.fields[i].name
+                if fnm == "__mo_v4_fields_truncated__":
+                    self.fields_truncated = True
+                    continue
+                var bit = self.end_bit
+                self.field_names.append(fnm)
                 self.field_modes.append(meta.fields[i].destroy_mode)
                 self.field_else_msgs.append(
                     meta.fields[i].custom_else_message.copy()
                 )
+                self.field_type_names.append(meta.fields[i].field_type_name)
                 self.field_init_on_entry.append(
                     meta.fields[i].initially_initialized
                     or meta.initially_initialized
                 )
-            self.end_bit = start_bit + len(meta.fields)
+                self._record_path_bit(fnm, bit)
+                # Register every dot-prefix (e.g. `a` for `a.x` & `a.y`,
+                # `o.x` for `o.x.q`) with the merged contiguous leaf range.
+                var fb = fnm.as_bytes()
+                for pi in range(len(fb)):
+                    if fb[pi] == Byte(ord(".")):
+                        var prefix = String(StringSpan(unsafe_from_utf8=fb[0:pi]))
+                        self._record_path_bit(prefix, bit)
+                self.end_bit += 1
+            if self.end_bit == start_bit:
+                self.end_bit = start_bit + 1
+
+    def _record_path_bit(mut self, path: String, bit: Int):
+        if path.byte_length() == 0:
+            return
+        if case .some(pidx) = self.path_to_idx.find(path):
+            var cur = self.path_ranges[pidx]
+            var lo = bit if bit < cur[0] else cur[0]
+            var hi = (bit + 1) if (bit + 1) > cur[1] else cur[1]
+            self.path_ranges[pidx] = (lo, hi)
+        else:
+            var pidx = len(self.path_names)
+            self.path_names.append(path)
+            self.path_ranges.append((bit, bit + 1))
+            self.path_to_idx[path] = pidx
 
     def find_field(self, field_name: String) -> Int:
         for i in range(len(self.field_names)):
             if self.field_names[i] == field_name:
                 return i
+        return -1
+
+    def find_path(self, path: String) -> Int:
+        if case .some(pidx) = self.path_to_idx.find(path):
+            return pidx
         return -1
 
     def range_for_field(self, field_idx: Int) -> Tuple[Int, Int]:
@@ -479,11 +564,53 @@ struct _SlotInfo(Copyable, Movable):
             return (b, b + 1)
         return (self.start_bit, self.end_bit)
 
+    def range_for_place(self, place: _PlaceRef) -> Tuple[Int, Int]:
+        if place.path_idx >= 0 and place.path_idx < len(self.path_ranges):
+            return self.path_ranges[place.path_idx]
+        return self.range_for_field(place.field_idx)
+
+    def place_path_str(self, place: _PlaceRef) -> String:
+        if place.path_idx >= 0 and place.path_idx < len(self.path_names):
+            return self.path_names[place.path_idx]
+        if place.field_idx >= 0 and place.field_idx < len(self.field_names):
+            return self.field_names[place.field_idx]
+        return String("")
+
+    def extend_place(self, base: _PlaceRef, field_name: String) -> _PlaceRef:
+        if field_name.byte_length() == 0:
+            return _PlaceRef(base.slot_idx, base.field_idx, base.path_idx, True)
+        if base.is_opaque_subfield:
+            return base
+        var bpath = self.place_path_str(base)
+        var full = (
+            (bpath + "." + field_name)
+            if bpath.byte_length() > 0
+            else field_name
+        )
+        var pidx = self.find_path(full)
+        if pidx >= 0:
+            var rng = self.path_ranges[pidx]
+            var fidx = (rng[0] - self.start_bit) if rng[1] == rng[0] + 1 else -1
+            return _PlaceRef(base.slot_idx, fidx, pidx, False)
+        return _PlaceRef(base.slot_idx, base.field_idx, base.path_idx, True)
+
 
 @fieldwise_init
 struct _PlaceRef(Equatable, TrivialRegisterPassable):
     var slot_idx: Int
-    var field_idx: Int  # -1 for whole variable
+    var field_idx: Int  # -1 for whole variable or multi-leaf prefix
+    var path_idx: Int  # -1 when not referencing a `path_names` entry
+    var is_opaque_subfield: Bool  # Unknown nested subfield: reads parent, never clobbers/moves parent
+
+    @staticmethod
+    @always_inline
+    def invalid() -> Self:
+        return Self(-1, -1, -1, False)
+
+    @staticmethod
+    @always_inline
+    def make(slot_idx: Int, field_idx: Int = -1) -> Self:
+        return Self(slot_idx, field_idx, -1, False)
 
     @always_inline
     def is_valid(self) -> Bool:
@@ -570,17 +697,16 @@ def _resolve_sym_place(
     name_to_slot: Dict[String, Int],
 ) -> _PlaceRef:
     if not sym.is_valid():
-        return _PlaceRef(-1, -1)
+        return _PlaceRef.invalid()
     var raw = body.ir.resolve_str(sym)
     if raw.byte_length() == 0:
-        return _PlaceRef(-1, -1)
+        return _PlaceRef.invalid()
     var parts = _split_var_field(raw)
     if case .some(sidx) = name_to_slot.find(parts[0]):
         if parts[1].byte_length() > 0:
-            var fidx = slots[sidx].find_field(parts[1])
-            return _PlaceRef(sidx, fidx)
-        return _PlaceRef(sidx, -1)
-    return _PlaceRef(-1, -1)
+            return slots[sidx].extend_place(_PlaceRef.make(sidx, -1), parts[1])
+        return _PlaceRef.make(sidx, -1)
+    return _PlaceRef.invalid()
 
 
 def _resolve_dotted_sym_place(
@@ -590,7 +716,7 @@ def _resolve_dotted_sym_place(
     name_to_slot: Dict[String, Int],
 ) -> _PlaceRef:
     if not sym.is_valid():
-        return _PlaceRef(-1, -1)
+        return _PlaceRef.invalid()
     var raw = body.ir.resolve_str(sym)
     var bs = raw.as_bytes()
     var has_dot = False
@@ -599,7 +725,7 @@ def _resolve_dotted_sym_place(
             has_dot = True
             break
     if not has_dot:
-        return _PlaceRef(-1, -1)
+        return _PlaceRef.invalid()
     return _resolve_sym_place(sym, body, slots, name_to_slot)
 
 
@@ -607,10 +733,10 @@ def _resolve_value_place(
     vid: ValueId, val_to_place: Dict[UInt32, _PlaceRef]
 ) -> _PlaceRef:
     if not vid.is_valid():
-        return _PlaceRef(-1, -1)
+        return _PlaceRef.invalid()
     if case .some(p) = val_to_place.find(vid.raw):
         return p
-    return _PlaceRef(-1, -1)
+    return _PlaceRef.invalid()
 
 
 def _resolve_op_target(
@@ -626,7 +752,46 @@ def _resolve_op_target(
         return by_sym
     if len(operands) > 0:
         return _resolve_value_place(operands[0], val_to_place)
-    return _PlaceRef(-1, -1)
+    return _PlaceRef.invalid()
+
+
+def _resolve_setattr_target(
+    op_ref: CfgOpRef,
+    operands: List[ValueId],
+    body: TypedBody,
+    slots: List[_SlotInfo],
+    name_to_slot: Dict[String, Int],
+    val_to_place: Dict[UInt32, _PlaceRef],
+) -> _PlaceRef:
+    """Resolve target of `LIT_STORE` / `LIT_SETATTR`, honoring `name_sym` on `LIT_SETATTR`."""
+    if op_ref.kind == CoreOpKind.LIT_SETATTR:
+        if len(operands) >= 2:
+            var base = _resolve_value_place(operands[0], val_to_place)
+            if base.is_valid():
+                if op_ref.name_sym.is_valid():
+                    var fnm = body.ir.resolve_str(op_ref.name_sym)
+                    return slots[base.slot_idx].extend_place(base, fnm)
+                return base
+            if op_ref.name_sym.is_valid():
+                return _resolve_sym_place(
+                    op_ref.name_sym, body, slots, name_to_slot
+                )
+            return _PlaceRef.invalid()
+        if op_ref.name_sym.is_valid():
+            return _resolve_sym_place(
+                op_ref.name_sym, body, slots, name_to_slot
+            )
+        if len(operands) == 1:
+            return _resolve_value_place(operands[0], val_to_place)
+        return _PlaceRef.invalid()
+    # `LIT_STORE`.
+    if len(operands) >= 2:
+        return _resolve_value_place(operands[0], val_to_place)
+    if op_ref.name_sym.is_valid():
+        return _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
+    if len(operands) == 1:
+        return _resolve_value_place(operands[0], val_to_place)
+    return _PlaceRef.invalid()
 
 
 def _build_place_map_and_write_only_refs(
@@ -658,20 +823,17 @@ def _build_place_map_and_write_only_refs(
                 if p.is_valid() and res_v.is_valid():
                     val_to_place[res_v.raw] = p
             elif op_ref.kind == CoreOpKind.LIT_GETATTR:
-                var p = _PlaceRef(-1, -1)
+                var p = _PlaceRef.invalid()
                 if len(operands) > 0:
                     var base = _resolve_value_place(operands[0], val_to_place)
                     if base.is_valid():
-                        if base.field_idx >= 0:
-                            # Nested projection (e.g. `self._table._len` or `self.b.a`):
-                            # preserve the enclosing field place instead of searching
-                            # the root slot's field table (which widens to whole-slot
-                            # on miss or aliases a sibling field on name collision).
-                            p = base
-                        elif op_ref.name_sym.is_valid():
+                        if op_ref.name_sym.is_valid():
                             var fnm = body.ir.resolve_str(op_ref.name_sym)
-                            var fidx = slots[base.slot_idx].find_field(fnm)
-                            p = _PlaceRef(base.slot_idx, fidx)
+                            p = slots[base.slot_idx].extend_place(base, fnm)
+                        else:
+                            p = _PlaceRef(
+                                base.slot_idx, base.field_idx, base.path_idx, True
+                            )
                 else:
                     p = _resolve_dotted_sym_place(
                         op_ref.name_sym, body, slots, name_to_slot
@@ -722,6 +884,11 @@ def _build_place_map_and_write_only_refs(
 
 def _place_label(slots: List[_SlotInfo], place: _PlaceRef) -> String:
     ref s = slots[place.slot_idx]
+    if place.path_idx >= 0 and place.path_idx < len(s.path_names):
+        var out = s.name
+        out += "."
+        out += s.path_names[place.path_idx]
+        return out^
     if place.field_idx >= 0 and place.field_idx < len(s.field_names):
         var out = s.name
         out += "."
@@ -776,12 +943,61 @@ def _check_place_readable(
     depends_on_indet: Bool,
     mut res: InitDeinitResult,
     emit_diags: Bool,
-):
+) -> Bool:
     if not emit_diags or not place.is_valid():
-        return
+        return False
     ref s = slots[place.slot_idx]
     var indet = depends_on_indet or s.is_indeterminate
-    var rng = s.range_for_field(place.field_idx)
+    if (
+        place.is_opaque_subfield
+        and s.fields_truncated
+        and place.field_idx < 0
+        and place.path_idx < 0
+    ):
+        if s.end_bit <= s.start_bit:
+            return False
+        var uniform_st = state.state_at(s.start_bit)
+        if uniform_st == SlotLifeState.INIT:
+            return False
+        for b in range(s.start_bit + 1, s.end_bit):
+            if state.state_at(b) != uniform_st:
+                return False
+        # All tracked bits are uniformly MOVED, DEINITED, or UNINIT (whole-object
+        # state). Emit one whole-slot diagnostic using `s.name` (not `self.f0`).
+        var notes = List[DiagNote]()
+        if s.decl_span.file_path.byte_length() > 0:
+            notes.append(
+                DiagNote(String("'") + s.name + "' declared here", s.decl_span)
+            )
+        if uniform_st == SlotLifeState.MOVED:
+            _emit_life_diag(
+                res,
+                String("E_USE_AFTER_MOVE"),
+                String("use of uninitialized value '") + s.name + "'",
+                span,
+                notes,
+                indet,
+            )
+        elif uniform_st == SlotLifeState.DEINITED:
+            _emit_life_diag(
+                res,
+                String("E_USE_AFTER_MOVE"),
+                String("use of destroyed value '") + s.name + "'",
+                span,
+                notes,
+                indet,
+            )
+        else:
+            _emit_life_diag(
+                res,
+                String("E_USE_UNINIT"),
+                String("use of uninitialized value '") + s.name + "'",
+                span,
+                notes,
+                indet,
+            )
+        return True
+    var rng = s.range_for_place(place)
     for b in range(rng[0], rng[1]):
         var st = state.state_at(b)
         if st == SlotLifeState.INIT:
@@ -793,10 +1009,11 @@ def _check_place_readable(
                 DiagNote(String("'") + s.name + "' declared here", s.decl_span)
             )
         if st == SlotLifeState.MOVED:
+            # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:2893-2901
             _emit_life_diag(
                 res,
                 String("E_USE_AFTER_MOVE"),
-                String("use of moved value '") + lbl + "'",
+                String("use of uninitialized value '") + lbl + "'",
                 span,
                 notes,
                 indet,
@@ -820,7 +1037,8 @@ def _check_place_readable(
                 notes,
                 indet,
             )
-        return
+        return True
+    return False
 
 
 def _emit_linear_abandoned(
@@ -836,37 +1054,78 @@ def _emit_linear_abandoned(
     ref s = slots[slot_idx]
     var indet = depends_on_indet or s.is_indeterminate
     var custom_msg = s.custom_else_message.copy()
-    var label = _place_label(slots, _PlaceRef(slot_idx, field_idx))
+    var label = _place_label(slots, _PlaceRef.make(slot_idx, field_idx))
     if field_idx >= 0 and field_idx < len(s.field_else_msgs):
-        if case .some(ref fmsg) = s.field_else_msgs[field_idx]:
-            custom_msg = Optional(fmsg)
-    var msg = String("'") + label + "' abandoned without being explicitly destroyed: "
+        custom_msg = s.field_else_msgs[field_idx].copy()
+    var msg = (
+        String("value abandoned without being explicitly destroyed: ")
+        if s.is_unnamed_target and field_idx < 0
+        else (String("'") + label + "' abandoned without being explicitly destroyed: ")
+    )
     var notes = List[DiagNote]()
     if case .some(ref cmsg) = custom_msg:
         msg += cmsg
     else:
-        var tname = s.type_name if s.type_name.byte_length() > 0 else s.name
-        msg += "type '"
-        msg += tname
-        msg += "' does not conform to 'Deinitable'"
-        # upstream: CheckLifetimes.cpp:4085-4107
-        for mi in range(len(s.deinit_methods)):
-            var mname = s.deinit_methods[mi]
-            notes.append(
-                DiagNote(
-                    String("call '")
-                    + mname
-                    + "()' to explicitly destroy '"
-                    + tname
-                    + "'",
-                    s.decl_span,
+        var raw_tname = s.type_name if s.type_name.byte_length() > 0 else s.name
+        if field_idx >= 0 and field_idx < len(s.field_type_names):
+            if s.field_type_names[field_idx].byte_length() > 0:
+                raw_tname = s.field_type_names[field_idx]
+        var tname = _strip_generic_suffix(raw_tname)
+        if s.is_trait_bound and field_idx < 0:
+            # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:5550-5556
+            msg += "unhandled explicitly destroyed type '"
+            msg += tname
+            msg += "'"
+        elif s.is_conditional_deinitable and field_idx < 0:
+            # upstream: Mojo/lib/LITDialect/LITOps.cpp:1243-1254
+            msg += "type '"
+            msg += tname
+            msg += "' does not conditionally conform to 'Deinitable' for these parameters"
+        else:
+            # upstream: Mojo/lib/LITDialect/LITOps.cpp:1243-1254
+            msg += "type '"
+            msg += tname
+            msg += "' does not conform to 'Deinitable' and must be explicitly destroyed"
+        # upstream: CheckLifetimes.cpp:4085-4107, 4149-4150
+        if field_idx < 0 and not s.is_trait_bound:
+            for mi in range(len(s.deinit_methods)):
+                var mname = s.deinit_methods[mi]
+                var has_extra = (
+                    mi < len(s.deinit_method_has_args)
+                    and s.deinit_method_has_args[mi]
                 )
-            )
+                var arg_sig = String("(...)") if has_extra else String("()")
+                var mspan = (
+                    s.deinit_method_spans[mi].copy()
+                    if (
+                        mi < len(s.deinit_method_spans)
+                        and s.deinit_method_spans[mi].file_path.byte_length() > 0
+                    )
+                    else s.decl_span.copy()
+                )
+                notes.append(
+                    DiagNote(
+                        String("call '")
+                        + mname
+                        + arg_sig
+                        + "' to explicitly destroy '"
+                        + tname
+                        + "'",
+                        mspan,
+                    )
+                )
     if on_throw_edge:
         # upstream: CheckLifetimes.cpp:4160-4161
         notes.append(
             DiagNote(
                 String("value was not consumed when an error is thrown"), span
+            )
+        )
+    if s.is_trait_bound and field_idx < 0:
+        # upstream: CheckLifetimes.cpp:4166-4172
+        notes.append(
+            DiagNote(
+                String("consider adding trait conformance to Deinitable"), span
             )
         )
     _emit_life_diag(
@@ -888,12 +1147,20 @@ def _check_deinit_op(
     depends_on_indet: Bool,
     mut res: InitDeinitResult,
     emit_diags: Bool,
+    is_implicit: Bool = False,
 ):
     if not place.is_valid():
         return
+    if place.is_opaque_subfield:
+        return
     ref s = slots[place.slot_idx]
     var indet = depends_on_indet or s.is_indeterminate
-    var rng = s.range_for_field(place.field_idx)
+    var rng = s.range_for_place(place)
+    if is_implicit:
+        for b in range(rng[0], rng[1]):
+            if state.is_may_live(b):
+                state.mark_deinited(b)
+        return
     if emit_diags:
         for b in range(rng[0], rng[1]):
             var st = state.state_at(b)
@@ -955,6 +1222,7 @@ def _handle_exit_slot_cleanup(
     depends_on_indet: Bool,
     mut res: InitDeinitResult,
     emit_diags: Bool,
+    is_empty_implicit_exit: Bool = False,
 ):
     for si in range(len(slots)):
         ref s = slots[si]
@@ -973,8 +1241,23 @@ def _handle_exit_slot_cleanup(
 
         if all_live and s.destroy_mode.is_linear():
             if emit_diags:
+                var is_temp_slot = (
+                    s.is_unnamed_target
+                    or s.name == "(expression temporary)"
+                    or s.name == "(call result)"
+                    or s.name.startswith("__lin_tmp_")
+                )
+                var lin_span = (
+                    s.decl_span.copy()
+                    if (
+                        (is_empty_implicit_exit or is_temp_slot)
+                        and not on_throw_edge
+                        and s.decl_span.file_path.byte_length() > 0
+                    )
+                    else span.copy()
+                )
                 _emit_linear_abandoned(
-                    slots, si, -1, span, on_throw_edge, depends_on_indet, res
+                    slots, si, -1, lin_span, on_throw_edge, depends_on_indet, res
                 )
             state.mark_range_deinited(s.start_bit, s.end_bit)
             continue
@@ -1043,11 +1326,20 @@ def _handle_exit_slot_cleanup(
             var is_cond = not state.is_init(b)
             if fmode.is_linear() or (s.is_linear_obligation and fidx < 0):
                 if emit_diags:
+                    var lin_span = (
+                        s.decl_span.copy()
+                        if (
+                            is_empty_implicit_exit
+                            and not on_throw_edge
+                            and s.decl_span.file_path.byte_length() > 0
+                        )
+                        else span.copy()
+                    )
                     _emit_linear_abandoned(
                         slots,
                         si,
                         fidx,
-                        span,
+                        lin_span,
                         on_throw_edge,
                         depends_on_indet,
                         res,
@@ -1132,7 +1424,7 @@ def _compute_op_used_bits(
         )
         if is_addr_only:
             return used^
-        var p = _PlaceRef(-1, -1)
+        var p = _PlaceRef.invalid()
         if k == CoreOpKind.LIT_REF:
             p = _resolve_sym_place(op_ref.name_sym, body, slots, name_to_slot)
             if not p.is_valid() and res_v.is_valid():
@@ -1145,7 +1437,7 @@ def _compute_op_used_bits(
                     op_ref.name_sym, body, slots, name_to_slot
                 )
         if p.is_valid():
-            var r = slots[p.slot_idx].range_for_field(p.field_idx)
+            var r = slots[p.slot_idx].range_for_place(p)
             for b in range(r[0], r[1]):
                 used.append(b)
         return used^
@@ -1154,7 +1446,7 @@ def _compute_op_used_bits(
             op_ref, operands, body, slots, name_to_slot, val_to_place
         )
         if p.is_valid():
-            var r = slots[p.slot_idx].range_for_field(p.field_idx)
+            var r = slots[p.slot_idx].range_for_place(p)
             for b in range(r[0], r[1]):
                 used.append(b)
         return used^
@@ -1162,7 +1454,7 @@ def _compute_op_used_bits(
         for oi in range(len(operands)):
             var p = _resolve_value_place(operands[oi], val_to_place)
             if p.is_valid():
-                var r = slots[p.slot_idx].range_for_field(p.field_idx)
+                var r = slots[p.slot_idx].range_for_place(p)
                 for b in range(r[0], r[1]):
                     used.append(b)
         if len(operands) == 0 and op_ref.name_sym.is_valid():
@@ -1170,7 +1462,7 @@ def _compute_op_used_bits(
                 op_ref.name_sym, body, slots, name_to_slot
             )
             if p.is_valid():
-                var r = slots[p.slot_idx].range_for_field(p.field_idx)
+                var r = slots[p.slot_idx].range_for_place(p)
                 for b in range(r[0], r[1]):
                     used.append(b)
         return used^
@@ -1231,22 +1523,16 @@ def _compute_backward_liveness(
                 var p = _resolve_sym_place(
                     op_ref.name_sym, body, slots, name_to_slot
                 )
-                if p.is_valid():
-                    var r = slots[p.slot_idx].range_for_field(p.field_idx)
+                if p.is_valid() and not p.is_opaque_subfield:
+                    var r = slots[p.slot_idx].range_for_place(p)
                     for b in range(r[0], r[1]):
                         d[b] = True
             elif op_ref.kind == CoreOpKind.LIT_STORE or op_ref.kind == CoreOpKind.LIT_SETATTR:
-                var p = _PlaceRef(-1, -1)
-                if len(operands) >= 2:
-                    p = _resolve_value_place(operands[0], val_to_place)
-                elif op_ref.name_sym.is_valid():
-                    p = _resolve_sym_place(
-                        op_ref.name_sym, body, slots, name_to_slot
-                    )
-                elif len(operands) == 1:
-                    p = _resolve_value_place(operands[0], val_to_place)
-                if p.is_valid():
-                    var r = slots[p.slot_idx].range_for_field(p.field_idx)
+                var p = _resolve_setattr_target(
+                    op_ref, operands, body, slots, name_to_slot, val_to_place
+                )
+                if p.is_valid() and not p.is_opaque_subfield:
+                    var r = slots[p.slot_idx].range_for_place(p)
                     for b in range(r[0], r[1]):
                         d[b] = True
         live_in.append(li^)
@@ -1336,6 +1622,8 @@ def _transfer_block(
                     last_use_in_block[bit] = oi
 
     var exited = False
+    # Lazily populated only when an error is emitted so valid files pay 0 hash work.
+    var errored_ssa_vals = Set[UInt32]()
     for oi in range(len(blk.ops)):
         var op_ref = blk.ops[oi]
         var flags = UInt8(0)
@@ -1353,19 +1641,22 @@ def _transfer_block(
             if len(operands) > 0:
                 var rhs = _resolve_value_place(operands[0], val_to_place)
                 if rhs.is_valid():
-                    _check_place_readable(
-                        state, slots, rhs, span, indet, res, emit_diags
+                    var rhs_errored = (
+                        len(errored_ssa_vals) > 0
+                        and operands[0].raw in errored_ssa_vals
                     )
-                    if (flags & LIFE_FLAG_CONSUME) != UInt8(0):
-                        var rr = slots[rhs.slot_idx].range_for_field(
-                            rhs.field_idx
+                    if not rhs_errored:
+                        _ = _check_place_readable(
+                            state, slots, rhs, span, indet, res, emit_diags
                         )
+                    if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not rhs.is_opaque_subfield:
+                        var rr = slots[rhs.slot_idx].range_for_place(rhs)
                         state.mark_range_moved(rr[0], rr[1])
             var target = _resolve_sym_place(
                 op_ref.name_sym, body, slots, name_to_slot
             )
-            if target.is_valid():
-                var tr = slots[target.slot_idx].range_for_field(target.field_idx)
+            if target.is_valid() and not target.is_opaque_subfield:
+                var tr = slots[target.slot_idx].range_for_place(target)
                 var has_init = (flags & LIFE_FLAG_HAS_INIT) != UInt8(0) or (
                     (flags & LIFE_FLAG_NO_INIT) == UInt8(0)
                     and len(operands) > 0
@@ -1376,34 +1667,35 @@ def _transfer_block(
                     state.mark_range_uninit(tr[0], tr[1])
 
         elif k == CoreOpKind.LIT_STORE or k == CoreOpKind.LIT_SETATTR:
-            var target = _PlaceRef(-1, -1)
-            var rhs = _PlaceRef(-1, -1)
+            var target = _resolve_setattr_target(
+                op_ref, operands, body, slots, name_to_slot, val_to_place
+            )
+            var rhs = _PlaceRef.invalid()
+            var rhs_vid = ValueId.INVALID
             if len(operands) >= 2:
-                target = _resolve_value_place(operands[0], val_to_place)
+                rhs_vid = operands[1]
                 rhs = _resolve_value_place(operands[1], val_to_place)
             elif op_ref.name_sym.is_valid() and len(operands) == 1:
-                target = _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
-                )
+                rhs_vid = operands[0]
                 rhs = _resolve_value_place(operands[0], val_to_place)
-            elif op_ref.name_sym.is_valid():
-                target = _resolve_sym_place(
-                    op_ref.name_sym, body, slots, name_to_slot
-                )
-            elif len(operands) == 1:
-                target = _resolve_value_place(operands[0], val_to_place)
 
             if rhs.is_valid():
-                _check_place_readable(
-                    state, slots, rhs, span, indet, res, emit_diags
+                var rhs_errored = (
+                    len(errored_ssa_vals) > 0
+                    and rhs_vid.is_valid()
+                    and rhs_vid.raw in errored_ssa_vals
                 )
-                if (flags & LIFE_FLAG_CONSUME) != UInt8(0):
-                    var rr = slots[rhs.slot_idx].range_for_field(rhs.field_idx)
+                if not rhs_errored:
+                    _ = _check_place_readable(
+                        state, slots, rhs, span, indet, res, emit_diags
+                    )
+                if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not rhs.is_opaque_subfield:
+                    var rr = slots[rhs.slot_idx].range_for_place(rhs)
                     state.mark_range_moved(rr[0], rr[1])
 
-            if target.is_valid():
+            if target.is_valid() and not target.is_opaque_subfield:
                 ref ts = slots[target.slot_idx]
-                var tr = ts.range_for_field(target.field_idx)
+                var tr = ts.range_for_place(target)
                 # Overwriting a live linear value abandons the previous value.
                 if emit_diags and state.is_any_may_live(tr[0], tr[1]):
                     var is_lin = ts.destroy_mode.is_linear()
@@ -1424,7 +1716,14 @@ def _transfer_block(
                 state.mark_range_init(tr[0], tr[1])
 
         elif k == CoreOpKind.LIT_REF or k == CoreOpKind.LIT_GETATTR:
-            var target = _PlaceRef(-1, -1)
+            var target = _PlaceRef.invalid()
+            var base_errored = (
+                k == CoreOpKind.LIT_GETATTR
+                and len(errored_ssa_vals) > 0
+                and len(operands) > 0
+                and operands[0].is_valid()
+                and operands[0].raw in errored_ssa_vals
+            )
             if k == CoreOpKind.LIT_REF:
                 target = _resolve_sym_place(
                     op_ref.name_sym, body, slots, name_to_slot
@@ -1436,47 +1735,68 @@ def _transfer_block(
                     target = _resolve_dotted_sym_place(
                         op_ref.name_sym, body, slots, name_to_slot
                     )
-            if target.is_valid():
+            if base_errored:
+                if res_v.is_valid():
+                    errored_ssa_vals.add(res_v.raw)
+            elif target.is_valid():
                 if (flags & LIFE_FLAG_EXPLICIT_DEINIT) != UInt8(0):
                     _check_deinit_op(
                         state, slots, target, span, indet, res, emit_diags
                     )
                 elif (flags & LIFE_FLAG_CONSUME) != UInt8(0):
-                    _check_place_readable(
+                    if _check_place_readable(
                         state, slots, target, span, indet, res, emit_diags
-                    )
-                    var tr = slots[target.slot_idx].range_for_field(
-                        target.field_idx
-                    )
-                    state.mark_range_moved(tr[0], tr[1])
+                    ) and res_v.is_valid():
+                        errored_ssa_vals.add(res_v.raw)
+                    if not target.is_opaque_subfield:
+                        var tr = slots[target.slot_idx].range_for_place(target)
+                        state.mark_range_moved(tr[0], tr[1])
                 else:
                     var is_addr_only = (
                         res_v.is_valid() and res_v.raw in pure_addr_vals
                     )
                     if not is_addr_only:
-                        _check_place_readable(
+                        if _check_place_readable(
                             state, slots, target, span, indet, res, emit_diags
-                        )
+                        ) and res_v.is_valid():
+                            errored_ssa_vals.add(res_v.raw)
 
         elif k == CoreOpKind.LIT_LOAD:
             var target = _resolve_op_target(
                 op_ref, operands, body, slots, name_to_slot, val_to_place
             )
+            var base_errored = (
+                len(errored_ssa_vals) > 0
+                and len(operands) > 0
+                and operands[0].is_valid()
+                and operands[0].raw in errored_ssa_vals
+            )
             if target.is_valid():
-                _check_place_readable(
+                if base_errored:
+                    if res_v.is_valid():
+                        errored_ssa_vals.add(res_v.raw)
+                elif _check_place_readable(
                     state, slots, target, span, indet, res, emit_diags
-                )
-                if (flags & LIFE_FLAG_CONSUME) != UInt8(0):
-                    var tr = slots[target.slot_idx].range_for_field(
-                        target.field_idx
-                    )
+                ) and res_v.is_valid():
+                    errored_ssa_vals.add(res_v.raw)
+                if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not target.is_opaque_subfield:
+                    var tr = slots[target.slot_idx].range_for_place(target)
                     state.mark_range_moved(tr[0], tr[1])
 
         elif k == CoreOpKind.LIT_DROP:
             var target = _resolve_op_target(
                 op_ref, operands, body, slots, name_to_slot, val_to_place
             )
-            _check_deinit_op(state, slots, target, span, indet, res, emit_diags)
+            _check_deinit_op(
+                state,
+                slots,
+                target,
+                span,
+                indet,
+                res,
+                emit_diags,
+                (flags & LIFE_FLAG_IMPLICIT_DROP) != UInt8(0),
+            )
 
         elif k == CoreOpKind.LIT_CALL or k == CoreOpKind.POP_CALL:
             var handled = False
@@ -1485,18 +1805,22 @@ def _transfer_block(
                 if not arg_p.is_valid():
                     continue
                 handled = True
+                var arg_errored = (
+                    len(errored_ssa_vals) > 0
+                    and operands[ai].raw in errored_ssa_vals
+                )
                 if (flags & LIFE_FLAG_EXPLICIT_DEINIT) != UInt8(0):
                     _check_deinit_op(
                         state, slots, arg_p, span, indet, res, emit_diags
                     )
                 elif (flags & LIFE_FLAG_CONSUME) != UInt8(0):
-                    _check_place_readable(
-                        state, slots, arg_p, span, indet, res, emit_diags
-                    )
-                    var ar = slots[arg_p.slot_idx].range_for_field(
-                        arg_p.field_idx
-                    )
-                    state.mark_range_moved(ar[0], ar[1])
+                    if not arg_errored:
+                        _ = _check_place_readable(
+                            state, slots, arg_p, span, indet, res, emit_diags
+                        )
+                    if not arg_p.is_opaque_subfield:
+                        var ar = slots[arg_p.slot_idx].range_for_place(arg_p)
+                        state.mark_range_moved(ar[0], ar[1])
             if not handled and op_ref.name_sym.is_valid():
                 var named = _resolve_sym_place(
                     op_ref.name_sym, body, slots, name_to_slot
@@ -1507,13 +1831,12 @@ def _transfer_block(
                             state, slots, named, span, indet, res, emit_diags
                         )
                     elif (flags & LIFE_FLAG_CONSUME) != UInt8(0):
-                        _check_place_readable(
+                        _ = _check_place_readable(
                             state, slots, named, span, indet, res, emit_diags
                         )
-                        var nr = slots[named.slot_idx].range_for_field(
-                            named.field_idx
-                        )
-                        state.mark_range_moved(nr[0], nr[1])
+                        if not named.is_opaque_subfield:
+                            var nr = slots[named.slot_idx].range_for_place(named)
+                            state.mark_range_moved(nr[0], nr[1])
             if (
                 blk.terminator.kind == CfgTerminatorKind.UNREACHABLE
                 and blk.terminator.op_id == op_ref.op_id
@@ -1526,13 +1849,17 @@ def _transfer_block(
                 for ai in range(len(operands)):
                     var rv = _resolve_value_place(operands[ai], val_to_place)
                     if rv.is_valid():
-                        _check_place_readable(
-                            state, slots, rv, span, indet, res, emit_diags
+                        var rv_errored = (
+                            len(errored_ssa_vals) > 0
+                            and operands[ai].raw in errored_ssa_vals
                         )
-                        var rr = slots[rv.slot_idx].range_for_field(
-                            rv.field_idx
-                        )
-                        state.mark_range_moved(rr[0], rr[1])
+                        if not rv_errored:
+                            _ = _check_place_readable(
+                                state, slots, rv, span, indet, res, emit_diags
+                            )
+                        if not rv.is_opaque_subfield:
+                            var rr = slots[rv.slot_idx].range_for_place(rv)
+                            state.mark_range_moved(rr[0], rr[1])
             _handle_exit_slot_cleanup(
                 state,
                 slots,
@@ -1635,7 +1962,8 @@ def _transfer_block(
         var exit_span = _make_span(
             body, blk.terminator.span_start, blk.terminator.span_end, line_index
         )
-        if len(blk.ops) > 0 and exit_span.start_byte == UInt32(0):
+        # Check `blk.terminator.span_start` BEFORE `_make_span` adds `body.anchor_offset`.
+        if len(blk.ops) > 0 and blk.terminator.span_start == UInt32(0):
             var last_op = blk.ops[len(blk.ops) - 1]
             exit_span = _make_span(
                 body, last_op.span_start, last_op.span_end, line_index
@@ -1650,6 +1978,7 @@ def _transfer_block(
             False,
             res,
             emit_diags,
+            len(blk.ops) == 0 and blk.terminator.span_start == UInt32(0),
         )
 
 

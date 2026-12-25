@@ -36,6 +36,8 @@ from mo_v4.sema_infer import (
 from mo_v4.sema_traits import (
     ConformanceResult,
     ConformanceStatus,
+    DeinitabilityInfo,
+    DeinitabilityKind,
     TraitBound,
     WhereClause,
     attr_conforms_to_trait_under_assumptions,
@@ -55,6 +57,7 @@ from mo_v4.sema_traits import (
     parse_where_clause,
     reduce_trait_composition,
     resolve_associated_type,
+    resolve_deinitability,
     satisfies_trait_bound,
     satisfies_trait_bound_by_name,
 )
@@ -592,6 +595,152 @@ def test_m2_2_where_negative_int_comparisons() raises:
     assert_true(check_where_clause(ctx, st, "N < 0", sc).is_indeterminate())
 
 
+def test_c1_deinitability_and_explicit_destroy_empty_msg() raises:
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file(
+        "/ws/lin.mojo",
+        (
+            "struct WhereFalseLinear(Deinitable where False):\n"
+            "    pass\n"
+            "struct NotDeinitableLinear(not Deinitable):\n"
+            "    pass\n"
+            "struct CondDeinitableDefault[cond: Bool](Deinitable where cond):\n"
+            "    pass\n"
+            "struct ContradictedLinear[n: Int](Deinitable where not (n > 0)) where n > 0:\n"
+            "    pass\n"
+            "struct MultilineElse(not Deinitable else (\n"
+            "    \"first \"\n"
+            "    \"second\"\n"
+            ")):\n"
+            "    pass\n"
+            "trait LinearNoMessage:\n"
+            "    pass\n"
+            "@explicit_destroy(\"Use custom_foo_destroy().\")\n"
+            "trait LinearFoo:\n"
+            "    pass\n"
+            "@explicit_destroy(\"Use custom_bar_destroy().\")\n"
+            "trait LinearBar:\n"
+            "    pass\n"
+            "@explicit_destroy(\"\")\n"
+            "trait LinearWithEmptyMessage:\n"
+            "    pass\n"
+        ),
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var img_opt = Optional(_load_std_base_image())
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=img_opt,
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var sc = module_scope(ctx, "lin").unwrap()
+
+    var wf = resolve_deinitability(ctx, sc, "WhereFalseLinear")
+    assert_equal(wf.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+    assert_false(wf.has_custom_message)
+
+    var nd = resolve_deinitability(ctx, sc, "NotDeinitableLinear")
+    assert_equal(nd.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+    assert_false(nd.has_custom_message)
+
+    var ct = resolve_deinitability(ctx, sc, "CondDeinitableDefault[True]")
+    assert_equal(ct.kind, DeinitabilityKind.CONDITIONAL_DEINITABLE)
+
+    var cf = resolve_deinitability(ctx, sc, "CondDeinitableDefault[False]")
+    assert_equal(cf.kind, DeinitabilityKind.LINEAR_CONDITIONAL)
+    assert_true(cf.is_conditional)
+
+    var cs = resolve_deinitability(ctx, sc, "CondDeinitableDefault[T]")
+    assert_equal(cs.kind, DeinitabilityKind.INDETERMINATE)
+
+    var cl = resolve_deinitability(ctx, sc, "ContradictedLinear[1]")
+    assert_equal(cl.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+    assert_false(cl.is_conditional)
+
+    var ml = resolve_deinitability(ctx, sc, "MultilineElse")
+    assert_equal(ml.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+    assert_true(ml.has_custom_message)
+    assert_equal(ml.custom_message, "first second")
+
+    var em = resolve_deinitability(ctx, sc, "LinearWithEmptyMessage")
+    assert_equal(em.kind, DeinitabilityKind.LINEAR_TRAIT)
+    assert_true(em.has_custom_message)
+    assert_equal(em.custom_message, "")
+
+    var fb = resolve_deinitability(ctx, sc, "LinearFoo & LinearBar")
+    assert_equal(fb.kind, DeinitabilityKind.LINEAR_TRAIT)
+    assert_equal(fb.type_name, "LinearBar")
+    assert_equal(fb.custom_message, "Use custom_bar_destroy().")
+
+    var nb = resolve_deinitability(ctx, sc, "LinearNoMessage & LinearBar")
+    assert_equal(nb.kind, DeinitabilityKind.LINEAR_TRAIT)
+    assert_equal(nb.type_name, "LinearBar")
+    assert_equal(nb.custom_message, "Use custom_bar_destroy().")
+
+    if ctx.state.base_image:
+        var coro_sc = module_scope(ctx, "std.builtin._coroutine")
+        if coro_sc.is_known():
+            var cr = resolve_deinitability(ctx, coro_sc.unwrap(), "Coroutine")
+            assert_equal(cr.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+
+
+def test_c1_fix1_explicit_destroy_neg_fallback_and_is_trait() raises:
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file(
+        "/ws/b4a.mojo",
+        (
+            "@explicit_destroy(\"use consume()\")\n"
+            "struct PNotDeinit[N: Int](not Deinitable):\n"
+            "    pass\n"
+            "@explicit_destroy(\"outer\")\n"
+            "struct PNotDeinitElse[N: Int](not Deinitable else \"inner\"):\n"
+            "    pass\n"
+            "struct Dummy:\n"
+            "    pass\n"
+            "trait FooTrait:\n"
+            "    pass\n"
+            "trait BaseDeinit(Deinitable):\n"
+            "    pass\n"
+        ),
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var img_opt = Optional(_load_std_base_image())
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=img_opt,
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+    var sc = module_scope(ctx, "b4a").unwrap()
+
+    var pn = resolve_deinitability(ctx, sc, "PNotDeinit[1]")
+    assert_equal(pn.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+    assert_true(pn.has_custom_message)
+    assert_equal(pn.custom_message, "use consume()")
+    assert_false(pn.is_trait)
+
+    var pne = resolve_deinitability(ctx, sc, "PNotDeinitElse[1]")
+    assert_equal(pne.kind, DeinitabilityKind.LINEAR_UNCONDITIONAL)
+    assert_true(pne.has_custom_message)
+    assert_equal(pne.custom_message, "inner")
+    assert_false(pne.is_trait)
+
+    var dm = resolve_deinitability(ctx, sc, "Dummy")
+    assert_equal(dm.kind, DeinitabilityKind.TRIVIAL_OR_IMPLICIT)
+    assert_false(dm.is_trait)
+
+    var ft = resolve_deinitability(ctx, sc, "FooTrait")
+    assert_equal(ft.kind, DeinitabilityKind.LINEAR_TRAIT)
+    assert_true(ft.is_trait)
+
+    var bd = resolve_deinitability(ctx, sc, "BaseDeinit")
+    assert_equal(bd.kind, DeinitabilityKind.TRIVIAL_OR_IMPLICIT)
+    assert_true(bd.is_trait)
+
+
 def main() raises:
     var runner = TestRunner("sema_traits")
     runner.run("real_std_conformances_and_memoization", test_real_std_conformances_and_memoization)
@@ -601,4 +750,6 @@ def main() raises:
     runner.run("where_clauses_constraints_and_symbolic_indeterminate", test_where_clauses_constraints_and_symbolic_indeterminate)
     runner.run("cycle_safety", test_cycle_safety)
     runner.run("m2_2_where_negative_int_comparisons", test_m2_2_where_negative_int_comparisons)
+    runner.run("c1_deinitability_and_explicit_destroy_empty_msg", test_c1_deinitability_and_explicit_destroy_empty_msg)
+    runner.run("c1_fix1_explicit_destroy_neg_fallback_and_is_trait", test_c1_fix1_explicit_destroy_neg_fallback_and_is_trait)
     runner.finish()

@@ -93,7 +93,16 @@ from mo_v4.sema_overload import (
     resolve_overload_set,
     resolve_overload_set_with_ctx,
 )
-from mo_v4.sema_traits import WhereClause, check_where_clause, parse_where_clause
+from mo_v4.sema_traits import (
+    DeinitabilityInfo,
+    DeinitabilityKind,
+    WhereClause,
+    check_where_clause,
+    conforms_by_name,
+    is_subtrait_by_name,
+    parse_where_clause,
+    resolve_deinitability,
+)
 from mo_v4.sig import (
     ArgSig,
     DeclSignature,
@@ -139,6 +148,21 @@ from mo_v4.sema_expr.conversions import (
     format_type_preserving_aliases,
     format_unknown_decl_error,
 )
+from mo_v4.sema_expr.linear_checks import (
+    DEINIT_CLAUSE_CONDITIONAL,
+    DEINIT_CLAUSE_IMPLICIT,
+    DEINIT_CLAUSE_OPT_OUT,
+    DEINIT_CLAUSE_UNCONDITIONAL,
+    DeinitMethodHint,
+    DeinitableClauseInfo,
+    LinearDiagSpec,
+    emit_linear_diag_spec,
+    format_synth_dtor_field_error,
+    maybe_warn_redundant_transfer,
+    parse_deinitable_clause,
+    parse_explicit_destroy_decorator,
+    validate_explicit_destroy_decl,
+)
 from mo_v4.sema_expr.lint import (
     DecoratorInfo,
     LintConfig,
@@ -169,6 +193,7 @@ from mo_v4.sema_expr.typed_body import (
     LIFE_FLAG_DEPENDS_INDET,
     LIFE_FLAG_EXPLICIT_DEINIT,
     LIFE_FLAG_HAS_INIT,
+    LIFE_FLAG_IMPLICIT_DROP,
     LIFE_FLAG_INFINITE_LOOP,
     LIFE_FLAG_NO_INIT,
     LIFE_FLAG_TRY_HAS_FINALLY,
@@ -272,6 +297,8 @@ struct _ExprVal(Copyable, Movable):
     var explicit_param_texts: List[String]
     var is_mut_unknown: Bool
     var known_non_raising_fn: Bool
+    var is_rvalue: Bool
+    var is_call_result: Bool
 
     def __init__(
         out self,
@@ -308,6 +335,8 @@ struct _ExprVal(Copyable, Movable):
         explicit_param_texts: List[String] = List[String](),
         is_mut_unknown: Bool = False,
         known_non_raising_fn: Bool = False,
+        is_rvalue: Bool = False,
+        is_call_result: Bool = False,
     ):
         self.type_id = type_id
         self.type_name = type_name
@@ -342,6 +371,8 @@ struct _ExprVal(Copyable, Movable):
         self.explicit_param_texts = explicit_param_texts.copy()
         self.is_mut_unknown = is_mut_unknown
         self.known_non_raising_fn = known_non_raising_fn
+        self.is_rvalue = is_rvalue
+        self.is_call_result = is_call_result
 
 
     @staticmethod
@@ -486,13 +517,25 @@ struct _StructLifeInfo(Copyable, Movable):
     var destroy_mode: UInt8
     var custom_else_message: Optional[String]
     var deinit_methods: List[String]
+    var deinit_method_hints: List[DeinitMethodHint]
     var fields: List[Tuple[String, String]]
+    var is_conditional_deinit: Bool
+    var is_trait: Bool
+    var is_parametric: Bool
+    var has_explicit_deinit_def: Bool
+    var deinit_clause_kind: UInt8
 
     def __init__(out self):
         self.destroy_mode = BODY_DESTROY_TRIVIAL
         self.custom_else_message = None
         self.deinit_methods = List[String]()
+        self.deinit_method_hints = List[DeinitMethodHint]()
         self.fields = List[Tuple[String, String]]()
+        self.is_conditional_deinit = False
+        self.is_trait = False
+        self.is_parametric = False
+        self.has_explicit_deinit_def = False
+        self.deinit_clause_kind = DEINIT_CLAUSE_IMPLICIT
 
 
 struct _MemberInfo(Copyable, Movable):
@@ -1811,6 +1854,40 @@ def _split_top_level_commas_expr_str(s: String) -> Tuple[List[String], Bool]:
         if tail.byte_length() > 0:
             out.append(tail)
     return (out^, has_comma)
+
+
+def _split_exact_two_top_level_args(s: String) -> Optional[Tuple[String, String]]:
+    """Split a call argument list into exactly two non-empty top-level args."""
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var comma_pos = -1
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif c == UInt8(ord(",")) and depth == 0:
+            if comma_pos >= 0:
+                return None
+            comma_pos = i
+        i += 1
+    if comma_pos < 0:
+        return None
+    var lhs = _trim(String(s[byte = 0:comma_pos]))
+    var rhs = _trim(String(s[byte = comma_pos + 1 : n]))
+    if lhs.byte_length() == 0 or rhs.byte_length() == 0:
+        return None
+    return (lhs^, rhs^)
 
 
 def _split_top_level_ternary_str(s: String) -> Tuple[String, String, String, Bool]:
@@ -3982,7 +4059,7 @@ struct _TopLevelTypeInfo(Copyable, Movable):
     var decl_id: DeclId
     var is_enum_or_union: Bool
     var gparams: List[Tuple[String, String, UInt32, UInt32]]
-    var deferred_diags: List[Tuple[String, String, UInt32, UInt32]]
+    var deferred_diags: List[LinearDiagSpec]
 
     def __init__(
         out self,
@@ -3992,9 +4069,7 @@ struct _TopLevelTypeInfo(Copyable, Movable):
         gparams: List[Tuple[String, String, UInt32, UInt32]] = List[
             Tuple[String, String, UInt32, UInt32]
         ](),
-        deferred_diags: List[Tuple[String, String, UInt32, UInt32]] = List[
-            Tuple[String, String, UInt32, UInt32]
-        ](),
+        deferred_diags: List[LinearDiagSpec] = List[LinearDiagSpec](),
     ):
         self.tname = tname
         self.decl_id = decl_id
@@ -4062,6 +4137,8 @@ struct FileSemaTables(Copyable, Movable):
     var alias_step_cache: Dict[UInt32, Tuple[String, DeclId]]
     var trait_member_cache: Dict[String, Bool]
     var owner_type_decl_cache: Dict[String, DeclId]
+    var has_any_linear_struct: Bool
+    var deinit_cache: Dict[String, DeinitabilityInfo]
 
     def __init__(
         out self,
@@ -4101,6 +4178,8 @@ struct FileSemaTables(Copyable, Movable):
         self.alias_step_cache = Dict[UInt32, Tuple[String, DeclId]]()
         self.trait_member_cache = Dict[String, Bool]()
         self.owner_type_decl_cache = Dict[String, DeclId]()
+        self.has_any_linear_struct = False
+        self.deinit_cache = Dict[String, DeinitabilityInfo]()
 
     def clear_lookup_caches(mut self):
         self.resolved_sym_cache.clear()
@@ -4109,6 +4188,7 @@ struct FileSemaTables(Copyable, Movable):
         self.alias_step_cache.clear()
         self.trait_member_cache.clear()
         self.owner_type_decl_cache.clear()
+        self.deinit_cache.clear()
 
     def sync_revision(mut self, rev: UInt64):
         if rev != self.synced_rev:
@@ -4327,6 +4407,8 @@ struct _BodyChecker(Deinitable, not Movable):
     var _fn_has_comptime_intrinsic: Bool
     var _active_assumptions: List[WhereClause]
     var _scope_assumption_lens: List[Int]
+    var _pending_deinit_drops: List[String]
+    var _scope_drop_lens: List[Int]
 
     def __init__(
         out self,
@@ -4425,6 +4507,8 @@ struct _BodyChecker(Deinitable, not Movable):
         self._fn_has_comptime_intrinsic = False
         self._active_assumptions = List[WhereClause]()
         self._scope_assumption_lens = List[Int]()
+        self._pending_deinit_drops = List[String]()
+        self._scope_drop_lens = List[Int]()
 
     def _rewrite_ref_to_decl_ref(mut self, vid: ValueId):
         if not vid.is_valid():
@@ -4550,9 +4634,24 @@ struct _BodyChecker(Deinitable, not Movable):
         var d = UInt32(len(self.scopes))
         self.scopes.append(_ScopeFrame(d))
         self._scope_assumption_lens.append(len(self._active_assumptions))
+        self._scope_drop_lens.append(len(self._pending_deinit_drops))
 
     def _pop_scope(mut self):
         if len(self.scopes) > 1:
+            if len(self._scope_drop_lens) > 0:
+                var target_dl = self._scope_drop_lens.pop()
+                while len(self._pending_deinit_drops) > target_dl:
+                    var dnm = self._pending_deinit_drops.pop()
+                    var dsym = self.body.ir.intern_str(dnm)
+                    _ = self._emit_body_op(
+                        self.cur_block,
+                        CoreOp.make(
+                            CoreOpKind.LIT_DROP,
+                            name_sym=dsym,
+                            flags=LIFE_FLAG_IMPLICIT_DROP,
+                        ),
+                        List[ValueId](),
+                    )
             _ = self.scopes.pop()
             if len(self._scope_assumption_lens) > 0:
                 var target_len = self._scope_assumption_lens.pop()
@@ -4922,6 +5021,360 @@ struct _BodyChecker(Deinitable, not Movable):
                     if b.is_param and b.is_comptime and b.type_name.byte_length() > 0:
                         out[b.name_str] = b.type_name
         return out^
+
+    def _find_sli(self, base_name: String) -> Optional[_StructLifeInfo]:
+        if len(self._overlay_struct_life_infos) > 0:
+            if case .some(ref sli) = self._overlay_struct_life_infos.find(base_name):
+                return Optional(sli.copy())
+        if case .some(ref sli) = self.tables_ptr[].local_struct_life_infos.find(base_name):
+            return Optional(sli.copy())
+        return None
+
+    def _resolve_type_deinitability_cached(
+        mut self,
+        mut ctx: ResolverContext,
+        type_name: String,
+    ) -> DeinitabilityInfo:
+        var base = _strip_type_params(type_name)
+        if base.byte_length() == 0:
+            return DeinitabilityInfo(DeinitabilityKind.INDETERMINATE)
+        var is_instantiated = "[" in type_name
+        if not is_instantiated:
+            if case .some(ref cached) = self.tables_ptr[].deinit_cache.find(type_name):
+                return cached.copy()
+        var assumptions = List[String]()
+        for ai in range(len(self._active_assumptions)):
+            var cstr = self._active_assumptions[ai].raw_text
+            if cstr.byte_length() > 0:
+                assumptions.append(cstr)
+        var dinfo = resolve_deinitability(
+            ctx,
+            self.tables_ptr[].scope,
+            type_name,
+            InferenceState(),
+            assumptions,
+        )
+        if not is_instantiated:
+            self.tables_ptr[].deinit_cache[type_name] = dinfo.copy()
+        return dinfo^
+
+    def _unpack_deinit_hints(
+        self, sli: _StructLifeInfo
+    ) -> Tuple[List[String], List[Bool], List[UInt32], List[UInt32]]:
+        var names = List[String](capacity=len(sli.deinit_method_hints))
+        var has_args = List[Bool](capacity=len(sli.deinit_method_hints))
+        var offs = List[UInt32](capacity=len(sli.deinit_method_hints))
+        var lens = List[UInt32](capacity=len(sli.deinit_method_hints))
+        for i in range(len(sli.deinit_method_hints)):
+            ref h = sli.deinit_method_hints[i]
+            names.append(h.name)
+            has_args.append(h.has_extra_args)
+            offs.append(h.decl_offset)
+            lens.append(h.decl_len)
+        return (names^, has_args^, offs^, lens^)
+
+    def _trait_list_refines_deinitable(
+        mut self, mut ctx: ResolverContext, traits: List[String]
+    ) -> Bool:
+        # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:5469-5507
+        var queue = List[String]()
+        var visited = List[String]()
+        for i in range(len(traits)):
+            if traits[i].byte_length() > 0:
+                queue.append(traits[i])
+        var qi = 0
+        while qi < len(queue):
+            var cur = _strip_type_params(queue[qi])
+            qi += 1
+            if cur.byte_length() == 0 or _has_name(visited, cur):
+                continue
+            visited.append(cur)
+            if cur == "Deinitable":
+                return True
+            var found_local = False
+            if len(self._overlay_struct_traits) > 0:
+                if case .some(ref ov_t) = self._overlay_struct_traits.find(cur):
+                    for j in range(len(ov_t)):
+                        if not _has_name(visited, ov_t[j]):
+                            queue.append(ov_t[j])
+                    found_local = True
+            if not found_local:
+                if case .some(ref loc_t) = self.tables_ptr[].local_struct_traits.find(cur):
+                    for j in range(len(loc_t)):
+                        if not _has_name(visited, loc_t[j]):
+                            queue.append(loc_t[j])
+                    found_local = True
+            if not found_local:
+                if is_subtrait_by_name(
+                    ctx, self.tables_ptr[].scope, cur, String("Deinitable")
+                ):
+                    return True
+        return False
+
+    def _populate_field_metas_flattened(
+        mut self,
+        mut ctx: ResolverContext,
+        sli: _StructLifeInfo,
+        prefix: String,
+        initially_initialized: Bool,
+        depth: Int,
+        mut out: List[BodyFieldMeta],
+        suppress_field_linear: Bool = False,
+    ) -> Bool:
+        """Flatten nested struct fields up to depth 4 and 64 leaf bits for 2A/2B & `o.x.q`; returns `True` if truncated."""
+        var truncated = False
+        for fi in range(len(sli.fields)):
+            if len(out) >= 64:
+                return True
+            var fnm = sli.fields[fi][0]
+            var ftn = sli.fields[fi][1]
+            var full_name = (
+                (prefix + "." + fnm) if prefix.byte_length() > 0 else fnm
+            )
+            var fbase = _strip_type_params(ftn)
+            var f_sli_opt = self._find_sli(fbase) if fbase.byte_length() > 0 else None
+            if case .some(ref f_sli) = f_sli_opt:
+                if (
+                    not f_sli.is_trait
+                    and f_sli.destroy_mode != BODY_DESTROY_LINEAR
+                    and len(f_sli.fields) > 0
+                    and depth < 4
+                    and len(out) + len(f_sli.fields) <= 64
+                ):
+                    if self._populate_field_metas_flattened(
+                        ctx,
+                        f_sli,
+                        full_name,
+                        initially_initialized,
+                        depth + 1,
+                        out,
+                        suppress_field_linear,
+                    ):
+                        truncated = True
+                    continue
+            var fmode = BODY_DESTROY_TRIVIAL
+            var fmsg: Optional[String] = None
+            if not suppress_field_linear:
+                if case .some(ref f_sli) = f_sli_opt:
+                    if f_sli.is_conditional_deinit or f_sli.is_parametric:
+                        var dinfo = self._resolve_type_deinitability_cached(ctx, ftn)
+                        if dinfo.kind.is_linear():
+                            fmode = BODY_DESTROY_LINEAR
+                            if dinfo.has_custom_message:
+                                fmsg = Optional(dinfo.custom_message)
+                        elif dinfo.kind == DeinitabilityKind.CONDITIONAL_DEINITABLE:
+                            fmode = f_sli.destroy_mode
+                    else:
+                        fmode = f_sli.destroy_mode
+                        fmsg = f_sli.custom_else_message.copy()
+            out.append(
+                BodyFieldMeta(
+                    full_name,
+                    fmode,
+                    fmsg,
+                    initially_initialized,
+                    fbase,
+                )
+            )
+        return truncated
+
+    def _emit_ir_arg_transfers(
+        mut self,
+        ir_ops: List[ValueId],
+        ir_arg_transfers: List[Bool],
+        span_s: UInt32,
+        span_e: UInt32,
+    ):
+        for k in range(len(ir_ops)):
+            if k < len(ir_arg_transfers) and ir_arg_transfers[k]:
+                var lops = List[ValueId]()
+                lops.append(ir_ops[k])
+                _ = self._emit_body_op(
+                    self.cur_block,
+                    CoreOp.make(
+                        CoreOpKind.LIT_LOAD,
+                        span_start=span_s,
+                        span_end=span_e,
+                        flags=LIFE_FLAG_CONSUME,
+                    ),
+                    lops,
+                )
+
+    def _check_discarded_linear_value(
+        mut self,
+        mut ctx: ResolverContext,
+        val: _ExprVal,
+        span_s: UInt32,
+        span_e: UInt32,
+        is_unnamed_overwrite: Bool = False,
+        is_consumed_transfer: Bool = False,
+    ):
+        """Emit synthetic temp obligation when a linear RValue/call result is discarded or overwritten."""
+        if val.is_error or val.type_name.byte_length() == 0:
+            return
+        if not is_unnamed_overwrite and not val.is_rvalue and not is_consumed_transfer:
+            return
+        var base = _strip_type_params(val.type_name)
+        if base == "Never" or base.startswith("__mlir_type."):
+            return
+        # Generic trait-bounded `var x: T` carries `val.type_name == "T"` and
+        # `val.is_indeterminate == True`, so check linear trait-bound `var_metas`
+        # before the concrete-type bailouts (`CheckLifetimes.cpp:627-660, 4113-4175`).
+        var matched_trait_linear = False
+        var eff_type_name = base
+        var eff_is_trait = False
+        var eff_is_cond = False
+        var eff_cmsg: Optional[String] = None
+        var eff_indet = self._has_mlir_op or self.in_comptime_branch
+        if val.place_var_name.byte_length() > 0:
+            var has_trait_vm = False
+            for vmi in range(len(self.body.var_metas) - 1, -1, -1):
+                ref vm = self.body.var_metas[vmi]
+                if (
+                    vm.name == val.place_var_name
+                    and vm.is_trait_bound
+                    and vm.destroy_mode == BODY_DESTROY_LINEAR
+                ):
+                    has_trait_vm = True
+                    break
+            if has_trait_vm and not _has_name(
+                self._pending_deinit_drops, val.place_var_name
+            ):
+                var has_where_deinit = False
+                if len(self.fn_stack) > 0:
+                    ref wt = self.fn_stack[len(self.fn_stack) - 1].where_traits
+                    for wi in range(len(wt)):
+                        if wt[wi][0] == base and wt[wi][1] == "Deinitable":
+                            has_where_deinit = True
+                            break
+                var lidx = self._lookup_local_idx(val.place_var_name)
+                var p_idx = self._lookup_local_idx(base)
+                if (
+                    not has_where_deinit
+                    and lidx >= 0
+                    and _strip_type_params(self.body.bindings[lidx].type_name) == base
+                    and p_idx >= 0
+                    and self.body.bindings[p_idx].is_param
+                    and self.body.bindings[p_idx].is_comptime
+                ):
+                    var tb_info = resolve_deinitability(
+                        ctx,
+                        self.tables_ptr[].scope,
+                        self.body.bindings[p_idx].type_name,
+                    )
+                    if tb_info.kind == DeinitabilityKind.LINEAR_TRAIT:
+                        for vmi in range(len(self.body.var_metas) - 1, -1, -1):
+                            ref vm = self.body.var_metas[vmi]
+                            if (
+                                vm.name == val.place_var_name
+                                and vm.is_trait_bound
+                                and vm.destroy_mode == BODY_DESTROY_LINEAR
+                                and vm.type_name == tb_info.type_name
+                            ):
+                                matched_trait_linear = True
+                                eff_type_name = tb_info.type_name
+                                eff_is_trait = True
+                                if tb_info.has_custom_message:
+                                    eff_cmsg = Optional(tb_info.custom_message)
+                                eff_indet = vm.is_indeterminate or eff_indet
+                                break
+        var dm_names = List[String]()
+        var dm_has_args = List[Bool]()
+        var dm_offs = List[UInt32]()
+        var dm_lens = List[UInt32]()
+        if not matched_trait_linear:
+            if val.is_indeterminate:
+                return
+            var is_coro = base == "Coroutine" or base == "RaisingCoroutine"
+            if (
+                not is_coro
+                and not self.tables_ptr[].has_any_linear_struct
+                and len(self._overlay_struct_life_infos) == 0
+            ):
+                return
+            var dinfo = self._resolve_type_deinitability_cached(ctx, val.type_name)
+            if not dinfo.kind.is_linear():
+                return
+            eff_is_trait = dinfo.is_trait
+            eff_is_cond = dinfo.is_conditional
+            var has_custom = dinfo.has_custom_message
+            if has_custom:
+                eff_cmsg = Optional(dinfo.custom_message)
+            var sli_opt = self._find_sli(base)
+            if case .some(ref sli) = sli_opt:
+                var unpacked = self._unpack_deinit_hints(sli)
+                dm_names = unpacked[0].copy()
+                dm_has_args = unpacked[1].copy()
+                dm_offs = unpacked[2].copy()
+                dm_lens = unpacked[3].copy()
+                if not has_custom and sli.custom_else_message:
+                    eff_cmsg = sli.custom_else_message.copy()
+        var label = (
+            String("__unnamed_overwrite_") + String(span_s)
+            if is_unnamed_overwrite
+            else (
+                String("(call result)")
+                if val.is_call_result
+                else String("(expression temporary)")
+            )
+        )
+        var sym_nm = (
+            String("__lin_tmp_")
+            + String(span_s)
+            + "_"
+            + String(len(self.body.var_metas))
+        )
+        var tsym = self.body.ir.intern_str(sym_nm)
+        _ = self._emit_body_op(
+            self.cur_block,
+            CoreOp.make(
+                CoreOpKind.LIT_ALLOCA,
+                type_id=val.type_id,
+                name_sym=tsym,
+                span_start=span_s,
+                span_end=span_e,
+                flags=LIFE_FLAG_HAS_INIT,
+            ),
+            List[ValueId](),
+        )
+        self.body.var_metas.append(
+            BodyVarMeta(
+                name=sym_nm,
+                decl_id=val.decl_id,
+                type_name=eff_type_name,
+                destroy_mode=BODY_DESTROY_LINEAR,
+                custom_else_message=eff_cmsg,
+                deinit_methods=dm_names,
+                fields=List[BodyFieldMeta](),
+                initially_initialized=True,
+                is_linear_obligation=True,
+                is_indeterminate=eff_indet,
+                decl_offset=self.body.rel_offset(span_s),
+                decl_len=span_e - span_s,
+                deinit_method_has_args=dm_has_args,
+                deinit_method_offsets=dm_offs,
+                deinit_method_lens=dm_lens,
+                is_conditional_deinitable=eff_is_cond,
+                is_trait_bound=eff_is_trait,
+                is_unnamed_target=is_unnamed_overwrite,
+            )
+        )
+        # Override display label for `'(expression temporary)'` / `'(call result)'`
+        # while keeping `sym_nm` unique so multiple discarded temps never collide.
+        if not is_unnamed_overwrite:
+            self.body.var_metas[len(self.body.var_metas) - 1].name = label
+            self.body.ir.ops[len(self.body.ir.ops) - 1].name_sym = (
+                self.body.ir.intern_str(label)
+            )
+            # Re-bind unique temp name if `label` already exists in `var_metas`.
+            var dup = False
+            for vi in range(len(self.body.var_metas) - 1):
+                if self.body.var_metas[vi].name == label:
+                    dup = True
+                    break
+            if dup:
+                self.body.var_metas[len(self.body.var_metas) - 1].name = sym_nm
+                self.body.ir.ops[len(self.body.ir.ops) - 1].name_sym = tsym
 
     def _arg_fn_raises_never(
         mut self, mut ctx: ResolverContext, meta: _CallArgMeta
@@ -9990,14 +10443,18 @@ struct _BodyChecker(Deinitable, not Movable):
                                         self.cur_block, call_op, ir_ops, frtys
                                     )
                                     var frv = self.body.ir.get_op_result(foid, 0)
+                                    self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                                     return _ExprVal(
                                         type_id=fty,
                                         type_name=frt,
                                         value_id=frv,
                                         abs_start=callee.abs_start,
                                         abs_end=call_end,
+                                        is_rvalue=not frt.startswith("ref ") and not frt.startswith("ref["),
+                                        is_call_result=True,
                                     )
                                 _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                                self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                                 return _ExprVal.indet_val(
                                     IndeterminateReason.SYMBOLIC_PARAM,
                                     callee.abs_start,
@@ -10009,6 +10466,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                 and ts.kind != CoreDeclKind.UNION
                             ):
                                 _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                                self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                                 return _ExprVal.indet_val(
                                     IndeterminateReason.SYMBOLIC_PARAM,
                                     callee.abs_start,
@@ -10019,6 +10477,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         var raw_a = self._resolve_alias_target_step_decl_cached(ctx, callee.decl_id)[0]
                         if "[" in raw_a or raw_a.byte_length() == 0:
                             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                            self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                             return _ExprVal.indet_val(
                                 IndeterminateReason.SYMBOLIC_PARAM,
                                 callee.abs_start,
@@ -10026,6 +10485,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             )
             if callee.is_indeterminate:
                 _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                 return _ExprVal.indet_val(
                     callee.indeterminate_reason,
                     callee.abs_start,
@@ -10039,6 +10499,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 res_tys.append(ret_ty)
             var oid = self._emit_body_op(self.cur_block, call_op, ir_ops, res_tys)
             var rv = self.body.ir.get_op_result(oid, 0)
+            self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
             _ = self.body.record_expr(
                 callee.abs_start,
                 call_end - callee.abs_start,
@@ -10054,10 +10515,13 @@ struct _BodyChecker(Deinitable, not Movable):
                 value_id=rv,
                 abs_start=callee.abs_start,
                 abs_end=call_end,
+                is_rvalue=True,
+                is_call_result=False,
             )
 
         if callee.is_indeterminate:
             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+            self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
             return _ExprVal.indet_val(
                 callee.indeterminate_reason, callee.abs_start, call_end
             )
@@ -10689,6 +11153,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         )
                         if ores2.kind != OverloadResolutionKind.NO_VIABLE:
                             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                            self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                             return _ExprVal.indet_val(
                                 IndeterminateReason.SYMBOLIC_PARAM,
                                 callee.abs_start,
@@ -10702,6 +11167,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             call_end,
                         )
                     _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                    self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                     return _ExprVal.error_val(callee.abs_start, call_end)
             elif ores.kind == OverloadResolutionKind.AMBIGUOUS:
                 if used_local_sigs and len(ores.diags) > 0:
@@ -10713,6 +11179,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             call_end,
                         )
                     _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                    self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                     return _ExprVal.error_val(callee.abs_start, call_end)
         elif len(candidates) == 1:
             ref ws = candidates[0].signature
@@ -11217,6 +11684,11 @@ struct _BodyChecker(Deinitable, not Movable):
             DeclId.INVALID,
             False,
         )
+        var is_ref_ret = ret_name.startswith("ref ") or ret_name.startswith("ref[")
+        if has_matched_sig and not is_ref_ret:
+            var m_ret = candidates[selected_sig_idx].signature.return_type
+            if m_ret.startswith("ref ") or m_ret.startswith("ref["):
+                is_ref_ret = True
         return _ExprVal(
             type_id=ret_ty,
             type_name=ret_name,
@@ -11231,6 +11703,11 @@ struct _BodyChecker(Deinitable, not Movable):
             abs_start=callee.abs_start,
             abs_end=call_end,
             has_foreign_mlir_origin=has_foreign_mlir_origin,
+            is_rvalue=not is_ref_ret and not ret_indet,
+            is_call_result=not (
+                callee.is_type_value
+                or callee_base == "__init__"
+            ),
         )
 
     def _synth_fn_type_atom(
@@ -14212,6 +14689,15 @@ struct _BodyChecker(Deinitable, not Movable):
                             )
                         )
                         if is_pf:
+                            maybe_warn_redundant_transfer(
+                                cur.is_rvalue or cur.is_transfer,
+                                cur.is_indeterminate,
+                                cur.is_error,
+                                pt.abs_start,
+                                pt.abs_end,
+                                self.line_index_ptr[],
+                                self.body,
+                            )
                             cur.abs_end = pt.abs_end
                             cur.is_transfer = True
                             pos += 1
@@ -14422,6 +14908,15 @@ struct _BodyChecker(Deinitable, not Movable):
                             if _is_postfix_caret(
                                 self._expr_tok_pool[ck_tid], pi, prefix_end
                             ):
+                                maybe_warn_redundant_transfer(
+                                    cur.is_rvalue or cur.is_transfer,
+                                    cur.is_indeterminate,
+                                    cur.is_error,
+                                    cp.abs_start,
+                                    cp.abs_end,
+                                    self.line_index_ptr[],
+                                    self.body,
+                                )
                                 cur.abs_end = cp.abs_end
                                 cur.is_transfer = True
                             else:
@@ -15322,7 +15817,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                 tok_id=tid,
                                 pool_id=segs_id,
                                 i0=si + 1,
-                                i1=0,
+                                i1=1,
                                 s_sp=frame.s_sp,
                                 u0=frame.u0,
                                 u1=frame.u1,
@@ -15929,6 +16424,40 @@ struct _BodyChecker(Deinitable, not Movable):
                         span_end=line_end,
                     ),
                 )
+                # Track `comptime assert conforms_to(T, Deinitable/TrivialRegisterPassable)`
+                # so linear-obligation checks know `T` is Deinitable on this path (e.g. `variant.mojo:215`).
+                var ca_txt = _join_cond_text(arena, toks, expr_s, cond_e)
+                var ca_norm = _strip_outer_parens(ca_txt)
+                if _is_balanced_wrapped_prefix(
+                    ca_norm,
+                    String("conforms_to("),
+                    UInt8(ord("(")),
+                    UInt8(ord(")")),
+                ):
+                    var ca_body = String(
+                        ca_norm[byte = 12 : ca_norm.byte_length() - 1]
+                    )
+                    if case .some(ca_pair) = _split_exact_two_top_level_args(ca_body):
+                        var ca_subj = ca_pair[0]
+                        var ca_tr = ca_pair[1]
+                        var ca_tr_d = self._resolve_type_deinitability_cached(ctx, ca_tr)
+                        if (
+                            ca_tr_d.is_trait
+                            and ca_tr_d.kind == DeinitabilityKind.TRIVIAL_OR_IMPLICIT
+                        ):
+                            for vmi in range(len(self.body.var_metas)):
+                                if (
+                                    self.body.var_metas[vmi].is_trait_bound
+                                    and self.body.var_metas[vmi].destroy_mode == BODY_DESTROY_LINEAR
+                                ):
+                                    var vm_nm = self.body.var_metas[vmi].name
+                                    var vm_lidx = self._lookup_local_idx(vm_nm)
+                                    if (
+                                        vm_lidx >= 0
+                                        and _strip_type_params(self.body.bindings[vm_lidx].type_name) == ca_subj
+                                        and not _has_name(self._pending_deinit_drops, vm_nm)
+                                    ):
+                                        self._pending_deinit_drops.append(vm_nm)
                 var eval_res = self._eval_const_bool(ctx, arena, toks, expr_s, cond_e)
                 if case .some(cond_val) = eval_res:
                     # In Mojo 1.3.0, `comptime assert False` inside an uninstantiated
@@ -16308,8 +16837,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 if bind_indet or self._has_mlir_op or self.in_comptime_branch:
                     life_flags |= LIFE_FLAG_DEPENDS_INDET
                 if (
-                    self._is_at_body_root()
-                    and not shadows_outer
+                    not shadows_outer
                     and bind_name_str.byte_length() > 0
                     and bind_name_str != "_"
                     and pat_end == decl_s + 1
@@ -16318,55 +16846,72 @@ struct _BodyChecker(Deinitable, not Movable):
                     var dmode = BODY_DESTROY_TRIVIAL
                     var cmsg: Optional[String] = None
                     var dm_methods = List[String]()
+                    var dm_has_args = List[Bool]()
+                    var dm_offs = List[UInt32]()
+                    var dm_lens = List[UInt32]()
                     var fmetas = List[BodyFieldMeta]()
-                    var found_sli_v = False
-                    if len(self._overlay_struct_life_infos) > 0:
-                        if case .some(ref sli) = self._overlay_struct_life_infos.find(bbase):
-                            found_sli_v = True
+                    var is_cond_deinit = False
+                    var is_trait_b = False
+                    var sli_opt_v = self._find_sli(bbase)
+                    if case .some(ref sli) = sli_opt_v:
+                        if sli.is_conditional_deinit or sli.is_parametric:
+                            var dinfo_v = self._resolve_type_deinitability_cached(
+                                ctx, bind_name
+                            )
+                            if dinfo_v.kind.is_linear():
+                                dmode = BODY_DESTROY_LINEAR
+                                is_cond_deinit = dinfo_v.is_conditional
+                                is_trait_b = dinfo_v.is_trait
+                                if dinfo_v.has_custom_message:
+                                    cmsg = Optional(dinfo_v.custom_message)
+                            elif dinfo_v.kind == DeinitabilityKind.CONDITIONAL_DEINITABLE:
+                                dmode = sli.destroy_mode
+                            else:
+                                dmode = BODY_DESTROY_TRIVIAL
+                        else:
                             dmode = sli.destroy_mode
                             cmsg = sli.custom_else_message.copy()
-                            dm_methods = sli.deinit_methods.copy()
-                            for fi in range(len(sli.fields)):
-                                fmetas.append(
-                                    BodyFieldMeta(
-                                        sli.fields[fi][0],
-                                        BODY_DESTROY_TRIVIAL,
-                                        None,
-                                        has_rhs,
-                                    )
+                            is_trait_b = sli.is_trait
+                        var unpacked = self._unpack_deinit_hints(sli)
+                        dm_methods = unpacked[0].copy()
+                        dm_has_args = unpacked[1].copy()
+                        dm_offs = unpacked[2].copy()
+                        dm_lens = unpacked[3].copy()
+                        if self._populate_field_metas_flattened(
+                            ctx, sli, String(""), has_rhs, 0, fmetas
+                        ):
+                            fmetas.append(
+                                BodyFieldMeta(
+                                    String("__mo_v4_fields_truncated__"),
+                                    BODY_DESTROY_TRIVIAL,
+                                    None,
+                                    has_rhs,
                                 )
-                    if not found_sli_v:
-                        if case .some(ref sli) = self.tables_ptr[].local_struct_life_infos.find(bbase):
-                            dmode = sli.destroy_mode
-                            cmsg = sli.custom_else_message.copy()
-                            dm_methods = sli.deinit_methods.copy()
-                            for fi in range(len(sli.fields)):
-                                fmetas.append(
-                                    BodyFieldMeta(
-                                        sli.fields[fi][0],
-                                        BODY_DESTROY_TRIVIAL,
-                                        None,
-                                        has_rhs,
-                                    )
-                                )
-                    self.body.var_metas.append(
-                        BodyVarMeta(
-                            name=bind_name_str,
-                            decl_id=bind_decl,
-                            type_name=bind_name,
-                            destroy_mode=dmode,
-                            custom_else_message=cmsg,
-                            deinit_methods=dm_methods,
-                            fields=fmetas,
-                            initially_initialized=False,
-                            is_linear_obligation=(dmode == BODY_DESTROY_LINEAR),
-                            is_indeterminate=(
-                                bind_indet or self._has_mlir_op or self.in_comptime_branch
-                            ),
-                            decl_offset=self.body.rel_offset(toks[decl_s].abs_start),
-                            decl_len=toks[decl_s].abs_end - toks[decl_s].abs_start,
+                            )
+                    if self._is_at_body_root() or dmode == BODY_DESTROY_LINEAR:
+                        self.body.var_metas.append(
+                            BodyVarMeta(
+                                name=bind_name_str,
+                                decl_id=bind_decl,
+                                type_name=bind_name,
+                                destroy_mode=dmode,
+                                custom_else_message=cmsg,
+                                deinit_methods=dm_methods,
+                                fields=fmetas,
+                                initially_initialized=False,
+                                is_linear_obligation=(dmode == BODY_DESTROY_LINEAR),
+                                is_indeterminate=(
+                                    bind_indet or self._has_mlir_op or self.in_comptime_branch
+                                ),
+                                decl_offset=self.body.rel_offset(toks[decl_s].abs_start),
+                                decl_len=toks[decl_s].abs_end - toks[decl_s].abs_start,
+                                deinit_method_has_args=dm_has_args,
+                                deinit_method_offsets=dm_offs,
+                                deinit_method_lens=dm_lens,
+                                is_conditional_deinitable=is_cond_deinit,
+                                is_trait_bound=is_trait_b,
+                            )
                         )
-                    )
             if not is_ct and pat_end != decl_s + 1 and has_rhs:
                 var psegs = _split_top_level_commas(toks, decl_s, pat_end)
                 for psi in range(len(psegs)):
@@ -16438,19 +16983,27 @@ struct _BodyChecker(Deinitable, not Movable):
                     is_indet=True,
                 )
             var lhs_segs = _split_top_level_commas(toks, start, eq_i)
+            var is_discard_lhs = (
+                eq_i - start == 1
+                and toks[start].kind == SyntaxKind.KW_UNDERSCORE
+            )
             var is_simple_ident_lhs = (
                 eq_i - start == 1
                 and _is_ident_token_kind(toks[start].kind)
-            )
+            ) or is_discard_lhs
             var is_tuple_lhs = len(lhs_segs) > 1
             var is_list_destructure_lhs = (
                 eq_i - start == 1
                 and toks[start].kind == SyntaxKind.SUBSCRIPT_LIST
             )
             if is_simple_ident_lhs:
-                var lhs_nm = _strip_backticks(_node_text(arena, toks[start].handle))
+                var lhs_nm = (
+                    String("_")
+                    if is_discard_lhs
+                    else _strip_backticks(_node_text(arena, toks[start].handle))
+                )
                 var rhs_dest = ExprDest.null(ExprContext.ASSIGNMENT)
-                var lhs_idx = self._lookup_local_idx(lhs_nm)
+                var lhs_idx = -1 if is_discard_lhs else self._lookup_local_idx(lhs_nm)
                 if lhs_idx >= 0:
                     ref lb = self.body.bindings[lhs_idx]
                     if (
@@ -16520,13 +17073,33 @@ struct _BodyChecker(Deinitable, not Movable):
                             self._local_tup_indet[lhs_idx] = rhs_val.tuple_elem_indet.copy()
                         elif lhs_idx in self._local_tup_indet:
                             _ = self._local_tup_indet.pop(lhs_idx, List[Bool]())
+                if lhs_nm == "_":
+                    var consumed_xfer = False
+                    if rhs_val.is_transfer and rhs_val.value_id.is_valid():
+                        var lops = List[ValueId]()
+                        lops.append(rhs_val.value_id)
+                        _ = self._emit_body_op(
+                            self.cur_block,
+                            CoreOp.make(
+                                CoreOpKind.LIT_LOAD,
+                                span_start=s0.abs_start,
+                                span_end=line_end,
+                                flags=LIFE_FLAG_CONSUME,
+                            ),
+                            lops,
+                        )
+                        consumed_xfer = True
+                    self._check_discarded_linear_value(
+                        ctx, rhs_val, s0.abs_start, line_end, False, consumed_xfer
+                    )
+                    return
                 var store_flags = LIFE_FLAG_CONSUME if rhs_val.is_transfer else UInt8(0)
                 var ops = List[ValueId]()
                 if rhs_val.value_id.is_valid():
                     ops.append(rhs_val.value_id)
                 var lhs_sym = (
                     self.body.ir.intern_str(lhs_nm)
-                    if lhs_nm.byte_length() > 0 and lhs_nm != "_"
+                    if lhs_nm.byte_length() > 0
                     else SymId.INVALID
                 )
                 _ = self._emit_body_op(
@@ -16573,6 +17146,45 @@ struct _BodyChecker(Deinitable, not Movable):
                                     span_end=toks[ls].abs_end,
                                 ),
                                 List[ValueId](),
+                            )
+                    elif (
+                        ls + 3 == le
+                        and _is_ident_token_kind(toks[ls].kind)
+                        and toks[ls + 1].kind == SyntaxKind.DOT
+                        and _is_ident_token_kind(toks[ls + 2].kind)
+                    ):
+                        var bnm = _strip_backticks(_node_text(arena, toks[ls].handle))
+                        var fnm = _strip_backticks(_node_text(arena, toks[ls + 2].handle))
+                        if bnm.byte_length() > 0 and fnm.byte_length() > 0:
+                            var bsym = self.body.ir.intern_str(bnm)
+                            var r_oid = self._emit_body_op(
+                                self.cur_block,
+                                CoreOp.make(
+                                    CoreOpKind.LIT_REF,
+                                    name_sym=bsym,
+                                    span_start=toks[ls].abs_start,
+                                    span_end=toks[ls].abs_end,
+                                ),
+                                List[ValueId](),
+                                [self.body.ir.types.bool_type()],
+                            )
+                            var r_vid = self.body.ir.get_op_result(r_oid, 0)
+                            var dummy_vid = self._emit_const_op(
+                                self.body.ir.types.bool_type(),
+                                String(""),
+                                toks[ls].abs_start,
+                                toks[ls + 2].abs_end,
+                            )
+                            var fsym = self.body.ir.intern_str(fnm)
+                            _ = self._emit_body_op(
+                                self.cur_block,
+                                CoreOp.make(
+                                    CoreOpKind.LIT_SETATTR,
+                                    name_sym=fsym,
+                                    span_start=toks[ls].abs_start,
+                                    span_end=toks[ls + 2].abs_end,
+                                ),
+                                [r_vid, dummy_vid],
                             )
                 return
             if is_list_destructure_lhs:
@@ -16687,6 +17299,28 @@ struct _BodyChecker(Deinitable, not Movable):
                             self._local_tup_indet[re_lidx] = rhs_val.tuple_elem_indet.copy()
                         elif re_lidx in self._local_tup_indet:
                             _ = self._local_tup_indet.pop(re_lidx, List[Bool]())
+                if (
+                    not (lhs_val.value_id.is_valid() and rhs_val.value_id.is_valid())
+                    and lhs_val.place_var_name.byte_length() == 0
+                    and rhs_val.is_transfer
+                    and rhs_val.value_id.is_valid()
+                ):
+                    var lops = List[ValueId]()
+                    lops.append(rhs_val.value_id)
+                    _ = self._emit_body_op(
+                        self.cur_block,
+                        CoreOp.make(
+                            CoreOpKind.LIT_LOAD,
+                            span_start=s0.abs_start,
+                            span_end=line_end,
+                            flags=LIFE_FLAG_CONSUME,
+                        ),
+                        lops,
+                    )
+                if lhs_val.place_var_name.byte_length() == 0:
+                    self._check_discarded_linear_value(
+                        ctx, rhs_val, s0.abs_start, line_end, True
+                    )
                 _ = self._emit_body_op(
                     self.cur_block,
                     CoreOp.make(
@@ -16761,8 +17395,11 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
             return
 
-        _ = self._synth_expr_slice(
+        var bare_val = self._synth_expr_slice(
             ctx, arena, toks, start, end, ExprDest.null(ExprContext.TOP_LEVEL_STMT)
+        )
+        self._check_discarded_linear_value(
+            ctx, bare_val, s0.abs_start, line_end, False
         )
 
     def _record_imported_binding(
@@ -18296,7 +18933,7 @@ struct _BodyChecker(Deinitable, not Movable):
         if kw == SyntaxKind.KW_FOR:
             for_in_i = _find_top_level_tok(toks, kw_idx + 1, cond_end, SyntaxKind.KW_IN)
             if for_in_i >= 0 and for_in_i + 1 < cond_end:
-                _ = self._synth_expr_slice(
+                var iter_val = self._synth_expr_slice(
                     ctx,
                     arena,
                     toks,
@@ -18308,6 +18945,17 @@ struct _BodyChecker(Deinitable, not Movable):
                         else ExprContext.FOR_ITERATOR
                     ),
                 )
+                if iter_val.is_transfer and iter_val.value_id.is_valid():
+                    _ = self._emit_body_op(
+                        self.cur_block,
+                        CoreOp.make(
+                            CoreOpKind.LIT_LOAD,
+                            span_start=iter_val.abs_start,
+                            span_end=iter_val.abs_end,
+                            flags=LIFE_FLAG_CONSUME,
+                        ),
+                        [iter_val.value_id],
+                    )
 
         # Emit compound HLCF op with child region.
         var op_k = CoreOpKind.HLCF_RUNTIME_IF
@@ -18827,7 +19475,22 @@ struct _BodyChecker(Deinitable, not Movable):
         var cst_ret = _extract_header_return_type(arena, decl_handle)
         sig.has_explicit_return = cst_ret[0]
         sig.return_type = cst_ret[1]
-        if not cst_ret[0]:
+        if sig.is_async:
+            var r_base = _strip_type_params(sig.return_type)
+            if r_base != "Coroutine" and r_base != "RaisingCoroutine":
+                var inner_rt = (
+                    sig.return_type
+                    if sig.return_type.byte_length() > 0
+                    else String("NoneType")
+                )
+                sig.return_type = (
+                    String("RaisingCoroutine[") + inner_rt + "]"
+                    if sig.raises
+                    else String("Coroutine[") + inner_rt + "]"
+                )
+                sig.has_explicit_return = True
+                sig.return_type_id = TypeId.INVALID
+        if not cst_ret[0] and not sig.is_async:
             sig.return_type_id = TypeId.INVALID
         # Drop phantom empty-name or comment-corrupted args from `sig/builder.mojo`.
         var cleaned_args = List[ArgSig]()
@@ -18845,6 +19508,11 @@ struct _BodyChecker(Deinitable, not Movable):
             for ex in range(len(sig.params)):
                 if sig.params[ex].name == pn:
                     found = True
+                    if cst_pa[0][pi][1].byte_length() > 0 and (
+                        sig.params[ex].type_name.byte_length() == 0
+                        or "#" in sig.params[ex].type_name
+                    ):
+                        sig.params[ex].type_name = cst_pa[0][pi][1]
                     break
             if not found:
                 sig.params.append(ParamSig(pn, cst_pa[0][pi][1]))
@@ -19087,7 +19755,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var hdr_info = _extract_type_decl_name_and_params(arena, decl_handle, abs_off)
         var tname = hdr_info[0]
         var gparams = hdr_info[1].copy()
-        var deferred_diags = List[Tuple[String, String, UInt32, UInt32]]()
+        var deferred_diags = List[LinearDiagSpec]()
         var is_enum_or_union = (
             kind == SyntaxKind.DECL_ENUM or kind == SyntaxKind.DECL_UNION
         )
@@ -19117,13 +19785,17 @@ struct _BodyChecker(Deinitable, not Movable):
         if not copied_li:
             if case .some(ref ex_li) = self.tables_ptr[].local_struct_life_infos.find(tname):
                 life_info = ex_li.copy()
-        var dec_info = parse_decorators_from_header(arena, decl_handle)
-        if _has_explicit_destroy_decorator(arena, decl_handle):
+        if kind == SyntaxKind.DECL_TRAIT:
+            life_info.is_trait = True
+        if len(gparams) > 0:
+            life_info.is_parametric = True
+        var ed_dec = parse_explicit_destroy_decorator(arena, decl_handle, abs_off)
+        if ed_dec.present and not ed_dec.is_bare and ed_dec.arg_count == 1 and ed_dec.is_string_lit:
             life_info.destroy_mode = BODY_DESTROY_LINEAR
-            var ed_msg = _extract_explicit_destroy_message(arena, decl_handle)
-            if ed_msg:
-                life_info.custom_else_message = ed_msg
-        _ = dec_info
+            life_info.custom_else_message = Optional(ed_dec.message)
+        elif ed_dec.present:
+            life_info.destroy_mode = BODY_DESTROY_LINEAR
+        var field_spans = List[Tuple[String, String, UInt32, UInt32]]()
 
         # Bind struct/trait/enum/union/extension generic parameters as members (`Self.dtype`, `Self._mlir_value`, ...).
         for gi in range(len(gparams)):
@@ -19182,6 +19854,9 @@ struct _BodyChecker(Deinitable, not Movable):
                                     break
                             if not seen_f:
                                 life_info.fields.append((fnm, ftn))
+                                field_spans.append(
+                                    (fnm, ftn, ctoks[0].abs_start, ctoks[1].abs_end)
+                                )
                 elif ck == SyntaxKind.DECL_ALIAS or ck == SyntaxKind.DECL_COMPTIME:
                     var chdr = _find_child(arena, ch, SyntaxKind.HEADER)
                     if case .some(chp) = chdr:
@@ -19288,7 +19963,8 @@ struct _BodyChecker(Deinitable, not Movable):
                                     if not has_case_parens:
                                         if self._collect_deferred_type_diags:
                                             deferred_diags.append(
-                                                (
+                                                LinearDiagSpec(
+                                                    Severity.ERROR,
                                                     String("E_UNION_CASE_PARENS"),
                                                     String(
                                                         t"union case '{cname}' must have parentheses; add '()' for a case without a payload"
@@ -19309,7 +19985,8 @@ struct _BodyChecker(Deinitable, not Movable):
                                 elif kind == SyntaxKind.DECL_ENUM and has_case_parens:
                                     if self._collect_deferred_type_diags:
                                         deferred_diags.append(
-                                            (
+                                            LinearDiagSpec(
+                                                Severity.ERROR,
                                                 String("E_ENUM_CASE_PAYLOAD"),
                                                 String(
                                                     t"enum case '{cname}' cannot have a payload; use 'union' instead of 'enum'"
@@ -19342,16 +20019,35 @@ struct _BodyChecker(Deinitable, not Movable):
                                     is_deinit_self = True
                                 break
                         if ms.name == "__deinit__":
+                            life_info.has_explicit_deinit_def = True
                             if life_info.destroy_mode == BODY_DESTROY_TRIVIAL:
                                 life_info.destroy_mode = BODY_DESTROY_EXPLICIT
-                        elif is_deinit_self:
+                        elif is_deinit_self and has_self_arg:
                             var seen_dm = False
                             for dmi in range(len(life_info.deinit_methods)):
                                 if life_info.deinit_methods[dmi] == ms.name:
                                     seen_dm = True
                                     break
                             if not seen_dm:
+                                var has_extra = False
+                                for mai in range(len(ms.args)):
+                                    if ms.args[mai].name != "self":
+                                        has_extra = True
+                                        break
+                                var m_off = boff
+                                var m_len = clen
+                                if case .some(mhp) = _find_child(arena, ch, SyntaxKind.HEADER):
+                                    var mht = _collect_non_trivia(arena, mhp[0], boff + mhp[1])
+                                    for mhi in range(len(mht)):
+                                        if mht[mhi].kind == SyntaxKind.DECORATOR:
+                                            continue
+                                        m_off = mht[mhi].abs_start
+                                        m_len = mht[mhi].abs_end - mht[mhi].abs_start
+                                        break
                                 life_info.deinit_methods.append(ms.name)
+                                life_info.deinit_method_hints.append(
+                                    DeinitMethodHint(ms.name, has_extra, m_off, m_len)
+                                )
                         mem_map[ms.name] = _MemberInfo(
                             type_name=ms.return_type,
                             type_id=TypeId.INVALID,
@@ -19389,11 +20085,21 @@ struct _BodyChecker(Deinitable, not Movable):
             else:
                 self._overlay_struct_members[tname] = mem_map^
             var hdr_t_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+            var d_clause = DeinitableClauseInfo()
+            var decl_kw_start = abs_off
+            var decl_kw_end = abs_off
+            var trait_conforms_deinit = False
             if case .some(htp) = hdr_t_opt:
                 var htoks = List[_FlatTok]()
                 _collect_leaf_non_trivia(arena, htp[0], abs_off + htp[1], htoks, True)
                 var hi = 0
                 var hn = len(htoks)
+                for hki in range(hn):
+                    if htoks[hki].kind == SyntaxKind.DECORATOR:
+                        continue
+                    decl_kw_start = htoks[hki].abs_start
+                    decl_kw_end = htoks[hki].abs_end
+                    break
                 while hi < hn and htoks[hi].kind != SyntaxKind.L_PAREN and htoks[hi].kind != SyntaxKind.COLON and htoks[hi].kind != SyntaxKind.KW_WHERE:
                     if htoks[hi].kind == SyntaxKind.L_BRACKET:
                         var cb = _find_matching_delim(htoks, hi, hn)
@@ -19405,6 +20111,23 @@ struct _BodyChecker(Deinitable, not Movable):
                     var cp = _find_matching_delim(htoks, hi, hn)
                     if cp > hi + 1:
                         var trait_txt = _join_tok_text(arena, htoks, hi + 1, cp)
+                        # Preserve exact byte offsets inside multi-line conformance lists
+                        # by slicing the raw HEADER text between `(` and `)`.
+                        var raw_hdr_txt = _node_text(arena, htp[0])
+                        var list_rel_lo = Int(htoks[hi].abs_end - (abs_off + htp[1]))
+                        var list_rel_hi = Int(htoks[cp].abs_start - (abs_off + htp[1]))
+                        var raw_list_txt = (
+                            String(raw_hdr_txt[byte = list_rel_lo:list_rel_hi])
+                            if list_rel_lo >= 0 and list_rel_hi >= list_rel_lo and list_rel_hi <= raw_hdr_txt.byte_length()
+                            else trait_txt
+                        )
+                        d_clause = parse_deinitable_clause(
+                            raw_list_txt,
+                            htoks[hi].abs_end
+                            if list_rel_lo >= 0 and list_rel_hi >= list_rel_lo and list_rel_hi <= raw_hdr_txt.byte_length()
+                            else htoks[hi + 1].abs_start,
+                        )
+                        life_info.deinit_clause_kind = d_clause.kind
                         var traits = List[String]()
                         var copied_ex_t = False
                         if len(self._overlay_struct_traits) > 0:
@@ -19415,43 +20138,120 @@ struct _BodyChecker(Deinitable, not Movable):
                             if case .some(ref ex_t) = self.tables_ptr[].local_struct_traits.find(tname):
                                 traits = ex_t.copy()
                         self._collect_trait_names_from_text(trait_txt, traits)
-                        if (
-                            kind == SyntaxKind.DECL_TRAIT
-                            and _has_explicit_destroy_decorator(arena, decl_handle)
-                            and _has_name(traits, String("Deinitable"))
-                        ):
-                            if self._collect_deferred_type_diags:
-                                deferred_diags.append(
-                                    (
-                                        String("E_EXPLICIT_DESTROY_DEINITABLE"),
-                                        String("@explicit_destroy cannot be used on a trait that conforms to Deinitable"),
-                                        abs_off,
-                                        htoks[hi].abs_start,
-                                    )
-                                )
-                            elif not to_file_scope:
-                                _ = self._emit_error(
-                                    String("E_EXPLICIT_DESTROY_DEINITABLE"),
-                                    String("@explicit_destroy cannot be used on a trait that conforms to Deinitable"),
-                                    abs_off,
-                                    htoks[hi].abs_start,
-                                )
+                        if kind == SyntaxKind.DECL_TRAIT and self._trait_list_refines_deinitable(ctx, traits):
+                            trait_conforms_deinit = True
                         if len(traits) > 0:
                             if self._mutate_tables:
                                 self.tables_ptr[].local_struct_traits[tname] = traits^
                             else:
                                 self._overlay_struct_traits[tname] = traits^
-                        # Detect `not Deinitable [else "..."]` or `Deinitable where False [else "..."]`.
-                        var lin_info = _detect_linear_trait_clause(arena, htoks, hi + 1, cp)
-                        if lin_info[0]:
+                        if d_clause.kind == DEINIT_CLAUSE_OPT_OUT:
                             life_info.destroy_mode = BODY_DESTROY_LINEAR
-                            if lin_info[1]:
-                                life_info.custom_else_message = lin_info[1]
-            if kind == SyntaxKind.DECL_STRUCT or kind == SyntaxKind.DECL_EXTENSION:
+                            if d_clause.has_else_message:
+                                life_info.custom_else_message = Optional(
+                                    d_clause.else_message
+                                )
+                        elif d_clause.kind == DEINIT_CLAUSE_CONDITIONAL:
+                            life_info.is_conditional_deinit = True
+                            if d_clause.has_else_message:
+                                life_info.custom_else_message = Optional(
+                                    d_clause.else_message
+                                )
+            if ed_dec.present and (kind == SyntaxKind.DECL_STRUCT or kind == SyntaxKind.DECL_TRAIT):
+                var is_precl_lin = False
+                if (
+                    kind == SyntaxKind.DECL_STRUCT
+                    and d_clause.kind == DEINIT_CLAUSE_CONDITIONAL
+                ):
+                    var dchk = resolve_deinitability(
+                        ctx, self.tables_ptr[].scope, tname
+                    )
+                    if dchk.kind == DeinitabilityKind.LINEAR_UNCONDITIONAL:
+                        is_precl_lin = True
+                var ed_diags = validate_explicit_destroy_decl(
+                    kind == SyntaxKind.DECL_TRAIT,
+                    trait_conforms_deinit,
+                    ed_dec,
+                    d_clause,
+                    is_precl_lin,
+                    decl_kw_start,
+                    decl_kw_end,
+                )
+                for edi in range(len(ed_diags)):
+                    if self._collect_deferred_type_diags:
+                        deferred_diags.append(ed_diags[edi].copy())
+                    elif not to_file_scope:
+                        emit_linear_diag_spec(
+                            ed_diags[edi], self.line_index_ptr[], self.body
+                        )
+            # Mark non-`Deinitable` traits as linear for type-param abandonment checks.
+            if kind == SyntaxKind.DECL_TRAIT and not trait_conforms_deinit and tname != "Deinitable":
+                life_info.destroy_mode = BODY_DESTROY_LINEAR
+            # Synthesized `__deinit__` field checks (R10) & implicit non-trivial dtor promotion.
+            var has_synth_dtor = (
+                kind == SyntaxKind.DECL_STRUCT
+                and not life_info.has_explicit_deinit_def
+                and not ed_dec.present
+                and (
+                    d_clause.kind == DEINIT_CLAUSE_IMPLICIT
+                    or d_clause.kind == DEINIT_CLAUSE_UNCONDITIONAL
+                )
+            )
+            if has_synth_dtor and len(field_spans) > 0:
+                for fli in range(len(field_spans)):
+                    var fnm = field_spans[fli][0]
+                    var ftn = field_spans[fli][1]
+                    var fbase = _strip_type_params(ftn)
+                    if (
+                        fbase.byte_length() > 0
+                        and fbase != "Never"
+                        and not fbase.startswith("__mlir_type.")
+                        and not ftn.startswith("__mlir_type.")
+                    ):
+                        var fdinfo = self._resolve_type_deinitability_cached(ctx, ftn)
+                        if fdinfo.kind.is_linear():
+                            var fspec = LinearDiagSpec(
+                                Severity.ERROR,
+                                String("E_NON_DEINITABLE_FIELD"),
+                                format_synth_dtor_field_error(fnm, fbase),
+                                field_spans[fli][2],
+                                field_spans[fli][3],
+                            )
+                            if self._collect_deferred_type_diags:
+                                deferred_diags.append(fspec^)
+                            elif not to_file_scope:
+                                emit_linear_diag_spec(
+                                    fspec, self.line_index_ptr[], self.body
+                                )
+                            break
+                    if (
+                        life_info.destroy_mode == BODY_DESTROY_TRIVIAL
+                        and fbase.byte_length() > 0
+                    ):
+                        var f_sli_opt = self._find_sli(fbase)
+                        if case .some(ref fsli) = f_sli_opt:
+                            if fsli.destroy_mode != BODY_DESTROY_TRIVIAL:
+                                life_info.destroy_mode = BODY_DESTROY_EXPLICIT
+                        else:
+                            var triv_res = conforms_by_name(
+                                ctx,
+                                self.tables_ptr[].scope,
+                                fbase,
+                                String("TrivialRegisterPassable"),
+                                InferenceState(),
+                            )
+                            if triv_res.is_does_not_conform():
+                                life_info.destroy_mode = BODY_DESTROY_EXPLICIT
+            if (
+                life_info.destroy_mode == BODY_DESTROY_LINEAR
+                or life_info.is_conditional_deinit
+            ):
                 if self._mutate_tables:
-                    self.tables_ptr[].local_struct_life_infos[tname] = life_info^
-                else:
-                    self._overlay_struct_life_infos[tname] = life_info^
+                    self.tables_ptr[].has_any_linear_struct = True
+            if self._mutate_tables:
+                self.tables_ptr[].local_struct_life_infos[tname] = life_info^
+            else:
+                self._overlay_struct_life_infos[tname] = life_info^
             if is_enum_or_union:
                 var e_info = _EnumOrUnionInfo(
                     tname,
@@ -19733,6 +20533,9 @@ struct _BodyChecker(Deinitable, not Movable):
         var raises = sig_opt.value().raises if sig_opt else False
         var is_init = sig_opt.value().is_init if sig_opt else False
         var is_async = sig_opt.value().is_async if sig_opt else False
+        if is_async:
+            ret_name = String("")
+            has_exp_ret = False
 
         var fn_name_start = abs_off
         var fn_name_end = abs_off + arena.child_text_len(decl_handle)
@@ -19958,42 +20761,88 @@ struct _BodyChecker(Deinitable, not Movable):
                         var dmode = BODY_DESTROY_TRIVIAL
                         var cmsg: Optional[String] = None
                         var dm_methods = List[String]()
+                        var dm_has_args = List[Bool]()
+                        var dm_offs = List[UInt32]()
+                        var dm_lens = List[UInt32]()
                         var fmetas = List[BodyFieldMeta]()
+                        var is_cond_deinit = False
+                        var is_trait_b = False
+                        var meta_type_name = aty_name
+                        var force_non_indet_linear = False
                         var found_sli = False
-                        if len(self._overlay_struct_life_infos) > 0:
-                            if case .some(ref sli) = self._overlay_struct_life_infos.find(abase):
-                                found_sli = True
-                                if is_owned_arg:
+                        var in_trait_hdr = (
+                            len(self.type_stack) > 0
+                            and self.type_stack[len(self.type_stack) - 1].is_trait
+                        )
+                        var sli_opt_p = self._find_sli(abase)
+                        if case .some(ref sli) = sli_opt_p:
+                            found_sli = True
+                            if is_owned_arg and not in_trait_hdr:
+                                if sli.is_conditional_deinit or sli.is_parametric:
+                                    var dinfo_p = self._resolve_type_deinitability_cached(
+                                        ctx, aty_name
+                                    )
+                                    if dinfo_p.kind.is_linear():
+                                        dmode = BODY_DESTROY_LINEAR
+                                        is_cond_deinit = dinfo_p.is_conditional
+                                        is_trait_b = dinfo_p.is_trait
+                                        if dinfo_p.has_custom_message:
+                                            cmsg = Optional(dinfo_p.custom_message)
+                                else:
                                     dmode = sli.destroy_mode
                                     cmsg = sli.custom_else_message.copy()
-                                    dm_methods = sli.deinit_methods.copy()
-                                for fi in range(len(sli.fields)):
-                                    var f_init = not is_out_self
-                                    fmetas.append(
-                                        BodyFieldMeta(
-                                            sli.fields[fi][0],
-                                            BODY_DESTROY_TRIVIAL,
-                                            None,
-                                            f_init,
-                                        )
+                                    is_trait_b = sli.is_trait
+                                var unpacked = self._unpack_deinit_hints(sli)
+                                dm_methods = unpacked[0].copy()
+                                dm_has_args = unpacked[1].copy()
+                                dm_offs = unpacked[2].copy()
+                                dm_lens = unpacked[3].copy()
+                            # Mark slot metadata truncated when flattening hits the 64-entry cap
+                            # (e.g. `_BodyChecker` or deep nested structs) so unknown fields do not
+                            # alias whole-slot reads in `init_deinit`.
+                            if self._populate_field_metas_flattened(
+                                ctx,
+                                sli,
+                                String(""),
+                                not is_out_self,
+                                0,
+                                fmetas,
+                                not (is_owned_arg or is_deinit_param),
+                            ):
+                                fmetas.append(
+                                    BodyFieldMeta(
+                                        String("__mo_v4_fields_truncated__"),
+                                        BODY_DESTROY_TRIVIAL,
+                                        None,
+                                        not is_out_self,
                                     )
-                        if not found_sli:
-                            if case .some(ref sli) = self.tables_ptr[].local_struct_life_infos.find(abase):
-                                found_sli = True
-                                if is_owned_arg:
-                                    dmode = sli.destroy_mode
-                                    cmsg = sli.custom_else_message.copy()
-                                    dm_methods = sli.deinit_methods.copy()
-                                for fi in range(len(sli.fields)):
-                                    var f_init = not is_out_self
-                                    fmetas.append(
-                                        BodyFieldMeta(
-                                            sli.fields[fi][0],
-                                            BODY_DESTROY_TRIVIAL,
-                                            None,
-                                            f_init,
-                                        )
+                                )
+                        elif is_owned_arg and not in_trait_hdr and not a.is_variadic and abase.byte_length() > 0:
+                            # Generic trait-bounded `var x: T` param (`CheckLifetimes.cpp:627-660`).
+                            var t_bound = String("")
+                            for pi_b in range(len(sig.params)):
+                                if sig.params[pi_b].name == abase:
+                                    t_bound = sig.params[pi_b].type_name
+                                    break
+                            if t_bound.byte_length() > 0:
+                                var has_where_deinit = False
+                                if len(self.fn_stack) > 0:
+                                    ref wt = self.fn_stack[len(self.fn_stack) - 1].where_traits
+                                    for wi in range(len(wt)):
+                                        if wt[wi][0] == abase and wt[wi][1] == "Deinitable":
+                                            has_where_deinit = True
+                                            break
+                                if not has_where_deinit:
+                                    var tb_info = resolve_deinitability(
+                                        ctx, self.tables_ptr[].scope, t_bound
                                     )
+                                    if tb_info.kind == DeinitabilityKind.LINEAR_TRAIT:
+                                        dmode = BODY_DESTROY_LINEAR
+                                        is_trait_b = True
+                                        meta_type_name = tb_info.type_name
+                                        if tb_info.has_custom_message:
+                                            cmsg = Optional(tb_info.custom_message)
+                                        force_non_indet_linear = True
                         var init_state = (
                             (found_sli and len(fmetas) == 0)
                             if is_out_self
@@ -20011,20 +20860,52 @@ struct _BodyChecker(Deinitable, not Movable):
                                 and len(fmetas) > 0
                             )
                         ):
+                            var p_decl_off = self.body.rel_offset(abs_off)
+                            var p_decl_len = UInt32(0)
+                            if dmode == BODY_DESTROY_LINEAR:
+                                if case .some(phdr) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+                                    var ptoks = List[_FlatTok]()
+                                    _collect_leaf_non_trivia(arena, phdr[0], abs_off + phdr[1], ptoks, True)
+                                    var p_lo = 0
+                                    var p_n = len(ptoks)
+                                    while p_lo < p_n and ptoks[p_lo].kind != SyntaxKind.L_PAREN:
+                                        if ptoks[p_lo].kind == SyntaxKind.L_BRACKET:
+                                            var p_cb = _find_matching_delim(ptoks, p_lo, p_n)
+                                            if p_cb > p_lo:
+                                                p_lo = p_cb + 1
+                                                continue
+                                        p_lo += 1
+                                    for pti in range(p_lo, p_n):
+                                        if (
+                                            _is_ident_token_kind(ptoks[pti].kind)
+                                            and _strip_backticks(_node_text(arena, ptoks[pti].handle)) == a.name
+                                        ):
+                                            p_decl_off = self.body.rel_offset(ptoks[pti].abs_start)
+                                            p_decl_len = ptoks[pti].abs_end - ptoks[pti].abs_start
+                                            break
                             self.body.var_metas.append(
                                 BodyVarMeta(
                                     name=a.name,
                                     decl_id=adecl,
-                                    type_name=aty_name,
+                                    type_name=meta_type_name,
                                     destroy_mode=dmode,
                                     custom_else_message=cmsg,
                                     deinit_methods=dm_methods,
                                     fields=fmetas,
                                     initially_initialized=init_state,
                                     is_linear_obligation=(dmode == BODY_DESTROY_LINEAR),
-                                    is_indeterminate=a_indet or self._has_mlir_op,
-                                    decl_offset=self.body.rel_offset(abs_off),
-                                    decl_len=UInt32(0),
+                                    is_indeterminate=(
+                                        (self._has_mlir_op)
+                                        if force_non_indet_linear
+                                        else (a_indet or self._has_mlir_op)
+                                    ),
+                                    decl_offset=p_decl_off,
+                                    decl_len=p_decl_len,
+                                    deinit_method_has_args=dm_has_args,
+                                    deinit_method_offsets=dm_offs,
+                                    deinit_method_lens=dm_lens,
+                                    is_conditional_deinitable=is_cond_deinit,
+                                    is_trait_bound=is_trait_b,
                                 )
                             )
 
@@ -20179,8 +21060,11 @@ struct _BodyChecker(Deinitable, not Movable):
                 gparams = cached_ti.gparams.copy()
                 tty = _intern_type_for_name(self.body, tname, tdecl)
                 for ddi in range(len(cached_ti.deferred_diags)):
-                    ref dd = cached_ti.deferred_diags[ddi]
-                    _ = self._emit_error(dd[0], dd[1], dd[2], dd[3])
+                    emit_linear_diag_spec(
+                        cached_ti.deferred_diags[ddi],
+                        self.line_index_ptr[],
+                        self.body,
+                    )
         if not used_cached_type_info:
             var info = self._preregister_type_decl(
                 ctx, arena, decl_handle, abs_off, kind, to_file_scope=False

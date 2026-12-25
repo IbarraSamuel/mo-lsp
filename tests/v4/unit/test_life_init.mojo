@@ -36,6 +36,7 @@ from mo_v4.lifetimes import (
     LIFE_FLAG_CONSUME,
     LIFE_FLAG_EXPLICIT_DEINIT,
     LIFE_FLAG_HAS_INIT,
+    LIFE_FLAG_IMPLICIT_DROP,
     LIFE_FLAG_NO_INIT,
     LifetimeOptions,
     MatchCaseInput,
@@ -1525,6 +1526,345 @@ def _test_nested_getattr_no_root_widening() raises:
     )
 
 
+def _test_2a_2b_and_1level_setattr() raises:
+    # 1. Defect 2A (flattened): move self.a^ then self.a.a = 42 must NOT resurrect self.a.b.
+    var b1 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("d2a_flat.mojo"), body_name=String("f"))
+    var ty_i = b1.ir.types.int_type(64)
+    var ty_s = ty_i
+    var fields1 = List[FieldLifeMeta]()
+    fields1.append(FieldLifeMeta(String("a.a"), DestroyMode.TRIVIAL, None, True))
+    fields1.append(FieldLifeMeta(String("a.b"), DestroyMode.TRIVIAL, None, True))
+    fields1.append(FieldLifeMeta(String("b"), DestroyMode.TRIVIAL, None, True))
+    var metas1 = List[VarLifeMeta]()
+    metas1.append(VarLifeMeta(String("self"), DeclId.INVALID, String("S"), DestroyMode.TRIVIAL, None, List[String](), fields1, True))
+    var sym_self = b1.ir.intern_str("self")
+    var sym_a = b1.ir.intern_str("a")
+    var sym_b = b1.ir.intern_str("b")
+    var o_self = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_REF, type_id=ty_s, name_sym=sym_self, span_start=UInt32(10), span_end=UInt32(14)), List[ValueId](), [ty_s])
+    var ga_a = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty_i, name_sym=sym_a, span_start=UInt32(10), span_end=UInt32(16)), [b1.ir.get_op_result(o_self, 0)], [ty_i])
+    _ = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_i, flags=LIFE_FLAG_CONSUME, span_start=UInt32(10), span_end=UInt32(17)), [b1.ir.get_op_result(ga_a, 0)], [ty_i])
+    var c42 = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=ty_i), List[ValueId](), [ty_i])
+    _ = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_SETATTR, type_id=ty_i, name_sym=sym_a, span_start=UInt32(20), span_end=UInt32(33)), [b1.ir.get_op_result(ga_a, 0), b1.ir.get_op_result(c42, 0)])
+    var ga_ab = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty_i, name_sym=sym_b, span_start=UInt32(40), span_end=UInt32(48)), [b1.ir.get_op_result(ga_a, 0)], [ty_i])
+    _ = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_CALL, type_id=ty_i), [b1.ir.get_op_result(ga_ab, 0)])
+    var r1 = check_init_deinit_and_asap(build_semantic_cfg(b1), b1, metas1)
+    assert_true(_has_code(r1.diagnostics, String("E_USE_AFTER_MOVE")), "2A flat: self.a.b must stay moved after self.a.a = 42")
+    assert_true("self.a.b" in _find_diag_msg(r1.diagnostics, String("E_USE_AFTER_MOVE")))
+
+    # 2. Defect 2A (unflattened / opaque subfield): self.a^; self.a.a = 42; use(self.a) must still error.
+    var p2 = _make_self_pair_body(String("d2a_opaque.mojo"))
+    var b2 = p2[0].copy()
+    var m2 = p2[1].copy()
+    var s2_self = b2.ir.intern_str("self")
+    var s2_a = b2.ir.intern_str("a")
+    var ty2 = b2.ir.types.int_type(64)
+    var o2s = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_REF, type_id=ty2, name_sym=s2_self), List[ValueId](), [ty2])
+    var g2a = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty2, name_sym=s2_a), [b2.ir.get_op_result(o2s, 0)], [ty2])
+    _ = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty2, flags=LIFE_FLAG_CONSUME), [b2.ir.get_op_result(g2a, 0)], [ty2])
+    var c2 = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=ty2), List[ValueId](), [ty2])
+    _ = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_SETATTR, type_id=ty2, name_sym=s2_a, span_start=UInt32(20), span_end=UInt32(30)), [b2.ir.get_op_result(g2a, 0), b2.ir.get_op_result(c2, 0)])
+    var g2a_rd = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty2, name_sym=s2_a, span_start=UInt32(40), span_end=UInt32(46)), [b2.ir.get_op_result(o2s, 0)], [ty2])
+    _ = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_CALL, type_id=ty2), [b2.ir.get_op_result(g2a_rd, 0)])
+    var r2 = check_init_deinit_and_asap(build_semantic_cfg(b2), b2, m2)
+    assert_true(_has_code(r2.diagnostics, String("E_USE_AFTER_MOVE")), "2A opaque: self.a.a = 42 must NOT resurrect self.a")
+
+    # 3. Defect 2B (flattened): var old = self.a.x^; var z = self.a.y -> 0 errors.
+    var b3 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("d2b_flat.mojo"), body_name=String("f"))
+    var ty3 = b3.ir.types.int_type(64)
+    var fields3 = List[FieldLifeMeta]()
+    fields3.append(FieldLifeMeta(String("a.x"), DestroyMode.TRIVIAL, None, True))
+    fields3.append(FieldLifeMeta(String("a.y"), DestroyMode.TRIVIAL, None, True))
+    var metas3 = List[VarLifeMeta]()
+    metas3.append(VarLifeMeta(String("self"), DeclId.INVALID, String("S"), DestroyMode.TRIVIAL, None, List[String](), fields3, True))
+    var s3_self = b3.ir.intern_str("self")
+    var s3_a = b3.ir.intern_str("a")
+    var s3_x = b3.ir.intern_str("x")
+    var s3_y = b3.ir.intern_str("y")
+    var o3s = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_REF, type_id=ty3, name_sym=s3_self), List[ValueId](), [ty3])
+    var g3a = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty3, name_sym=s3_a), [b3.ir.get_op_result(o3s, 0)], [ty3])
+    var g3ax = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty3, name_sym=s3_x), [b3.ir.get_op_result(g3a, 0)], [ty3])
+    _ = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty3, flags=LIFE_FLAG_CONSUME), [b3.ir.get_op_result(g3ax, 0)], [ty3])
+    var g3ay = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty3, name_sym=s3_y), [b3.ir.get_op_result(g3a, 0)], [ty3])
+    _ = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_CALL, type_id=ty3), [b3.ir.get_op_result(g3ay, 0)])
+    var r3 = check_init_deinit_and_asap(build_semantic_cfg(b3), b3, metas3)
+    assert_equal(len(r3.diagnostics), 0, "2B flat: moving self.a.x must not invalidate self.a.y")
+
+    # 4. 1-level LIT_SETATTR: `out self`; self.a = 1; use(self.b) -> E_USE_UNINIT 'self.b'.
+    var b4 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("setattr1.mojo"), body_name=String("__init__"))
+    var ty4 = b4.ir.types.int_type(64)
+    var fields4 = List[FieldLifeMeta]()
+    fields4.append(FieldLifeMeta(String("a"), DestroyMode.TRIVIAL, None, False))
+    fields4.append(FieldLifeMeta(String("b"), DestroyMode.TRIVIAL, None, False))
+    var metas4 = List[VarLifeMeta]()
+    metas4.append(VarLifeMeta(String("self"), DeclId.INVALID, String("S"), DestroyMode.TRIVIAL, None, List[String](), fields4, False))
+    var s4_self = b4.ir.intern_str("self")
+    var s4_a = b4.ir.intern_str("a")
+    var s4_b = b4.ir.intern_str("b")
+    var o4s = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_REF, type_id=ty4, name_sym=s4_self), List[ValueId](), [ty4])
+    var c4 = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=ty4), List[ValueId](), [ty4])
+    _ = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_SETATTR, type_id=ty4, name_sym=s4_a), [b4.ir.get_op_result(o4s, 0), b4.ir.get_op_result(c4, 0)])
+    var g4b = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty4, name_sym=s4_b), [b4.ir.get_op_result(o4s, 0)], [ty4])
+    _ = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_CALL, type_id=ty4), [b4.ir.get_op_result(g4b, 0)])
+    var r4 = check_init_deinit_and_asap(build_semantic_cfg(b4), b4, metas4)
+    assert_true(_has_code(r4.diagnostics, String("E_USE_UNINIT")), "1-level self.a = 1 must NOT mark self.b initialized")
+    assert_true("self.b" in _find_diag_msg(r4.diagnostics, String("E_USE_UNINIT")))
+
+    # 5. Nested o.x.q uninit check.
+    var b5 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("oxq.mojo"), body_name=String("f"))
+    var ty5 = b5.ir.types.int_type(64)
+    var fields5 = List[FieldLifeMeta]()
+    fields5.append(FieldLifeMeta(String("x.q"), DestroyMode.TRIVIAL, None, False))
+    fields5.append(FieldLifeMeta(String("x.r"), DestroyMode.TRIVIAL, None, True))
+    var metas5 = List[VarLifeMeta]()
+    metas5.append(VarLifeMeta(String("o"), DeclId.INVALID, String("O"), DestroyMode.TRIVIAL, None, List[String](), fields5, False))
+    var o5 = b5.emit_op(b5.entry_block, CoreOp.make(CoreOpKind.LIT_REF, type_id=ty5, name_sym=b5.ir.intern_str("o")), List[ValueId](), [ty5])
+    var g5x = b5.emit_op(b5.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty5, name_sym=b5.ir.intern_str("x")), [b5.ir.get_op_result(o5, 0)], [ty5])
+    var g5xq = b5.emit_op(b5.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty5, name_sym=b5.ir.intern_str("q")), [b5.ir.get_op_result(g5x, 0)], [ty5])
+    _ = b5.emit_op(b5.entry_block, CoreOp.make(CoreOpKind.LIT_CALL, type_id=ty5), [b5.ir.get_op_result(g5xq, 0)])
+    var r5 = check_init_deinit_and_asap(build_semantic_cfg(b5), b5, metas5)
+    assert_true(_has_code(r5.diagnostics, String("E_USE_UNINIT")))
+    assert_true("o.x.q" in _find_diag_msg(r5.diagnostics, String("E_USE_UNINIT")))
+
+
+def _test_duplicate_uam_exit_span_and_deinit_notes() raises:
+    # 1. Duplicate E_USE_AFTER_MOVE suppression: `var y = self.a._len` after `self.a^`.
+    var p = _make_self_pair_body(String("dup_uam.mojo"))
+    var b = p[0].copy()
+    var m = p[1].copy()
+    var ty = b.ir.types.int_type(64)
+    var o_s = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_REF, type_id=ty, name_sym=b.ir.intern_str("self")), List[ValueId](), [ty])
+    var g_a = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty, name_sym=b.ir.intern_str("a")), [b.ir.get_op_result(o_s, 0)], [ty])
+    _ = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty, flags=LIFE_FLAG_CONSUME), [b.ir.get_op_result(g_a, 0)], [ty])
+    var g_sub = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_GETATTR, type_id=ty, name_sym=b.ir.intern_str("_len"), span_start=UInt32(40), span_end=UInt32(51)), [b.ir.get_op_result(g_a, 0)], [ty])
+    _ = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, type_id=ty, name_sym=b.ir.intern_str("y"), span_start=UInt32(32), span_end=UInt32(51)), [b.ir.get_op_result(g_sub, 0)])
+    var r = check_init_deinit_and_asap(build_semantic_cfg(b), b, m)
+    var uam_count = 0
+    for i in range(len(r.diagnostics)):
+        if r.diagnostics[i].code == "E_USE_AFTER_MOVE":
+            uam_count += 1
+    assert_equal(uam_count, 1, "expected exactly 1 E_USE_AFTER_MOVE for var y = self.a._len")
+
+    # 2. Implicit exit span with non-zero anchor_offset uses last op span, not anchor_offset.
+    var src = String("def f():\n    var h = H()\n")
+    var li = FileLineIndex(src)
+    var bx = TypedBody(file_id=FileId(UInt32(0)), file_path=String("exit_span.mojo"), body_name=String("f"), anchor_offset=UInt32(9))
+    var dm_names = List[String]()
+    dm_names.append(String("close"))
+    dm_names.append(String("close_with"))
+    var dm_args = List[Bool]()
+    dm_args.append(False)
+    dm_args.append(True)
+    var dm_spans = List[TextSpan]()
+    dm_spans.append(TextSpan(String("exit_span.mojo"), UInt32(0), UInt32(5), UInt32(5), UInt32(5)))
+    dm_spans.append(TextSpan(String("exit_span.mojo"), UInt32(0), UInt32(10), UInt32(9), UInt32(5)))
+    var mx = List[VarLifeMeta]()
+    mx.append(
+        VarLifeMeta(
+            name=String("h"),
+            type_name=String("TwoDeinit"),
+            destroy_mode=DestroyMode.LINEAR_NON_DEINITABLE,
+            deinit_methods=dm_names,
+            initially_initialized=True,
+            is_linear_obligation=True,
+            deinit_method_has_args=dm_args,
+            deinit_method_spans=dm_spans,
+        )
+    )
+    _ = bx.emit_op(bx.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, name_sym=bx.ir.intern_str("h"), span_start=UInt32(4), span_end=UInt32(15), flags=LIFE_FLAG_HAS_INIT))
+    var rx = check_init_deinit_and_asap(build_semantic_cfg(bx), bx, mx, Optional(li^))
+    assert_equal(len(rx.diagnostics), 1)
+    assert_equal(rx.diagnostics[0].span.line, UInt32(2), "implicit exit must point to last op line, not anchor")
+    assert_true("and must be explicitly destroyed" in rx.diagnostics[0].message)
+    assert_equal(len(rx.diagnostics[0].notes), 2)
+    assert_true("close()" in rx.diagnostics[0].notes[0].message)
+    assert_equal(rx.diagnostics[0].notes[0].span.line, UInt32(5))
+    assert_true("close_with(...)" in rx.diagnostics[0].notes[1].message)
+    assert_equal(rx.diagnostics[0].notes[1].span.line, UInt32(9))
+
+    # 3. Empty custom message `Some("")` overrides trait default and keeps trait note.
+    var be = TypedBody(file_id=FileId(UInt32(0)), file_path=String("empty_msg.mojo"), body_name=String("g"))
+    var me = List[VarLifeMeta]()
+    me.append(
+        VarLifeMeta(
+            name=String("value"),
+            type_name=String("LinearEmpty"),
+            destroy_mode=DestroyMode.LINEAR_NON_DEINITABLE,
+            custom_else_message=Optional(String("")),
+            deinit_methods=dm_names,
+            initially_initialized=True,
+            is_linear_obligation=True,
+            is_trait_bound=True,
+        )
+    )
+    _ = be.emit_op(be.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, name_sym=be.ir.intern_str("value"), flags=LIFE_FLAG_HAS_INIT))
+    var re = check_init_deinit_and_asap(build_semantic_cfg(be), be, me)
+    assert_equal(len(re.diagnostics), 1)
+    assert_equal(re.diagnostics[0].message, String("'value' abandoned without being explicitly destroyed: "))
+    assert_equal(len(re.diagnostics[0].notes), 1)
+    assert_equal(re.diagnostics[0].notes[0].message, String("consider adding trait conformance to Deinitable"))
+
+
+def _test_sv2_fields_truncated_uniform_vs_mixed() raises:
+    var ty_s = TypeId(UInt32(20))
+    var ty_f = TypeId(UInt32(21))
+
+    def _make_trunc_metas(init_all: Bool) -> List[VarLifeMeta]:
+        var fs = List[FieldLifeMeta]()
+        fs.append(FieldLifeMeta(String("f0"), DestroyMode.TRIVIAL, None, init_all))
+        fs.append(FieldLifeMeta(String("f1"), DestroyMode.TRIVIAL, None, init_all))
+        fs.append(FieldLifeMeta(String("__mo_v4_fields_truncated__"), DestroyMode.TRIVIAL, None, init_all))
+        var ms = List[VarLifeMeta]()
+        ms.append(
+            VarLifeMeta(
+                name=String("s"),
+                type_name=String("Big"),
+                destroy_mode=DestroyMode.TRIVIAL,
+                fields=fs,
+                initially_initialized=init_all,
+            )
+        )
+        return ms^
+
+    # 1. Whole-object MOVED -> opaque field read s.f65 emits 1 E_USE_AFTER_MOVE on 's'.
+    var bm = TypedBody(file_id=FileId(UInt32(0)), file_path=String("big.mojo"), body_name=String("m"))
+    var sm = bm.ir.intern_str("s")
+    var sf65 = bm.ir.intern_str("s.f65")
+    var mv = bm.emit_op(
+        bm.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_s, name_sym=sm, flags=LIFE_FLAG_CONSUME),
+    )
+    _ = mv
+    _ = bm.emit_op(
+        bm.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_f, name_sym=sf65),
+    )
+    var rm = check_init_deinit_and_asap(build_semantic_cfg(bm), bm, _make_trunc_metas(True))
+    assert_equal(len(rm.diagnostics), 1, "uniform MOVED truncated slot must emit 1 E_USE_AFTER_MOVE")
+    assert_equal(rm.diagnostics[0].code, String("E_USE_AFTER_MOVE"))
+    assert_true("'s'" in rm.diagnostics[0].message)
+
+    # 2. Whole-object UNINIT -> opaque field read s.f65 emits 1 E_USE_UNINIT on 's'.
+    var bu = TypedBody(file_id=FileId(UInt32(0)), file_path=String("big.mojo"), body_name=String("init"))
+    _ = bu.emit_op(
+        bu.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_f, name_sym=bu.ir.intern_str("s.f65")),
+    )
+    var ru = check_init_deinit_and_asap(build_semantic_cfg(bu), bu, _make_trunc_metas(False))
+    assert_equal(len(ru.diagnostics), 1, "uniform UNINIT truncated slot must emit 1 E_USE_UNINIT")
+    assert_equal(ru.diagnostics[0].code, String("E_USE_UNINIT"))
+    assert_true("'s'" in ru.diagnostics[0].message)
+
+    # 3. Mixed (f0 INIT, f1 UNINIT) -> opaque field read s.f65 emits 0 diags.
+    var bmx = TypedBody(file_id=FileId(UInt32(0)), file_path=String("big.mojo"), body_name=String("partial"))
+    _ = bmx.emit_op(
+        bmx.entry_block,
+        CoreOp.make(CoreOpKind.LIT_STORE, type_id=ty_f, name_sym=bmx.ir.intern_str("s.f0")),
+    )
+    _ = bmx.emit_op(
+        bmx.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_f, name_sym=bmx.ir.intern_str("s.f65")),
+    )
+    var rmx = check_init_deinit_and_asap(build_semantic_cfg(bmx), bmx, _make_trunc_metas(False))
+    assert_equal(len(rmx.diagnostics), 0, "mixed truncated slot must not false-positive on opaque field")
+
+    # 4. Uniform INIT -> opaque field read s.f65 emits 0 diags.
+    var bi = TypedBody(file_id=FileId(UInt32(0)), file_path=String("big.mojo"), body_name=String("ok"))
+    _ = bi.emit_op(
+        bi.entry_block,
+        CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_f, name_sym=bi.ir.intern_str("s.f65")),
+    )
+    var ri = check_init_deinit_and_asap(build_semantic_cfg(bi), bi, _make_trunc_metas(True))
+    assert_equal(len(ri.diagnostics), 0, "uniform INIT truncated slot must emit 0 diags")
+
+
+def _test_b2_implicit_drop_states() raises:
+    var ty_l = TypeId(UInt32(30))
+
+    def _lin_meta(init_val: Bool) -> List[VarLifeMeta]:
+        var ms = List[VarLifeMeta]()
+        ms.append(
+            VarLifeMeta(
+                name=String("x"),
+                type_name=String("T"),
+                destroy_mode=DestroyMode.LINEAR_NON_DEINITABLE,
+                initially_initialized=init_val,
+                is_linear_obligation=True,
+                is_trait_bound=True,
+            )
+        )
+        return ms^
+
+    # 1. INIT + IMPLICIT_DROP -> 0 diags (discharges obligation).
+    var b1 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("b2.mojo"), body_name=String("f1"))
+    var x1 = b1.ir.intern_str("x")
+    _ = b1.emit_op(b1.entry_block, CoreOp.make(CoreOpKind.LIT_DROP, type_id=ty_l, name_sym=x1, flags=LIFE_FLAG_IMPLICIT_DROP))
+    var r1 = check_init_deinit_and_asap(build_semantic_cfg(b1), b1, _lin_meta(True))
+    assert_equal(len(r1.diagnostics), 0, "b2 case1 INIT: " + (r1.diagnostics[0].code + ":" + r1.diagnostics[0].message if len(r1.diagnostics) > 0 else ""))
+
+    # 2. MOVED + IMPLICIT_DROP -> 0 diags (no E_DOUBLE_DEINIT).
+    var b2 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("b2.mojo"), body_name=String("f2"))
+    var x2 = b2.ir.intern_str("x")
+    _ = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_l, name_sym=x2, flags=LIFE_FLAG_CONSUME))
+    _ = b2.emit_op(b2.entry_block, CoreOp.make(CoreOpKind.LIT_DROP, type_id=ty_l, name_sym=x2, flags=LIFE_FLAG_IMPLICIT_DROP))
+    var r2 = check_init_deinit_and_asap(build_semantic_cfg(b2), b2, _lin_meta(True))
+    assert_equal(len(r2.diagnostics), 0, "b2 case2 MOVED: " + (r2.diagnostics[0].code + ":" + r2.diagnostics[0].message if len(r2.diagnostics) > 0 else ""))
+
+    # 3. DEINITED + IMPLICIT_DROP -> 0 diags (no E_DOUBLE_DEINIT).
+    var b3 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("b2.mojo"), body_name=String("f3"))
+    var x3 = b3.ir.intern_str("x")
+    _ = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_DROP, type_id=ty_l, name_sym=x3, flags=LIFE_FLAG_EXPLICIT_DEINIT))
+    _ = b3.emit_op(b3.entry_block, CoreOp.make(CoreOpKind.LIT_DROP, type_id=ty_l, name_sym=x3, flags=LIFE_FLAG_IMPLICIT_DROP))
+    var r3 = check_init_deinit_and_asap(build_semantic_cfg(b3), b3, _lin_meta(True))
+    assert_equal(len(r3.diagnostics), 0, "b2 case3 DEINITED: " + (r3.diagnostics[0].code + ":" + r3.diagnostics[0].message if len(r3.diagnostics) > 0 else ""))
+
+    # 4. UNINIT + IMPLICIT_DROP + read -> IMPLICIT_DROP is a no-op; read emits E_USE_UNINIT.
+    var b4 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("b2.mojo"), body_name=String("f4"))
+    var x4 = b4.ir.intern_str("x")
+    _ = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_DROP, type_id=ty_l, name_sym=x4, flags=LIFE_FLAG_IMPLICIT_DROP))
+    _ = b4.emit_op(b4.entry_block, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_l, name_sym=x4))
+    var r4 = check_init_deinit_and_asap(build_semantic_cfg(b4), b4, _lin_meta(False))
+    assert_equal(len(r4.diagnostics), 1, "b2 case4 UNINIT len")
+    assert_equal(r4.diagnostics[0].code, String("E_USE_UNINIT"), "b2 case4 code")
+
+    # 5. Conditional move + IMPLICIT_DROP -> 0 diags (discharges residual live path).
+    var b5 = TypedBody(file_id=FileId(UInt32(0)), file_path=String("b2.mojo"), body_name=String("f5"))
+    var x5 = b5.ir.intern_str("x")
+    var then_reg = b5.ir.new_region()
+    var then_blk = b5.ir.new_block(then_reg)
+    var else_reg = b5.ir.new_region()
+    _ = b5.ir.new_block(else_reg)
+    var regs = List[RegionId]()
+    regs.append(then_reg)
+    regs.append(else_reg)
+    _ = b5.emit_op(b5.entry_block, CoreOp.make(CoreOpKind.HLCF_RUNTIME_IF), List[ValueId](), List[TypeId](), regs)
+    _ = b5.emit_op(b5.entry_block, CoreOp.make(CoreOpKind.LIT_DROP, type_id=ty_l, name_sym=x5, flags=LIFE_FLAG_IMPLICIT_DROP))
+    _ = b5.emit_op(then_blk, CoreOp.make(CoreOpKind.LIT_LOAD, type_id=ty_l, name_sym=x5, flags=LIFE_FLAG_CONSUME))
+    var r5 = check_init_deinit_and_asap(build_semantic_cfg(b5), b5, _lin_meta(True))
+    assert_equal(len(r5.diagnostics), 0, "b2 case5 COND: " + (r5.diagnostics[0].code + ":" + r5.diagnostics[0].message if len(r5.diagnostics) > 0 else ""))
+
+
+def _test_temp_decl_span_anchor() raises:
+    var src = String("def f():\n    _ = Tok()\n    var a = 1\n    var b = 2\n    var c = 3\n")
+    var li = FileLineIndex(src)
+    var b = TypedBody(file_id=FileId(UInt32(0)), file_path=String("tmp_anchor.mojo"), body_name=String("f"))
+    var ms = List[VarLifeMeta]()
+    ms.append(
+        VarLifeMeta(
+            name=String("(expression temporary)"),
+            type_name=String("Tok"),
+            destroy_mode=DestroyMode.LINEAR_NON_DEINITABLE,
+            initially_initialized=True,
+            is_linear_obligation=True,
+            decl_span=TextSpan(String("tmp_anchor.mojo"), UInt32(13), UInt32(22), UInt32(2), UInt32(5)),
+        )
+    )
+    _ = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_ALLOCA, name_sym=b.ir.intern_str("(expression temporary)"), span_start=UInt32(13), span_end=UInt32(22), flags=LIFE_FLAG_HAS_INIT))
+    _ = b.emit_op(b.entry_block, CoreOp.make(CoreOpKind.LIT_RETURN, span_start=UInt32(48), span_end=UInt32(57)))
+    var r = check_init_deinit_and_asap(build_semantic_cfg(b), b, ms, Optional(li^))
+    assert_equal(len(r.diagnostics), 1)
+    assert_equal(r.diagnostics[0].span.line, UInt32(2), "discarded temp must anchor on decl_span line 2")
+
+
 def main() raises:
     var r = TestRunner("lifetimes_init")
     r.run("use_before_init", _test_use_before_init)
@@ -1541,4 +1881,9 @@ def main() raises:
     r.run("try_finally_raise", _test_try_finally_raise)
     r.run("pipeline_forwards_access_contracts", _test_pipeline_forwards_access_contracts)
     r.run("nested_getattr_no_root_widening", _test_nested_getattr_no_root_widening)
+    r.run("2a_2b_and_1level_setattr", _test_2a_2b_and_1level_setattr)
+    r.run("duplicate_uam_exit_span_and_deinit_notes", _test_duplicate_uam_exit_span_and_deinit_notes)
+    r.run("sv2_fields_truncated_uniform_vs_mixed", _test_sv2_fields_truncated_uniform_vs_mixed)
+    r.run("b2_implicit_drop_states", _test_b2_implicit_drop_states)
+    r.run("temp_decl_span_anchor", _test_temp_decl_span_anchor)
     r.finish()

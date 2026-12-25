@@ -1597,8 +1597,19 @@ def _convert_body_var_metas(
                     DestroyMode(bf.destroy_mode),
                     bf.custom_else_message.copy(),
                     bf.initially_initialized,
+                    bf.field_type_name,
                 )
             )
+        var dm_spans = List[TextSpan](capacity=len(bv.deinit_method_offsets))
+        for mi in range(len(bv.deinit_method_offsets)):
+            var ms = bv.deinit_method_offsets[mi]
+            var mlen = (
+                bv.deinit_method_lens[mi]
+                if mi < len(bv.deinit_method_lens)
+                else UInt32(0)
+            )
+            var mlc = line_idx.line_col(ms)
+            dm_spans.append(TextSpan(file_path, ms, ms + mlen, mlc[0], mlc[1]))
         var abs_start = anchor_offset + bv.decl_offset
         var abs_end = abs_start + bv.decl_len
         var lc = line_idx.line_col(abs_start)
@@ -1616,6 +1627,11 @@ def _convert_body_var_metas(
                 is_linear_obligation=bv.is_linear_obligation,
                 is_indeterminate=bv.is_indeterminate,
                 decl_span=dspan,
+                deinit_method_has_args=bv.deinit_method_has_args.copy(),
+                deinit_method_spans=dm_spans,
+                is_conditional_deinitable=bv.is_conditional_deinitable,
+                is_trait_bound=bv.is_trait_bound,
+                is_unnamed_target=bv.is_unnamed_target,
             )
         )
     return out^

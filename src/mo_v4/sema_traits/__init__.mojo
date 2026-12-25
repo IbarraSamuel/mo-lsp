@@ -3,6 +3,8 @@
 from mo_v4.sema_traits.conformance import (
     ConformanceResult,
     ConformanceStatus,
+    DeinitabilityInfo,
+    DeinitabilityKind,
     ParsedConformanceEntry,
     ParsedNominalInfo,
     QUERY_KIND_CONFORMS,
@@ -18,6 +20,7 @@ from mo_v4.sema_traits.conformance import (
     parse_nominal_info_from_cst,
     reduce_trait_composition,
     resolve_associated_type,
+    resolve_deinitability,
 )
 from mo_v4.sema_traits.constraints import (
     TraitBound,
