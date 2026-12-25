@@ -93,7 +93,7 @@ from mo_v4.sema_overload import (
     resolve_overload_set,
     resolve_overload_set_with_ctx,
 )
-from mo_v4.sema_traits import WhereClause, parse_where_clause
+from mo_v4.sema_traits import WhereClause, check_where_clause, parse_where_clause
 from mo_v4.sig import (
     ArgSig,
     DeclSignature,
@@ -269,6 +269,9 @@ struct _ExprVal(Copyable, Movable):
     var place_field_name: String
     var tuple_elem_indet: List[Bool]
     var has_foreign_mlir_origin: Bool
+    var explicit_param_texts: List[String]
+    var is_mut_unknown: Bool
+    var known_non_raising_fn: Bool
 
     def __init__(
         out self,
@@ -302,6 +305,9 @@ struct _ExprVal(Copyable, Movable):
         place_field_name: String = "",
         var tuple_elem_indet: List[Bool] = List[Bool](),
         has_foreign_mlir_origin: Bool = False,
+        explicit_param_texts: List[String] = List[String](),
+        is_mut_unknown: Bool = False,
+        known_non_raising_fn: Bool = False,
     ):
         self.type_id = type_id
         self.type_name = type_name
@@ -333,6 +339,9 @@ struct _ExprVal(Copyable, Movable):
         self.place_field_name = place_field_name
         self.tuple_elem_indet = tuple_elem_indet^
         self.has_foreign_mlir_origin = has_foreign_mlir_origin
+        self.explicit_param_texts = explicit_param_texts.copy()
+        self.is_mut_unknown = is_mut_unknown
+        self.known_non_raising_fn = known_non_raising_fn
 
 
     @staticmethod
@@ -360,6 +369,30 @@ struct _ExprVal(Copyable, Movable):
             abs_start=abs_start,
             abs_end=abs_end,
         )
+
+
+struct _CallArgMeta(Copyable, Movable):
+    """Lightweight per-operand metadata preserved alongside `CallOperand`."""
+
+    var type_name: String
+    var decl_id: DeclId
+    var is_callable_fn: Bool
+    var is_mut_unknown: Bool
+    var known_non_raising_fn: Bool
+
+    def __init__(
+        out self,
+        type_name: String = "",
+        decl_id: DeclId = DeclId.INVALID,
+        is_callable_fn: Bool = False,
+        is_mut_unknown: Bool = False,
+        known_non_raising_fn: Bool = False,
+    ):
+        self.type_name = type_name
+        self.decl_id = decl_id
+        self.is_callable_fn = is_callable_fn
+        self.is_mut_unknown = is_mut_unknown
+        self.known_non_raising_fn = known_non_raising_fn
 
 
 struct _ScopeFrame(Copyable, Movable):
@@ -3196,6 +3229,116 @@ def _extract_header_ref_origins(
     return out^
 
 
+def _build_explicit_param_map(
+    params: List[ParamSig], explicit_texts: List[String]
+) -> Dict[String, String]:
+    """Map candidate generic parameter names to explicit `[...]` argument texts."""
+    var out = Dict[String, String]()
+    if len(params) == 0 or len(explicit_texts) == 0:
+        return out^
+    var pos_p = List[String]()
+    for pi in range(len(params)):
+        if (
+            params[pi].passing_kind != PassingKind.INFERRED
+            and params[pi].passing_kind != PassingKind.IMPLICIT
+            and params[pi].passing_kind != PassingKind.KW_ONLY
+            and params[pi].name.byte_length() > 0
+        ):
+            pos_p.append(params[pi].name)
+    var p_idx = 0
+    for ei in range(len(explicit_texts)):
+        var raw = _trim(explicit_texts[ei])
+        if raw.byte_length() == 0:
+            continue
+        var kw = _split_kw_assign(raw)
+        if kw[2]:
+            var k = _trim(kw[0])
+            var v = _trim(kw[1])
+            if k.byte_length() > 0 and v.byte_length() > 0:
+                out[k] = v
+        elif p_idx < len(pos_p):
+            out[pos_p[p_idx]] = raw
+            p_idx += 1
+    return out^
+
+
+def _substitute_where_param_map(
+    raw: String, param_map: Dict[String, String]
+) -> String:
+    """Substitute identifier tokens matching `param_map` keys outside quotes and `.attr`."""
+    if len(param_map) == 0 or raw.byte_length() == 0:
+        return raw
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    var in_q: UInt8 = 0
+    var esc = False
+    while i < n:
+        var c = bs[i]
+        if in_q != 0:
+            out += String(raw[byte=i : i + 1])
+            if esc:
+                esc = False
+            elif c == UInt8(ord("\\")):
+                esc = True
+            elif c == in_q:
+                in_q = 0
+            i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_q = c
+            out += String(raw[byte=i : i + 1])
+            i += 1
+            continue
+        if _is_ident_byte_local(c):
+            var s = i
+            while i < n and _is_ident_byte_local(bs[i]):
+                i += 1
+            var tok = String(raw[byte=s:i])
+            var preceded_by_dot = s > 0 and bs[s - 1] == UInt8(ord("."))
+            if not preceded_by_dot:
+                if case .some(rep) = param_map.find(tok):
+                    out += rep
+                    continue
+            out += tok
+            continue
+        out += String(raw[byte=i : i + 1])
+        i += 1
+    return out^
+
+
+def _arg_type_raises_param(arg_ty: String, raises_param: String) -> Bool:
+    """True if function-typed `arg_ty` contains `raises <raises_param>` at token boundary."""
+    if arg_ty.byte_length() == 0 or raises_param.byte_length() == 0:
+        return False
+    var bs = arg_ty.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i + 6 <= n:
+        var prev_ok = i == 0 or not _is_ident_byte_local(bs[i - 1])
+        if (
+            prev_ok
+            and (i + 6 == n or not _is_ident_byte_local(bs[i + 6]))
+            and StringSpan(unsafe_from_utf8=bs[i : i + 6]) == "raises"
+        ):
+            var j = i + 6
+            while j < n and (
+                bs[j] == UInt8(ord(" "))
+                or bs[j] == UInt8(ord("\t"))
+                or bs[j] == UInt8(ord("\n"))
+                or bs[j] == UInt8(ord("\r"))
+            ):
+                j += 1
+            var k = j
+            while k < n and _is_ident_byte_local(bs[k]):
+                k += 1
+            if k > j and String(arg_ty[byte=j:k]) == raises_param:
+                return True
+        i += 1
+    return False
+
+
 def _extract_header_out_result_names(
     arena: GreenArena, decl_handle: GreenHandle
 ) -> List[Tuple[String, String]]:
@@ -4029,6 +4172,8 @@ struct _ExprFrame(Copyable, Movable):
     var s_iap: Int
     var s_itp: Int
     var s_typ: Int
+    var s_amp: Int
+    var amp_id: Int
     var u0: UInt32
     var u1: UInt32
     var u2: UInt32
@@ -4060,6 +4205,8 @@ struct _ExprFrame(Copyable, Movable):
         s_iap: Int = 0,
         s_itp: Int = 0,
         s_typ: Int = 0,
+        s_amp: Int = 0,
+        amp_id: Int = -1,
         u0: UInt32 = UInt32(0),
         u1: UInt32 = UInt32(0),
         u2: UInt32 = UInt32(0),
@@ -4089,6 +4236,8 @@ struct _ExprFrame(Copyable, Movable):
         self.s_iap = s_iap
         self.s_itp = s_itp
         self.s_typ = s_typ
+        self.s_amp = s_amp
+        self.amp_id = amp_id
         self.u0 = u0
         self.u1 = u1
         self.u2 = u2
@@ -4127,6 +4276,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var _expr_ir_ops_pool: List[List[ValueId]]
     var _expr_ir_arg_idxs_pool: List[List[Int]]
     var _expr_ir_arg_xfers_pool: List[List[Bool]]
+    var _expr_call_arg_meta_pool: List[List[_CallArgMeta]]
     var _expr_type_ids_pool: List[List[TypeId]]
     var _expr_tup_indet_pool: List[List[Bool]]
     var _expr_unary_pool: List[List[Tuple[Bool, UInt32]]]
@@ -4136,6 +4286,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var _expr_ir_ops_used: Int
     var _expr_ir_arg_idxs_used: Int
     var _expr_ir_arg_xfers_used: Int
+    var _expr_call_arg_meta_used: Int
     var _expr_type_ids_used: Int
     var _expr_tup_indet_used: Int
     var _expr_unary_used: Int
@@ -4154,6 +4305,8 @@ struct _BodyChecker(Deinitable, not Movable):
     var _local_ct_bool_vals: Dict[Int, String]
     var _local_ct_alias_vals: Dict[Int, String]
     var _local_ref_origins: Dict[Int, String]
+    var _local_mut_unknown: Set[Int]
+    var _local_fn_raises: Dict[Int, Tuple[Bool, String]]
     var _mutate_tables: Bool
     var _collect_deferred_type_diags: Bool
     var _lowered_callee_decls: Dict[String, DeclId]
@@ -4221,6 +4374,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_ir_ops_pool = List[List[ValueId]]()
         self._expr_ir_arg_idxs_pool = List[List[Int]]()
         self._expr_ir_arg_xfers_pool = List[List[Bool]]()
+        self._expr_call_arg_meta_pool = List[List[_CallArgMeta]]()
         self._expr_type_ids_pool = List[List[TypeId]]()
         self._expr_tup_indet_pool = List[List[Bool]]()
         self._expr_unary_pool = List[List[Tuple[Bool, UInt32]]]()
@@ -4230,6 +4384,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_ir_ops_used = 0
         self._expr_ir_arg_idxs_used = 0
         self._expr_ir_arg_xfers_used = 0
+        self._expr_call_arg_meta_used = 0
         self._expr_type_ids_used = 0
         self._expr_tup_indet_used = 0
         self._expr_unary_used = 0
@@ -4248,6 +4403,8 @@ struct _BodyChecker(Deinitable, not Movable):
         self._local_ct_bool_vals = Dict[Int, String]()
         self._local_ct_alias_vals = Dict[Int, String]()
         self._local_ref_origins = Dict[Int, String]()
+        self._local_mut_unknown = Set[Int]()
+        self._local_fn_raises = Dict[Int, Tuple[Bool, String]]()
         self._mutate_tables = mutate_tables
         self._collect_deferred_type_diags = collect_deferred_type_diags
         self._lowered_callee_decls = Dict[String, DeclId]()
@@ -4744,6 +4901,121 @@ struct _BodyChecker(Deinitable, not Movable):
             self._expr_ir_arg_xfers_pool[idx].clear()
         self._expr_ir_arg_xfers_used = idx + 1
         return idx
+
+    def _alloc_call_arg_meta_slot(mut self) -> Int:
+        var idx = self._expr_call_arg_meta_used
+        if idx == len(self._expr_call_arg_meta_pool):
+            self._expr_call_arg_meta_pool.append(List[_CallArgMeta]())
+        else:
+            self._expr_call_arg_meta_pool[idx].clear()
+        self._expr_call_arg_meta_used = idx + 1
+        return idx
+
+    def _collect_caller_param_bounds(self) -> Dict[String, String]:
+        """Collect in-scope comptime type-param bounds (e.g. `MType -> CoordLike`)."""
+        var out = Dict[String, String]()
+        for si in range(len(self.scopes)):
+            for kv in self.scopes[si].names.items():
+                var idx = kv.value
+                if idx >= 0 and idx < len(self.body.bindings):
+                    ref b = self.body.bindings[idx]
+                    if b.is_param and b.is_comptime and b.type_name.byte_length() > 0:
+                        out[b.name_str] = b.type_name
+        return out^
+
+    def _arg_fn_raises_never(
+        mut self, mut ctx: ResolverContext, meta: _CallArgMeta
+    ) -> Bool:
+        if meta.known_non_raising_fn:
+            return True
+        if not meta.is_callable_fn:
+            return False
+        var fn_nm = _strip_type_params(meta.type_name)
+        if fn_nm.byte_length() == 0:
+            return False
+        if len(self._overlay_fn_sigs) > 0:
+            if case .some(ref lsigs) = self._overlay_fn_sigs.find(fn_nm):
+                if len(lsigs) == 1:
+                    return (not lsigs[0].raises) or lsigs[0].raises_type == "Never"
+                return False
+        if case .some(ref lsigs) = self.tables_ptr[].local_fn_sigs.find(fn_nm):
+            if len(lsigs) == 1:
+                return (not lsigs[0].raises) or lsigs[0].raises_type == "Never"
+            return False
+        if meta.decl_id.is_valid():
+            var sidx = self._sig_idx(ctx, meta.decl_id)
+            if self.sig_cache_ptr[].sig_entries[sidx].is_known():
+                ref sig = self.sig_cache_ptr[].sig_entries[sidx].value.value()
+                if sig.kind == CoreDeclKind.FN:
+                    return (not sig.raises) or sig.raises_type == "Never"
+        return False
+
+    def _emit_destructure_stores(
+        mut self,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        start: Int,
+        end: Int,
+    ):
+        var segs = _split_top_level_commas(toks, start, end)
+        for lsi in range(len(segs)):
+            var ls = segs[lsi][0]
+            var le = segs[lsi][1]
+            while ls < le and (
+                toks[ls].kind == SyntaxKind.KW_VAR
+                or toks[ls].kind == SyntaxKind.KW_REF
+            ):
+                if (
+                    toks[ls].kind == SyntaxKind.KW_REF
+                    and ls + 1 < le
+                    and toks[ls + 1].kind == SyntaxKind.SUBSCRIPT_LIST
+                ):
+                    ls += 2
+                    continue
+                ls += 1
+            if ls >= le:
+                continue
+            if toks[ls].kind == SyntaxKind.L_PAREN:
+                var close_i = _find_matching_delim(toks, ls, le)
+                if close_i > ls:
+                    self._emit_destructure_stores(arena, toks, ls + 1, close_i)
+                    continue
+            if toks[ls].kind == SyntaxKind.SUBSCRIPT_LIST:
+                var skids = _collect_non_trivia(
+                    arena, toks[ls].handle, toks[ls].abs_start
+                )
+                var slo = (
+                    1
+                    if (
+                        len(skids) > 0
+                        and skids[0].kind == SyntaxKind.L_BRACKET
+                    )
+                    else 0
+                )
+                var shi = (
+                    len(skids) - 1
+                    if (
+                        len(skids) > 0
+                        and skids[len(skids) - 1].kind == SyntaxKind.R_BRACKET
+                    )
+                    else len(skids)
+                )
+                self._emit_destructure_stores(arena, skids, slo, shi)
+                continue
+            if ls + 1 == le and _is_ident_token_kind(toks[ls].kind):
+                var enm = _strip_backticks(_node_text(arena, toks[ls].handle))
+                if enm.byte_length() > 0 and enm != "_":
+                    var esym = self.body.ir.intern_str(enm)
+                    _ = self._emit_body_op(
+                        self.cur_block,
+                        CoreOp.make(
+                            CoreOpKind.LIT_STORE,
+                            name_sym=esym,
+                            span_start=toks[ls].abs_start,
+                            span_end=toks[ls].abs_end,
+                        ),
+                        List[ValueId](),
+                    )
 
     def _alloc_type_ids_slot(mut self) -> Int:
         var idx = self._expr_type_ids_used
@@ -9466,6 +9738,11 @@ struct _BodyChecker(Deinitable, not Movable):
         if dst_chk != dst_disp:
             dst_ty_chk = _intern_type_for_name(self.body, dst_chk)
 
+        var caller_bounds = (
+            self._collect_caller_param_bounds()
+            if dest.expected_decl.is_valid()
+            else Dict[String, String]()
+        )
         var direct_conv = can_implicitly_convert(
             ctx,
             self.body.ir.types,
@@ -9475,6 +9752,10 @@ struct _BodyChecker(Deinitable, not Movable):
             dst_chk,
             dest.expected_decl,
             type_strings=Optional(self.body.ir.strings.copy()),
+            src_is_mutable=val.is_mut,
+            src_mut_known=not val.is_mut_unknown,
+            caller_param_bounds=caller_bounds,
+            scope=self.tables_ptr[].scope,
         )
         if direct_conv.is_convertible():
             return val.copy()
@@ -9547,6 +9828,11 @@ struct _BodyChecker(Deinitable, not Movable):
         if unwrapped_any:
             if src_chk.byte_length() > 0 and src_chk == dst_chk:
                 return val.copy()
+            var caller_bounds_u = (
+                self._collect_caller_param_bounds()
+                if eff_dst_decl.is_valid()
+                else Dict[String, String]()
+            )
             var conv = can_implicitly_convert(
                 ctx,
                 self.body.ir.types,
@@ -9556,6 +9842,10 @@ struct _BodyChecker(Deinitable, not Movable):
                 dst_chk,
                 eff_dst_decl,
                 type_strings=Optional(self.body.ir.strings.copy()),
+                src_is_mutable=val.is_mut,
+                src_mut_known=not val.is_mut_unknown,
+                caller_param_bounds=caller_bounds_u,
+                scope=self.tables_ptr[].scope,
             )
             if conv.is_convertible():
                 return val.copy()
@@ -9592,6 +9882,7 @@ struct _BodyChecker(Deinitable, not Movable):
         mut ir_arg_transfers: List[Bool],
         any_error_arg: Bool,
         any_indet_arg: Bool,
+        arg_metas: List[_CallArgMeta] = List[_CallArgMeta](),
     ) -> _ExprVal:
         """Resolve overload set and emit CoreIR for a call whose arguments are synthesized."""
 
@@ -9873,6 +10164,45 @@ struct _BodyChecker(Deinitable, not Movable):
             else UInt32(512)
         )
         var base_state = InferenceState(fuel_limit=infer_fuel)
+
+        # Disambiguate overloads with `where` clauses when caller supplied explicit `[...]` param texts
+        # (e.g. `int_abs[1]()` / `int_abs[-1]()`). Eliminates only proven `DOES_NOT_CONFORM` candidates;
+        # keeps `INDETERMINATE` symbolic calls inconclusive so `int_abs[N]()` remains `E_AMBIGUOUS_CALL`.
+        if len(callee.explicit_param_texts) > 0 and len(candidates) > 1:
+            var any_cand_where = False
+            for ci in range(len(candidates)):
+                if len(candidates[ci].signature.where_clauses) > 0:
+                    any_cand_where = True
+                    break
+            if any_cand_where:
+                var surviving = List[OverloadCandidate]()
+                for ci in range(len(candidates)):
+                    ref csig_w = candidates[ci].signature
+                    if len(csig_w.where_clauses) == 0:
+                        surviving.append(candidates[ci].copy())
+                        continue
+                    var pmap = _build_explicit_param_map(
+                        csig_w.params, callee.explicit_param_texts
+                    )
+                    var eliminated = False
+                    if len(pmap) > 0:
+                        for wi in range(len(csig_w.where_clauses)):
+                            var raw_wc = csig_w.where_clauses[wi].text
+                            var sub_wc = _substitute_where_param_map(raw_wc, pmap)
+                            var conf = check_where_clause(
+                                ctx,
+                                base_state,
+                                sub_wc,
+                                assumptions=self._active_assumptions,
+                            )
+                            if conf.is_does_not_conform():
+                                eliminated = True
+                                break
+                    if not eliminated:
+                        surviving.append(candidates[ci].copy())
+                if len(surviving) > 0 and len(surviving) < len(candidates):
+                    candidates = surviving^
+
         if used_local_sigs and len(candidates) > 0:
             for ci in range(len(candidates)):
                 ref csig = candidates[ci].signature
@@ -9902,6 +10232,104 @@ struct _BodyChecker(Deinitable, not Movable):
                         self.body, csig.return_type, rdecl
                     )
 
+        # Populate per-arg user-defined `@implicit __init__` (including `@fieldwise_init("implicit")`)
+        # conversions respecting `ref[O]` mutability, literal materialization, and variadic `Tuple[*...]`.
+        # Ranked at `IMPLICIT_CONVERSION_WEIGHT_NORMAL` (+2) so exact matches always win.
+        if (
+            used_local_sigs
+            and len(candidates) > 0
+            and len(operands) > 0
+            and not any_error_arg
+            and not any_indet_arg
+        ):
+            var caller_bounds_call = self._collect_caller_param_bounds()
+            for ci in range(len(candidates)):
+                var pos_ai = 0
+                var arg_cnt = len(candidates[ci].signature.args)
+                for oi in range(len(operands)):
+                    if operands[oi].is_starred or operands[oi].is_double_starred:
+                        continue
+                    var ai_m = -1
+                    if operands[oi].name_str.byte_length() > 0:
+                        for ak in range(arg_cnt):
+                            if (
+                                candidates[ci].signature.args[ak].name
+                                == operands[oi].name_str
+                            ):
+                                ai_m = ak
+                                break
+                    else:
+                        while pos_ai < arg_cnt and (
+                            candidates[ci].signature.args[pos_ai].is_synthetic
+                            or candidates[ci].signature.args[pos_ai].passing_kind
+                            == PassingKind.IMPLICIT
+                        ):
+                            pos_ai += 1
+                        if pos_ai < arg_cnt:
+                            ai_m = pos_ai
+                            if not candidates[ci].signature.args[pos_ai].is_variadic:
+                                pos_ai += 1
+                    if ai_m < 0 or ai_m >= arg_cnt:
+                        continue
+                    var op_ty = operands[oi].type_id
+                    var dst_ty = candidates[ci].signature.args[ai_m].type_id
+                    if not op_ty.is_valid() or not dst_ty.is_valid() or op_ty == dst_ty:
+                        continue
+                    var src_nm = self.body.ir.types.format_type(
+                        op_ty, self.body.ir.strings
+                    )
+                    var dst_nm = candidates[ci].signature.args[ai_m].type_name
+                    if dst_nm.byte_length() == 0:
+                        dst_nm = self.body.ir.types.format_type(
+                            dst_ty, self.body.ir.strings
+                        )
+                    var src_b = _strip_type_params(src_nm)
+                    var dst_b = _strip_type_params(dst_nm)
+                    if src_b.byte_length() == 0 or dst_b.byte_length() == 0 or src_b == dst_b:
+                        continue
+                    if dst_b == "Self":
+                        continue
+                    var dst_is_cand_p = False
+                    for pi in range(len(candidates[ci].signature.params)):
+                        if candidates[ci].signature.params[pi].name == dst_b:
+                            dst_is_cand_p = True
+                            break
+                    if dst_is_cand_p:
+                        continue
+                    var dst_decl = DeclId.INVALID
+                    var d_tidx = Int(dst_ty.raw)
+                    if d_tidx >= 0 and d_tidx < len(self.body.ir.types.records):
+                        var raw_dd = self.body.ir.types.records[d_tidx].decl_id
+                        if raw_dd != INVALID_RAW_ID:
+                            dst_decl = DeclId(raw_dd)
+                    if not dst_decl.is_valid():
+                        var dres = self._resolve_symbol_in_scope(ctx, dst_b)
+                        if len(dres[0]) > 0:
+                            dst_decl = dres[0][0].decl_id
+                    if not dst_decl.is_valid():
+                        continue
+                    var arg_mut_unk = (
+                        arg_metas[oi].is_mut_unknown
+                        if oi < len(arg_metas)
+                        else False
+                    )
+                    var iconv = can_implicitly_convert(
+                        ctx,
+                        self.body.ir.types,
+                        op_ty,
+                        dst_ty,
+                        src_nm,
+                        dst_nm,
+                        dst_decl,
+                        type_strings=Optional(self.body.ir.strings.copy()),
+                        src_is_mutable=operands[oi].is_mutable,
+                        src_mut_known=not arg_mut_unk,
+                        caller_param_bounds=caller_bounds_call,
+                        scope=self.tables_ptr[].scope,
+                    )
+                    if iconv.is_convertible():
+                        candidates[ci].arg_implicit_from.append((ai_m, op_ty))
+
         # Avoid spurious overload diagnostics when an argument already errored
         # or is indeterminate (e.g. generic `T` or unimplemented comptime op).
         var ret_ty = TypeId.INVALID
@@ -9909,6 +10337,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var ret_indet = True
         var has_foreign_mlir_origin = False
         var selected_raises = False
+        var selected_raises_type = String("")
         var selected_sig_idx = -1
 
         if len(candidates) > 0 and not any_error_arg and not any_indet_arg:
@@ -10089,6 +10518,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                     ):
                                         has_foreign_mlir_origin = True
                             selected_raises = ws.raises
+                            selected_raises_type = ws.raises_type
                             selected_sig_idx = ci
                             break
             elif ores.kind == OverloadResolutionKind.NO_VIABLE:
@@ -10382,6 +10812,8 @@ struct _BodyChecker(Deinitable, not Movable):
                                                 break
             if arity_ok and not has_non_raising_sibling:
                 selected_raises = ws.raises
+                selected_raises_type = ws.raises_type
+                selected_sig_idx = 0
             if ws.return_type.byte_length() > 0:
                 ret_name = _strip_ref_prefix(ws.return_type)
                 var rbase = _strip_type_params(ret_name)
@@ -10472,9 +10904,84 @@ struct _BodyChecker(Deinitable, not Movable):
                     ):
                         has_foreign_mlir_origin = True
 
+        # Resolve parametric `raises ErrorType` when the operand bound to `def(...) raises ErrorType`
+        # is non-raising or explicitly `raises Never` (`UncheckedCallEmission.cpp:1123-1132`).
+        if (
+            selected_raises
+            and selected_raises_type.byte_length() > 0
+            and selected_raises_type != "Never"
+            and selected_sig_idx >= 0
+            and selected_sig_idx < len(candidates)
+            and len(arg_metas) > 0
+        ):
+            ref ws_r = candidates[selected_sig_idx].signature
+            var r_is_param = False
+            for pi in range(len(ws_r.params)):
+                if ws_r.params[pi].name == selected_raises_type:
+                    r_is_param = True
+                    break
+            if r_is_param:
+                var pos_r = 0
+                var matched_any = False
+                var all_never = True
+                var matched_arg_idx = List[Bool]()
+                for _ in range(len(ws_r.args)):
+                    matched_arg_idx.append(False)
+                for oi in range(len(operands)):
+                    if oi >= len(arg_metas):
+                        all_never = False
+                        break
+                    var ai_r = -1
+                    if operands[oi].name_str.byte_length() > 0:
+                        for ak in range(len(ws_r.args)):
+                            if ws_r.args[ak].name == operands[oi].name_str:
+                                ai_r = ak
+                                break
+                    else:
+                        while pos_r < len(ws_r.args) and (
+                            ws_r.args[pos_r].is_synthetic
+                            or ws_r.args[pos_r].passing_kind == PassingKind.IMPLICIT
+                        ):
+                            pos_r += 1
+                        if pos_r < len(ws_r.args):
+                            ai_r = pos_r
+                            if not ws_r.args[pos_r].is_variadic:
+                                pos_r += 1
+                    if (
+                        ai_r >= 0
+                        and ai_r < len(ws_r.args)
+                        and _arg_type_raises_param(
+                            ws_r.args[ai_r].type_name, selected_raises_type
+                        )
+                    ):
+                        matched_any = True
+                        matched_arg_idx[ai_r] = True
+                        if not self._arg_fn_raises_never(ctx, arg_metas[oi]):
+                            all_never = False
+                            break
+                if all_never:
+                    for ak in range(len(ws_r.args)):
+                        if (
+                            not matched_arg_idx[ak]
+                            and not ws_r.args[ak].is_variadic
+                            and not ws_r.args[ak].is_synthetic
+                            and ws_r.args[ak].passing_kind != PassingKind.IMPLICIT
+                            and _arg_type_raises_param(
+                                ws_r.args[ak].type_name, selected_raises_type
+                            )
+                        ):
+                            all_never = False
+                            break
+                if matched_any and all_never:
+                    selected_raises_type = String("Never")
+
         # Effect check: calling a `raises` function outside `try` / non-`raises` fn.
         # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1139
-        if selected_raises and len(self.fn_stack) > 0:
+        if (
+            selected_raises
+            and selected_raises_type != "Never"
+            and len(self.fn_stack) > 0
+        ):
             ref fn_ctx = self.fn_stack[len(self.fn_stack) - 1]
             if not fn_ctx.raises and fn_ctx.try_depth == 0:
                 var notes = List[DiagNote]()
@@ -11289,6 +11796,9 @@ struct _BodyChecker(Deinitable, not Movable):
                 var lb_is_unres_imp = (
                     lb_is_indet and lb_lidx in self._unresolved_local_import_idxs
                 )
+                var lb_raises_never = False
+                if case .some(ref rinf) = self._local_fn_raises.find(lb_lidx):
+                    lb_raises_never = (not rinf[0]) or rinf[1] == "Never"
                 return (
                     _ExprVal(
                         type_id=lb_ty,
@@ -11312,6 +11822,8 @@ struct _BodyChecker(Deinitable, not Movable):
                         is_parametric=lb_is_param,
                         place_var_name=name,
                         tuple_elem_indet=lb_tup_indet^,
+                        is_mut_unknown=(lb_lidx in self._local_mut_unknown),
+                        known_non_raising_fn=lb_raises_never,
                     ),
                     idx + 1,
                 )
@@ -11849,6 +12361,13 @@ struct _BodyChecker(Deinitable, not Movable):
             var out = cur.copy()
             out.abs_end = sub_end
             out.explicit_type_arg_count = pos_type_args
+            var ptexts = List[String]()
+            for si in range(len(segs)):
+                var s0 = segs[si][0]
+                var e0 = segs[si][1]
+                if s0 < e0:
+                    ptexts.append(_join_tok_text(arena, skids, s0, e0))
+            out.explicit_param_texts = ptexts^
             return out^
 
         if cur.is_error or cur.type_id == ERROR_TYPE_ID:
@@ -12181,6 +12700,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var base_iop = self._expr_ir_ops_used
         var base_iap = self._expr_ir_arg_idxs_used
         var base_itp = self._expr_ir_arg_xfers_used
+        var base_amp = self._expr_call_arg_meta_used
         var base_typ = self._expr_type_ids_used
         var base_ti = self._expr_tup_indet_used
         var base_unp = self._expr_unary_used
@@ -13931,6 +14451,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var s_iop = self._expr_ir_ops_used
                 var s_iap = self._expr_ir_arg_idxs_used
                 var s_itp = self._expr_ir_arg_xfers_used
+                var s_amp = self._expr_call_arg_meta_used
                 var raw_tid = self._alloc_tok_slot()
                 _collect_non_trivia_into(
                     arena, frame.h0, frame.u0, self._expr_tok_pool[raw_tid]
@@ -13961,6 +14482,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var iop_id = self._alloc_ir_ops_slot()
                 var iap_id = self._alloc_ir_arg_idxs_slot()
                 var itp_id = self._alloc_ir_arg_xfers_slot()
+                var amp_id = self._alloc_call_arg_meta_slot()
                 self._expr_frames.append(
                     _ExprFrame(
                         kind=_EF_CALL_ARG_NEXT,
@@ -13977,6 +14499,8 @@ struct _BodyChecker(Deinitable, not Movable):
                         s_iop=s_iop,
                         s_iap=s_iap,
                         s_itp=s_itp,
+                        s_amp=s_amp,
+                        amp_id=amp_id,
                         u1=frame.u1,
                         flags=UInt8(0),
                         val0=frame.val0,
@@ -13991,6 +14515,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var iop_id = frame.i2
                 var iap_id = frame.aux_id
                 var itp_id = frame.aux2
+                var amp_id = frame.amp_id
                 var flags = frame.flags
                 var any_err = (flags & UInt8(8)) != UInt8(0)
                 var any_indet = (flags & UInt8(16)) != UInt8(0)
@@ -14034,6 +14559,15 @@ struct _BodyChecker(Deinitable, not Movable):
                                 a_pos[0],
                                 a_pos[1],
                             ),
+                        )
+                    )
+                    self._expr_call_arg_meta_pool[amp_id].append(
+                        _CallArgMeta(
+                            type_name=res_val.type_name,
+                            decl_id=res_val.decl_id,
+                            is_callable_fn=res_val.is_callable_fn,
+                            is_mut_unknown=res_val.is_mut_unknown,
+                            known_non_raising_fn=res_val.known_non_raising_fn,
                         )
                     )
                 var ai = frame.i0
@@ -14086,6 +14620,8 @@ struct _BodyChecker(Deinitable, not Movable):
                             s_iop=frame.s_iop,
                             s_iap=frame.s_iap,
                             s_itp=frame.s_itp,
+                            s_amp=frame.s_amp,
+                            amp_id=amp_id,
                             u1=frame.u1,
                             u2=kw_raw,
                             flags=next_flags,
@@ -14109,10 +14645,12 @@ struct _BodyChecker(Deinitable, not Movable):
                     var iops = List[ValueId]()
                     var iidxs = List[Int]()
                     var ixfers = List[Bool]()
+                    var ameta = List[_CallArgMeta]()
                     swap(ops, self._expr_call_ops_pool[cop_id])
                     swap(iops, self._expr_ir_ops_pool[iop_id])
                     swap(iidxs, self._expr_ir_arg_idxs_pool[iap_id])
                     swap(ixfers, self._expr_ir_arg_xfers_pool[itp_id])
+                    swap(ameta, self._expr_call_arg_meta_pool[amp_id])
                     res_val = self._finish_check_call(
                         ctx,
                         arena,
@@ -14124,17 +14662,20 @@ struct _BodyChecker(Deinitable, not Movable):
                         ixfers,
                         any_err,
                         any_indet,
+                        arg_metas=ameta,
                     )
                     swap(ops, self._expr_call_ops_pool[cop_id])
                     swap(iops, self._expr_ir_ops_pool[iop_id])
                     swap(iidxs, self._expr_ir_arg_idxs_pool[iap_id])
                     swap(ixfers, self._expr_ir_arg_xfers_pool[itp_id])
+                    swap(ameta, self._expr_call_arg_meta_pool[amp_id])
                     self._expr_tok_used = frame.s_tp
                     self._expr_segs_used = frame.s_sp
                     self._expr_call_ops_used = frame.s_cop
                     self._expr_ir_ops_used = frame.s_iop
                     self._expr_ir_arg_idxs_used = frame.s_iap
                     self._expr_ir_arg_xfers_used = frame.s_itp
+                    self._expr_call_arg_meta_used = frame.s_amp
                 continue
 
             if fk == _EF_SUBSCRIPT_START:
@@ -14932,6 +15473,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_ir_ops_used = base_iop
         self._expr_ir_arg_idxs_used = base_iap
         self._expr_ir_arg_xfers_used = base_itp
+        self._expr_call_arg_meta_used = base_amp
         self._expr_type_ids_used = base_typ
         self._expr_tup_indet_used = base_ti
         self._expr_unary_used = base_unp
@@ -15901,6 +16443,10 @@ struct _BodyChecker(Deinitable, not Movable):
                 and _is_ident_token_kind(toks[start].kind)
             )
             var is_tuple_lhs = len(lhs_segs) > 1
+            var is_list_destructure_lhs = (
+                eq_i - start == 1
+                and toks[start].kind == SyntaxKind.SUBSCRIPT_LIST
+            )
             if is_simple_ident_lhs:
                 var lhs_nm = _strip_backticks(_node_text(arena, toks[start].handle))
                 var rhs_dest = ExprDest.null(ExprContext.ASSIGNMENT)
@@ -16028,6 +16574,37 @@ struct _BodyChecker(Deinitable, not Movable):
                                 ),
                                 List[ValueId](),
                             )
+                return
+            if is_list_destructure_lhs:
+                var rhs_val = self._synth_expr_slice(
+                    ctx,
+                    arena,
+                    toks,
+                    eq_i + 1,
+                    end,
+                    ExprDest.null(ExprContext.ASSIGNMENT),
+                )
+                _ = rhs_val
+                var lkids = _collect_non_trivia(
+                    arena, toks[start].handle, toks[start].abs_start
+                )
+                var llo = (
+                    1
+                    if (
+                        len(lkids) > 0
+                        and lkids[0].kind == SyntaxKind.L_BRACKET
+                    )
+                    else 0
+                )
+                var lhi = (
+                    len(lkids) - 1
+                    if (
+                        len(lkids) > 0
+                        and lkids[len(lkids) - 1].kind == SyntaxKind.R_BRACKET
+                    )
+                    else len(lkids)
+                )
+                self._emit_destructure_stores(arena, lkids, llo, lhi)
                 return
             var prev_sup_ga = self._suppress_getattr_end
             self._suppress_getattr_end = toks[eq_i - 1].abs_end
@@ -19147,6 +19724,10 @@ struct _BodyChecker(Deinitable, not Movable):
                 length=UInt32(0),
                 is_indeterminate=True,
             )
+            if case .some(ref ns) = sig_opt:
+                var nf_lidx = self._lookup_local_idx(fn_name)
+                if nf_lidx >= 0:
+                    self._local_fn_raises[nf_lidx] = (ns.raises, ns.raises_type)
         var ret_name = sig_opt.value().return_type if sig_opt else String("")
         var has_exp_ret = sig_opt.value().has_explicit_return if sig_opt else False
         var raises = sig_opt.value().raises if sig_opt else False
@@ -19299,26 +19880,55 @@ struct _BodyChecker(Deinitable, not Movable):
                         elif _is_concrete_scalar_type_name(ab):
                             a_indet = False
                 var aty = _intern_type_for_name(self.body, aty_name, adecl)
+                var a_is_mut = (
+                    a.convention == ArgConvention.MUT
+                    or a.convention == ArgConvention.VAR
+                    or a.convention == ArgConvention.OUT
+                )
+                var a_mut_unknown = False
+                if a.convention == ArgConvention.REF:
+                    var ro_expr = String("")
+                    if a.name.byte_length() > 0:
+                        if case .some(ro_s) = hdr_ref_origins.find(a.name):
+                            ro_expr = ro_s
+                    if ro_expr.byte_length() > 0:
+                        var ro_ty = ro_expr
+                        var ro_key = _trim(ro_expr)
+                        for pi in range(len(sig.params)):
+                            if sig.params[pi].name == ro_key:
+                                ro_ty = sig.params[pi].type_name
+                                break
+                        if _is_mutable_origin_expr(ro_ty):
+                            a_is_mut = True
+                        elif (
+                            _is_immutable_origin_expr(ro_ty)
+                            or _norm_origin_ws(ro_ty) == "Origin[]"
+                        ):
+                            a_is_mut = False
+                        else:
+                            a_is_mut = False
+                            a_mut_unknown = True
+                    else:
+                        a_is_mut = False
+                        a_mut_unknown = True
                 self._bind_local(
                     ctx,
                     a.name,
                     aty,
                     aty_name,
                     decl_id=adecl,
-                    is_mut=(
-                        a.convention == ArgConvention.MUT
-                        or a.convention == ArgConvention.VAR
-                        or a.convention == ArgConvention.OUT
-                    ),
+                    is_mut=a_is_mut,
                     is_param=True,
                     abs_offset=abs_off,
                     length=UInt32(0),
                     is_indeterminate=a_indet,
                 )
                 if a.name.byte_length() > 0:
-                    if case .some(ref_orig_s) = hdr_ref_origins.find(a.name):
-                        var ro_lidx = self._lookup_local_idx(a.name)
-                        if ro_lidx >= 0:
+                    var ro_lidx = self._lookup_local_idx(a.name)
+                    if ro_lidx >= 0:
+                        if a_mut_unknown:
+                            self._local_mut_unknown.add(ro_lidx)
+                        if case .some(ref_orig_s) = hdr_ref_origins.find(a.name):
                             self._local_ref_origins[ro_lidx] = ref_orig_s
                 if is_top_body_root and a.name.byte_length() > 0 and a.name != "_":
                     var is_out_self = (

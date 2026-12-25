@@ -1018,6 +1018,58 @@ def test_iter9_sig_backtick_top_level_scanners() raises:
     assert_true(found_tm, "expected T.TM parametric alias signature")
 
 
+def test_m2_2_raises_type_extraction() raises:
+    var src = (
+        "def r_never() raises Never:\n    pass\n"
+        "def r_bare() raises:\n    pass\n"
+        "def r_gen[ErrorType: AnyType](fp: def () thin raises ErrorType) raises ErrorType:\n    pass\n"
+        "def r_param() raises MyError[Int]:\n    pass\n"
+        "def r_trail() -> Int raises Never:\n    return 0\n"
+        "def r_acc() raises Never __accesses(mut self):\n    pass\n"
+        "def r_none() -> Int:\n    return 1\n"
+        "def r_cmt() raises # comment\n    -> Int:\n    return 2\n"
+    )
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var it = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+    assert_equal(len(it.items), 8)
+
+    var s0 = build_decl_signature_from_cst(tree.arena[], it.items[0], interner).unwrap()
+    assert_true(s0.raises)
+    assert_equal(s0.raises_type, "Never")
+
+    var s1 = build_decl_signature_from_cst(tree.arena[], it.items[1], interner).unwrap()
+    assert_true(s1.raises)
+    assert_equal(s1.raises_type, "Error")
+
+    var s2 = build_decl_signature_from_cst(tree.arena[], it.items[2], interner).unwrap()
+    assert_true(s2.raises)
+    assert_equal(s2.raises_type, "ErrorType")
+
+    var s3 = build_decl_signature_from_cst(tree.arena[], it.items[3], interner).unwrap()
+    assert_true(s3.raises)
+    assert_equal(s3.raises_type, "MyError[Int]")
+
+    var s4 = build_decl_signature_from_cst(tree.arena[], it.items[4], interner).unwrap()
+    assert_true(s4.raises)
+    assert_equal(s4.raises_type, "Never")
+    assert_equal(s4.return_type, "Int")
+
+    var s5 = build_decl_signature_from_cst(tree.arena[], it.items[5], interner).unwrap()
+    assert_true(s5.raises)
+    assert_equal(s5.raises_type, "Never")
+    assert_equal(len(s5.accesses), 1)
+
+    var s6 = build_decl_signature_from_cst(tree.arena[], it.items[6], interner).unwrap()
+    assert_false(s6.raises)
+    assert_equal(s6.raises_type, "")
+
+    var s7 = build_decl_signature_from_cst(tree.arena[], it.items[7], interner).unwrap()
+    assert_true(s7.raises)
+    assert_equal(s7.raises_type, "Error")
+    assert_equal(s7.return_type, "Int")
+
+
 def main() raises:
     test_alias_and_string_literal_preservation()
     test_fn_signature_formatting_rules()
@@ -1033,4 +1085,5 @@ def main() raises:
     test_iter7_sig_comments_tab_and_decorators()
     test_iter8_sig_backticks_and_nested_comments()
     test_iter9_sig_backtick_top_level_scanners()
-    print("test_sig.mojo: all 14 tests passed")
+    test_m2_2_raises_type_extraction()
+    print("test_sig.mojo: all 15 tests passed")

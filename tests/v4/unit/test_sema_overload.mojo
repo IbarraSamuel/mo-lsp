@@ -1252,6 +1252,65 @@ def test_wave5_parens_pointer_indexlist_and_dedup() raises:
     assert_true(r_sz.is_indeterminate(), String(t"size_of got {r_sz.kind}"))
 
 
+def test_m2_2_arg_implicit_from_per_arg_and_ranking() raises:
+    var types = CoreTypeStore()
+    var params = ParamExprStore()
+    var strings = StringInterner()
+    var base = InferenceState()
+    var sp = TextSpan("m2_2.mojo", 0, 10, 1, 1)
+
+    var s1_ty = types.struct_type(DeclId(701), strings.intern("Src"))
+    var s2_ty = types.struct_type(DeclId(702), strings.intern("Dst"))
+    var int_ty = types.int_type(UInt32(64), False)
+
+    # Exact match beats `arg_implicit_from` (+2 weight).
+    var s_imp = DeclSignature("pick", decl_id=DeclId(710))
+    s_imp.args.append(ArgSig("x", "Dst", type_id=s2_ty))
+    var s_exact = DeclSignature("pick", decl_id=DeclId(711))
+    s_exact.args.append(ArgSig("x", "Src", type_id=s1_ty))
+    var a_imp = List[Tuple[Int, TypeId]]()
+    a_imp.append((0, s1_ty))
+    var cands = List[OverloadCandidate]()
+    cands.append(OverloadCandidate(s_imp^, arg_implicit_from=a_imp))
+    cands.append(OverloadCandidate(s_exact^))
+    var ops = List[CallOperand]()
+    ops.append(CallOperand(NodeId(1), type_id=s1_ty, span=sp))
+    var r_exact = resolve_overload_set(
+        "pick", cands, ops, base, types, params, strings, sp
+    )
+    assert_true(r_exact.is_selected())
+    assert_equal(r_exact.selected_decl(), DeclId(711))
+
+    # Per-arg `arg_implicit_from` for arg 0 MUST NOT leak onto arg 1 (`Int`).
+    var s_two = DeclSignature("pair", decl_id=DeclId(712))
+    s_two.args.append(ArgSig("a", "Dst", type_id=s2_ty))
+    s_two.args.append(ArgSig("b", "Int", type_id=int_ty))
+    var a0 = List[Tuple[Int, TypeId]]()
+    a0.append((0, s1_ty))
+    var c_two = List[OverloadCandidate]()
+    c_two.append(OverloadCandidate(s_two^, arg_implicit_from=a0))
+
+    var ops_ok = List[CallOperand]()
+    ops_ok.append(CallOperand(NodeId(2), type_id=s1_ty, span=sp))
+    ops_ok.append(CallOperand(NodeId(3), type_id=int_ty, span=sp))
+    var r_ok = resolve_overload_set(
+        "pair", c_two, ops_ok, base, types, params, strings, sp
+    )
+    assert_true(r_ok.is_selected())
+    assert_equal(r_ok.selected_decl(), DeclId(712))
+
+    var ops_bad = List[CallOperand]()
+    ops_bad.append(CallOperand(NodeId(4), type_id=s1_ty, span=sp))
+    ops_bad.append(CallOperand(NodeId(5), type_id=s1_ty, span=sp))
+    var r_bad = resolve_overload_set(
+        "pair", c_two, ops_bad, base, types, params, strings, sp
+    )
+    assert_true(
+        r_bad.kind == OverloadResolutionKind.NO_VIABLE,
+        String(t"arg_implicit_from for arg 0 must not allow Src on arg 1 Int; got {r_bad.kind}"),
+    )
+
+
 def main() raises:
     var runner = TestRunner("sema_overload")
     runner.run("test_fitness_tier_ordering", test_fitness_tier_ordering)
@@ -1280,5 +1339,9 @@ def main() raises:
     runner.run(
         "test_wave5_parens_pointer_indexlist_and_dedup",
         test_wave5_parens_pointer_indexlist_and_dedup,
+    )
+    runner.run(
+        "test_m2_2_arg_implicit_from_per_arg_and_ranking",
+        test_m2_2_arg_implicit_from_per_arg_and_ranking,
     )
     runner.finish()

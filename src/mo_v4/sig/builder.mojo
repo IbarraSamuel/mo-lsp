@@ -1855,7 +1855,71 @@ def _parse_header_effects(
             and StringSpan(unsafe_from_utf8=eb[ei : ei + 6]) == "raises"
         ):
             sig.raises = True
-            ei += 6
+            var ri = _skip_ws_and_comments_bytes(eb, ei + 6)
+            var rt_s = ri
+            var pd_r = 0
+            var bd_r = 0
+            var cd_r = 0
+            while ri < en:
+                var rc = eb[ri]
+                if rc == UInt8(ord("#")):
+                    while ri < en and eb[ri] != UInt8(ord("\n")):
+                        ri += 1
+                    continue
+                if rc == UInt8(ord('"')) or rc == UInt8(ord("'")):
+                    ri = _skip_quoted_bytes(eb, ri)
+                    continue
+                if rc == UInt8(ord("`")):
+                    ri += 1
+                    while ri < en and eb[ri] != UInt8(ord("`")):
+                        ri += 1
+                    if ri < en:
+                        ri += 1
+                    continue
+                if rc == UInt8(ord("(")):
+                    pd_r += 1
+                elif rc == UInt8(ord(")")) and pd_r > 0:
+                    pd_r -= 1
+                elif rc == UInt8(ord("[")):
+                    bd_r += 1
+                elif rc == UInt8(ord("]")) and bd_r > 0:
+                    bd_r -= 1
+                elif rc == UInt8(ord("{")):
+                    cd_r += 1
+                elif rc == UInt8(ord("}")) and cd_r > 0:
+                    cd_r -= 1
+                elif pd_r == 0 and bd_r == 0 and cd_r == 0:
+                    var prev_r_ident = ri > rt_s and _is_ident_byte(eb[ri - 1])
+                    if (
+                        not prev_r_ident
+                        and ri + 11 <= en
+                        and StringSpan(unsafe_from_utf8=eb[ri : ri + 11])
+                        == "__accesses("
+                    ):
+                        break
+                    if (
+                        not prev_r_ident
+                        and ri + 5 <= en
+                        and (ri + 5 == en or not _is_ident_byte(eb[ri + 5]))
+                        and StringSpan(unsafe_from_utf8=eb[ri : ri + 5])
+                        == "where"
+                    ):
+                        break
+                    if (
+                        rc == UInt8(ord("-"))
+                        and ri + 1 < en
+                        and eb[ri + 1] == UInt8(ord(">"))
+                    ):
+                        break
+                    if rc == UInt8(ord(":")):
+                        break
+                ri += 1
+            var rty_s = _trim(StringSpan(unsafe_from_utf8=eb[rt_s:ri]))
+            if rty_s.byte_length() > 0:
+                sig.raises_type = rty_s
+            else:
+                sig.raises_type = String("Error")
+            ei = ri
             continue
         ei += 1
 

@@ -113,6 +113,7 @@ struct OverloadCandidate(Copyable, Movable):
     var unprovable_description: String
     var param_sym_ids: List[SymId]
     var implicit_convertible_from: List[TypeId]
+    var arg_implicit_from: List[Tuple[Int, TypeId]]
 
     def __init__(
         out self,
@@ -127,6 +128,7 @@ struct OverloadCandidate(Copyable, Movable):
         unprovable_description: String = "",
         param_sym_ids: List[SymId] = List[SymId](),
         implicit_convertible_from: List[TypeId] = List[TypeId](),
+        arg_implicit_from: List[Tuple[Int, TypeId]] = List[Tuple[Int, TypeId]](),
     ):
         var eff_decl = decl_id if decl_id.is_valid() else signature.decl_id
         self.decl_id = eff_decl
@@ -139,6 +141,7 @@ struct OverloadCandidate(Copyable, Movable):
         self.unprovable_description = unprovable_description
         self.param_sym_ids = param_sym_ids.copy()
         self.implicit_convertible_from = implicit_convertible_from.copy()
+        self.arg_implicit_from = arg_implicit_from.copy()
         self.signature = signature^
 
     def __init__(out self, *, copy: Self):
@@ -153,6 +156,7 @@ struct OverloadCandidate(Copyable, Movable):
         self.unprovable_description = copy.unprovable_description
         self.param_sym_ids = copy.param_sym_ids.copy()
         self.implicit_convertible_from = copy.implicit_convertible_from.copy()
+        self.arg_implicit_from = copy.arg_implicit_from.copy()
 
 
 # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:isNeverCallableSynthesizedCandidate
@@ -436,6 +440,7 @@ def _types_match_direct(
 
 def _allows_explicit_implicit_conversion(
     candidate: OverloadCandidate,
+    arg_idx: Int,
     operand_type: TypeId,
     expected_type: TypeId,
     types: CoreTypeStore,
@@ -444,6 +449,11 @@ def _allows_explicit_implicit_conversion(
     for i in range(len(candidate.implicit_convertible_from)):
         if _types_match_direct(
             types, candidate.implicit_convertible_from[i], operand_type
+        ):
+            return True
+    for i in range(len(candidate.arg_implicit_from)):
+        if candidate.arg_implicit_from[i][0] == arg_idx and _types_match_direct(
+            types, candidate.arg_implicit_from[i][1], operand_type
         ):
             return True
     return False
@@ -779,7 +789,7 @@ def _evaluate_candidate_impl(
                                 )
                             )
                         elif allow_implicit and _allows_explicit_implicit_conversion(
-                            candidate, op.type_id, arg.type_id, types
+                            candidate, arg_idx, op.type_id, arg.type_id, types
                         ):
                             num_implicit_conversions += (
                                 IMPLICIT_CONVERSION_WEIGHT_NORMAL
@@ -899,7 +909,7 @@ def _evaluate_candidate_impl(
                     num_implicit_conversions += w
                     trial_state = trial_state.with_implicit_conversion(UInt32(w))
                 elif allow_implicit and _allows_explicit_implicit_conversion(
-                    candidate, actual_ty, expected_ty, types
+                    candidate, arg_idx, actual_ty, expected_ty, types
                 ):
                     num_implicit_conversions += IMPLICIT_CONVERSION_WEIGHT_NORMAL
                     trial_state = trial_state.with_implicit_conversion(

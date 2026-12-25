@@ -4132,6 +4132,353 @@ def test_m2_1_iter9_fail_closed() raises:
     assert_equal(_count_errors(dar), 4, String(t"it9_arity: {_dump_diags(dar)}"))
 
 
+def test_m2_2_group_b_and_list_destructure() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/placeholder.mojo", "")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/ws",
+        base_image=Optional(img),
+    )
+
+    # 1. IntLiteral -> Foo (comptime, var, call) + negative non-@implicit & 2-step A->B->C rejected.
+    var lit_src = String(
+        "struct Foo(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, value: Int):\n"
+        "        pass\n"
+        "struct NonImp(Movable where False):\n"
+        "    def __init__(out self, value: Int):\n"
+        "        pass\n"
+        "struct A(Movable where False):\n"
+        "    def __init__(out self):\n        pass\n"
+        "struct B(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, a: A):\n        pass\n"
+        "struct C(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, b: B):\n        pass\n"
+        "def take_foo(x: Foo):\n    pass\n"
+        "def ok():\n"
+        "    comptime cf: Foo = 10\n"
+        "    var vf: Foo = 10\n"
+        "    take_foo(10)\n"
+        "    _ = cf\n"
+        "    _ = vf\n"
+        "def bad_nonimp():\n"
+        "    var x: NonImp = 10\n"
+        "    _ = x\n"
+        "def bad_chain(a: A):\n"
+        "    var c: C = a\n"
+        "    _ = c\n"
+    )
+    var d_lit = _check_depth_snippet(ctx, "/ws/m22_lit.mojo", lit_src)
+    assert_equal(_count_diag_code(d_lit, String("E_IMPLICIT_CONVERT")), 2, _dump_diags(d_lit))
+    assert_equal(_count_errors(d_lit), 2, _dump_diags(d_lit))
+
+    # 2. @fieldwise_init("implicit") struct IntBox + negative plain @fieldwise_init rejected.
+    var fw_src = String(
+        "@fieldwise_init(\"implicit\")\n"
+        "struct IntBox(Movable where False):\n"
+        "    var x: Int\n"
+        "@fieldwise_init\n"
+        "struct PlainBox(Movable where False):\n"
+        "    var x: Int\n"
+        "def take_box(b: IntBox):\n    pass\n"
+        "def ok(x: Int) -> IntBox:\n"
+        "    var b: IntBox = x\n"
+        "    take_box(x)\n"
+        "    _ = b\n"
+        "    return x\n"
+        "def bad(x: Int) -> PlainBox:\n"
+        "    return x\n"
+    )
+    var d_fw = _check_depth_snippet(ctx, "/ws/m22_fw.mojo", fw_src)
+    assert_equal(_count_diag_code(d_fw, String("E_IMPLICIT_CONVERT")), 1, _dump_diags(d_fw))
+    assert_equal(_count_errors(d_fw), 1, _dump_diags(d_fw))
+
+    # 3. PartiallyBoundParam (4 valid forms) + mismatched bound rejected.
+    var pb_src = String(
+        "struct PBP[T: AnyType](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self: PBP[Self.T], x: Self.T):\n"
+        "        pass\n"
+        "def ok():\n"
+        "    var v1: PBP = 1\n"
+        "    var v2: PBP = Int(1)\n"
+        "    var v3: PBP[Int] = 1\n"
+        "    var v4: PBP[Int] = Int(1)\n"
+        "    _ = v1; _ = v2; _ = v3; _ = v4\n"
+        "def bad():\n"
+        "    var v5: PBP[Bool] = 1\n"
+        "    var v6: PBP[Int] = \"hi\"\n"
+        "    _ = v5; _ = v6\n"
+    )
+    var d_pb = _check_depth_snippet(ctx, "/ws/m22_pb.mojo", pb_src)
+    assert_equal(_count_diag_code(d_pb, String("E_IMPLICIT_CONVERT")), 2, _dump_diags(d_pb))
+    assert_equal(_count_errors(d_pb), 2, _dump_diags(d_pb))
+
+    # 4. Tuple[*Self.element_types] -> Coord + fixed-arity Tuple mismatch rejected.
+    var tup_src = String(
+        "trait CoordLike(ImplicitlyCopyable, Movable):\n    pass\n"
+        "struct Coord[*element_types: CoordLike]():\n"
+        "    @implicit\n"
+        "    def __init__(out self, var tuple: Tuple[*Self.element_types]):\n        pass\n"
+        "struct FixedPair(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, t: Tuple[Int, String]):\n        pass\n"
+        "def callee(shape: Coord):\n    pass\n"
+        "def caller[MType: CoordLike, NType: CoordLike](m: MType, n: NType):\n"
+        "    callee((m, n))\n"
+        "def ok_fixed():\n"
+        "    var p: FixedPair = (1, \"a\")\n"
+        "    _ = p\n"
+        "def bad_fixed():\n"
+        "    var p1: FixedPair = (1, 2)\n"
+        "    var p2: FixedPair = (1,)\n"
+        "    _ = p1; _ = p2\n"
+    )
+    var d_tup = _check_depth_snippet(ctx, "/ws/m22_tup.mojo", tup_src)
+    assert_equal(_count_diag_code(d_tup, String("E_IMPLICIT_CONVERT")), 2, _dump_diags(d_tup))
+    assert_equal(_count_errors(d_tup), 2, _dump_diags(d_tup))
+
+    # 4b. stdlib `std.utils.coord.Coord[Int, Int]` uses lowered `Tuple[*Ts.values]`.
+    var coord_std_src = String(
+        "from std.utils.coord import Coord\n"
+        "def ok_c(x: Int, y: Int) -> Coord[Int, Int]:\n"
+        "    return (x, y)\n"
+        "def ok_lit() -> Coord[Int, Int]:\n"
+        "    return (1, 2)\n"
+        "def ok_mix(x: Int) -> Coord[Int, Int]:\n"
+        "    return (x, 2)\n"
+        "def bad_c() -> Coord[Int, Int]:\n"
+        "    return (\"a\", 2)\n"
+    )
+    var d_cs = _check_depth_snippet(ctx, "/ws/m22_coord_std.mojo", coord_std_src)
+    assert_equal(_count_diag_code(d_cs, String("E_IMPLICIT_CONVERT")), 1, _dump_diags(d_cs))
+    assert_equal(_count_errors(d_cs), 1, _dump_diags(d_cs))
+
+    # 5. Call-arg user-defined @implicit __init__ (Struct1->Struct2, Heavy->ViewOfHeavy).
+    var ce_src = String(
+        "struct Struct1(Movable where False):\n"
+        "    def __init__(out self):\n        pass\n"
+        "    def __init__(out self, *, deinit move: Self):\n        pass\n"
+        "struct Struct2(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, var foo: Struct1):\n        pass\n"
+        "def take_struct2(bar: Struct2):\n    pass\n"
+        "@fieldwise_init\n"
+        "struct Heavy(ImplicitlyCopyable):\n    pass\n"
+        "struct ViewOfHeavy(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, h: Heavy):\n        pass\n"
+        "def take_view(var v: ViewOfHeavy):\n    pass\n"
+        "def ok(heavy: Heavy):\n"
+        "    var foo = Struct1()\n"
+        "    take_struct2(foo^)\n"
+        "    take_view(heavy)\n"
+    )
+    var d_ce = _check_depth_snippet(ctx, "/ws/m22_ce.mojo", ce_src)
+    assert_equal(_count_errors(d_ce), 0, _dump_diags(d_ce))
+
+    # 6. ref[O] mutability disambiguation (useToType(fMut) -> ToTypeImm, imm->mut rejects).
+    var ref_src = String(
+        "struct FromType(Movable where False):\n"
+        "    var n: Int\n"
+        "    def __init__(out self, n: Int):\n        self.n = n\n"
+        "struct ToTypeImm(Movable where False):\n"
+        "    var n: Int\n"
+        "    @implicit\n"
+        "    def __init__[O: Origin[]](out self, ref[O] f: FromType):\n        self.n = f.n\n"
+        "struct ToTypeMut(Movable where False):\n"
+        "    var n: Int\n"
+        "    @implicit\n"
+        "    def __init__[O: Origin[mut=True]](out self, ref[O] f: FromType):\n        self.n = f.n\n"
+        "def useToType(s: ToTypeImm):\n    pass\n"
+        "def useToType(s: ToTypeMut):\n    pass\n"
+        "def onlyMut(s: ToTypeMut):\n    pass\n"
+        "def test_ok[O: Origin[mut=True], O2: Origin[]](ref[O] fImm: FromType, ref[O2] fMut: FromType):\n"
+        "    useToType(ToTypeMut(fImm))\n"
+        "    useToType(fMut)\n"
+        "def test_bad[O2: Origin[]](ref[O2] fMut: FromType):\n"
+        "    onlyMut(fMut)\n"
+        "    var m: ToTypeMut = fMut\n"
+        "    _ = m\n"
+    )
+    var d_ref = _check_depth_snippet(ctx, "/ws/m22_ref.mojo", ref_src)
+    assert_equal(_count_diag_code(d_ref, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_ref))
+    assert_equal(_count_diag_code(d_ref, String("E_IMPLICIT_CONVERT")), 1, _dump_diags(d_ref))
+    assert_equal(_count_errors(d_ref), 2, _dump_diags(d_ref))
+
+    # 7. raises Never direct & parametric (nested & top-level); Error/Int/GenTy still E_UNHANDLED_RAISE.
+    var rz_src = String(
+        "def param_r[ErrorType: AnyType](fp: def () thin raises ErrorType) raises ErrorType:\n"
+        "    fp()\n"
+        "def raise_never_top() raises Never:\n    pass\n"
+        "def raise_err_top() raises Error:\n    pass\n"
+        "def test_r[GenTy: AnyType](func_ptr: def () thin raises GenTy):\n"
+        "    raise_never_top()\n"
+        "    def raise_never() raises Never:\n        pass\n"
+        "    param_r(raise_never)\n"
+        "    def doesnt_raise():\n        pass\n"
+        "    param_r(doesnt_raise)\n"
+        "    param_r(func_ptr)\n"
+        "    raise_err_top()\n"
+    )
+    var d_rz = _check_depth_snippet(ctx, "/ws/m22_rz.mojo", rz_src)
+    assert_equal(_count_diag_code(d_rz, String("E_UNHANDLED_RAISE")), 2, _dump_diags(d_rz))
+    assert_equal(_count_errors(d_rz), 2, _dump_diags(d_rz))
+
+    # 8. int_abs[1]() / int_abs[-1]() disambiguation + symbolic int_abs[N]() still ambiguous.
+    var wa_src = String(
+        "def int_abs[x: Int]() -> Int\n"
+        "    where x > -1:\n"
+        "    return x\n"
+        "def int_abs[x: Int]() -> Int\n"
+        "    where x < 0:\n"
+        "    return 0 - x\n"
+        "def test_w[N: Int]():\n"
+        "    _ = int_abs[1]()\n"
+        "    _ = int_abs[-1]()\n"
+        "    _ = int_abs[N]()\n"
+    )
+    var d_wa = _check_depth_snippet(ctx, "/ws/m22_wa.mojo", wa_src)
+    assert_equal(_count_diag_code(d_wa, String("E_AMBIGUOUS_CALL")), 1, _dump_diags(d_wa))
+    assert_equal(_count_errors(d_wa), 1, _dump_diags(d_wa))
+
+    # 9. [(var a), b] = x emits LIT_STORE for both `a` and `b`.
+    var ld_src = String(
+        "def f(x: List[Int]):\n"
+        "    var b: Int\n"
+        "    [(var a), b] = x\n"
+        "    _ = a\n"
+        "    _ = b\n"
+    )
+    var ld_fid = ctx.open_overlay(String("/ws/m22_ld.mojo"), ld_src)
+    var ld_res = check_file_bodies(
+        ctx,
+        ld_fid,
+        ld_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path=String("/ws/m22_ld.mojo")),
+    )
+    assert_equal(_count_errors(ld_res[1]), 0, _dump_diags(ld_res[1]))
+    var saw_store_a = False
+    var saw_store_b = False
+    for bi in range(len(ld_res[0])):
+        ref ir = ld_res[0][bi].ir
+        for oi in range(len(ir.ops)):
+            if ir.ops[oi].kind == CoreOpKind.LIT_STORE and ir.ops[oi].name_sym.is_valid():
+                var sn = ir.resolve_str(ir.ops[oi].name_sym)
+                if sn == "a":
+                    saw_store_a = True
+                elif sn == "b":
+                    saw_store_b = True
+    assert_true(saw_store_a, "expected LIT_STORE for destructured 'a'")
+    assert_true(saw_store_b, "expected LIT_STORE for destructured 'b'")
+
+
+def test_m2_2_fix1_soundness() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # VETO-M2.2-1: multi-callback parametric `raises E` requires ALL bound callbacks non-raising.
+    var raises_multi_src = String(
+        "def raises_err() raises Error:\n    pass\n"
+        "def raises_never() raises Never:\n    pass\n"
+        "def doesnt_raise():\n    pass\n"
+        "def two_cbs[E: AnyType](f1: def () thin raises E, f2: def () thin raises E) raises E:\n"
+        "    f1()\n"
+        "    f2()\n"
+        "def two_default[E: AnyType](f1: def () thin raises E, f2: def () thin raises E = raises_err) raises E:\n"
+        "    f1()\n"
+        "    f2()\n"
+        "def bad1():\n"
+        "    two_cbs(raises_never, raises_err)\n"
+        "def bad2():\n"
+        "    two_cbs(raises_err, raises_never)\n"
+        "def bad3():\n"
+        "    two_cbs(f2=raises_never, f1=raises_err)\n"
+        "def bad4():\n"
+        "    two_default(raises_never)\n"
+        "def ok():\n"
+        "    two_cbs(raises_never, doesnt_raise)\n"
+        "    two_cbs(f2=doesnt_raise, f1=raises_never)\n"
+    )
+    var d_rm = _check_depth_snippet(ctx, "/ws/m22_f1_raises.mojo", raises_multi_src)
+    assert_equal(
+        _count_diag_code(d_rm, String("E_UNHANDLED_RAISE")),
+        4,
+        String(t"expected 4 E_UNHANDLED_RAISE on mixed/default multi-callback raises E, got: {_dump_diags(d_rm)}"),
+    )
+    assert_equal(_count_errors(d_rm), 4, _dump_diags(d_rm))
+
+    # VETO-M2.2-2: PartiallyBoundParam must reject ALL non-trait value-parameter bounds
+    # (Int8, UInt8, Int32, user struct MyVal, alias to Int8) while accepting trait bounds.
+    var pbp_val_src = String(
+        "struct MyVal:\n    pass\n"
+        "comptime MyInt8 = Int8\n"
+        "trait MyTrait:\n    pass\n"
+        "struct ImplT(MyTrait):\n    pass\n"
+        "struct NoImplT:\n    pass\n"
+        "struct W[N: Int8](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, x: Self.N):\n        pass\n"
+        "struct Box[N: UInt8](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, x: Self.N):\n        pass\n"
+        "struct WrapVal[N: Int32](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, x: Self.N):\n        pass\n"
+        "struct WrapMyVal[N: MyVal](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, x: Self.N):\n        pass\n"
+        "struct WrapAliasInt[N: MyInt8](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self, x: Self.N):\n        pass\n"
+        "struct PBP[T: AnyType](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self: PBP[Self.T], x: Self.T):\n        pass\n"
+        "struct WrapTrait[T: MyTrait](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out self: WrapTrait[Self.T], x: Self.T):\n        pass\n"
+        "def bad(x8: Int8, u8: UInt8, x32: Int32, m: MyVal, n: NoImplT):\n"
+        "    var w: W = x8\n"
+        "    var b: Box = u8\n"
+        "    var wv: WrapVal = x32\n"
+        "    var wm: WrapMyVal = m\n"
+        "    var wa: WrapAliasInt = x8\n"
+        "    var wt_bad: WrapTrait = n\n"
+        "    _ = w; _ = b; _ = wv; _ = wm; _ = wa; _ = wt_bad\n"
+        "def ok(t: ImplT):\n"
+        "    var v1: PBP = 1\n"
+        "    var v2: PBP = Int(1)\n"
+        "    var v3: PBP[Int] = 1\n"
+        "    var v4: PBP[Int] = Int(1)\n"
+        "    var wt: WrapTrait = t\n"
+        "    _ = v1; _ = v2; _ = v3; _ = v4; _ = wt\n"
+    )
+    var d_pbp = _check_depth_snippet(ctx, "/ws/m22_f1_pbp.mojo", pbp_val_src)
+    assert_equal(
+        _count_diag_code(d_pbp, String("E_IMPLICIT_CONVERT")),
+        6,
+        String(t"expected 6 E_IMPLICIT_CONVERT on non-trait PBP bounds + non-conforming trait, got: {_dump_diags(d_pbp)}"),
+    )
+    assert_equal(_count_errors(d_pbp), 6, _dump_diags(d_pbp))
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -4250,6 +4597,14 @@ def main() raises:
     runner.run(
         "m2_1_iter9_fail_closed",
         test_m2_1_iter9_fail_closed,
+    )
+    runner.run(
+        "m2_2_group_b_and_list_destructure",
+        test_m2_2_group_b_and_list_destructure,
+    )
+    runner.run(
+        "m2_2_fix1_soundness",
+        test_m2_2_fix1_soundness,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

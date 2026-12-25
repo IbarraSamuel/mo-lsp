@@ -573,6 +573,25 @@ def test_cycle_safety() raises:
     assert_equal(loop_r.indeterminate_reason, IndeterminateReason.CYCLE)
 
 
+def test_m2_2_where_negative_int_comparisons() raises:
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/w.mojo", "")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^), include_roots=roots^, working_dir="/ws"
+    )
+    var sc = module_scope(ctx, "w").unwrap()
+    var st = InferenceState()
+
+    assert_true(check_where_clause(ctx, st, "1 > -1", sc).is_conforms())
+    assert_true(check_where_clause(ctx, st, "1 < 0", sc).is_does_not_conform())
+    assert_true(check_where_clause(ctx, st, "-1 > -1", sc).is_does_not_conform())
+    assert_true(check_where_clause(ctx, st, "-1 < 0", sc).is_conforms())
+    assert_true(check_where_clause(ctx, st, "N > -1", sc).is_indeterminate())
+    assert_true(check_where_clause(ctx, st, "N < 0", sc).is_indeterminate())
+
+
 def main() raises:
     var runner = TestRunner("sema_traits")
     runner.run("real_std_conformances_and_memoization", test_real_std_conformances_and_memoization)
@@ -581,4 +600,5 @@ def main() raises:
     runner.run("negated_traits_and_associated_aliases", test_negated_traits_and_associated_aliases)
     runner.run("where_clauses_constraints_and_symbolic_indeterminate", test_where_clauses_constraints_and_symbolic_indeterminate)
     runner.run("cycle_safety", test_cycle_safety)
+    runner.run("m2_2_where_negative_int_comparisons", test_m2_2_where_negative_int_comparisons)
     runner.finish()
