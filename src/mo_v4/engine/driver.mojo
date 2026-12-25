@@ -195,6 +195,18 @@ struct CheckerConfig(Copyable, Movable):
     var target_triple: String
     var strict_target_asserts: Bool
     var warnings_as_errors: Bool
+    var disable_warnings: Bool
+    var enable_lints: Bool
+    var warn_on_unstable_apis: Bool
+    var diagnose_missing_doc_strings: Bool
+    var ignored_deprecations: List[String]
+    var check_decorator_syntax: Bool
+    var check_unavailable: Bool
+    var check_deprecated: Bool
+    var check_api_author: Bool
+    var max_notes_per_diagnostic: Int
+    var diagnostic_format: String
+    var use_mlir_diagnostics: Bool
     var cache_dir: String
     var jobs: Int
 
@@ -214,8 +226,53 @@ struct CheckerConfig(Copyable, Movable):
         self.target_triple = String("")
         self.strict_target_asserts = False
         self.warnings_as_errors = False
+        self.disable_warnings = False
+        self.enable_lints = False
+        self.warn_on_unstable_apis = False
+        self.diagnose_missing_doc_strings = False
+        self.ignored_deprecations = List[String]()
+        self.check_decorator_syntax = True
+        self.check_unavailable = True
+        self.check_deprecated = False
+        self.check_api_author = True
+        self.max_notes_per_diagnostic = 10
+        self.diagnostic_format = String("")
+        self.use_mlir_diagnostics = False
         self.cache_dir = String("")
         self.jobs = 0
+
+    def to_lint_config(self) -> LintConfig:
+        """Build `LintConfig` from `CheckerConfig`."""
+        var c_dep = (
+            self.check_deprecated
+            or self.enable_lints
+            or len(self.ignored_deprecations) > 0
+        )
+        var c_unav = self.check_unavailable or self.enable_lints
+        var c_syn = self.check_decorator_syntax or self.enable_lints
+        var c_auth = self.check_api_author or self.enable_lints
+        var any_on = (
+            self.enable_lints
+            or self.warn_on_unstable_apis
+            or self.diagnose_missing_doc_strings
+            or c_dep
+            or c_unav
+            or c_syn
+            or c_auth
+            or len(self.ignored_deprecations) > 0
+        )
+        return LintConfig(
+            enable_lints=any_on,
+            check_deprecated=c_dep,
+            check_unavailable=c_unav,
+            check_unstable=self.warn_on_unstable_apis,
+            check_docstrings=self.diagnose_missing_doc_strings,
+            ignored_deprecations=self.ignored_deprecations,
+            warn_on_unstable_apis=self.warn_on_unstable_apis,
+            diagnose_missing_doc_strings=self.diagnose_missing_doc_strings,
+            check_decorator_syntax=c_syn,
+            check_api_author=c_auth,
+        )
 
     def effective_cache_dir(self) -> String:
         if self.cache_dir.byte_length() > 0:
@@ -380,7 +437,10 @@ struct CheckSummary(Copyable, Movable):
         self.base_image_build_ms = 0.0
         self.cancelled = False
 
-    def refresh_counts(mut self, warnings_as_errors: Bool):
+    def refresh_counts(
+        mut self, warnings_as_errors: Bool, disable_warnings: Bool = False
+    ):
+        self.diags.apply_warning_policy(disable_warnings, warnings_as_errors)
         var indices = self.diags.ordered_deduplicated_indices()
         var errs = 0
         var warns = 0
@@ -396,7 +456,7 @@ struct CheckSummary(Copyable, Movable):
         self.errors = errs
         self.warnings = warns
         self.notes = nts
-        if errs > 0 or (warnings_as_errors and warns > 0):
+        if errs > 0:
             self.exit_code = 1
         else:
             self.exit_code = 0
@@ -1278,15 +1338,15 @@ def _check_parsed_file_with_context(
         )
 
     # Bidirectional body checking & CoreIR emission via `mo_v4.sema_expr`.
-    # Lints remain opt-in (`enable_lints=False`) to preserve the CLI contract.
     # Skip body checking if `parse_source` hit `max_expr_nesting_depth` so
     # recursive expression checking cannot overflow the stack.
     if not out.cancelled and not has_expr_too_deep:
         var interp_cfg = config.to_interp_config(cancel)
+        var lint_cfg = config.to_lint_config()
         var body_opts = CheckBodyOptions(
-            enable_lints=False,
+            enable_lints=lint_cfg.enable_lints,
             file_path=file_path,
-            lint_config=LintConfig(enable_lints=False),
+            lint_config=lint_cfg,
             max_expr_nesting_depth=effective_max_depth,
             interp_config=interp_cfg,
         )
@@ -1757,7 +1817,9 @@ def _write_human_snippet(
     out.write("\n")
 
 
-def render_human_summary(summary: CheckSummary) -> String:
+def render_human_summary(
+    summary: CheckSummary, max_notes_per_diagnostic: Int = 10
+) -> String:
     """Render deterministic human-readable diagnostics with snippets, carets, and summary line."""
     var out = String()
     var line_cache = Dict[String, FileLineIndex]()
@@ -1799,7 +1861,11 @@ def render_human_summary(summary: CheckSummary) -> String:
                     rec.span.line,
                     rec.span.col,
                 )
-        for n_idx in range(len(rec.notes)):
+        var total_notes = len(rec.notes)
+        var shown_notes = total_notes
+        if max_notes_per_diagnostic >= 0 and total_notes > max_notes_per_diagnostic:
+            shown_notes = max_notes_per_diagnostic
+        for n_idx in range(shown_notes):
             ref note = rec.notes[n_idx]
             var nfile = (
                 note.span.file_path
@@ -1816,6 +1882,19 @@ def render_human_summary(summary: CheckSummary) -> String:
                 ": ",
                 note.message,
                 "\n",
+            )
+        if shown_notes < total_notes:
+            var omitted = total_notes - shown_notes
+            out.write(
+                "  note: ",
+                file_out,
+                ":",
+                rec.span.line,
+                ":",
+                rec.span.col,
+                ": ",
+                omitted,
+                " more notes omitted\n",
             )
     out.write(
         "Checked ",
@@ -1954,10 +2033,11 @@ struct CheckerEngine(Deinitable, not Movable):
             else DEFAULT_MAX_EXPR_NESTING_DEPTH
         )
         var interp_cfg = self.config.to_interp_config(cancel)
+        var lint_cfg = self.config.to_lint_config()
         var body_opts = CheckBodyOptions(
-            enable_lints=False,
+            enable_lints=lint_cfg.enable_lints,
             file_path=resolved_path,
-            lint_config=LintConfig(enable_lints=False),
+            lint_config=lint_cfg,
             max_expr_nesting_depth=effective_max_depth,
             interp_config=interp_cfg,
         )
@@ -2079,10 +2159,11 @@ struct CheckerEngine(Deinitable, not Movable):
 
         if not out.cancelled and not has_expr_too_deep:
             var interp_cfg = self.config.to_interp_config(cancel)
+            var lint_cfg = self.config.to_lint_config()
             var body_opts = CheckBodyOptions(
-                enable_lints=False,
+                enable_lints=lint_cfg.enable_lints,
                 file_path=resolved_path,
-                lint_config=LintConfig(enable_lints=False),
+                lint_config=lint_cfg,
                 max_expr_nesting_depth=effective_max_depth,
                 interp_config=interp_cfg,
             )
@@ -2361,7 +2442,9 @@ struct CheckerEngine(Deinitable, not Movable):
                 TextSpan.unknown(),
             )
             summary.files_checked = len(paths)
-            summary.refresh_counts(config.warnings_as_errors)
+            summary.refresh_counts(
+                config.warnings_as_errors, config.disable_warnings
+            )
             summary.wall_ms = Float64(perf_counter_ns() - t0) / 1_000_000.0
             return summary^
 
@@ -2597,6 +2680,8 @@ struct CheckerEngine(Deinitable, not Movable):
                 for j in range(len(fd.diags.records)):
                     _ = summary.diags.emit(fd.diags.records[j].copy())
 
-        summary.refresh_counts(config.warnings_as_errors)
+        summary.refresh_counts(
+            config.warnings_as_errors, config.disable_warnings
+        )
         summary.wall_ms = Float64(perf_counter_ns() - t0) / 1_000_000.0
         return summary^

@@ -39,6 +39,14 @@ struct CliConfig(Copyable, Movable):
     var target_triple: String
     var strict_target_asserts: Bool
     var warnings_as_errors: Bool
+    var disable_warnings: Bool
+    var enable_lints: Bool
+    var warn_on_unstable_apis: Bool
+    var diagnose_missing_doc_strings: Bool
+    var ignored_deprecations: List[String]
+    var max_notes_per_diagnostic: Int
+    var diagnostic_format: String
+    var use_mlir_diagnostics: Bool
     var cache_dir: String
     var jobs: Int
     var show_help: Bool
@@ -60,6 +68,14 @@ struct CliConfig(Copyable, Movable):
         self.target_triple = String("")
         self.strict_target_asserts = False
         self.warnings_as_errors = False
+        self.disable_warnings = False
+        self.enable_lints = False
+        self.warn_on_unstable_apis = False
+        self.diagnose_missing_doc_strings = False
+        self.ignored_deprecations = List[String]()
+        self.max_notes_per_diagnostic = 10
+        self.diagnostic_format = String("")
+        self.use_mlir_diagnostics = False
         self.cache_dir = String("")
         self.jobs = 0
         self.show_help = False
@@ -84,6 +100,14 @@ struct CliConfig(Copyable, Movable):
         cfg.target_triple = self.target_triple.copy()
         cfg.strict_target_asserts = self.strict_target_asserts
         cfg.warnings_as_errors = self.warnings_as_errors
+        cfg.disable_warnings = self.disable_warnings
+        cfg.enable_lints = self.enable_lints
+        cfg.warn_on_unstable_apis = self.warn_on_unstable_apis
+        cfg.diagnose_missing_doc_strings = self.diagnose_missing_doc_strings
+        cfg.ignored_deprecations = self.ignored_deprecations.copy()
+        cfg.max_notes_per_diagnostic = self.max_notes_per_diagnostic
+        cfg.diagnostic_format = self.diagnostic_format.copy()
+        cfg.use_mlir_diagnostics = self.use_mlir_diagnostics
         cfg.cache_dir = self.cache_dir.copy()
         cfg.jobs = self.jobs
         return cfg^
@@ -141,8 +165,26 @@ def usage_text() -> String:
         " nvptx64-nvidia-cuda, amdgcn-amd-amdhsa)\n"
         "  --strict-target-asserts                        Emit errors for failed"
         " platform-guard comptime asserts in uncalled bodies\n"
-        "  --warnings-as-errors                           Treat warnings as"
+        "  --warnings-as-errors, -Werror                    Promote warnings to"
         " errors (exit code 1)\n"
+        "  -Wno-error                                     Do not promote"
+        " warnings to errors (last flag wins)\n"
+        "  --disable-warnings                             Suppress all warning"
+        " diagnostics\n"
+        "  --enable-lints                                 Enable opt-in lint"
+        " checks\n"
+        "  --warn-on-unstable-apis                        Warn on cross-package"
+        " use of unstable APIs\n"
+        "  --diagnose-missing-doc-strings                 Warn on missing or"
+        " malformed doc strings\n"
+        "  --ignore-deprecated=<name>                     Suppress deprecation"
+        " warning for symbol or Owner.member (repeatable)\n"
+        "  --max-notes-per-diagnostic=<N>                 Maximum notes shown"
+        " per diagnostic (default: 10)\n"
+        "  --diagnostic-format <text|json>                Diagnostic format"
+        " (modular JSON when set to json)\n"
+        "  --use-mlir-diagnostics=<true|false>            Toggle MLIR-style"
+        " diagnostics compatibility flag\n"
         "  --cache-dir <dir>                              BaseImage mmap cache"
         " directory (default: $XDG_CACHE_HOME/mo-lsp or ~/.cache/mo-lsp)\n"
         "  -j, --jobs <N>                                 Parallel worker count"
@@ -286,8 +328,148 @@ def parse_cli_args(args: List[String]) -> CliParseResult:
             i += 1
             continue
 
-        if arg == "--warnings-as-errors":
+        if arg == "--warnings-as-errors" or arg == "-Werror":
             config.warnings_as_errors = True
+            i += 1
+            continue
+
+        if arg == "-Wno-error":
+            config.warnings_as_errors = False
+            i += 1
+            continue
+
+        if arg == "--disable-warnings" or arg == "-disable-warnings":
+            config.disable_warnings = True
+            i += 1
+            continue
+
+        if arg == "--enable-lints":
+            config.enable_lints = True
+            i += 1
+            continue
+
+        if (
+            arg == "--warn-on-unstable-apis"
+            or arg == "-warn-on-unstable-apis"
+        ):
+            config.warn_on_unstable_apis = True
+            i += 1
+            continue
+
+        if (
+            arg == "--diagnose-missing-doc-strings"
+            or arg == "-diagnose-missing-doc-strings"
+        ):
+            config.diagnose_missing_doc_strings = True
+            i += 1
+            continue
+
+        if (
+            arg == "--ignore-deprecated"
+            or arg == "-ignore-deprecated"
+            or arg.startswith("--ignore-deprecated=")
+            or arg.startswith("-ignore-deprecated=")
+        ):
+            var attached: Optional[String] = None
+            var is_long = arg.startswith("--")
+            var prefix_len = 20 if is_long else 19
+            if arg.startswith("--ignore-deprecated=") or arg.startswith(
+                "-ignore-deprecated="
+            ):
+                attached = String(arg[byte=prefix_len:])
+            var taken = _take_flag_value(
+                args, i, String("--ignore-deprecated"), attached
+            )
+            if not taken[0]:
+                return _make_parse_error(taken[2].copy())
+            config.ignored_deprecations.append(taken[1].copy())
+            continue
+
+        if (
+            arg == "--max-notes-per-diagnostic"
+            or arg == "-max-notes-per-diagnostic"
+            or arg.startswith("--max-notes-per-diagnostic=")
+            or arg.startswith("-max-notes-per-diagnostic=")
+        ):
+            var attached: Optional[String] = None
+            var is_long = arg.startswith("--")
+            var prefix_len = 27 if is_long else 26
+            if arg.startswith("--max-notes-per-diagnostic=") or arg.startswith(
+                "-max-notes-per-diagnostic="
+            ):
+                attached = String(arg[byte=prefix_len:])
+            var taken = _take_flag_value(
+                args, i, String("--max-notes-per-diagnostic"), attached
+            )
+            if not taken[0]:
+                return _make_parse_error(taken[2].copy())
+            if case .some(notes_u) = _parse_uint64_strict(taken[1]):
+                if notes_u > UInt64(Int.max):
+                    return _make_parse_error(
+                        String(
+                            "mo-check: invalid --max-notes-per-diagnostic"
+                            " (overflow): ",
+                            taken[1],
+                        )
+                    )
+                config.max_notes_per_diagnostic = Int(notes_u)
+            else:
+                return _make_parse_error(
+                    String(
+                        "mo-check: invalid --max-notes-per-diagnostic (expected"
+                        " non-negative integer): ",
+                        taken[1],
+                    )
+                )
+            continue
+
+        if arg == "--diagnostic-format" or arg.startswith(
+            "--diagnostic-format="
+        ):
+            var attached: Optional[String] = None
+            if arg.startswith("--diagnostic-format="):
+                attached = String(arg[byte=20:])
+            var taken = _take_flag_value(
+                args, i, String("--diagnostic-format"), attached
+            )
+            if not taken[0]:
+                return _make_parse_error(taken[2].copy())
+            if taken[1] != "text" and taken[1] != "json":
+                return _make_parse_error(
+                    String(
+                        "mo-check: invalid --diagnostic-format (expected 'text'"
+                        " or 'json'): ",
+                        taken[1],
+                    )
+                )
+            config.diagnostic_format = taken[1].copy()
+            continue
+
+        if (
+            arg == "--use-mlir-diagnostics"
+            or arg == "-use-mlir-diagnostics"
+            or arg.startswith("--use-mlir-diagnostics=")
+            or arg.startswith("-use-mlir-diagnostics=")
+        ):
+            if arg == "--use-mlir-diagnostics" or arg == "-use-mlir-diagnostics":
+                config.use_mlir_diagnostics = True
+                i += 1
+                continue
+            var is_long = arg.startswith("--")
+            var prefix_len = 23 if is_long else 22
+            var val = String(arg[byte=prefix_len:])
+            if val == "true" or val == "1":
+                config.use_mlir_diagnostics = True
+            elif val == "false" or val == "0":
+                config.use_mlir_diagnostics = False
+            else:
+                return _make_parse_error(
+                    String(
+                        "mo-check: invalid --use-mlir-diagnostics (expected"
+                        " 'true' or 'false'): ",
+                        val,
+                    )
+                )
             i += 1
             continue
 
@@ -599,11 +781,20 @@ def _collect_mojo_files_in_dir(
 
 
 def _format_summary_output(
-    summary: CheckSummary, output_format: String
+    summary: CheckSummary,
+    output_format: String,
+    diagnostic_format: String = "",
+    max_notes_per_diagnostic: Int = 10,
 ) -> String:
     if output_format == "json":
-        return summary.diags.render_json_v1(summary.exit_code, "mo-check")
-    return render_human_summary(summary)
+        return summary.diags.render_json_v1(
+            summary.exit_code, "mo-check", max_notes_per_diagnostic
+        )
+    if diagnostic_format == "json":
+        return summary.diags.render_modular_json(
+            summary.file_sources, max_notes_per_diagnostic
+        )
+    return render_human_summary(summary, max_notes_per_diagnostic)
 
 
 def run_cli_with_args(args: List[String]) -> CliRunOutput:
@@ -667,10 +858,27 @@ def run_cli_with_args(args: List[String]) -> CliRunOutput:
                 ),
             )
 
+    if (
+        parsed.config.diagnostic_format == "json"
+        and parsed.config.use_mlir_diagnostics
+    ):
+        return CliRunOutput(
+            exit_code=1,
+            stdout_text=String(
+                '{"kind":"error","message":"--diagnostic-format=json is incompatible with --use-mlir-diagnostics=true"}'
+            ),
+            stderr_text=String(""),
+        )
+
     var checker_cfg = parsed.config.to_checker_config()
     var engine = CheckerEngine(checker_cfg.copy())
     var summary = engine.check_paths(check_files, checker_cfg)
-    var rendered = _format_summary_output(summary, parsed.config.output_format)
+    var rendered = _format_summary_output(
+        summary,
+        parsed.config.output_format,
+        parsed.config.diagnostic_format,
+        parsed.config.max_notes_per_diagnostic,
+    )
     return CliRunOutput(
         exit_code=summary.exit_code,
         stdout_text=rendered^,

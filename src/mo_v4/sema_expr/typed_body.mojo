@@ -16,6 +16,7 @@ from std.collections import Dict, List, Optional, Set
 
 from mo_v4.base import (
     DeclId,
+    DiagFixIt,
     DiagId,
     DiagNote,
     Diagnostic,
@@ -849,6 +850,7 @@ struct TypedBody(Copyable, Movable):
         line_index: FileLineIndex,
         notes: List[DiagNote] = List[DiagNote](),
         depends_on_indeterminate: Bool = False,
+        fix_its: List[DiagFixIt] = List[DiagFixIt](),
     ) -> DiagId:
         if severity == Severity.ERROR and depends_on_indeterminate:
             self.suppressed_diag_count += 1
@@ -876,6 +878,8 @@ struct TypedBody(Copyable, Movable):
                 span,
                 notes,
                 depends_on_indeterminate,
+                None,
+                fix_its,
             )
         )
         return did
@@ -889,6 +893,7 @@ struct TypedBody(Copyable, Movable):
         line_index: FileLineIndex,
         notes: List[DiagNote] = List[DiagNote](),
         depends_on_indeterminate: Bool = False,
+        fix_its: List[DiagFixIt] = List[DiagFixIt](),
     ) -> DiagId:
         return self.emit_diag(
             Severity.ERROR,
@@ -899,6 +904,7 @@ struct TypedBody(Copyable, Movable):
             line_index,
             notes,
             depends_on_indeterminate,
+            fix_its,
         )
 
     def emit_warning(
@@ -909,6 +915,7 @@ struct TypedBody(Copyable, Movable):
         abs_end: UInt32,
         line_index: FileLineIndex,
         notes: List[DiagNote] = List[DiagNote](),
+        fix_its: List[DiagFixIt] = List[DiagFixIt](),
     ) -> DiagId:
         return self.emit_diag(
             Severity.WARNING,
@@ -919,6 +926,7 @@ struct TypedBody(Copyable, Movable):
             line_index,
             notes,
             False,
+            fix_its,
         )
 
     def op_count(self) -> Int:

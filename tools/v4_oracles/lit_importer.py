@@ -24,7 +24,7 @@ DEFAULT_OUTPUT = str(REPO_ROOT / "tests" / "v4" / "conformance" / "lit_manifest.
 
 RUN_RE = re.compile(r"^\s*(?:#|//)\s*RUN:\s*(.*)$")
 COMMENT_ONLY_RE = re.compile(r"^\s*(?:#|//)")
-SPLIT_SEP_RE = re.compile(r"^\s*(?:#|//)\s*-{5,}\s*$")
+SPLIT_SEP_RE = re.compile(r"^\s*(?:#\s*//|//)\s*-{5,}\s*$|^\s*#\s*-{5}\s*$")
 EXPECTED_HEADER_RE = re.compile(
     r"(?:#|//)\s*expected-(error|warning|note|remark)(-re)?\b([^\{]*)\{\{"
 )
@@ -231,6 +231,21 @@ def analyze_run(raw: str, test_dir: Path) -> dict[str, Any]:
             compiler_flags.append("--max-expr-nesting-depth=" + tok.split("=", 1)[1])
         elif tok.startswith("--experimental-") or tok.startswith("-experimental-"):
             experimental_flags.append(tok)
+        elif tok in ("--diagnostic-format", "-diagnostic-format") and i + 1 < len(tokens):
+            compiler_flags.append(f"--diagnostic-format={tokens[i + 1]}")
+            i += 1
+        elif tok.startswith(("--diagnostic-format=", "-diagnostic-format=")):
+            compiler_flags.append("--diagnostic-format=" + tok.split("=", 1)[1])
+        elif tok in ("--ignore-deprecated", "-ignore-deprecated") and i + 1 < len(tokens):
+            compiler_flags.append(f"--ignore-deprecated={tokens[i + 1]}")
+            i += 1
+        elif tok.startswith(("--ignore-deprecated=", "-ignore-deprecated=")):
+            compiler_flags.append("--ignore-deprecated=" + tok.split("=", 1)[1])
+        elif tok in ("--max-notes-per-diagnostic", "-max-notes-per-diagnostic") and i + 1 < len(tokens):
+            compiler_flags.append(f"--max-notes-per-diagnostic={tokens[i + 1]}")
+            i += 1
+        elif tok.startswith(("--max-notes-per-diagnostic=", "-max-notes-per-diagnostic=")):
+            compiler_flags.append("--max-notes-per-diagnostic=" + tok.split("=", 1)[1])
         elif tok in (
             "-Werror",
             "-Wno-error",
@@ -238,14 +253,18 @@ def analyze_run(raw: str, test_dir: Path) -> dict[str, Any]:
             "--warn-on-unstable-apis",
             "--diagnose-missing-doc-strings",
             "-diagnose-missing-doc-strings",
+            "--disable-warnings",
+            "-disable-warnings",
             "--use-mlir-diagnostics",
             "-use-mlir-diagnostics",
+            "-lsp",
+            "--lsp",
             "-verify-parameters",
             "--verify-parameters",
             "--kgen-print-inline-type-values",
             "-mlir-print-debuginfo",
             "--mlir-print-debuginfo",
-        ) or tok.startswith(("-namespace=", "--diagnostic-format", "-debug-level", "--debug-level")):
+        ) or tok.startswith(("-namespace=", "-debug-level", "--debug-level")):
             compiler_flags.append(tok)
         i += 1
 

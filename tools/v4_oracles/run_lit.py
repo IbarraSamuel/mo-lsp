@@ -117,8 +117,14 @@ def match_verify_diagnostics(
     expected: list[dict[str, Any]],
     actual: list[dict[str, Any]],
     include_notes: bool = True,
+    target_file: str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Match MLIR-style `expected-*` assertions against flattened checker diagnostics."""
+    """Match MLIR-style `expected-*` assertions against flattened checker diagnostics.
+
+    When `target_file` is provided, only diagnostics located in that file are matched
+    against the entry file's `expected-*` directives (matching single-file
+    `-verify-diagnostics`); cross-file diagnostics/notes are reported in `details`.
+    """
     exp_items: list[dict[str, Any]] = []
     for e in expected:
         if not include_notes and e["severity"] == "note":
@@ -127,7 +133,22 @@ def match_verify_diagnostics(
         for _ in range(count):
             exp_items.append(e)
 
-    act_items = [d for d in actual if include_notes or d["severity"] != "note"]
+    target_real = os.path.realpath(target_file) if target_file else None
+    act_items: list[dict[str, Any]] = []
+    cross_file: list[dict[str, Any]] = []
+    for d in actual:
+        if not include_notes and d["severity"] == "note":
+            continue
+        dfile = d.get("file") or ""
+        if (
+            target_real
+            and dfile
+            and os.path.realpath(dfile) != target_real
+            and d["severity"] != "error"
+        ):
+            cross_file.append(d)
+            continue
+        act_items.append(d)
     used = [False] * len(act_items)
 
     missing: list[dict[str, Any]] = []
@@ -187,6 +208,12 @@ def match_verify_diagnostics(
             for u in unexpected[:3]
         ],
     }
+    if cross_file:
+        details["cross_file_count"] = len(cross_file)
+        details["cross_file_sample"] = [
+            f"{c['severity']}@{os.path.basename(c.get('file',''))}:{c['line']}:{c['col']}: {c['message'][:80]}"
+            for c in cross_file[:3]
+        ]
 
     if not missing and not loc_only and not msg_only and not unexpected:
         return (True, "ok", details)
@@ -230,6 +257,12 @@ def match_check_diagnostics(
             {"reason": "RUN uses `not` but checker exited 0 with 0 errors"},
         )
 
+    ordered_checks = sorted(
+        enumerate(checks),
+        key=lambda item: (item[1].get("source_line") if item[1].get("source_line") is not None else 0, item[0]),
+    )
+    has_source_lines = all(c.get("source_line") is not None for c in checks)
+
     pos_checks = [c for c in checks if not c.get("negated")]
     neg_checks = [c for c in checks if c.get("negated")]
 
@@ -237,34 +270,94 @@ def match_check_diagnostics(
     violated_neg: list[str] = []
     used = [False] * len(actual)
 
-    for c in pos_checks:
-        found = -1
-        for i, d in enumerate(actual):
-            if used[i]:
-                continue
-            if d["severity"] != c["severity"]:
-                continue
-            if c.get("line") is not None and int(d["line"]) != int(c["line"]):
-                continue
-            if c.get("col") is not None and int(d["col"]) != int(c["col"]):
-                continue
-            if pattern_matches(c.get("pattern", ""), bool(c.get("is_regex")), d["message"]):
-                found = i
-                break
-        if found >= 0:
-            used[found] = True
-        else:
-            unmatched_pos.append(f"{c['severity']}@{c.get('line')}: {c.get('raw', '')[:100]}")
+    def _diag_matches(d: dict[str, Any], c: dict[str, Any]) -> bool:
+        if d["severity"] != c["severity"]:
+            return False
+        if c.get("line") is not None and int(d["line"]) != int(c["line"]):
+            return False
+        if c.get("col") is not None and int(d["col"]) != int(c["col"]):
+            return False
+        return pattern_matches(c.get("pattern", ""), bool(c.get("is_regex")), d["message"])
 
-    for c in neg_checks:
-        for d in actual:
-            if d["severity"] != c["severity"]:
+    if has_source_lines and neg_checks and pos_checks:
+        # Sequential LLVM FileCheck semantics: CHECK-NOT checks only the slice of
+        # actual diagnostics between the preceding and following matched CHECKs.
+        matched_idx_by_pos: list[int | None] = [None] * len(ordered_checks)
+        cursor = 0
+        dag_start = 0
+        in_dag = False
+        for oi, (_, c) in enumerate(ordered_checks):
+            if c.get("negated"):
+                in_dag = False
                 continue
-            if not c.get("pattern") or pattern_matches(
-                c.get("pattern", ""), bool(c.get("is_regex")), d["message"]
-            ):
-                violated_neg.append(f"{c['kind']} matched {d['severity']}@{d['line']}: {d['message'][:80]}")
-                break
+            is_dag = c.get("kind") == "CHECK-DAG"
+            if is_dag and not in_dag:
+                dag_start = cursor
+                in_dag = True
+            elif not is_dag:
+                in_dag = False
+            search_from = dag_start if is_dag else cursor
+            found = -1
+            for i in range(search_from, len(actual)):
+                if used[i]:
+                    continue
+                if _diag_matches(actual[i], c):
+                    found = i
+                    break
+            if found >= 0:
+                used[found] = True
+                matched_idx_by_pos[oi] = found
+                if is_dag:
+                    cursor = max(cursor, found + 1)
+                else:
+                    cursor = found + 1
+            else:
+                unmatched_pos.append(f"{c['severity']}@{c.get('line')}: {c.get('raw', '')[:100]}")
+
+        for oi, (_, c) in enumerate(ordered_checks):
+            if not c.get("negated"):
+                continue
+            lo = 0
+            for pi in range(oi - 1, -1, -1):
+                if matched_idx_by_pos[pi] is not None:
+                    lo = matched_idx_by_pos[pi] + 1  # type: ignore[operator]
+                    break
+            hi = len(actual)
+            for ni in range(oi + 1, len(ordered_checks)):
+                if matched_idx_by_pos[ni] is not None:
+                    hi = matched_idx_by_pos[ni]  # type: ignore[assignment]
+                    break
+            for d in actual[lo:hi]:
+                if d["severity"] != c["severity"]:
+                    continue
+                if not c.get("pattern") or pattern_matches(
+                    c.get("pattern", ""), bool(c.get("is_regex")), d["message"]
+                ):
+                    violated_neg.append(f"{c['kind']} matched {d['severity']}@{d['line']}: {d['message'][:80]}")
+                    break
+    else:
+        for c in pos_checks:
+            found = -1
+            for i, d in enumerate(actual):
+                if used[i]:
+                    continue
+                if _diag_matches(d, c):
+                    found = i
+                    break
+            if found >= 0:
+                used[found] = True
+            else:
+                unmatched_pos.append(f"{c['severity']}@{c.get('line')}: {c.get('raw', '')[:100]}")
+
+        for c in neg_checks:
+            for d in actual:
+                if d["severity"] != c["severity"]:
+                    continue
+                if not c.get("pattern") or pattern_matches(
+                    c.get("pattern", ""), bool(c.get("is_regex")), d["message"]
+                ):
+                    violated_neg.append(f"{c['kind']} matched {d['severity']}@{d['line']}: {d['message'][:80]}")
+                    break
 
     details = {
         "positive_checks": len(pos_checks),
@@ -280,22 +373,135 @@ def match_check_diagnostics(
     return (False, "check_diag_mismatch", details)
 
 
-def run_one_test(
+def _extract_raw_run_flags(raw_run: str, fallback_flags: list[str]) -> list[str]:
+    """Parse checker flags left-to-right from a RUN command (last -Werror/-Wno-error wins)."""
+    import shlex
+
+    primary = raw_run.split("|", 1)[0] if raw_run else ""
+    tokens: list[str]
+    if primary:
+        try:
+            tokens = shlex.split(primary)
+        except ValueError:
+            tokens = primary.split()
+    else:
+        tokens = list(fallback_flags)
+
+    out: list[str] = []
+    werror: bool | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-Werror":
+            werror = True
+        elif tok == "-Wno-error":
+            werror = False
+        elif tok in ("-warn-on-unstable-apis", "--warn-on-unstable-apis"):
+            out.append("--warn-on-unstable-apis")
+        elif tok in ("--diagnose-missing-doc-strings", "-diagnose-missing-doc-strings"):
+            out.append("--diagnose-missing-doc-strings")
+        elif tok in ("--disable-warnings", "-disable-warnings"):
+            out.append("--disable-warnings")
+        elif tok.startswith(("--ignore-deprecated=", "-ignore-deprecated=")):
+            out.append("--ignore-deprecated=" + tok.split("=", 1)[1])
+        elif tok in ("--ignore-deprecated", "-ignore-deprecated") and i + 1 < len(tokens):
+            out.append(f"--ignore-deprecated={tokens[i + 1]}")
+            i += 1
+        elif tok.startswith(("--max-notes-per-diagnostic=", "-max-notes-per-diagnostic=")):
+            out.append("--max-notes-per-diagnostic=" + tok.split("=", 1)[1])
+        elif tok in ("--max-notes-per-diagnostic", "-max-notes-per-diagnostic") and i + 1 < len(tokens):
+            out.append(f"--max-notes-per-diagnostic={tokens[i + 1]}")
+            i += 1
+        elif tok.startswith(("--max-expr-nesting-depth=", "-max-expr-nesting-depth=")):
+            out.append("--max-expr-nesting-depth=" + tok.split("=", 1)[1])
+        elif tok in ("--max-expr-nesting-depth", "-max-expr-nesting-depth") and i + 1 < len(tokens):
+            out.append(f"--max-expr-nesting-depth={tokens[i + 1]}")
+            i += 1
+        i += 1
+
+    if werror is True:
+        out.append("--warnings-as-errors")
+    elif werror is False:
+        out.append("-Wno-error")
+    return out
+
+
+def _select_primary_run(entry: dict[str, Any]) -> dict[str, Any] | None:
+    runs = entry.get("runs") or []
+    for r in runs:
+        if r.get("tool") == "parse-mojo-isolated" and not r.get("is_chained_setup"):
+            return r
+    return runs[0] if runs else None
+
+
+def _run_checker_once(
+    cmd: list[str],
+    test_id: str,
+    cls: str,
+    test_path: Path,
+    timeout: float,
+) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return (
+            -1,
+            [],
+            {
+                "id": test_id,
+                "classification": cls,
+                "status": "fail",
+                "category": "checker_timeout",
+                "details": {"timeout_s": timeout},
+            },
+        )
+    except OSError as exc:
+        return (
+            -1,
+            [],
+            {
+                "id": test_id,
+                "classification": cls,
+                "status": "fail",
+                "category": "checker_crash",
+                "details": {"error": str(exc)},
+            },
+        )
+    if proc.returncode < 0:
+        return (
+            proc.returncode,
+            [],
+            {
+                "id": test_id,
+                "classification": cls,
+                "status": "fail",
+                "category": "checker_crash",
+                "details": {"signal": -proc.returncode, "stderr": (proc.stderr or "")[:200]},
+            },
+        )
+    ok_json, diags, err = parse_checker_json(proc.stdout, str(test_path))
+    if not ok_json:
+        return (
+            proc.returncode,
+            [],
+            {
+                "id": test_id,
+                "classification": cls,
+                "status": "fail",
+                "category": "invalid_json",
+                "details": {"error": err, "exit_code": proc.returncode, "stderr": (proc.stderr or "")[:200]},
+            },
+        )
+    return (proc.returncode, diags, None)
+
+
+def _build_base_cmd(
     entry: dict[str, Any],
     args: argparse.Namespace,
     suite_root: Path,
-) -> dict[str, Any]:
-    test_id = entry["id"]
-    test_path = resolve_test_path(entry, suite_root)
-    if not test_path.is_file():
-        return {
-            "id": test_id,
-            "classification": entry["classification"],
-            "status": "fail",
-            "category": "missing_file",
-            "details": {"path": str(test_path)},
-        }
-
+    run_flags: list[str],
+    test_path: Path,
+) -> list[str]:
     cmd = [args.bin, "--output-format", "json"]
     for inc in resolve_include_dirs(entry, suite_root):
         cmd.extend(["-I", inc])
@@ -303,61 +509,99 @@ def run_one_test(
         cmd.extend(["-D", d])
     if entry.get("target"):
         cmd.extend(["--target", entry["target"]])
-    raw_flags = entry.get("compiler_flags", [])
-    flags = set(raw_flags)
-    if "-Werror" in flags and "-Wno-error" not in flags:
-        cmd.append("--warnings-as-errors")
-    for flag in raw_flags:
-        if flag.startswith("--max-expr-nesting-depth="):
-            cmd.append(flag)
+    cmd.extend(run_flags)
     cmd.extend(args.checker_flag)
     cmd.append(str(test_path))
+    return cmd
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
-    except subprocess.TimeoutExpired:
-        return {
-            "id": test_id,
-            "classification": entry["classification"],
-            "status": "fail",
-            "category": "checker_timeout",
-            "details": {"timeout_s": args.timeout},
-        }
-    except OSError as exc:
-        return {
-            "id": test_id,
-            "classification": entry["classification"],
-            "status": "fail",
-            "category": "checker_crash",
-            "details": {"error": str(exc)},
-        }
 
-    if proc.returncode < 0:
-        return {
-            "id": test_id,
-            "classification": entry["classification"],
-            "status": "fail",
-            "category": "checker_crash",
-            "details": {"signal": -proc.returncode, "stderr": (proc.stderr or "")[:200]},
-        }
-
-    ok_json, diags, err = parse_checker_json(proc.stdout, str(test_path))
-    if not ok_json:
-        return {
-            "id": test_id,
-            "classification": entry["classification"],
-            "status": "fail",
-            "category": "invalid_json",
-            "details": {"error": err, "exit_code": proc.returncode, "stderr": (proc.stderr or "")[:200]},
-        }
-
+def run_one_test(
+    entry: dict[str, Any],
+    args: argparse.Namespace,
+    suite_root: Path,
+) -> dict[str, Any]:
+    test_id = entry["id"]
+    test_path = resolve_test_path(entry, suite_root)
     cls = entry["classification"]
     if args.include_kgen_opt and entry.get("skip_reason") == "kgen_opt_verify_diagnostics":
         cls = "runnable_verify_diagnostics"
+    if not test_path.is_file():
+        return {
+            "id": test_id,
+            "classification": cls,
+            "status": "fail",
+            "category": "missing_file",
+            "details": {"path": str(test_path)},
+        }
+
+    runs = [
+        r
+        for r in (entry.get("runs") or [])
+        if r.get("tool") == "parse-mojo-isolated" and not r.get("is_chained_setup")
+    ]
+    # Execute distinct prefix-scoped RUN lines separately for multi-RUN FileCheck tests
+    # (e.g. warning_policy.mojo, lsp/error_tolerance.mojo) while skipping diagnostic-format JSON
+    # runs that are incompatible with Schema v1 parse_checker_json.
+    if cls == "runnable_check_diagnostics" and len(runs) > 1:
+        prefix_sets = {tuple(r.get("filecheck_prefixes") or ["CHECK"]) for r in runs}
+        has_diag_fmt_json = any("--diagnostic-format json" in (r.get("raw") or "") or "--diagnostic-format=json" in (r.get("raw") or "") for r in runs)
+        if len(prefix_sets) > 1 and not has_diag_fmt_json:
+            all_checks = entry.get("check_diagnostics", [])
+            combined_pos = 0
+            combined_neg = 0
+            combined_actual = 0
+            for r in runs:
+                r_prefixes = set(r.get("filecheck_prefixes") or ["CHECK"])
+                r_checks = [
+                    c for c in all_checks if (c.get("prefix") or "CHECK") in r_prefixes
+                ]
+                r_flags = _extract_raw_run_flags(r.get("raw") or "", r.get("compiler_flags") or [])
+                cmd = _build_base_cmd(entry, args, suite_root, r_flags, test_path)
+                rc, r_diags, err_res = _run_checker_once(cmd, test_id, cls, test_path, args.timeout)
+                if err_res is not None:
+                    return err_res
+                passed, cat, details = match_check_diagnostics(
+                    r_checks,
+                    r_diags,
+                    uses_not=bool(r.get("uses_not")),
+                    exit_code=rc,
+                )
+                combined_pos += details.get("positive_checks", 0)
+                combined_neg += details.get("negative_checks", 0)
+                combined_actual = max(combined_actual, details.get("actual_count", 0))
+                if not passed:
+                    details["run_raw"] = (r.get("raw") or "")[:160]
+                    return {
+                        "id": test_id,
+                        "classification": cls,
+                        "status": "fail",
+                        "category": cat,
+                        "details": details,
+                    }
+            return {
+                "id": test_id,
+                "classification": cls,
+                "status": "pass",
+                "category": "ok",
+                "details": {
+                    "positive_checks": combined_pos,
+                    "negative_checks": combined_neg,
+                    "actual_count": combined_actual,
+                    "runs_executed": len(runs),
+                },
+            }
+
+    primary_run = _select_primary_run(entry)
+    raw_run = (primary_run.get("raw") or "") if primary_run else ""
+    run_flags = _extract_raw_run_flags(raw_run, entry.get("compiler_flags", []))
+    cmd = _build_base_cmd(entry, args, suite_root, run_flags, test_path)
+    rc, diags, err_res = _run_checker_once(cmd, test_id, cls, test_path, args.timeout)
+    if err_res is not None:
+        return err_res
 
     errors = [d for d in diags if d["severity"] == "error"]
     if cls == "runnable_parse_ok":
-        if proc.returncode == 0 and not errors:
+        if rc == 0 and not errors:
             return {"id": test_id, "classification": cls, "status": "pass", "category": "ok", "details": {}}
         return {
             "id": test_id,
@@ -365,21 +609,21 @@ def run_one_test(
             "status": "fail",
             "category": "parse_ok_rejected",
             "details": {
-                "exit_code": proc.returncode,
+                "exit_code": rc,
                 "errors": len(errors),
                 "sample": [f"@{d['line']}:{d['col']}: {d['message'][:100]}" for d in errors[:3]],
             },
         }
 
     if cls == "runnable_expect_fail":
-        if proc.returncode != 0 or errors:
+        if rc != 0 or errors:
             return {"id": test_id, "classification": cls, "status": "pass", "category": "ok", "details": {}}
         return {
             "id": test_id,
             "classification": cls,
             "status": "fail",
             "category": "expected_fail_accepted",
-            "details": {"exit_code": proc.returncode, "errors": 0},
+            "details": {"exit_code": rc, "errors": 0},
         }
 
     if cls == "runnable_verify_diagnostics":
@@ -387,6 +631,7 @@ def run_one_test(
             entry.get("expected_diagnostics", []),
             diags,
             include_notes=not args.ignore_notes,
+            target_file=str(test_path),
         )
         return {
             "id": test_id,
@@ -401,7 +646,7 @@ def run_one_test(
             entry.get("check_diagnostics", []),
             diags,
             uses_not=bool(entry.get("uses_not")),
-            exit_code=proc.returncode,
+            exit_code=rc,
         )
         return {
             "id": test_id,

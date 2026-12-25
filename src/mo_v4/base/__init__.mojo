@@ -2,6 +2,7 @@
 
 from mo_v4.base.arena import BumpArena, DEFAULT_ARENA_CHUNK_SIZE
 from mo_v4.base.diag import (
+    DiagFixIt,
     DiagNote,
     Diagnostic,
     DiagnosticEngine,

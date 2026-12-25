@@ -517,6 +517,16 @@ struct DeclSignature(Copyable, Movable):
     var is_stable: Bool
     var deprecated_message: String
     var since_version: String
+    var is_unavailable: Bool
+    var unavailable_reason: String
+    var deprecated_replacement: String
+    var unavailable_replacement: String
+    var has_doc_hidden: Bool
+    var stable_since: String
+    var decl_file_path: String
+    var decl_byte_offset: UInt32
+    var decl_byte_len: UInt32
+    var package_name: String
     var has_out_self_result: Bool
 
     def __init__(
@@ -555,6 +565,16 @@ struct DeclSignature(Copyable, Movable):
         self.is_stable = False
         self.deprecated_message = String("")
         self.since_version = String("")
+        self.is_unavailable = False
+        self.unavailable_reason = String("")
+        self.deprecated_replacement = String("")
+        self.unavailable_replacement = String("")
+        self.has_doc_hidden = False
+        self.stable_since = String("")
+        self.decl_file_path = String("")
+        self.decl_byte_offset = UInt32(0)
+        self.decl_byte_len = UInt32(0)
+        self.package_name = String("")
         self.has_out_self_result = False
 
     def __init__(out self, *, copy: Self):
@@ -586,6 +606,16 @@ struct DeclSignature(Copyable, Movable):
         self.is_stable = copy.is_stable
         self.deprecated_message = copy.deprecated_message
         self.since_version = copy.since_version
+        self.is_unavailable = copy.is_unavailable
+        self.unavailable_reason = copy.unavailable_reason
+        self.deprecated_replacement = copy.deprecated_replacement
+        self.unavailable_replacement = copy.unavailable_replacement
+        self.has_doc_hidden = copy.has_doc_hidden
+        self.stable_since = copy.stable_since
+        self.decl_file_path = copy.decl_file_path
+        self.decl_byte_offset = copy.decl_byte_offset
+        self.decl_byte_len = copy.decl_byte_len
+        self.package_name = copy.package_name
         self.has_out_self_result = copy.has_out_self_result
 
 

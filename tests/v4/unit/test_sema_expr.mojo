@@ -520,7 +520,7 @@ def test_break_continue_outside_loop_and_empty_match() raises:
 
 def test_opt_in_deprecated_and_docstring_lints() raises:
     var src = String(
-        '@deprecated("use new_fn instead", use="new_fn")\n'
+        '@deprecated("use new_fn instead")\n'
         "def old_fn() -> Int:\n"
         '    "bad lowercase summary"\n'
         "    return 1\n"

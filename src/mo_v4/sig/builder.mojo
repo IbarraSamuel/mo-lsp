@@ -10,7 +10,7 @@ Builds unified `DeclSignature` and `StructLayout` models from either:
 # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:StructDecorators
 """
 
-from std.collections import Dict, List
+from std.collections import Dict, List, Optional
 
 from mo_v4.base import (
     AnalysisResult,
@@ -99,6 +99,7 @@ from mo_v4.syntax import (
     GreenHandle,
     ItemEntry,
     ItemKind,
+    ItemTree,
     StructDef,
     SyntaxKind,
     TraitDef,
@@ -1944,6 +1945,241 @@ def _item_kind_to_core_decl_kind(ik: ItemKind) -> CoreDeclKind:
     return CoreDeclKind.MODULE
 
 
+def _infer_opted_in_package_name(file_path: String) -> String:
+    var bs = file_path.as_bytes()
+    var n = len(bs)
+    var end = n
+    # Skip trailing filename component; walk parent directory segments.
+    while end > 0 and bs[end - 1] != UInt8(ord("/")):
+        end -= 1
+    while end > 0:
+        while end > 0 and bs[end - 1] == UInt8(ord("/")):
+            end -= 1
+        var seg_end = end
+        while end > 0 and bs[end - 1] != UInt8(ord("/")):
+            end -= 1
+        var seg = StringSpan(unsafe_from_utf8=bs[end:seg_end])
+        if seg == "std":
+            return String("std")
+        if seg == "test_std_mock":
+            return String("test_std_mock")
+    return String("")
+
+
+def _unescape_dec_str(raw: String) -> String:
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    if n == 0:
+        return String("")
+    var out = String("")
+    var i = 0
+    while i < n:
+        if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+            var nx = bs[i + 1]
+            if nx == UInt8(ord("n")):
+                out += "\n"
+            elif nx == UInt8(ord("t")):
+                out += "\t"
+            elif nx == UInt8(ord("r")):
+                out += "\r"
+            else:
+                out += String(raw[byte = i + 1 : i + 2])
+            i += 2
+            continue
+        out += String(raw[byte = i : i + 1])
+        i += 1
+    return out^
+
+
+def _parse_dec_string_at(bs: Span[UInt8, _], start: Int) -> Tuple[Bool, String, Int]:
+    var n = len(bs)
+    var p = _skip_ws_and_comments_bytes(bs, start)
+    if p >= n:
+        return (False, String(""), p)
+    var q = bs[p]
+    if q != UInt8(ord('"')) and q != UInt8(ord("'")):
+        return (False, String(""), p)
+    var triple = p + 2 < n and bs[p + 1] == q and bs[p + 2] == q
+    var body_start = p + 3 if triple else p + 1
+    var i = body_start
+    while i < n:
+        if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+            i += 2
+            continue
+        if triple:
+            if i + 2 < n and bs[i] == q and bs[i + 1] == q and bs[i + 2] == q:
+                var inner = String(StringSpan(unsafe_from_utf8=bs[body_start:i]))
+                return (True, _unescape_dec_str(inner), i + 3)
+        elif bs[i] == q:
+            var inner = String(StringSpan(unsafe_from_utf8=bs[body_start:i]))
+            return (True, _unescape_dec_str(inner), i + 1)
+        i += 1
+    return (False, String(""), n)
+
+
+def _parse_dec_single_arg(tail: String) -> Tuple[String, String]:
+    """Return `(arg_kind_or_kw, value)` for a single-arg stability decorator."""
+    var bs = tail.as_bytes()
+    var n = len(bs)
+    var p = _skip_ws_and_comments_bytes(bs, 0)
+    if p >= n or bs[p] != UInt8(ord("(")):
+        return (String(""), String(""))
+    p = _skip_ws_and_comments_bytes(bs, p + 1)
+    if p >= n or bs[p] == UInt8(ord(")")):
+        return (String(""), String(""))
+    # Check keyword form: ident '=' value
+    if _is_ident_byte(bs[p]) and not (bs[p] >= UInt8(ord("0")) and bs[p] <= UInt8(ord("9"))):
+        var ks = p
+        while p < n and _is_ident_byte(bs[p]):
+            p += 1
+        var kw = String(StringSpan(unsafe_from_utf8=bs[ks:p]))
+        var q = _skip_ws_and_comments_bytes(bs, p)
+        if q < n and bs[q] == UInt8(ord("=")):
+            var vs = _skip_ws_and_comments_bytes(bs, q + 1)
+            if kw == "use":
+                var id_s = vs
+                if (
+                    id_s + 2 < n
+                    and bs[id_s] == UInt8(ord("`"))
+                    and _is_ident_byte(bs[id_s + 1])
+                    and not (
+                        bs[id_s + 1] >= UInt8(ord("0"))
+                        and bs[id_s + 1] <= UInt8(ord("9"))
+                    )
+                ):
+                    var id_e = id_s + 1
+                    while id_e < n and _is_ident_byte(bs[id_e]):
+                        id_e += 1
+                    if id_e < n and bs[id_e] == UInt8(ord("`")):
+                        var after = _skip_ws_and_comments_bytes(bs, id_e + 1)
+                        if after < n and (
+                            bs[after] == UInt8(ord(")"))
+                            or bs[after] == UInt8(ord(","))
+                        ):
+                            return (
+                                String("use"),
+                                String(
+                                    StringSpan(
+                                        unsafe_from_utf8=bs[id_s + 1 : id_e]
+                                    )
+                                ),
+                            )
+                    return (String(""), String(""))
+                if id_s < n and _is_ident_byte(bs[id_s]) and not (
+                    bs[id_s] >= UInt8(ord("0")) and bs[id_s] <= UInt8(ord("9"))
+                ):
+                    var id_e = id_s
+                    while id_e < n and _is_ident_byte(bs[id_e]):
+                        id_e += 1
+                    var after = _skip_ws_and_comments_bytes(bs, id_e)
+                    if after < n and (bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))):
+                        return (
+                            String("use"),
+                            String(StringSpan(unsafe_from_utf8=bs[id_s:id_e])),
+                        )
+                return (String(""), String(""))
+            var sp = _parse_dec_string_at(bs, vs)
+            if sp[0]:
+                var after = _skip_ws_and_comments_bytes(bs, sp[2])
+                if after < n and (bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))):
+                    return (kw^, sp[1].copy())
+            return (String(""), String(""))
+    # Positional string literal
+    var pos_sp = _parse_dec_string_at(bs, p)
+    if pos_sp[0]:
+        var after = _skip_ws_and_comments_bytes(bs, pos_sp[2])
+        if after < n and (bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))):
+            return (String("reason"), pos_sp[1].copy())
+    return (String(""), String(""))
+
+
+def _item_node_start_byte(
+    arena: GreenArena, root: GreenHandle, it: ItemTree, item_idx: Int
+) -> Optional[UInt32]:
+    """Resolve the absolute `start_byte` of `it.items[item_idx].node_handle` under `root`."""
+    if item_idx < 0 or item_idx >= len(it.items) or not root.is_node():
+        return None
+    var chain = List[Int]()
+    var cur = item_idx
+    var steps = 0
+    while cur >= 0 and cur < len(it.items) and steps <= len(it.items):
+        chain.append(cur)
+        var p = Int(it.items[cur].parent_idx)
+        if p < 0:
+            break
+        cur = p
+        steps += 1
+    if steps > len(it.items):
+        return None
+    var scope = root
+    var off: UInt32 = 0
+    var depth = len(chain)
+    for k in range(depth):
+        var ci = chain[depth - 1 - k]
+        var target = it.items[ci].node_handle
+        if not scope.is_node():
+            return None
+        var nc = arena.node_child_count(scope)
+        var found = False
+        for i in range(nc):
+            var ch = arena.node_child_at(scope, i)
+            if ch == target:
+                found = True
+                break
+            off += arena.child_text_len(ch)
+        if not found:
+            return None
+        if ci != item_idx:
+            if not target.is_node():
+                return None
+            var tnc = arena.node_child_count(target)
+            var found_blk = False
+            for j in range(tnc):
+                var tch = arena.node_child_at(target, j)
+                if arena.child_kind(tch) == SyntaxKind.BLOCK:
+                    scope = tch
+                    found_blk = True
+                    break
+                off += arena.child_text_len(tch)
+            if not found_blk:
+                return None
+    return Optional(off)
+
+
+def _decl_keyword_offset(arena: GreenArena, node: GreenHandle, item_anchor: UInt32) -> Tuple[UInt32, UInt32]:
+    """Return `(abs_offset, byte_len)` pointing at the declaration header keyword (skipping decorators/trivia)."""
+    if not node.is_node():
+        return (item_anchor, UInt32(0))
+    var off = item_anchor
+    var nc = arena.node_child_count(node)
+    for i in range(nc):
+        var ch = arena.node_child_at(node, i)
+        var ck = arena.child_kind(ch)
+        if ck == SyntaxKind.HEADER and ch.is_node():
+            var hc = arena.node_child_count(ch)
+            var hoff = off
+            for j in range(hc):
+                var hch = arena.node_child_at(ch, j)
+                var hck = arena.child_kind(hch)
+                var hlen = arena.child_text_len(hch)
+                if (
+                    hck != SyntaxKind.DECORATOR
+                    and hck != SyntaxKind.TRIVIA_GROUP
+                    and not hck.is_trivia()
+                ):
+                    return (hoff, hlen)
+                hoff += hlen
+            return (off, arena.child_text_len(ch))
+        if (
+            ck != SyntaxKind.DECORATOR
+            and ck != SyntaxKind.TRIVIA_GROUP
+            and not ck.is_trivia()
+        ):
+            return (off, arena.child_text_len(ch))
+        off += arena.child_text_len(ch)
+    return (item_anchor, arena.child_text_len(node))
+
+
 def _apply_decorators(
     arena: GreenArena, hdr: GreenHandle, mut sig: DeclSignature
 ):
@@ -1953,10 +2189,52 @@ def _apply_decorators(
         if arena.child_kind(ch) != SyntaxKind.DECORATOR:
             continue
         var dtext = _trim(_node_text(arena, ch))
-        if _starts_with(dtext, "@staticmethod"):
+        var bs = dtext.as_bytes()
+        var s = 0
+        while s < len(bs) and (
+            bs[s] == UInt8(ord(" "))
+            or bs[s] == UInt8(ord("\t"))
+            or bs[s] == UInt8(ord("@"))
+        ):
+            s += 1
+        var e = s
+        while e < len(bs) and _is_ident_byte(bs[e]):
+            e += 1
+        var dname = String(StringSpan(unsafe_from_utf8=bs[s:e]))
+        var tail = String(StringSpan(unsafe_from_utf8=bs[e:]))
+        if dname == "staticmethod":
             sig.is_static = True
-        elif _starts_with(dtext, "@implicit"):
+        elif dname == "implicit":
             sig.is_implicit_conversion = True
+        elif dname == "doc_hidden":
+            sig.has_doc_hidden = True
+        elif dname == "stable":
+            sig.is_stable = True
+            sig.is_stability_tracked = True
+            var arg = _parse_dec_single_arg(tail)
+            if arg[0] == "since" and arg[1].byte_length() > 0:
+                sig.stable_since = arg[1].copy()
+                sig.since_version = arg[1].copy()
+        elif dname == "deprecated":
+            sig.is_deprecated = True
+            var arg = _parse_dec_single_arg(tail)
+            if arg[0] == "reason":
+                sig.deprecated_message = arg[1].copy()
+            elif arg[0] == "use" and arg[1].byte_length() > 0:
+                sig.deprecated_replacement = arg[1].copy()
+                sig.deprecated_message = String(
+                    t"'{sig.name}' is deprecated, use '{arg[1]}' instead"
+                )
+        elif dname == "unavailable":
+            sig.is_unavailable = True
+            var arg = _parse_dec_single_arg(tail)
+            if arg[0] == "reason":
+                sig.unavailable_reason = arg[1].copy()
+            elif arg[0] == "use" and arg[1].byte_length() > 0:
+                sig.unavailable_replacement = arg[1].copy()
+                sig.unavailable_reason = String(
+                    t"'{sig.name}' is unavailable, use '{arg[1]}' instead"
+                )
 
 
 # upstream: Mojo/lib/MojoParser/Signatures.cpp:TypeCheckedFnSignature
@@ -2495,6 +2773,24 @@ def decl_signature(
                         owner_nm,
                         is_method,
                     )
+                    if res.is_known():
+                        var enriched = res.value.value().copy()
+                        if case .some(fpath) = ctx.state.vfs.path_for_file_id(bind.file_id):
+                            enriched.decl_file_path = fpath
+                            enriched.package_name = _infer_opted_in_package_name(fpath)
+                        if case .some(item_abs_off) = _item_node_start_byte(
+                            gt.arena[], gt.root, it, idx
+                        ):
+                            var loc_pair = _decl_keyword_offset(
+                                gt.arena[],
+                                it.items[idx].node_handle,
+                                item_abs_off,
+                            )
+                            enriched.decl_byte_offset = loc_pair[0]
+                            enriched.decl_byte_len = loc_pair[1]
+                        if enriched.package_name.byte_length() > 0:
+                            enriched.is_stability_tracked = True
+                        res = AnalysisResult[DeclSignature].known(enriched^)
             except err:
                 _ = err
                 res = AnalysisResult[DeclSignature].indeterminate(

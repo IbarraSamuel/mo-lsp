@@ -167,13 +167,35 @@ from mo_v4.sema_expr.linear_checks import (
     parse_explicit_destroy_decorator,
     validate_explicit_destroy_decl,
 )
+from mo_v4.sema_expr.docstring_checks import (
+    DocParamSpec,
+    check_module_docstring,
+    is_private_member_name,
+    is_private_module_path,
+    validate_decl_docstring,
+)
 from mo_v4.sema_expr.lint import (
     DecoratorInfo,
     LintConfig,
+    check_decl_usage_warnings,
     check_deprecation_and_warn,
     check_docstring_summary,
+    check_magic_function_and_warn,
+    check_stable_function_return_type,
+    check_stable_member_in_unstable_parent,
+    check_stable_trait_inheritance,
+    check_stable_trait_member_implementation,
     check_unavailable_and_error,
+    emit_local_var_decorator_error,
+    find_opted_in_package,
+    is_allowed_local_var_decorator,
+    parse_decorator_nodes,
     parse_decorators_from_header,
+    validate_decl_decorators,
+    validate_decorator_nodes,
+    validate_import_decorator_nodes,
+    validate_import_decorators,
+    validate_unavailable_body,
 )
 from mo_v4.sema_expr.match_checks import (
     EXHAUSTIVE_FALSE,
@@ -866,6 +888,33 @@ def _collect_non_trivia_into(
         if not k.is_trivia() and k != SyntaxKind.TOK_EOF:
             out.append(_FlatTok(ch, k, off, off + tlen))
         off += tlen
+
+
+def _find_header_kw_off(
+    arena: GreenArena, node: GreenHandle, item_anchor: UInt32
+) -> Tuple[UInt32, UInt32]:
+    """Return `(abs_offset, byte_len)` of the declaration keyword (skipping decorators/trivia)."""
+    if not node.is_node():
+        return (item_anchor, UInt32(0))
+    var off = item_anchor
+    var nc = arena.node_child_count(node)
+    for i in range(nc):
+        var ch = arena.node_child_at(node, i)
+        var ck = arena.child_kind(ch)
+        if ck == SyntaxKind.HEADER and ch.is_node():
+            var hoff = off
+            for j in range(arena.node_child_count(ch)):
+                var hch = arena.node_child_at(ch, j)
+                var hck = arena.child_kind(hch)
+                var hlen = arena.child_text_len(hch)
+                if hck != SyntaxKind.DECORATOR and hck != SyntaxKind.TRIVIA_GROUP and not hck.is_trivia():
+                    return (hoff, hlen)
+                hoff += hlen
+            return (off, arena.child_text_len(ch))
+        if ck != SyntaxKind.DECORATOR and ck != SyntaxKind.TRIVIA_GROUP and not ck.is_trivia():
+            return (off, arena.child_text_len(ch))
+        off += arena.child_text_len(ch)
+    return (item_anchor, arena.child_text_len(node))
 
 
 def _find_child(
@@ -4508,6 +4557,13 @@ struct FileSemaTables(Copyable, Movable):
     var prelude_scope: Optional[ModuleScope]
     var local_fn_sigs: Dict[String, List[DeclSignature]]
     var local_decorators: Dict[String, DecoratorInfo]
+    var local_owner_decorators: Dict[String, DecoratorInfo]
+    var file_recursively_stable_types: Set[String]
+    var checked_api_author_files: Set[String]
+    var file_has_module_doc: Bool
+    var file_doc_raw: String
+    var file_doc_start: UInt32
+    var file_doc_end: UInt32
     var local_access_contracts: Dict[String, String]
     var local_ref_param_origins: Dict[String, String]
     var local_struct_params: Dict[String, List[ParamSig]]
@@ -4553,6 +4609,13 @@ struct FileSemaTables(Copyable, Movable):
         self.prelude_scope = prelude_scope.copy()
         self.local_fn_sigs = Dict[String, List[DeclSignature]]()
         self.local_decorators = Dict[String, DecoratorInfo]()
+        self.local_owner_decorators = Dict[String, DecoratorInfo]()
+        self.file_recursively_stable_types = Set[String]()
+        self.checked_api_author_files = Set[String]()
+        self.file_has_module_doc = False
+        self.file_doc_raw = String("")
+        self.file_doc_start = UInt32(0)
+        self.file_doc_end = UInt32(0)
         self.local_access_contracts = Dict[String, String]()
         self.local_ref_param_origins = Dict[String, String]()
         self.local_struct_params = Dict[String, List[ParamSig]]()
@@ -4772,6 +4835,10 @@ struct _BodyChecker(Deinitable, not Movable):
     var _expr_unary_used: Int
     var _overlay_enum_infos: Dict[String, _EnumOrUnionInfo]
     var _overlay_decorators: Dict[String, DecoratorInfo]
+    var _overlay_owner_decorators: Dict[String, DecoratorInfo]
+    var _fn_recursively_stable_types: Set[String]
+    var _fn_rec_stable_stack: List[Set[String]]
+    var _last_decl_doc_consumed_end: UInt32
     var _overlay_fn_sigs: Dict[String, List[DeclSignature]]
     var _overlay_struct_members: Dict[String, Dict[String, _MemberInfo]]
     var _overlay_struct_life_infos: Dict[String, _StructLifeInfo]
@@ -4900,6 +4967,10 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_unary_used = 0
         self._overlay_enum_infos = Dict[String, _EnumOrUnionInfo]()
         self._overlay_decorators = Dict[String, DecoratorInfo]()
+        self._overlay_owner_decorators = Dict[String, DecoratorInfo]()
+        self._fn_recursively_stable_types = Set[String]()
+        self._fn_rec_stable_stack = List[Set[String]]()
+        self._last_decl_doc_consumed_end = UInt32(0)
         self._overlay_fn_sigs = Dict[String, List[DeclSignature]]()
         self._overlay_struct_members = Dict[String, Dict[String, _MemberInfo]]()
         self._overlay_struct_life_infos = Dict[String, _StructLifeInfo]()
@@ -5510,6 +5581,348 @@ struct _BodyChecker(Deinitable, not Movable):
         if case .some(ref dec) = self.tables_ptr[].local_decorators.find(callee_name):
             return dec.nested_origin_access_code()
         return UInt8(0)
+
+    def _set_owner_decorator(
+        mut self, owner_name: String, decl_name: String, var dec: DecoratorInfo
+    ):
+        var key = (
+            String(t"{owner_name}.{decl_name}")
+            if owner_name.byte_length() > 0
+            else decl_name
+        )
+        dec.owner_name = owner_name
+        if dec.package_name.byte_length() == 0:
+            dec.package_name = find_opted_in_package(self.file_path)
+        if dec.decl_file_path.byte_length() == 0:
+            dec.decl_file_path = self.file_path
+        if self._mutate_tables:
+            self.tables_ptr[].local_owner_decorators[key] = dec^
+        else:
+            self._overlay_owner_decorators[key] = dec^
+
+    def _is_recursively_stable_name(self, name: String) -> Bool:
+        if name.byte_length() == 0:
+            return False
+        if name in self._fn_recursively_stable_types:
+            return True
+        if name in self.tables_ptr[].file_recursively_stable_types:
+            return True
+        return False
+
+    def _dec_from_decl_sig(
+        self, mut ctx: ResolverContext, sig: DeclSignature
+    ) -> DecoratorInfo:
+        var dec = DecoratorInfo()
+        dec.is_deprecated = sig.is_deprecated
+        dec.deprecation_message = sig.deprecated_message
+        dec.deprecation_replacement = sig.deprecated_replacement
+        dec.is_unavailable = sig.is_unavailable
+        dec.unavailable_reason = sig.unavailable_reason
+        dec.unavailable_replacement = sig.unavailable_replacement
+        dec.is_stable = sig.is_stable
+        dec.is_stability_tracked = sig.is_stability_tracked
+        dec.stable_since = sig.stable_since
+        dec.has_doc_hidden = sig.has_doc_hidden
+        dec.is_synthetic = sig.is_synthetic
+        dec.owner_name = sig.owner_name
+        dec.package_name = sig.package_name
+        dec.decl_file_path = sig.decl_file_path
+        dec.decl_offset = sig.decl_byte_offset
+        dec.decl_len = sig.decl_byte_len
+        if dec.decl_file_path.byte_length() > 0 and dec.decl_file_path != self.file_path:
+            if dec.is_deprecated or dec.is_unavailable or (
+                self.options.lint_config.wants_unstable()
+                and not dec.is_stable
+                and find_opted_in_package(dec.package_name).byte_length() > 0
+            ):
+                var lc = self._resolve_file_byte_line_col(
+                    ctx, dec.decl_file_path, dec.decl_offset
+                )
+                dec.decl_line = lc[0]
+                dec.decl_col = lc[1]
+        return dec^
+
+    def _resolve_file_byte_line_col(
+        self, mut ctx: ResolverContext, fpath: String, byte_off: UInt32
+    ) -> Tuple[UInt32, UInt32]:
+        if fpath == self.file_path:
+            return self.line_index_ptr[].line_col(byte_off)
+        if case .some(arc) = ctx.state.vfs.read_path(fpath):
+            var lidx = FileLineIndex(arc.get().text())
+            return lidx.line_col(byte_off)
+        return (UInt32(0), UInt32(0))
+
+    def _check_usage_for_decl(
+        mut self,
+        mut ctx: ResolverContext,
+        decl_id: DeclId,
+        owner_name: String,
+        decl_name: String,
+        use_start: UInt32,
+        use_end: UInt32,
+        is_call_syntax: Bool = False,
+        is_conformance_witness: Bool = False,
+        check_local_fn_single: Bool = True,
+    ):
+        if not self.options.enable_lints or self._collect_deferred_type_diags:
+            return
+        if decl_name.byte_length() == 0:
+            return
+        var eff_owner = owner_name
+        var found = False
+        var dec = DecoratorInfo()
+        var key = (
+            String(t"{owner_name}.{decl_name}")
+            if owner_name.byte_length() > 0
+            else decl_name
+        )
+        if len(self._overlay_owner_decorators) > 0:
+            if case .some(ref d) = self._overlay_owner_decorators.find(key):
+                dec = d.copy()
+                found = True
+        if not found:
+            if case .some(ref d) = self.tables_ptr[].local_owner_decorators.find(key):
+                dec = d.copy()
+                found = True
+        if not found and check_local_fn_single and owner_name.byte_length() == 0:
+            if case .some(ref flist) = self.tables_ptr[].local_fn_sigs.find(decl_name):
+                if len(flist) == 1:
+                    dec = self._dec_from_decl_sig(ctx, flist[0])
+                    found = True
+        if not found and decl_id.is_valid():
+            var s_idx = self._sig_idx(ctx, decl_id)
+            if self.sig_cache_ptr[].sig_entries[s_idx].is_known():
+                ref s = self.sig_cache_ptr[].sig_entries[s_idx].value.value()
+                dec = self._dec_from_decl_sig(ctx, s)
+                if eff_owner.byte_length() == 0 and s.owner_name.byte_length() > 0:
+                    eff_owner = s.owner_name
+                found = True
+        if not found:
+            return
+        var rec_key = eff_owner if eff_owner.byte_length() > 0 else decl_name
+        var is_rec_stable = self._is_recursively_stable_name(rec_key)
+        check_decl_usage_warnings(
+            dec,
+            decl_name,
+            use_start,
+            use_end,
+            self.line_index_ptr[],
+            self.options.lint_config,
+            self.body,
+            is_call_syntax=is_call_syntax,
+            is_conformance_witness=is_conformance_witness,
+            is_recursively_stable=is_rec_stable,
+        )
+
+    def _emit_lint_diag_in_file(
+        mut self,
+        file_path: String,
+        lidx: FileLineIndex,
+        code: String,
+        msg: String,
+        abs_start: UInt32,
+        abs_end: UInt32,
+        notes: List[DiagNote] = List[DiagNote](),
+    ):
+        var pos = lidx.line_col(abs_start)
+        var span = TextSpan(file_path, abs_start, abs_end, pos[0], pos[1])
+        var did = DiagId(self.body._next_diag_id)
+        self.body._next_diag_id += UInt32(1)
+        self.body.diagnostics.append(
+            Diagnostic(did, Severity.WARNING, code, msg, span, notes, False)
+        )
+
+    def _run_api_author_checks_for_source_file(
+        mut self,
+        mut ctx: ResolverContext,
+        target_fid: FileId,
+        target_path: String,
+    ):
+        if not self.options.enable_lints or not self.options.lint_config.check_api_author:
+            return
+        if find_opted_in_package(target_path).byte_length() == 0:
+            return
+        if target_path in self.tables_ptr[].checked_api_author_files:
+            return
+        self.tables_ptr[].checked_api_author_files.add(target_path)
+        var arc_opt = ctx.state.vfs.read_path(target_path)
+        if not arc_opt:
+            return
+        var src_text = arc_opt.value().get().text()
+        var lidx = FileLineIndex(src_text)
+        var tree = parse_source(src_text, PARSE_FULL, max_expr_nesting_depth=self.options.max_expr_nesting_depth)
+        var arena_root = tree.root
+        var nc = tree.arena[].node_child_count(arena_root)
+        # Pass 1: collect type/fn stability metadata in this opted-in source file.
+        var type_decs = Dict[String, DecoratorInfo]()
+        var type_traits = Dict[String, List[String]]()
+        var type_members = Dict[String, Dict[String, DecoratorInfo]]()
+        var off = UInt32(0)
+        for i in range(nc):
+            var ch = tree.arena[].node_child_at(arena_root, i)
+            var tlen = tree.arena[].child_text_len(ch)
+            var ck = tree.arena[].child_kind(ch)
+            if ck == SyntaxKind.DECL_STRUCT or ck == SyntaxKind.DECL_TRAIT:
+                var th = _extract_type_decl_name_and_params(tree.arena[], ch, off)
+                var tn = th[0]
+                if tn.byte_length() > 0:
+                    var td = parse_decorators_from_header(tree.arena[], ch, tn, off)
+                    var kw = _find_header_kw_off(tree.arena[], ch, off)
+                    td.decl_offset = kw[0]
+                    td.decl_len = kw[1]
+                    td.decl_file_path = target_path
+                    td.package_name = find_opted_in_package(target_path)
+                    type_decs[tn] = td^
+                    var tlist = List[String]()
+                    if case .some(hp) = _find_child(tree.arena[], ch, SyntaxKind.HEADER):
+                        var htxt = _node_text(tree.arena[], hp[0])
+                        var lp_opt = htxt.find("(")
+                        var rp_opt = htxt.find(")")
+                        if case .some(lp) = lp_opt:
+                            if case .some(rp) = rp_opt:
+                                if rp > lp:
+                                    var inner = String(htxt[byte = lp + 1 : rp])
+                                    self._collect_trait_names_from_text(inner, tlist)
+                    type_traits[tn] = tlist^
+                    var mmap = Dict[String, DecoratorInfo]()
+                    if case .some(bp) = _find_child(tree.arena[], ch, SyntaxKind.BLOCK):
+                        var bo = off + bp[1]
+                        for bi in range(tree.arena[].node_child_count(bp[0])):
+                            var bch = tree.arena[].node_child_at(bp[0], bi)
+                            var blen = tree.arena[].child_text_len(bch)
+                            var bck = tree.arena[].child_kind(bch)
+                            if bck == SyntaxKind.DECL_FUNC:
+                                var mnm = String("")
+                                if case .some(fd) = FnDef.cast(tree.arena[], bch):
+                                    mnm = fd.name(tree.arena[])
+                                if mnm.byte_length() > 0:
+                                    var md = parse_decorators_from_header(tree.arena[], bch, mnm, bo)
+                                    var mkw = _find_header_kw_off(tree.arena[], bch, bo)
+                                    md.decl_offset = mkw[0]
+                                    md.decl_len = mkw[1]
+                                    md.decl_file_path = target_path
+                                    md.package_name = find_opted_in_package(target_path)
+                                    mmap[mnm] = md^
+                            bo += blen
+                    type_members[tn] = mmap^
+            off += tlen
+        # Pass 2: emit the 4 API-author checks on this opted-in source file.
+        off = UInt32(0)
+        for i in range(nc):
+            var ch = tree.arena[].node_child_at(arena_root, i)
+            var tlen = tree.arena[].child_text_len(ch)
+            var ck = tree.arena[].child_kind(ch)
+            if ck == SyntaxKind.DECL_TRAIT:
+                var th = _extract_type_decl_name_and_params(tree.arena[], ch, off)
+                var tn = th[0]
+                if case .some(ref td) = type_decs.find(tn):
+                    if td.is_stable:
+                        if case .some(ref parents) = type_traits.find(tn):
+                            for pi in range(len(parents)):
+                                var pn = _strip_type_params(parents[pi])
+                                if case .some(ref pd) = type_decs.find(pn):
+                                    if not pd.is_stable:
+                                        var ppos = lidx.line_col(pd.decl_offset)
+                                        var notes = List[DiagNote]()
+                                        notes.append(
+                                            DiagNote(
+                                                String(t"trait '{pn}' is not marked @stable"),
+                                                TextSpan(target_path, pd.decl_offset, pd.decl_offset + pd.decl_len, ppos[0], ppos[1]),
+                                            )
+                                        )
+                                        self._emit_lint_diag_in_file(
+                                            target_path,
+                                            lidx,
+                                            String("W_STABLE_API"),
+                                            String(t"stable trait '{tn}' cannot inherit from unstable trait '{pn}'"),
+                                            td.decl_offset,
+                                            td.decl_offset + td.decl_len,
+                                            notes,
+                                        )
+            elif ck == SyntaxKind.DECL_STRUCT:
+                var th = _extract_type_decl_name_and_params(tree.arena[], ch, off)
+                var sn = th[0]
+                if case .some(ref sd) = type_decs.find(sn):
+                    if sd.is_stable:
+                        if case .some(ref traits) = type_traits.find(sn):
+                            for ti in range(len(traits)):
+                                var trn = _strip_type_params(traits[ti])
+                                if case .some(ref trd) = type_decs.find(trn):
+                                    if trd.is_stable:
+                                        if case .some(ref tmems) = type_members.find(trn):
+                                            if case .some(ref smems) = type_members.find(sn):
+                                                for tm_e in tmems.items():
+                                                    if not tm_e.value.is_stable:
+                                                        continue
+                                                    if case .some(ref smd) = smems.find(tm_e.key):
+                                                        if not smd.is_stable and not smd.is_synthetic:
+                                                            var tpos = lidx.line_col(tm_e.value.decl_offset)
+                                                            var notes = List[DiagNote]()
+                                                            notes.append(
+                                                                DiagNote(
+                                                                    String(t"trait method '{tm_e.key}' in '{trn}' is marked @stable"),
+                                                                    TextSpan(target_path, tm_e.value.decl_offset, tm_e.value.decl_offset + tm_e.value.decl_len, tpos[0], tpos[1]),
+                                                                )
+                                                            )
+                                                            self._emit_lint_diag_in_file(
+                                                                target_path,
+                                                                lidx,
+                                                                String("W_STABLE_API"),
+                                                                String(t"stable struct '{sn}' implements stable trait method '{tm_e.key}' with unstable implementation"),
+                                                                smd.decl_offset,
+                                                                smd.decl_offset + smd.decl_len,
+                                                                notes,
+                                                            )
+            elif ck == SyntaxKind.DECL_FUNC:
+                var fnm = String("")
+                if case .some(fd) = FnDef.cast(tree.arena[], ch):
+                    fnm = fd.name(tree.arena[])
+                if fnm.byte_length() > 0:
+                    var fdec = parse_decorators_from_header(tree.arena[], ch, fnm, off)
+                    if fdec.is_stable:
+                        var ret_info = _extract_header_return_type(tree.arena[], ch)
+                        var rbase = _strip_type_params(ret_info[1])
+                        if rbase.byte_length() > 0:
+                            if case .some(ref rd) = type_decs.find(rbase):
+                                if not rd.is_stable:
+                                    var fkw = _find_header_kw_off(tree.arena[], ch, off)
+                                    var rpos = lidx.line_col(rd.decl_offset)
+                                    var notes = List[DiagNote]()
+                                    notes.append(
+                                        DiagNote(
+                                            String(t"type '{rbase}' is not marked @stable"),
+                                            TextSpan(target_path, rd.decl_offset, rd.decl_offset + rd.decl_len, rpos[0], rpos[1]),
+                                        )
+                                    )
+                                    self._emit_lint_diag_in_file(
+                                        target_path,
+                                        lidx,
+                                        String("W_STABLE_API"),
+                                        String(t"stable function '{fnm}' returns unstable type '{rbase}'"),
+                                        fkw[0],
+                                        fkw[0] + fkw[1],
+                                        notes,
+                                    )
+            if ck == SyntaxKind.DECL_STRUCT or ck == SyntaxKind.DECL_TRAIT:
+                var th = _extract_type_decl_name_and_params(tree.arena[], ch, off)
+                var tn = th[0]
+                if case .some(ref td) = type_decs.find(tn):
+                    if not td.is_stable:
+                        var pkind = String("trait") if ck == SyntaxKind.DECL_TRAIT else String("struct")
+                        if case .some(ref mems) = type_members.find(tn):
+                            for me in mems.items():
+                                if me.value.is_stable:
+                                    var eoff = me.value.stable_offset if me.value.stable_len > UInt32(0) else me.value.decl_offset
+                                    var elen = me.value.stable_len if me.value.stable_len > UInt32(0) else UInt32(7)
+                                    self._emit_lint_diag_in_file(
+                                        target_path,
+                                        lidx,
+                                        String("W_STABLE_API"),
+                                        String(t"@stable member cannot be declared in an unstable {pkind}"),
+                                        eoff,
+                                        eoff + elen,
+                                    )
+            off += tlen
 
     def _lookup_ref_param_origin(self, callee_name: String, arg_name: String) -> String:
         if callee_name.byte_length() == 0 or arg_name.byte_length() == 0:
@@ -6797,6 +7210,17 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Check pre-registered same-file top-level declarations & imports.
         if case .some(fb) = self._lookup_file_sym(base_name):
+            if self.options.enable_lints and not self._collect_deferred_type_diags:
+                self._check_usage_for_decl(
+                    ctx,
+                    fb.decl_id,
+                    String(""),
+                    base_name,
+                    toks[s].abs_start,
+                    toks[end - 1].abs_end,
+                    is_call_syntax=False,
+                    check_local_fn_single=False,
+                )
             var ty = _intern_type_for_name(self.body, raw_name, fb.decl_id)
             return (ty, raw_name, fb.decl_id, fb.is_indeterminate)
 
@@ -6822,6 +7246,17 @@ struct _BodyChecker(Deinitable, not Movable):
             return (ty, raw_name, DeclId.INVALID, True)
         if len(resolved[0]) > 0:
             var sym = resolved[0][0].copy()
+            if self.options.enable_lints and not self._collect_deferred_type_diags:
+                self._check_usage_for_decl(
+                    ctx,
+                    sym.decl_id,
+                    String(""),
+                    base_name,
+                    toks[s].abs_start,
+                    toks[end - 1].abs_end,
+                    is_call_syntax=False,
+                    check_local_fn_single=False,
+                )
             var ty = _intern_type_for_name(self.body, raw_name, sym.decl_id)
             return (ty, raw_name, sym.decl_id, False)
 
@@ -8177,6 +8612,16 @@ struct _BodyChecker(Deinitable, not Movable):
                                         break
                         if not sub_ok:
                             out_is_indet = True
+                if self.options.enable_lints and not self._collect_deferred_type_diags:
+                    self._check_usage_for_decl(
+                        ctx,
+                        info.decl_id,
+                        cur_owner,
+                        attr_name,
+                        attr_start,
+                        attr_end,
+                        is_call_syntax=info.is_method,
+                    )
                 var mty = _intern_type_for_name(self.body, out_name, info.decl_id)
                 var rv = ValueId.INVALID
                 if not info.is_mut and (not info.is_method or info.is_static_method):
@@ -8780,23 +9225,16 @@ struct _BodyChecker(Deinitable, not Movable):
                             m_ty = _intern_type_for_name(self.body, m_ty_name, h0.decl_id)
                             val_decl_id = h0.decl_id
                             is_m_ty = True
-                    if self.options.enable_lints:
-                        var s2_idx = self._sig_idx(ctx, h0.decl_id)
-                        if self.sig_cache_ptr[].sig_entries[s2_idx].is_known():
-                            ref s2 = self.sig_cache_ptr[].sig_entries[s2_idx].value.value()
-                            if s2.is_deprecated:
-                                var di = DecoratorInfo()
-                                di.is_deprecated = True
-                                di.deprecation_message = s2.deprecated_message
-                                check_deprecation_and_warn(
-                                    di,
-                                    attr_name,
-                                    attr_start,
-                                    attr_end,
-                                    self.line_index_ptr[],
-                                    self.options.lint_config,
-                                    self.body,
-                                )
+                    if self.options.enable_lints and not self._collect_deferred_type_diags:
+                        self._check_usage_for_decl(
+                            ctx,
+                            h0.decl_id,
+                            owner_name,
+                            attr_name,
+                            attr_start,
+                            attr_end,
+                            is_call_syntax=is_m_fn,
+                        )
                     self.body.record_ref(
                         attr_start,
                         attr_end - attr_start,
@@ -11734,50 +12172,46 @@ struct _BodyChecker(Deinitable, not Movable):
             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
             return _ExprVal.error_val(callee.abs_start, call_end)
 
-        # Check deprecation lint on direct/local calls.
-        if self.options.enable_lints and callee.type_name.byte_length() > 0:
-            var found_dec_ov = False
-            if len(self._overlay_decorators) > 0:
-                if case .some(ref dec) = self._overlay_decorators.find(callee.type_name):
-                    found_dec_ov = True
-                    check_deprecation_and_warn(
-                        dec,
-                        callee.type_name,
-                        callee.abs_start,
-                        callee.abs_end,
-                        self.line_index_ptr[],
-                        self.options.lint_config,
-                        self.body,
-                    )
-                    check_unavailable_and_error(
-                        dec,
-                        callee.type_name,
-                        callee.abs_start,
-                        callee.abs_end,
-                        self.line_index_ptr[],
-                        self.options.lint_config,
-                        self.body,
-                    )
-            if not found_dec_ov:
-                if case .some(ref dec) = self.tables_ptr[].local_decorators.find(callee.type_name):
-                    check_deprecation_and_warn(
-                        dec,
-                        callee.type_name,
-                        callee.abs_start,
-                        callee.abs_end,
-                        self.line_index_ptr[],
-                        self.options.lint_config,
-                        self.body,
-                    )
-                    check_unavailable_and_error(
-                        dec,
-                        callee.type_name,
-                        callee.abs_start,
-                        callee.abs_end,
-                        self.line_index_ptr[],
-                        self.options.lint_config,
-                        self.body,
-                    )
+        # Check deprecation/unavailable/unstable lint on direct/local calls (skip methods already checked at attr lookup).
+        if (
+            self.options.enable_lints
+            and not self._collect_deferred_type_diags
+            and not callee.is_method
+            and callee.type_name.byte_length() > 0
+        ):
+            var matched_overload_dec = False
+            if case .some(ref flist) = self.tables_ptr[].local_fn_sigs.find(callee.type_name):
+                if len(flist) > 1:
+                    var want_arity = len(operands)
+                    for fi in range(len(flist)):
+                        if len(flist[fi].args) == want_arity:
+                            var odec = self._dec_from_decl_sig(ctx, flist[fi])
+                            check_decl_usage_warnings(
+                                odec,
+                                callee.type_name,
+                                callee.abs_start,
+                                callee.abs_end,
+                                self.line_index_ptr[],
+                                self.options.lint_config,
+                                self.body,
+                                is_call_syntax=True,
+                                is_recursively_stable=self._is_recursively_stable_name(
+                                    callee.type_name
+                                ),
+                            )
+                            matched_overload_dec = True
+                            break
+            if not matched_overload_dec:
+                self._check_usage_for_decl(
+                    ctx,
+                    callee.decl_id,
+                    String(""),
+                    callee.type_name,
+                    callee.abs_start,
+                    callee.abs_end,
+                    is_call_syntax=True,
+                    check_local_fn_single=True,
+                )
 
         # Calling a type value (constructor call `Foo(...)`) returns an instance of `Foo`.
         # First check if `callee` is actually an alias to a function (e.g. `comptime f = g[p]`)
@@ -13954,6 +14388,27 @@ struct _BodyChecker(Deinitable, not Movable):
                 idx + 1,
             )
 
+        if k == SyntaxKind.KW_GET_CURRENT_FUNCTION_NAME:
+            self._fn_has_comptime_intrinsic = True
+            if self.options.enable_lints and not self._collect_deferred_type_diags:
+                check_magic_function_and_warn(
+                    String("__get_current_function_name"),
+                    a_s,
+                    a_e,
+                    self.line_index_ptr[],
+                    self.options.lint_config,
+                    self.body,
+                )
+            return (
+                _ExprVal.indet_val(
+                    IndeterminateReason.UNSUPPORTED_OP,
+                    a_s,
+                    a_e,
+                    String("__get_current_function_name"),
+                ),
+                idx + 1,
+            )
+
         # Identifiers / `Self` / soft keywords used as values.
         if _is_ident_token_kind(k):
             var name = _strip_backticks(_node_text(arena, tok.handle))
@@ -14232,6 +14687,27 @@ struct _BodyChecker(Deinitable, not Movable):
                     a_s, a_e - a_s, fb_ty, fb_ty_name, fb.decl_id, fb.is_mut
                 )
                 self.body.record_ref(a_s, a_e - a_s, fb.decl_id, name, False, False)
+                if self.options.enable_lints and not self._collect_deferred_type_diags:
+                    var is_direct_call_tok = (
+                        (has_next and next_tok.kind == SyntaxKind.L_PAREN)
+                        or dest.context == ExprContext.CALL_CALLEE_VALUE
+                    )
+                    var is_overloaded_local = False
+                    if is_direct_call_tok:
+                        if case .some(ref flist) = self.tables_ptr[].local_fn_sigs.find(name):
+                            if len(flist) > 1:
+                                is_overloaded_local = True
+                    if not is_overloaded_local and dest.context != ExprContext.CALL_CALLEE_VALUE:
+                        self._check_usage_for_decl(
+                            ctx,
+                            fb.decl_id,
+                            String(""),
+                            name,
+                            a_s,
+                            a_e,
+                            is_call_syntax=is_direct_call_tok,
+                            check_local_fn_single=True,
+                        )
                 var fb_is_unres_imp = (
                     fb_is_indet
                     and self._is_unresolved_import_file_sym(name)
@@ -14282,6 +14758,35 @@ struct _BodyChecker(Deinitable, not Movable):
                         if lsigs[i].decl_id.is_valid():
                             fn_og.append(lsigs[i].decl_id)
             if fn_hit:
+                if self.options.enable_lints and not self._collect_deferred_type_diags:
+                    var is_direct_call_tok = (
+                        (has_next and next_tok.kind == SyntaxKind.L_PAREN)
+                        or dest.context == ExprContext.CALL_CALLEE_VALUE
+                    )
+                    var is_overloaded_local = len(fn_og) > 1
+                    if dest.context != ExprContext.CALL_CALLEE_VALUE and not (is_direct_call_tok and is_overloaded_local):
+                        if case .some(ref flist) = self.tables_ptr[].local_fn_sigs.find(name):
+                            if len(flist) == 1:
+                                var fdec = self._dec_from_decl_sig(ctx, flist[0])
+                                check_decl_usage_warnings(
+                                    fdec,
+                                    name,
+                                    a_s,
+                                    a_e,
+                                    self.line_index_ptr[],
+                                    self.options.lint_config,
+                                    self.body,
+                                    is_call_syntax=is_direct_call_tok,
+                                    is_recursively_stable=self._is_recursively_stable_name(name),
+                                )
+                            elif not is_direct_call_tok:
+                                self._check_usage_for_decl(
+                                    ctx, fn_did, String(""), name, a_s, a_e, False, False, True
+                                )
+                        else:
+                            self._check_usage_for_decl(
+                                ctx, fn_did, String(""), name, a_s, a_e, is_direct_call_tok, False, True
+                            )
                 _ = self.body.record_expr(a_s, a_e - a_s, TypeId.INVALID, name, fn_did, False)
                 return (
                     _ExprVal(
@@ -14320,6 +14825,15 @@ struct _BodyChecker(Deinitable, not Movable):
                     self._has_mlir_op = True
                 elif _is_compiler_intrinsic(name):
                     self._fn_has_comptime_intrinsic = True
+                    if self.options.enable_lints and not self._collect_deferred_type_diags:
+                        check_magic_function_and_warn(
+                            name,
+                            a_s,
+                            a_e,
+                            self.line_index_ptr[],
+                            self.options.lint_config,
+                            self.body,
+                        )
                 return (
                     _ExprVal.indet_val(
                         IndeterminateReason.UNSUPPORTED_OP, a_s, a_e, name
@@ -14414,6 +14928,24 @@ struct _BodyChecker(Deinitable, not Movable):
                 var rv = self.body.ir.get_op_result(oid, 0)
                 _ = self.body.record_expr(a_s, a_e - a_s, ty, val_ty_name, h0.decl_id, False)
                 self.body.record_ref(a_s, a_e - a_s, h0.decl_id, name, False, False)
+                if (
+                    self.options.enable_lints
+                    and not self._collect_deferred_type_diags
+                    and dest.context != ExprContext.CALL_CALLEE_VALUE
+                ):
+                    var is_direct_call_tok = (
+                        has_next and next_tok.kind == SyntaxKind.L_PAREN
+                    )
+                    self._check_usage_for_decl(
+                        ctx,
+                        h0.decl_id,
+                        String(""),
+                        name,
+                        a_s,
+                        a_e,
+                        is_call_syntax=is_direct_call_tok,
+                        check_local_fn_single=False,
+                    )
                 var og = h0.overload_group.copy() if is_fn else List[DeclId]()
                 if len(og) == 0 and h0.decl_id.is_valid() and is_fn:
                     og.append(h0.decl_id)
@@ -19557,21 +20089,12 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
                 return
 
-        # Bare expression statement (including docstrings).
+        # Bare expression statement (docstrings are validated on their owning module/decl).
         if (
             end - start == 1
             and toks[start].kind.is_string_literal()
             and toks[start].kind != SyntaxKind.TOK_TSTRING
         ):
-            if self.options.enable_lints:
-                check_docstring_summary(
-                    _node_text(arena, toks[start].handle),
-                    toks[start].abs_start,
-                    toks[start].abs_end,
-                    self.line_index_ptr[],
-                    self.options.lint_config,
-                    self.body,
-                )
             return
 
         var bare_val = self._synth_expr_slice(
@@ -19886,6 +20409,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var off = parent_abs
         var i = 0
         var pending_allow_legacy = False
+        var pending_decs = List[Tuple[GreenHandle, UInt32]]()
         while i < n:
             if self.stop_for_completion:
                 return
@@ -20012,9 +20536,30 @@ struct _BodyChecker(Deinitable, not Movable):
             if ck == SyntaxKind.DECORATOR:
                 if "__allow_legacy_any_origin_fields" in _node_text(arena, ch):
                     pending_allow_legacy = True
+                if self.options.enable_lints:
+                    pending_decs.append((ch, off))
                 off += tlen
                 i += 1
                 continue
+            if self.options.enable_lints and len(pending_decs) > 0:
+                if ck == SyntaxKind.IMPORT_STMT:
+                    self._apply_pending_import_decs(arena, ch, off, pending_decs)
+                elif ck == SyntaxKind.DECL_VAR and len(self.fn_stack) > 0:
+                    var vkw = _find_header_kw_off(arena, ch, off)
+                    for pdi in range(len(pending_decs)):
+                        var d_ch = pending_decs[pdi][0]
+                        if is_allowed_local_var_decorator(arena, d_ch):
+                            continue
+                        emit_local_var_decorator_error(
+                            vkw[0],
+                            vkw[0] + vkw[1],
+                            self.line_index_ptr[],
+                            self.options.lint_config,
+                            self.body,
+                        )
+                elif (ck == SyntaxKind.DECL_ALIAS or ck == SyntaxKind.DECL_COMPTIME) and not self._collect_deferred_type_diags:
+                    self._apply_pending_alias_decs(arena, ch, off, pending_decs)
+                pending_decs.clear()
             var prev_pend_allow = self._cur_field_allow_legacy_any_origin
             if ck == SyntaxKind.DECL_VAR and pending_allow_legacy:
                 self._cur_field_allow_legacy_any_origin = True
@@ -20023,6 +20568,100 @@ struct _BodyChecker(Deinitable, not Movable):
             self._cur_field_allow_legacy_any_origin = prev_pend_allow
             off += tlen
             i += 1
+
+    def _apply_pending_import_decs(
+        mut self,
+        arena: GreenArena,
+        node: GreenHandle,
+        abs_off: UInt32,
+        dec_nodes: List[Tuple[GreenHandle, UInt32]],
+    ):
+        var hdr_opt = _find_child(arena, node, SyntaxKind.HEADER)
+        if not hdr_opt:
+            return
+        var hp = hdr_opt.value()
+        var toks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
+        var is_wild = False
+        var imp_start = 0
+        for ti in range(len(toks)):
+            if toks[ti].kind == SyntaxKind.DECORATOR:
+                imp_start = ti + 1
+            elif toks[ti].kind == SyntaxKind.STAR:
+                is_wild = True
+        var fkw = _find_header_kw_off(arena, node, abs_off)
+        var has_rec = validate_import_decorator_nodes(
+            arena,
+            dec_nodes,
+            is_wild,
+            self.line_index_ptr[],
+            self.options.lint_config,
+            self.body,
+            fkw[0],
+            fkw[1],
+        )
+        if has_rec:
+            var imp_i = _find_top_level_tok(toks, imp_start, len(toks), SyntaxKind.KW_IMPORT)
+            if imp_i >= 0:
+                var ls = imp_i + 1
+                var le = len(toks)
+                if ls < le and toks[ls].kind == SyntaxKind.L_PAREN:
+                    ls += 1
+                    if le > ls and toks[le - 1].kind == SyntaxKind.R_PAREN:
+                        le -= 1
+                var segs = _split_top_level_commas(toks, ls, le)
+                for si in range(len(segs)):
+                    var ss = segs[si][0]
+                    var se = segs[si][1]
+                    if ss >= se:
+                        continue
+                    var as_i = _find_top_level_tok(toks, ss, se, SyntaxKind.KW_AS)
+                    var bt = toks[as_i + 1].copy() if (as_i >= 0 and as_i + 1 < se) else toks[ss].copy()
+                    if _is_ident_token_kind(bt.kind):
+                        var bnm = _strip_backticks(_node_text(arena, bt.handle))
+                        if bnm.byte_length() > 0:
+                            if len(self.fn_stack) > 0:
+                                self._fn_recursively_stable_types.add(bnm)
+                            else:
+                                self.tables_ptr[].file_recursively_stable_types.add(bnm)
+
+    def _apply_pending_alias_decs(
+        mut self,
+        arena: GreenArena,
+        node: GreenHandle,
+        abs_off: UInt32,
+        dec_nodes: List[Tuple[GreenHandle, UInt32]],
+    ):
+        var hdr_opt = _find_child(arena, node, SyntaxKind.HEADER)
+        if not hdr_opt:
+            return
+        var hp = hdr_opt.value()
+        var toks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
+        var ds = 0
+        while ds < len(toks) and toks[ds].kind == SyntaxKind.DECORATOR:
+            ds += 1
+        if ds + 1 < len(toks) and _is_ident_token_kind(toks[ds + 1].kind):
+            var anm = _strip_backticks(_node_text(arena, toks[ds + 1].handle))
+            var akw = _find_header_kw_off(arena, node, abs_off)
+            var in_type = len(self.type_stack) > 0
+            var owner_nm = self.type_stack[len(self.type_stack) - 1].type_name if in_type else String("")
+            var enc_mems = Set[String]()
+            if in_type:
+                for mk in self.type_stack[len(self.type_stack) - 1].members.keys():
+                    enc_mems.add(mk)
+            var adec = validate_decorator_nodes(
+                arena,
+                dec_nodes,
+                akw[0],
+                akw[1],
+                anm,
+                String("alias"),
+                in_type,
+                enc_mems,
+                self.line_index_ptr[],
+                self.options.lint_config,
+                self.body,
+            )
+            self._set_owner_decorator(owner_nm, anm, adec^)
 
     def _check_item_node(
         mut self,
@@ -20060,8 +20699,61 @@ struct _BodyChecker(Deinitable, not Movable):
             var hdr_opt = _find_child(arena, node, SyntaxKind.HEADER)
             if case .some(hp) = hdr_opt:
                 var toks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
-                if len(toks) > 0:
-                    self._bind_local_import_tokens(ctx, arena, toks, 0, len(toks))
+                var is_wild = False
+                var imp_start = 0
+                for ti in range(len(toks)):
+                    if toks[ti].kind == SyntaxKind.DECORATOR:
+                        imp_start = ti + 1
+                    elif toks[ti].kind == SyntaxKind.STAR:
+                        is_wild = True
+                if self.options.enable_lints:
+                    var has_rec = validate_import_decorators(
+                        arena,
+                        hp[0],
+                        abs_off + hp[1],
+                        is_wild,
+                        self.line_index_ptr[],
+                        self.options.lint_config,
+                        self.body,
+                    )
+                    if has_rec:
+                        var imp_i = _find_top_level_tok(toks, imp_start, len(toks), SyntaxKind.KW_IMPORT)
+                        if imp_i >= 0:
+                            var ls = imp_i + 1
+                            var le = len(toks)
+                            if ls < le and toks[ls].kind == SyntaxKind.L_PAREN:
+                                ls += 1
+                                if le > ls and toks[le - 1].kind == SyntaxKind.R_PAREN:
+                                    le -= 1
+                            var segs = _split_top_level_commas(toks, ls, le)
+                            for si in range(len(segs)):
+                                var ss = segs[si][0]
+                                var se = segs[si][1]
+                                if ss >= se:
+                                    continue
+                                var as_i = _find_top_level_tok(toks, ss, se, SyntaxKind.KW_AS)
+                                var bt = toks[as_i + 1].copy() if (as_i >= 0 and as_i + 1 < se) else toks[ss].copy()
+                                if _is_ident_token_kind(bt.kind):
+                                    var bnm = _strip_backticks(_node_text(arena, bt.handle))
+                                    if bnm.byte_length() > 0:
+                                        if len(self.fn_stack) > 0:
+                                            self._fn_recursively_stable_types.add(bnm)
+                                        else:
+                                            self.tables_ptr[].file_recursively_stable_types.add(bnm)
+                if imp_start < len(toks):
+                    self._bind_local_import_tokens(ctx, arena, toks, imp_start, len(toks))
+                    if self.options.enable_lints and self.options.lint_config.check_api_author:
+                        var imp_i2 = _find_top_level_tok(toks, imp_start, len(toks), SyntaxKind.KW_IMPORT)
+                        if imp_i2 > imp_start and toks[imp_start].kind == SyntaxKind.KW_FROM:
+                            var mod_p = String("")
+                            for mi in range(imp_start + 1, imp_i2):
+                                mod_p += _node_text(arena, toks[mi].handle)
+                            if mod_p.byte_length() > 0 and mod_p != "std" and not mod_p.startswith("std."):
+                                var mres = module_scope(ctx, mod_p)
+                                if mres.is_known() and mres.value.value().file_id.is_valid():
+                                    var mfid = mres.value.value().file_id
+                                    if case .some(mfpath) = ctx.state.vfs.path_for_file_id(mfid):
+                                        self._run_api_author_checks_for_source_file(ctx, mfid, mfpath)
             return
 
         if k == SyntaxKind.DECL_VAR or k == SyntaxKind.DECL_ALIAS or k == SyntaxKind.DECL_COMPTIME:
@@ -20072,15 +20764,69 @@ struct _BodyChecker(Deinitable, not Movable):
                 self._cur_field_allow_legacy_any_origin = True
             var hdr_opt = _find_child(arena, node, SyntaxKind.HEADER)
             if case .some(hp) = hdr_opt:
+                if self.options.enable_lints and k == SyntaxKind.DECL_VAR and len(self.fn_stack) > 0:
+                    var vkw2 = _find_header_kw_off(arena, node, abs_off)
+                    for hi in range(arena.node_child_count(hp[0])):
+                        var hch = arena.node_child_at(hp[0], hi)
+                        if arena.child_kind(hch) == SyntaxKind.DECORATOR:
+                            if is_allowed_local_var_decorator(arena, hch):
+                                continue
+                            emit_local_var_decorator_error(
+                                vkw2[0],
+                                vkw2[0] + vkw2[1],
+                                self.line_index_ptr[],
+                                self.options.lint_config,
+                                self.body,
+                            )
                 var toks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
+                var dec_skip = 0
+                while dec_skip < len(toks) and toks[dec_skip].kind == SyntaxKind.DECORATOR:
+                    dec_skip += 1
+                if (
+                    self.options.enable_lints
+                    and (k == SyntaxKind.DECL_ALIAS or k == SyntaxKind.DECL_COMPTIME)
+                    and not self._collect_deferred_type_diags
+                ):
+                    var anm = String("")
+                    if dec_skip + 1 < len(toks) and _is_ident_token_kind(toks[dec_skip + 1].kind):
+                        anm = _strip_backticks(_node_text(arena, toks[dec_skip + 1].handle))
+                    var in_type = len(self.type_stack) > 0
+                    var owner_nm = self.type_stack[len(self.type_stack) - 1].type_name if in_type else String("")
+                    var enc_mems = Set[String]()
+                    if in_type:
+                        for mk in self.type_stack[len(self.type_stack) - 1].members.keys():
+                            enc_mems.add(mk)
+                    var adec = validate_decl_decorators(
+                        arena,
+                        node,
+                        abs_off,
+                        anm,
+                        String("alias"),
+                        in_type,
+                        enc_mems,
+                        self.line_index_ptr[],
+                        self.options.lint_config,
+                        self.body,
+                    )
+                    if anm.byte_length() > 0 and (
+                        adec.is_deprecated
+                        or adec.is_unavailable
+                        or adec.is_stable
+                        or adec.has_doc_hidden
+                    ):
+                        self._set_owner_decorator(owner_nm, anm, adec^)
                 var stmts = _split_semicolons(toks)
                 for si in range(len(stmts)):
                     if self.stop_for_completion:
                         self._cur_field_allow_legacy_any_origin = prev_allow_legacy
                         return
-                    self._check_single_stmt(
-                        ctx, arena, toks, stmts[si][0], stmts[si][1]
-                    )
+                    var s_lo = stmts[si][0]
+                    while s_lo < stmts[si][1] and toks[s_lo].kind == SyntaxKind.DECORATOR:
+                        s_lo += 1
+                    if s_lo < stmts[si][1]:
+                        self._check_single_stmt(
+                            ctx, arena, toks, s_lo, stmts[si][1]
+                        )
             self._cur_field_allow_legacy_any_origin = prev_allow_legacy
             return
 
@@ -22001,10 +22747,10 @@ struct _BodyChecker(Deinitable, not Movable):
         decl_id: DeclId = DeclId.INVALID,
         add_to_local_fn_sigs: Bool = True,
     ) -> Optional[DeclSignature]:
-        var dec = parse_decorators_from_header(arena, decl_handle)
         var fn_nm = String("")
         if case .some(fd) = FnDef.cast(arena, decl_handle):
             fn_nm = fd.name(arena)
+        var dec = parse_decorators_from_header(arena, decl_handle, fn_nm)
         _ = ctx
         var fn_sym = self.tables_ptr[].interner.intern(fn_nm)
         var path = List[SymId]()
@@ -22280,8 +23026,24 @@ struct _BodyChecker(Deinitable, not Movable):
                     var wt = _join_cond_text(arena, wh_toks, cur_ws, wh_end)
                     if wt.byte_length() > 0:
                         sig.where_clauses.append(WhereClauseSig(wt))
-        dec.decl_offset = abs_off
-        dec.decl_len = arena.child_text_len(decl_handle)
+        var kw_info = _find_header_kw_off(arena, decl_handle, abs_off)
+        dec.decl_offset = kw_info[0]
+        dec.decl_len = kw_info[1]
+        sig.is_deprecated = dec.is_deprecated
+        sig.deprecated_message = dec.deprecation_message
+        sig.deprecated_replacement = dec.deprecation_replacement
+        sig.is_unavailable = dec.is_unavailable
+        sig.unavailable_reason = dec.unavailable_reason
+        sig.unavailable_replacement = dec.unavailable_replacement
+        sig.is_stable = dec.is_stable
+        sig.stable_since = dec.stable_since
+        sig.has_doc_hidden = dec.has_doc_hidden
+        sig.decl_file_path = self.file_path
+        sig.decl_byte_offset = kw_info[0]
+        sig.decl_byte_len = kw_info[1]
+        sig.package_name = find_opted_in_package(self.file_path)
+        if sig.package_name.byte_length() > 0:
+            sig.is_stability_tracked = True
         if self._collect_deferred_type_diags:
             self.tables_ptr[].top_level_fn_sigs[abs_off] = sig.copy()
         if add_to_local_fn_sigs:
@@ -22435,6 +23197,12 @@ struct _BodyChecker(Deinitable, not Movable):
                                 is_indeterminate=False,
                                 is_method=False,
                             )
+                            if self.options.enable_lints:
+                                var fdec = parse_decorators_from_header(arena, ch, fnm)
+                                var fkw = _find_header_kw_off(arena, ch, boff)
+                                fdec.decl_offset = fkw[0]
+                                fdec.decl_len = fkw[1]
+                                self._set_owner_decorator(tname, fnm, fdec^)
                             var seen_f = False
                             for fli in range(len(life_info.fields)):
                                 if life_info.fields[fli][0] == fnm:
@@ -22488,6 +23256,12 @@ struct _BodyChecker(Deinitable, not Movable):
                                 is_method=False,
                                 alias_target=target_base,
                             )
+                            if self.options.enable_lints:
+                                var adec = parse_decorators_from_header(arena, ch, anm)
+                                var akw = _find_header_kw_off(arena, ch, boff)
+                                adec.decl_offset = akw[0]
+                                adec.decl_len = akw[1]
+                                self._set_owner_decorator(tname, anm, adec^)
                 elif ck == SyntaxKind.STMT_LINE and is_enum_or_union:
                     var ctoks = _collect_non_trivia(arena, ch, boff)
                     if len(ctoks) >= 3 and _node_text(arena, ctoks[0].handle) == "_enum_is_exhaustive":
@@ -22752,6 +23526,12 @@ struct _BodyChecker(Deinitable, not Movable):
                             method_param_is_origin=method_param_is_origin,
                             method_arg_names=method_arg_names,
                         )
+                        if self.options.enable_lints:
+                            var mdec = parse_decorators_from_header(arena, ch, ms.name)
+                            var mkw = _find_header_kw_off(arena, ch, boff)
+                            mdec.decl_offset = mkw[0]
+                            mdec.decl_len = mkw[1]
+                            self._set_owner_decorator(tname, ms.name, mdec^)
                 elif (
                     ck == SyntaxKind.DECL_STRUCT
                     or ck == SyntaxKind.DECL_TRAIT
@@ -23003,6 +23783,12 @@ struct _BodyChecker(Deinitable, not Movable):
                         is_type_value=True,
                     ),
                 )
+        if self.options.enable_lints and tname.byte_length() > 0:
+            var tdec = parse_decorators_from_header(arena, decl_handle, tname)
+            var tkw = _find_header_kw_off(arena, decl_handle, abs_off)
+            tdec.decl_offset = tkw[0]
+            tdec.decl_len = tkw[1]
+            self._set_owner_decorator(String(""), tname, tdec^)
         if self._collect_deferred_type_diags:
             self.tables_ptr[].top_level_type_infos[abs_off] = _TopLevelTypeInfo(
                 tname, tdecl, is_enum_or_union, gparams, deferred_diags
@@ -23023,9 +23809,40 @@ struct _BodyChecker(Deinitable, not Movable):
             var hdr_opt = _find_child(arena, node, SyntaxKind.HEADER)
             if case .some(hp) = hdr_opt:
                 var toks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
-                if len(toks) > 0:
+                var imp_s = 0
+                while imp_s < len(toks) and toks[imp_s].kind == SyntaxKind.DECORATOR:
+                    imp_s += 1
+                if self.options.enable_lints and imp_s > 0:
+                    var is_wild = False
+                    for ti in range(imp_s, len(toks)):
+                        if toks[ti].kind == SyntaxKind.STAR:
+                            is_wild = True
+                            break
+                    var p_dec = parse_decorators_from_header(arena, node)
+                    if p_dec.is_stable and p_dec.stable_recursive and not p_dec.is_invalid_stable and not is_wild:
+                        var imp_i = _find_top_level_tok(toks, imp_s, len(toks), SyntaxKind.KW_IMPORT)
+                        if imp_i >= 0:
+                            var ls = imp_i + 1
+                            var le = len(toks)
+                            if ls < le and toks[ls].kind == SyntaxKind.L_PAREN:
+                                ls += 1
+                                if le > ls and toks[le - 1].kind == SyntaxKind.R_PAREN:
+                                    le -= 1
+                            var segs = _split_top_level_commas(toks, ls, le)
+                            for si in range(len(segs)):
+                                var ss = segs[si][0]
+                                var se = segs[si][1]
+                                if ss >= se:
+                                    continue
+                                var as_i = _find_top_level_tok(toks, ss, se, SyntaxKind.KW_AS)
+                                var bt = toks[as_i + 1].copy() if (as_i >= 0 and as_i + 1 < se) else toks[ss].copy()
+                                if _is_ident_token_kind(bt.kind):
+                                    var bnm = _strip_backticks(_node_text(arena, bt.handle))
+                                    if bnm.byte_length() > 0:
+                                        self.tables_ptr[].file_recursively_stable_types.add(bnm)
+                if imp_s < len(toks):
                     self._bind_local_import_tokens(
-                        ctx, arena, toks, 0, len(toks), to_file_scope=True
+                        ctx, arena, toks, imp_s, len(toks), to_file_scope=True
                     )
             return
         if k == SyntaxKind.DECL_FUNC:
@@ -23199,6 +24016,12 @@ struct _BodyChecker(Deinitable, not Movable):
                                     is_type_value=has_tbase,
                                 ),
                             )
+                            if self.options.enable_lints and is_ct:
+                                var adec = parse_decorators_from_header(arena, node, nm)
+                                var akw = _find_header_kw_off(arena, node, abs_off)
+                                adec.decl_offset = akw[0]
+                                adec.decl_len = akw[1]
+                                self._set_owner_decorator(String(""), nm, adec^)
 
     def _check_fn_decl(
         mut self,
@@ -23765,6 +24588,94 @@ struct _BodyChecker(Deinitable, not Movable):
                                     break
 
         # Inline body after `:` or indented `BLOCK`.
+        var lint_is_unavail_ellipsis = False
+        if self.options.enable_lints and not self._collect_deferred_type_diags:
+            var in_type = len(self.type_stack) > 0
+            var enc_mems = Set[String]()
+            if in_type:
+                for mk in self.type_stack[len(self.type_stack) - 1].members.keys():
+                    enc_mems.add(mk)
+            var lint_fn_dec = validate_decl_decorators(
+                arena,
+                decl_handle,
+                abs_off,
+                fn_name,
+                String("fn"),
+                in_type,
+                enc_mems,
+                self.line_index_ptr[],
+                self.options.lint_config,
+                self.body,
+            )
+            var el_check = _check_decl_body_ellipsis_only(arena, decl_handle, abs_off)
+            lint_is_unavail_ellipsis = lint_fn_dec.is_unavailable and el_check[0]
+            if lint_fn_dec.is_unavailable and not el_check[0] and el_check[2] > el_check[1]:
+                validate_unavailable_body(
+                    lint_fn_dec,
+                    fn_name,
+                    el_check[1],
+                    el_check[2],
+                    False,
+                    self.line_index_ptr[],
+                    self.options.lint_config,
+                    self.body,
+                )
+            # Check arg and return type annotations for deprecated/unavailable/unstable types.
+            if case .some(ref lsig) = sig_opt:
+                for ai in range(len(lsig.args)):
+                    var abase = _strip_type_params(lsig.args[ai].type_name)
+                    if abase.byte_length() > 0:
+                        if case .some(afb) = self._lookup_file_sym(abase):
+                            self._check_usage_for_decl(
+                                ctx, afb.decl_id, String(""), abase, fn_name_start, fn_name_end, False, False, False
+                            )
+                        else:
+                            var ar = self._resolve_symbol_in_scope(ctx, abase)
+                            if len(ar[0]) > 0:
+                                self._check_usage_for_decl(
+                                    ctx, ar[0][0].decl_id, String(""), abase, fn_name_start, fn_name_end, False, False, False
+                                )
+            # Docstring validation (skip nested fns and thin closures).
+            if self.options.lint_config.wants_docstrings() and len(self.fn_stack) == 1:
+                var parent_priv = (
+                    in_type
+                    and is_private_member_name(self.type_stack[len(self.type_stack) - 1].type_name)
+                )
+                var doc_info = _extract_first_block_docstring(arena, decl_handle, abs_off)
+                var param_specs = List[DocParamSpec]()
+                var arg_specs = List[DocParamSpec]()
+                var has_out_self = False
+                if case .some(ref dsig) = sig_opt:
+                    var specs = _extract_doc_param_specs_from_header(arena, decl_handle, dsig)
+                    param_specs = specs[0].copy()
+                    arg_specs = specs[1].copy()
+                    has_out_self = dsig.has_out_self_result
+                var kw_fn = _find_header_kw_off(arena, decl_handle, abs_off)
+                validate_decl_docstring(
+                    fn_name,
+                    String("fn"),
+                    lint_fn_dec.has_doc_hidden,
+                    parent_priv,
+                    doc_info[0],
+                    doc_info[1],
+                    doc_info[2],
+                    doc_info[3],
+                    kw_fn[0],
+                    kw_fn[0] + kw_fn[1],
+                    param_specs,
+                    arg_specs,
+                    has_exp_ret and ret_name != "None" and ret_name != "NoneType" and not has_out_self,
+                    has_out_self,
+                    raises,
+                    self.line_index_ptr[],
+                    self.options.lint_config,
+                    self.body,
+                )
+
+        # Save/restore fn-scoped `@stable(recursive=True)` overrides so imports never bleed.
+        var saved_fn_rec = self._fn_recursively_stable_types.copy()
+        self._fn_recursively_stable_types = Set[String]()
+
         var has_inline_body = False
         var inline_may_fall_through = True
         var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
@@ -23786,6 +24697,8 @@ struct _BodyChecker(Deinitable, not Movable):
             )
             self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
 
+        self._fn_recursively_stable_types = saved_fn_rec^
+
         var is_generator_fn = (
             len(self.fn_stack) > 0
             and self.fn_stack[len(self.fn_stack) - 1].is_generator
@@ -23800,6 +24713,7 @@ struct _BodyChecker(Deinitable, not Movable):
             and not is_init
             and not is_generator_fn
             and not in_trait
+            and not lint_is_unavail_ellipsis
             and not self._has_mlir_op
             and not self.body.has_indeterminate
             and not self._fn_has_comptime_intrinsic
@@ -24090,6 +25004,7 @@ struct _BodyChecker(Deinitable, not Movable):
             var boff = abs_off + bp[1]
             # Check methods inside the type with `is_method=True` so they don't overwrite top-level `local_fn_sigs`.
             var pending_allow_legacy = False
+            var pending_decs = List[Tuple[GreenHandle, UInt32]]()
             for i in range(arena.node_child_count(blk)):
                 var ch = arena.node_child_at(blk, i)
                 var ck = arena.child_kind(ch)
@@ -24164,12 +25079,21 @@ struct _BodyChecker(Deinitable, not Movable):
                     else:
                         self._check_fn_decl(ctx, arena, ch, boff, is_method=True)
                     pending_allow_legacy = False
+                    pending_decs.clear()
                 elif ck == SyntaxKind.TRIVIA_GROUP:
                     self._check_item_node(ctx, arena, ch, boff)
                 elif ck == SyntaxKind.DECORATOR:
                     if "__allow_legacy_any_origin_fields" in _node_text(arena, ch):
                         pending_allow_legacy = True
+                    if self.options.enable_lints:
+                        pending_decs.append((ch, boff))
                 else:
+                    if self.options.enable_lints and len(pending_decs) > 0:
+                        if ck == SyntaxKind.IMPORT_STMT:
+                            self._apply_pending_import_decs(arena, ch, boff, pending_decs)
+                        elif (ck == SyntaxKind.DECL_ALIAS or ck == SyntaxKind.DECL_COMPTIME) and not self._collect_deferred_type_diags:
+                            self._apply_pending_alias_decs(arena, ch, boff, pending_decs)
+                        pending_decs.clear()
                     var prev_pend_allow = self._cur_field_allow_legacy_any_origin
                     if ck == SyntaxKind.DECL_VAR and pending_allow_legacy:
                         self._cur_field_allow_legacy_any_origin = True
@@ -24177,6 +25101,96 @@ struct _BodyChecker(Deinitable, not Movable):
                     self._check_item_node(ctx, arena, ch, boff)
                     self._cur_field_allow_legacy_any_origin = prev_pend_allow
                 boff += clen
+
+        if self.options.enable_lints and not self._collect_deferred_type_diags:
+            var tk_str = String("struct")
+            if kind == SyntaxKind.DECL_TRAIT:
+                tk_str = String("trait")
+            elif kind == SyntaxKind.DECL_ENUM:
+                tk_str = String("enum")
+            elif kind == SyntaxKind.DECL_UNION:
+                tk_str = String("union")
+            elif kind == SyntaxKind.DECL_EXTENSION:
+                tk_str = String("extension")
+            var enc_mems_t = Set[String]()
+            for mk in self.type_stack[len(self.type_stack) - 1].members.keys():
+                enc_mems_t.add(mk)
+            var t_dec = validate_decl_decorators(
+                arena,
+                decl_handle,
+                abs_off,
+                tname,
+                tk_str,
+                False,
+                enc_mems_t,
+                self.line_index_ptr[],
+                self.options.lint_config,
+                self.body,
+            )
+            var tkw = _find_header_kw_off(arena, decl_handle, abs_off)
+            if kind == SyntaxKind.DECL_STRUCT or kind == SyntaxKind.DECL_TRAIT:
+                var tr_list = List[String]()
+                if case .some(ref tl) = self.tables_ptr[].local_struct_traits.find(tname):
+                    tr_list = tl.copy()
+                for ti in range(len(tr_list)):
+                    var trn = _strip_type_params(tr_list[ti])
+                    if trn.byte_length() == 0:
+                        continue
+                    if case .some(tfb) = self._lookup_file_sym(trn):
+                        self._check_usage_for_decl(
+                            ctx, tfb.decl_id, String(""), trn, tkw[0], tkw[0] + tkw[1], False, False, False
+                        )
+                    else:
+                        var tr_res = self._resolve_symbol_in_scope(ctx, trn)
+                        if len(tr_res[0]) > 0:
+                            self._check_usage_for_decl(
+                                ctx, tr_res[0][0].decl_id, String(""), trn, tkw[0], tkw[0] + tkw[1], False, False, False
+                            )
+                    # Reject `@unavailable` trait witness methods (never suppressed).
+                    if kind == SyntaxKind.DECL_STRUCT and self.options.lint_config.check_unavailable:
+                        if case .some(ref tmems) = self.tables_ptr[].local_struct_members.find(trn):
+                            for tm_entry in tmems.items():
+                                if not tm_entry.value.is_method:
+                                    continue
+                                var s_key = String(t"{tname}.{tm_entry.key}")
+                                if case .some(ref sm_dec) = self.tables_ptr[].local_owner_decorators.find(s_key):
+                                    if sm_dec.is_unavailable and not sm_dec.is_invalid_unavailable:
+                                        check_unavailable_and_error(
+                                            sm_dec,
+                                            tm_entry.key,
+                                            tkw[0],
+                                            tkw[0] + tkw[1],
+                                            self.line_index_ptr[],
+                                            self.options.lint_config,
+                                            self.body,
+                                            is_call_syntax=False,
+                                        )
+            if self.options.lint_config.wants_docstrings() and (
+                kind == SyntaxKind.DECL_STRUCT or kind == SyntaxKind.DECL_TRAIT
+            ):
+                var tdoc = _extract_first_block_docstring(arena, decl_handle, abs_off)
+                var t_params = _extract_type_doc_param_specs(arena, decl_handle)
+                var empty_args = List[DocParamSpec]()
+                validate_decl_docstring(
+                    tname,
+                    tk_str,
+                    t_dec.has_doc_hidden,
+                    False,
+                    tdoc[0],
+                    tdoc[1],
+                    tdoc[2],
+                    tdoc[3],
+                    tkw[0],
+                    tkw[0] + tkw[1],
+                    t_params,
+                    empty_args,
+                    False,
+                    False,
+                    False,
+                    self.line_index_ptr[],
+                    self.options.lint_config,
+                    self.body,
+                )
 
         self._pop_scope()
         _ = self.type_stack.pop()
@@ -24289,6 +25303,314 @@ def check_body(
 
 
 # upstream: Mojo/lib/MojoParser/ParserStmts.cpp
+def _extract_first_block_docstring(
+    arena: GreenArena, decl_handle: GreenHandle, abs_off: UInt32
+) -> Tuple[Bool, String, UInt32, UInt32]:
+    if case .some(bp) = _find_child(arena, decl_handle, SyntaxKind.BLOCK):
+        var blk = bp[0]
+        var bo = abs_off + bp[1]
+        for i in range(arena.node_child_count(blk)):
+            var ch = arena.node_child_at(blk, i)
+            var clen = arena.child_text_len(ch)
+            var ck = arena.child_kind(ch)
+            if ck == SyntaxKind.TRIVIA_GROUP or ck.is_trivia():
+                bo += clen
+                continue
+            if ck == SyntaxKind.STMT_LINE:
+                var toks = _collect_non_trivia(arena, ch, bo)
+                if (
+                    len(toks) == 1
+                    and toks[0].kind.is_string_literal()
+                    and toks[0].kind != SyntaxKind.TOK_TSTRING
+                ):
+                    return (
+                        True,
+                        _node_text(arena, toks[0].handle),
+                        toks[0].abs_start,
+                        toks[0].abs_end,
+                    )
+            break
+    return (False, String(""), UInt32(0), UInt32(0))
+
+
+def _check_decl_body_ellipsis_only(
+    arena: GreenArena, decl_handle: GreenHandle, abs_off: UInt32
+) -> Tuple[Bool, UInt32, UInt32]:
+    if case .some(hp) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+        var htoks = _collect_non_trivia(arena, hp[0], abs_off + hp[1])
+        var col_i = _find_top_level_tok(htoks, 0, len(htoks), SyntaxKind.COLON)
+        if col_i >= 0 and col_i + 1 < len(htoks):
+            var is_el = col_i + 2 == len(htoks) and htoks[col_i + 1].kind == SyntaxKind.ELLIPSIS
+            return (is_el, htoks[col_i + 1].abs_start, htoks[len(htoks) - 1].abs_end)
+    if case .some(bp) = _find_child(arena, decl_handle, SyntaxKind.BLOCK):
+        var blk = bp[0]
+        var bo = abs_off + bp[1]
+        var stmt_count = 0
+        var first_s = bo
+        var first_e = bo
+        var first_is_el = False
+        for i in range(arena.node_child_count(blk)):
+            var ch = arena.node_child_at(blk, i)
+            var clen = arena.child_text_len(ch)
+            var ck = arena.child_kind(ch)
+            if ck == SyntaxKind.TRIVIA_GROUP or ck.is_trivia():
+                bo += clen
+                continue
+            var toks = _collect_non_trivia(arena, ch, bo)
+            if len(toks) == 0:
+                bo += clen
+                continue
+            if stmt_count == 0:
+                first_s = toks[0].abs_start
+                first_e = toks[len(toks) - 1].abs_end
+                if len(toks) == 1 and toks[0].kind == SyntaxKind.ELLIPSIS:
+                    first_is_el = True
+            stmt_count += 1
+            bo += clen
+        if stmt_count == 1 and first_is_el:
+            return (True, first_s, first_e)
+        return (False, first_s, first_e)
+    return (True, UInt32(0), UInt32(0))
+
+
+def _extract_inferred_param_names(arena: GreenArena, decl_handle: GreenHandle) -> Set[String]:
+    var inf = Set[String]()
+    var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_opt:
+        return inf^
+    var htoks = _collect_non_trivia(arena, hdr_opt.value()[0], UInt32(0))
+    var raw = String("")
+    var found_params = False
+    for i in range(len(htoks)):
+        if (
+            htoks[i].kind == SyntaxKind.SUBSCRIPT_LIST
+            or htoks[i].kind == SyntaxKind.PARAM_LIST
+        ):
+            var cand = _node_text(arena, htoks[i].handle)
+            if cand.startswith("["):
+                raw = cand
+                found_params = True
+                break
+        if htoks[i].kind == SyntaxKind.L_BRACKET:
+            var cb = _find_matching_delim(htoks, i, len(htoks))
+            if cb > i:
+                raw = _join_cond_text(arena, htoks, i, cb + 1)
+                found_params = True
+                break
+    if found_params:
+        if case .some(slash_slash) = raw.find("//"):
+            var prefix = String(raw[byte=0:slash_slash])
+            var pbs = prefix.as_bytes()
+            var j = 0
+            while j < len(pbs):
+                if (
+                    (pbs[j] >= UInt8(ord("a")) and pbs[j] <= UInt8(ord("z")))
+                    or (pbs[j] >= UInt8(ord("A")) and pbs[j] <= UInt8(ord("Z")))
+                    or pbs[j] == UInt8(ord("_"))
+                ):
+                    var s = j
+                    while j < len(pbs) and (
+                        (pbs[j] >= UInt8(ord("a")) and pbs[j] <= UInt8(ord("z")))
+                        or (pbs[j] >= UInt8(ord("A")) and pbs[j] <= UInt8(ord("Z")))
+                        or (pbs[j] >= UInt8(ord("0")) and pbs[j] <= UInt8(ord("9")))
+                        or pbs[j] == UInt8(ord("_"))
+                    ):
+                        j += 1
+                    var tok = String(prefix[byte=s:j])
+                    # Skip type annotations after `:`.
+                    var k = s - 1
+                    while k >= 0 and (pbs[k] == UInt8(ord(" ")) or pbs[k] == UInt8(ord("\t"))):
+                        k -= 1
+                    if k < 0 or pbs[k] == UInt8(ord("[")) or pbs[k] == UInt8(ord(",")):
+                        inf.add(tok)
+                    continue
+                j += 1
+    return inf^
+
+
+def _extract_doc_param_specs_from_header(
+    arena: GreenArena, decl_handle: GreenHandle, sig: DeclSignature
+) -> Tuple[List[DocParamSpec], List[DocParamSpec]]:
+    var inf = _extract_inferred_param_names(arena, decl_handle)
+    var ps = List[DocParamSpec]()
+    for i in range(len(sig.params)):
+        var pn = sig.params[i].name
+        ps.append(DocParamSpec(pn, pn in inf, False))
+    var ags = List[DocParamSpec]()
+    for i in range(len(sig.args)):
+        var an = sig.args[i].name
+        var is_s = sig.args[i].is_self or an == "self"
+        ags.append(DocParamSpec(an, False, is_s))
+    return (ps^, ags^)
+
+
+def _extract_type_doc_param_specs(
+    arena: GreenArena, decl_handle: GreenHandle
+) -> List[DocParamSpec]:
+    var inf = _extract_inferred_param_names(arena, decl_handle)
+    var th = _extract_type_decl_name_and_params(arena, decl_handle, UInt32(0))
+    var ps = List[DocParamSpec]()
+    for i in range(len(th[1])):
+        var pn = th[1][i][0]
+        ps.append(DocParamSpec(pn, pn in inf, False))
+    return ps^
+
+
+def _extract_root_module_docstring(
+    arena: GreenArena, root: GreenHandle
+) -> Tuple[Bool, String, UInt32, UInt32]:
+    var off = UInt32(0)
+    for i in range(arena.node_child_count(root)):
+        var ch = arena.node_child_at(root, i)
+        var clen = arena.child_text_len(ch)
+        var ck = arena.child_kind(ch)
+        if ck == SyntaxKind.TRIVIA_GROUP or ck.is_trivia():
+            off += clen
+            continue
+        if ck == SyntaxKind.STMT_LINE:
+            var toks = _collect_non_trivia(arena, ch, off)
+            if (
+                len(toks) == 1
+                and toks[0].kind.is_string_literal()
+                and toks[0].kind != SyntaxKind.TOK_TSTRING
+            ):
+                return (
+                    True,
+                    _node_text(arena, toks[0].handle),
+                    toks[0].abs_start,
+                    toks[0].abs_end,
+                )
+        break
+    return (False, String(""), UInt32(0), UInt32(0))
+
+
+def _check_trailing_alias_docstrings(
+    arena: GreenArena,
+    parent: GreenHandle,
+    parent_abs: UInt32,
+    line_index: FileLineIndex,
+    config: LintConfig,
+    mut body: TypedBody,
+):
+    if not config.enable_lints or not config.wants_docstrings():
+        return
+    var nc = arena.node_child_count(parent)
+    var off = parent_abs
+    var prev_kind = SyntaxKind.STMT_LINE
+    var prev_name = String("")
+    var prev_has_doc_hidden = False
+    var prev_kw_s = UInt32(0)
+    var prev_kw_e = UInt32(0)
+    var prev_params = List[DocParamSpec]()
+    var prev_has_decl = False
+    var pending_decs = List[Tuple[GreenHandle, UInt32]]()
+    for i in range(nc):
+        var ch = arena.node_child_at(parent, i)
+        var clen = arena.child_text_len(ch)
+        var ck = arena.child_kind(ch)
+        if ck == SyntaxKind.TRIVIA_GROUP or ck.is_trivia():
+            off += clen
+            continue
+        if ck == SyntaxKind.DECORATOR:
+            pending_decs.append((ch, off))
+            off += clen
+            continue
+        var cur_is_doc = False
+        var doc_raw = String("")
+        var doc_s = UInt32(0)
+        var doc_e = UInt32(0)
+        if ck == SyntaxKind.STMT_LINE:
+            var toks = _collect_non_trivia(arena, ch, off)
+            if (
+                len(toks) == 1
+                and toks[0].kind.is_string_literal()
+                and toks[0].kind != SyntaxKind.TOK_TSTRING
+            ):
+                cur_is_doc = True
+                doc_raw = _node_text(arena, toks[0].handle)
+                doc_s = toks[0].abs_start
+                doc_e = toks[0].abs_end
+        if prev_has_decl and prev_kind != SyntaxKind.STMT_LINE:
+            var dk = String("alias") if (prev_kind == SyntaxKind.DECL_ALIAS or prev_kind == SyntaxKind.DECL_COMPTIME) else String("field")
+            validate_decl_docstring(
+                prev_name,
+                dk,
+                prev_has_doc_hidden,
+                False,
+                cur_is_doc,
+                doc_raw,
+                doc_s,
+                doc_e,
+                prev_kw_s,
+                prev_kw_e,
+                prev_params,
+                List[DocParamSpec](),
+                False,
+                False,
+                False,
+                line_index,
+                config,
+                body,
+            )
+            prev_has_decl = False
+        if cur_is_doc:
+            pending_decs.clear()
+            off += clen
+            continue
+        if ck == SyntaxKind.DECL_ALIAS or ck == SyntaxKind.DECL_COMPTIME:
+            var hdr_opt = _find_child(arena, ch, SyntaxKind.HEADER)
+            if case .some(hp) = hdr_opt:
+                var toks = _collect_non_trivia(arena, hp[0], off + hp[1])
+                var ds = 0
+                while ds < len(toks) and toks[ds].kind == SyntaxKind.DECORATOR:
+                    ds += 1
+                if ds + 1 < len(toks) and _is_ident_token_kind(toks[ds + 1].kind):
+                    prev_kind = ck
+                    prev_name = _strip_backticks(_node_text(arena, toks[ds + 1].handle))
+                    var pdec = parse_decorators_from_header(arena, ch, prev_name)
+                    var sdec = parse_decorator_nodes(arena, pending_decs, prev_name)
+                    prev_has_doc_hidden = pdec.has_doc_hidden or sdec.has_doc_hidden
+                    var pkw = _find_header_kw_off(arena, ch, off)
+                    prev_kw_s = pkw[0]
+                    prev_kw_e = pkw[0] + pkw[1]
+                    prev_params = List[DocParamSpec]()
+                    var inf = _extract_inferred_param_names(arena, ch)
+                    if ds + 2 < len(toks):
+                        if toks[ds + 2].kind == SyntaxKind.SUBSCRIPT_LIST:
+                            var pk = _collect_non_trivia(arena, toks[ds + 2].handle, toks[ds + 2].abs_start)
+                            var plo = 1 if (len(pk) > 0 and pk[0].kind == SyntaxKind.L_BRACKET) else 0
+                            var phi = len(pk) - 1 if (len(pk) > 0 and pk[len(pk) - 1].kind == SyntaxKind.R_BRACKET) else len(pk)
+                            var parsed_p = _parse_param_entries_from_slice(arena, pk, plo, phi)
+                            for pi in range(len(parsed_p)):
+                                var pn = parsed_p[pi][0]
+                                prev_params.append(DocParamSpec(pn, pn in inf, False))
+                    prev_has_decl = True
+        pending_decs.clear()
+        off += clen
+    if prev_has_decl:
+        var dk = String("alias") if (prev_kind == SyntaxKind.DECL_ALIAS or prev_kind == SyntaxKind.DECL_COMPTIME) else String("field")
+        validate_decl_docstring(
+            prev_name,
+            dk,
+            prev_has_doc_hidden,
+            False,
+            False,
+            String(""),
+            UInt32(0),
+            UInt32(0),
+            prev_kw_s,
+            prev_kw_e,
+            prev_params,
+            List[DocParamSpec](),
+            False,
+            False,
+            False,
+            line_index,
+            config,
+            body,
+        )
+
+
 def prepare_file_sema_tables(
     mut ctx: ResolverContext,
     file_id: FileId,
@@ -24367,11 +25689,33 @@ def prepare_file_sema_tables(
     # wildcard/relative/multiline imports) so forward references and `_private`
     # sibling decls resolve cleanly in Pass 2.
     var root = tree.root
+    if options.enable_lints and options.lint_config.wants_docstrings():
+        var mdoc = _extract_root_module_docstring(tree.arena[], root)
+        tables.file_has_module_doc = mdoc[0]
+        tables.file_doc_raw = mdoc[1]
+        tables.file_doc_start = mdoc[2]
+        tables.file_doc_end = mdoc[3]
     var off = UInt32(0)
     var child_count = tree.arena[].node_child_count(root)
+    var p1_pending_decs = List[Tuple[GreenHandle, UInt32]]()
     for i in range(child_count):
         var ch = tree.arena[].node_child_at(root, i)
         var tlen = tree.arena[].child_text_len(ch)
+        var ck_p1 = tree.arena[].child_kind(ch)
+        if options.enable_lints:
+            if ck_p1 == SyntaxKind.TRIVIA_GROUP or ck_p1.is_trivia():
+                off += tlen
+                continue
+            if ck_p1 == SyntaxKind.DECORATOR:
+                p1_pending_decs.append((ch, off))
+                off += tlen
+                continue
+            if len(p1_pending_decs) > 0:
+                if ck_p1 == SyntaxKind.IMPORT_STMT:
+                    checker._apply_pending_import_decs(tree.arena[], ch, off, p1_pending_decs)
+                elif ck_p1 == SyntaxKind.DECL_ALIAS or ck_p1 == SyntaxKind.DECL_COMPTIME:
+                    checker._apply_pending_alias_decs(tree.arena[], ch, off, p1_pending_decs)
+                p1_pending_decs.clear()
         checker._preregister_top_level_decl(ctx, tree.arena[], ch, off)
         off += tlen
 
@@ -24469,13 +25813,52 @@ def check_file_bodies_with_tables(
     )
     checker._emit_method_bodies = True
 
+    if not is_filtered and options.enable_lints:
+        if options.lint_config.wants_docstrings():
+            check_module_docstring(
+                fpath,
+                tables.file_has_module_doc,
+                tables.file_doc_raw,
+                tables.file_doc_start,
+                tables.file_doc_end,
+                line_index,
+                options.lint_config,
+                checker.body,
+            )
+            _check_trailing_alias_docstrings(
+                tree.arena[],
+                root,
+                UInt32(0),
+                line_index,
+                options.lint_config,
+                checker.body,
+            )
+        if options.lint_config.check_api_author and find_opted_in_package(fpath).byte_length() > 0:
+            checker._run_api_author_checks_for_source_file(ctx, file_id, fpath)
+
     # Pass 2: Check matching top-level items (functions, structs, enums, unions, stmts).
     var off = UInt32(0)
+    var p2_pending_decs = List[Tuple[GreenHandle, UInt32]]()
     for i in range(child_count):
         if cancel.is_cancelled() or checker.stop_for_completion:
             break
         var ch = tree.arena[].node_child_at(root, i)
         var tlen = tree.arena[].child_text_len(ch)
+        var ck = tree.arena[].child_kind(ch)
+        if options.enable_lints and not is_filtered:
+            if ck == SyntaxKind.TRIVIA_GROUP or ck.is_trivia():
+                off += tlen
+                continue
+            if ck == SyntaxKind.DECORATOR:
+                p2_pending_decs.append((ch, off))
+                off += tlen
+                continue
+            if len(p2_pending_decs) > 0:
+                if ck == SyntaxKind.IMPORT_STMT:
+                    checker._apply_pending_import_decs(tree.arena[], ch, off, p2_pending_decs)
+                elif ck == SyntaxKind.DECL_ALIAS or ck == SyntaxKind.DECL_COMPTIME:
+                    checker._apply_pending_alias_decs(tree.arena[], ch, off, p2_pending_decs)
+                p2_pending_decs.clear()
         if is_filtered:
             if has_idx_filter and i not in idx_filter_set:
                 off += tlen
@@ -24489,7 +25872,6 @@ def check_file_bodies_with_tables(
             if not overlaps:
                 off += tlen
                 continue
-        var ck = tree.arena[].child_kind(ch)
         if ck == SyntaxKind.DECL_FUNC:
             var item_checker = _BodyChecker(
                 file_id=file_id,
