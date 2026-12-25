@@ -1612,7 +1612,12 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 )
 
         # Step 4: Wildcard `from <target> import *` (excludes leading-`_` names).
+        # Uses Tier-1 `_module_decls_key` + `visited_mods` so mutual wildcard cycles
+        # (including `__extension` lookups) never trigger false `E_QUERY_CYCLE`,
+        # while Step 2 explicit `from ... import X` cycles keep reporting `E_QUERY_CYCLE`.
         if not is_internal_name(name_text):
+            var visited_mods = Set[String]()
+            visited_mods.add(mod_name)
             for i in range(len(imports)):
                 ref imp = imports[i]
                 if not imp.is_from or not imp.is_wildcard:
@@ -1626,27 +1631,15 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                     continue
                 if target_mod == mod_name:
                     continue
-                var target_id = self._intern_mod_name(target_mod)
-                var ek = _resolve_export_key(target_id, name_sym)
-                var t_res = db.fetch(ek, self)
-                if t_res.is_indeterminate():
-                    if (
-                        t_res.reason == IndeterminateReason.CYCLE
-                        or t_res.reason == IndeterminateReason.CANCELLED
-                        or t_res.reason == IndeterminateReason.FUEL_EXHAUSTED
-                    ):
-                        return AnalysisResult[QueryPayload].indeterminate(
-                            t_res.reason
-                        )
-                    continue
-                if case .some(cached) = self._export_cache.find(ek):
-                    for ci in range(len(cached)):
-                        if is_visible_in_scope(
-                            cached[ci], False, True, name_text
-                        ):
-                            var s = cached[ci].copy()
-                            s.is_wildcard_import = True
-                            out.append(s^)
+                var w_r = self._resolve_wildcard_export(
+                    db, target_mod, name_sym, name_text, visited_mods, out
+                )
+                if (
+                    w_r == IndeterminateReason.CYCLE
+                    or w_r == IndeterminateReason.CANCELLED
+                    or w_r == IndeterminateReason.FUEL_EXHAUSTED
+                ):
+                    return AnalysisResult[QueryPayload].indeterminate(w_r)
                 if len(out) > 0:
                     collect_overload_group(out)
                     var h4 = _hash_symbol_list(out)
@@ -1670,6 +1663,235 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         var h = _hash_symbol_list(out)
         self._export_cache[qk] = out^
         return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h))
+
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1506 (importWildcardDeclsFromModule)
+    # Walks wildcard imports using only Tier-1 `_module_decls_key` and a local
+    # `visited_mods` set so mutual wildcard cycles terminate without false
+    # `E_QUERY_CYCLE` or stale intermediate cache entries. Explicit Step 2
+    # re-exports still invoke `db.fetch(_resolve_export_key(...))` to preserve
+    # genuine circular alias/re-export cycle diagnostics.
+    def _resolve_wildcard_export(
+        mut self,
+        mut db: QueryDb,
+        target_mod: String,
+        name_sym: SymId,
+        name_text: String,
+        mut visited_mods: Set[String],
+        mut out: List[ResolvedSymbol],
+    ) -> IndeterminateReason:
+        if target_mod in visited_mods:
+            return IndeterminateReason.NONE
+        visited_mods.add(target_mod)
+
+        var target_id = self._intern_mod_name(target_mod)
+        var md_res = db.fetch(_module_decls_key(target_id), self)
+        if md_res.is_indeterminate():
+            if (
+                md_res.reason == IndeterminateReason.CANCELLED
+                or md_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+            ):
+                return md_res.reason
+            return IndeterminateReason.NONE
+        if md_res.is_failed():
+            return IndeterminateReason.NONE
+
+        var is_package = False
+        var has_local = False
+        var local_syms = List[ResolvedSymbol]()
+        var in_reexports = False
+        if case .some(dscope) = self._module_decls.find(target_id):
+            is_package = dscope.is_package
+            in_reexports = name_sym in dscope.reexports
+            if case .some(hits) = dscope.lookup_exported(
+                name_sym, True, name_text
+            ):
+                has_local = True
+                local_syms = hits.copy()
+
+        # Step 1: Own exported declarations / re-exports win immediately.
+        if has_local and (
+            in_reexports or not self._is_pure_auto_module_stub(local_syms)
+        ):
+            for hi in range(len(local_syms)):
+                if is_visible_in_scope(local_syms[hi], False, True, name_text):
+                    var s = local_syms[hi].copy()
+                    s.is_wildcard_import = True
+                    out.append(s^)
+            if len(out) > 0:
+                return IndeterminateReason.NONE
+
+        var imports = List[ParsedImport]()
+        if case .some(raw_imps) = self._module_imports.find(target_id):
+            imports = raw_imps.copy()
+
+        # Step 2: Explicit `from <sub_mod> import <src> [as <alias>]`.
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if not imp.is_from or imp.is_wildcard:
+                continue
+            var sub_mod: String
+            try:
+                sub_mod = resolve_relative_module_name(
+                    target_mod, is_package, imp.module_path
+                )
+            except:
+                continue
+            for ii in range(len(imp.items)):
+                var item = imp.items[ii].copy()
+                if item.alias_name != name_text:
+                    continue
+                var child_mod = String(sub_mod, ".", item.source_name)
+                if sub_mod == target_mod or (
+                    target_mod.startswith(String(sub_mod, "."))
+                    and imp.module_path.relative_level > 0
+                    and len(imp.module_path.components) == 0
+                ):
+                    if self._module_exists_anywhere(child_mod):
+                        var stub = self._register_module_stub(
+                            child_mod, item.alias_name
+                        )
+                        stub.is_wildcard_import = True
+                        out.append(stub^)
+                        return IndeterminateReason.NONE
+                    if sub_mod == target_mod:
+                        continue
+                var sub_id = self._intern_mod_name(sub_mod)
+                var src_sym = self.sym_interner.intern(item.source_name)
+                var ek = _resolve_export_key(sub_id, src_sym)
+                var s_res = db.fetch(ek, self)
+                if s_res.is_indeterminate():
+                    if (
+                        s_res.reason == IndeterminateReason.CYCLE
+                        or s_res.reason == IndeterminateReason.CANCELLED
+                        or s_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return s_res.reason
+                    continue
+                if case .some(cached) = self._export_cache.find(ek):
+                    for ci in range(len(cached)):
+                        if is_visible_in_scope(
+                            cached[ci], False, True, name_text
+                        ):
+                            var s = cached[ci].copy()
+                            s.name = name_sym
+                            s.is_wildcard_import = True
+                            out.append(s^)
+                if len(out) > 0:
+                    return IndeterminateReason.NONE
+
+        # Step 3: `import <sub_mod> [as <alias>]`.
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if imp.is_from or len(imp.items) == 0:
+                continue
+            var item = imp.items[0].copy()
+            if item.alias_name != name_text:
+                continue
+            var sub_mod: String
+            try:
+                sub_mod = resolve_relative_module_name(
+                    target_mod, is_package, imp.module_path
+                )
+            except:
+                continue
+            var stub_target = (
+                sub_mod if item.has_alias else item.source_name
+            )
+            if self._module_exists_anywhere(stub_target):
+                var stub = self._register_module_stub(
+                    stub_target, item.alias_name
+                )
+                stub.is_wildcard_import = True
+                out.append(stub^)
+                return IndeterminateReason.NONE
+
+        # Step 4: Nested wildcard `from <sub_mod> import *` with shared `visited_mods`.
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if not imp.is_from or not imp.is_wildcard:
+                continue
+            var sub_mod: String
+            try:
+                sub_mod = resolve_relative_module_name(
+                    target_mod, is_package, imp.module_path
+                )
+            except:
+                continue
+            if sub_mod == target_mod:
+                continue
+            var sub_r = self._resolve_wildcard_export(
+                db, sub_mod, name_sym, name_text, visited_mods, out
+            )
+            if (
+                sub_r == IndeterminateReason.CYCLE
+                or sub_r == IndeterminateReason.CANCELLED
+                or sub_r == IndeterminateReason.FUEL_EXHAUSTED
+            ):
+                return sub_r
+            if len(out) > 0:
+                return IndeterminateReason.NONE
+
+        return IndeterminateReason.NONE
+
+    # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1943 (completeModuleScope / importModuleExtensions)
+    # Collects all `__extension` decls declared directly in `target_mod` or
+    # transitively re-exported via `from ... import *` (`stopOnFirstHit = false`).
+    # Fetches only Tier-1 `_module_decls_key` to preserve cycle freedom.
+    def _collect_module_extensions(
+        mut self,
+        mut db: QueryDb,
+        target_mod: String,
+        mut visited_mods: Set[String],
+        mut out_exts: List[DeclId],
+    ) -> IndeterminateReason:
+        if target_mod in visited_mods:
+            return IndeterminateReason.NONE
+        visited_mods.add(target_mod)
+
+        var target_id = self._intern_mod_name(target_mod)
+        var md_res = db.fetch(_module_decls_key(target_id), self)
+        if md_res.is_indeterminate():
+            if (
+                md_res.reason == IndeterminateReason.CANCELLED
+                or md_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+            ):
+                return md_res.reason
+            return IndeterminateReason.NONE
+        if md_res.is_failed():
+            return IndeterminateReason.NONE
+
+        var is_package = False
+        if case .some(tscope) = self._module_decls.find(target_id):
+            is_package = tscope.is_package
+            for ex in range(len(tscope.extension_decls)):
+                out_exts.append(tscope.extension_decls[ex])
+
+        var imports = List[ParsedImport]()
+        if case .some(raw_imps) = self._module_imports.find(target_id):
+            imports = raw_imps.copy()
+
+        for i in range(len(imports)):
+            ref imp = imports[i]
+            if not imp.is_from or not imp.is_wildcard:
+                continue
+            var sub_mod: String
+            try:
+                sub_mod = resolve_relative_module_name(
+                    target_mod, is_package, imp.module_path
+                )
+            except:
+                continue
+            if sub_mod == target_mod:
+                continue
+            var sub_r = self._collect_module_extensions(
+                db, sub_mod, visited_mods, out_exts
+            )
+            if (
+                sub_r == IndeterminateReason.CANCELLED
+                or sub_r == IndeterminateReason.FUEL_EXHAUSTED
+            ):
+                return sub_r
+        return IndeterminateReason.NONE
 
     # upstream: Mojo/lib/MojoParser/DeclResolver.cpp:1506 (importWildcardDeclsFromModule)
     # Collects all non-internal public symbols exported by `target_mod` with a
@@ -1973,9 +2195,18 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         )
                         target_missing = True
                         break
-                    if case .some(tdecls) = self._module_decls.find(target_id):
-                        for ex in range(len(tdecls.extension_decls)):
-                            scope.add_extension_decl(tdecls.extension_decls[ex])
+                    var visited_exts = Set[String]()
+                    var w_exts = List[DeclId]()
+                    var ex_r = self._collect_module_extensions(
+                        db, target_mod, visited_exts, w_exts
+                    )
+                    if (
+                        ex_r == IndeterminateReason.CANCELLED
+                        or ex_r == IndeterminateReason.FUEL_EXHAUSTED
+                    ):
+                        return AnalysisResult[QueryPayload].indeterminate(ex_r)
+                    for ex in range(len(w_exts)):
+                        scope.add_extension_decl(w_exts[ex])
             if target_missing:
                 continue
 

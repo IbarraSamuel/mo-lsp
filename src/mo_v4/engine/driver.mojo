@@ -91,7 +91,7 @@ from perno.sched import ComputePool, compute_pool_config
 
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v3"
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v5"
 comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
 comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
 comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
@@ -534,7 +534,7 @@ def load_or_build_base_image(
             error_message="",
         )
 
-    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v3) write -> mmap.
+    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v5) write -> mmap.
     var t_build0 = perf_counter_ns()
     var built_path: String
     try:

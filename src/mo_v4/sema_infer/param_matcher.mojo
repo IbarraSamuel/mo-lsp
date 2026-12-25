@@ -1686,6 +1686,19 @@ def _match_param_type_impl(
         )
     cur_state = cur_state.with_active_key(key)
 
+    if (
+        not actual.is_valid()
+        or not expected.is_valid()
+        or Int(actual.raw) >= len(types.records)
+        or Int(expected.raw) >= len(types.records)
+    ):
+        var next_state = cur_state.without_active_key(key)
+        var new_diags = next_state.collect_diags_since(start_diags)
+        return TrialResult(
+            next_state^,
+            new_diags^,
+            MatchOutcome.indeterminate(IndeterminateReason.UPSTREAM_ERROR),
+        )
     var ar = types.records[Int(actual.raw)]
     var er = types.records[Int(expected.raw)]
 

@@ -4,7 +4,7 @@ from std.collections import ImmSpan, List
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import perf_counter_ns
 
-from mo_v4.base import CancelToken, SymId
+from mo_v4.base import CancelToken, INVALID_RAW_ID, SymId
 from mo_v4.core_ir import (
     CoreDeclKind,
     CoreOpKind,
@@ -538,6 +538,55 @@ def test_lower_real_std_mojoc() raises:
     var golden_out = posix_getenv("MO_V4_DUMP_GOLDEN_OUT")
     if golden_out.byte_length() > 0:
         write_base_image_golden_json(img, golden_out, source=std_path, mojo_version="1.3.0")
+
+    # Verify M2.1 CStringSpan/PyMethodDef origin precision in lowered BaseImage.
+    var saw_static_cstr = False
+    var saw_string_cstr = False
+    var saw_py_method_name = False
+    for di in range(img.decl_count()):
+        var dr_opt = img.decl_record(UInt32(di))
+        if not dr_opt:
+            continue
+        var dr = dr_opt.unsafe_value()
+        var fq = String(img.get_str(dr.qualified_name_sym))
+        if fq == "std.collections.string.string_span.StringSpan.as_c_string_span":
+            var rt = img.format_type(dr.return_type)
+            assert_equal(rt, "CStringSpan[ImmStaticOrigin]", rt)
+            saw_static_cstr = True
+        elif fq == "std.collections.string.string.String.as_c_string_span":
+            var rt = img.format_type(dr.return_type)
+            assert_true(rt != "CStringSpan[ImmStaticOrigin]", String("String.as_c_string_span collapsed: ", rt))
+            assert_true(rt != "CStringSpan", String("String.as_c_string_span erased params: ", rt))
+            saw_string_cstr = True
+        elif fq == "std.python._cpython.PyMethodDef":
+            var fs = img.decl_fields(dr.decl_id)
+            for fi in range(len(fs)):
+                if String(img.get_str(fs[fi].name_sym)) == "method_name":
+                    var ft = img.format_type(fs[fi].type_id)
+                    assert_equal(ft, "Optional[CStringSpan[ImmStaticOrigin]]", ft)
+                    saw_py_method_name = True
+    assert_true(saw_static_cstr, "expected StringSpan.as_c_string_span")
+    assert_true(saw_string_cstr, "expected String.as_c_string_span")
+    assert_true(saw_py_method_name, "expected PyMethodDef.method_name")
+
+    # Verify _format_core_type never emits empty `[]` (e.g. `StringLiteral[]`).
+    var empty_bracket_hits = 0
+    for di in range(img.decl_count()):
+        var dr_opt = img.decl_record(UInt32(di))
+        if not dr_opt:
+            continue
+        var dr = dr_opt.unsafe_value()
+        var ps = img.decl_params(dr.decl_id)
+        for pi in range(len(ps)):
+            if ps[pi].default_expr != INVALID_RAW_ID:
+                var ds = img.format_param_expr(ps[pi].default_expr)
+                if ds == "StringLiteral[]":
+                    empty_bracket_hits += 1
+        if dr.return_type != INVALID_RAW_ID:
+            if img.format_type(dr.return_type) == "StringLiteral[]":
+                empty_bracket_hits += 1
+    assert_equal(empty_bracket_hits, 0, "expected 0 StringLiteral[] hits in BaseImage")
+
     _ = posix_unlink(tmp_img)
 
 

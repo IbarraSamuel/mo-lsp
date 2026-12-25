@@ -43,7 +43,7 @@ from mo_v4.engine.driver import (
     _resolve_file_working_dir,
     _resolve_include_roots,
 )
-from mo_v4.mojoc_base import posix_getpid
+from mo_v4.mojoc_base import posix_getenv, posix_getpid
 from mo_v4.resolve import parse_imports_from_cst
 from mo_v4.syntax import (
     PARSE_FULL,
@@ -411,7 +411,7 @@ def test_base_image_cache_and_hello_world_timing() raises:
             "def main():\n    print(\"hello world\")\n",
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v3).
+        # 1. Cold build into fresh cache directory (schema mov4-base-v5).
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")
@@ -1518,6 +1518,27 @@ def test_sibling_isolation_relative_paths() raises:
     )
 
 
+def test_stdlib_unicode_cpython_no_declid_collision() raises:
+    var modular_dir = posix_getenv("MO_V4_MODULAR_DIR")
+    if modular_dir.byte_length() == 0:
+        modular_dir = String("/home/antigravity/deps/modular")
+    var stdlib_root = join(modular_dir, "Mojo/stdlib")
+    var uni_path = join(stdlib_root, "std/collections/string/_unicode_lookups.mojo")
+    var cp_path = join(stdlib_root, "std/python/_cpython.mojo")
+    if not exists(uni_path) or not exists(cp_path):
+        return
+    var args = List[String]()
+    args.append("-j")
+    args.append("1")
+    args.append("--output-format=json")
+    args.append("-I")
+    args.append(stdlib_root)
+    args.append(uni_path)
+    args.append(cp_path)
+    var out = run_cli_with_args(args)
+    assert_equal(out.exit_code, 0, out.stdout_text)
+
+
 def main() raises:
     var runner = TestRunner("cli_v4")
     runner.run("test_cli_flag_parsing", test_cli_flag_parsing)
@@ -1565,5 +1586,9 @@ def main() raises:
     runner.run(
         "test_sibling_isolation_relative_paths",
         test_sibling_isolation_relative_paths,
+    )
+    runner.run(
+        "test_stdlib_unicode_cpython_no_declid_collision",
+        test_stdlib_unicode_cpython_no_declid_collision,
     )
     runner.finish()

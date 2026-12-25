@@ -25,6 +25,7 @@ from mo_v4.syntax import (
     GreenHandle,
     GreenNodeData,
     GreenTokenData,
+    GreenTree,
     ImportStmt,
     PARSE_FULL,
     PARSE_LAZY_DECL,
@@ -1078,6 +1079,188 @@ def test_incremental_unbalanced_delim_reparse() raises:
     )
 
 
+def _count_stmt_lines_in_first_fn(tree: GreenTree) -> Int:
+    ref arena = tree.arena[]
+    for i in range(arena.node_child_count(tree.root)):
+        var ch = arena.node_child_at(tree.root, i)
+        if arena.child_kind(ch) == SyntaxKind.DECL_FUNC:
+            for j in range(arena.node_child_count(ch)):
+                var bch = arena.node_child_at(ch, j)
+                if arena.child_kind(bch) == SyntaxKind.BLOCK:
+                    var cnt = 0
+                    for k in range(arena.node_child_count(bch)):
+                        if (
+                            arena.child_kind(arena.node_child_at(bch, k))
+                            == SyntaxKind.STMT_LINE
+                        ):
+                            cnt += 1
+                    return cnt
+    return -1
+
+
+def _count_kind_in_first_fn(tree: GreenTree, kind: SyntaxKind) -> Int:
+    ref arena = tree.arena[]
+    for i in range(arena.node_child_count(tree.root)):
+        var ch = arena.node_child_at(tree.root, i)
+        if arena.child_kind(ch) == SyntaxKind.DECL_FUNC:
+            for j in range(arena.node_child_count(ch)):
+                var bch = arena.node_child_at(ch, j)
+                if arena.child_kind(bch) == SyntaxKind.BLOCK:
+                    var cnt = 0
+                    for k in range(arena.node_child_count(bch)):
+                        if arena.child_kind(arena.node_child_at(bch, k)) == kind:
+                            cnt += 1
+                    return cnt
+    return -1
+
+
+def _count_non_trivia_in_first_fn(tree: GreenTree) -> Int:
+    ref arena = tree.arena[]
+    for i in range(arena.node_child_count(tree.root)):
+        var ch = arena.node_child_at(tree.root, i)
+        if arena.child_kind(ch) == SyntaxKind.DECL_FUNC:
+            for j in range(arena.node_child_count(ch)):
+                var bch = arena.node_child_at(ch, j)
+                if arena.child_kind(bch) == SyntaxKind.BLOCK:
+                    var cnt = 0
+                    for k in range(arena.node_child_count(bch)):
+                        var ck = arena.child_kind(arena.node_child_at(bch, k))
+                        if ck != SyntaxKind.TRIVIA_GROUP:
+                            cnt += 1
+                    return cnt
+    return -1
+
+
+def test_multiline_return_continuation() raises:
+    # 1. Valid over-indented bare return operand (incl. comment line and `==`).
+    var s_val = "def f() -> Int:\n    return\n        17  # weird indent\n"
+    var t_val = parse_source(s_val, PARSE_FULL)
+    assert_true(t_val.render_bytes_eq(s_val), "multiline return lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_val), 1, "return + 17 must be 1 STMT_LINE")
+
+    var s_cmt_val = "def f() -> Int:\n    return\n    # note\n        17\n"
+    var t_cmt_val = parse_source(s_cmt_val, PARSE_FULL)
+    assert_true(t_cmt_val.render_bytes_eq(s_cmt_val), "comment+return lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_cmt_val), 1, "return + comment + 17 must be 1 STMT_LINE")
+
+    var s_eq = "def f(a: Int, b: Int) -> Bool:\n    return\n        a == b\n"
+    var t_eq = parse_source(s_eq, PARSE_FULL)
+    assert_true(t_eq.render_bytes_eq(s_eq), "return == lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_eq), 1, "return + a == b must be 1 STMT_LINE")
+
+    # 2. Negative guards: assignments, keywords, and non-over-indented lines stay separate.
+    var s_assign = "def f():\n    return\n    x = 1\n"
+    var t_assign = parse_source(s_assign, PARSE_FULL)
+    assert_true(t_assign.render_bytes_eq(s_assign), "return + assign lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_assign), 2, "return + x = 1 must be 2 STMT_LINEs")
+
+    var s_ind_assign = "def f():\n    return\n        x = 1\n"
+    var t_ind_assign = parse_source(s_ind_assign, PARSE_FULL)
+    assert_true(t_ind_assign.render_bytes_eq(s_ind_assign), "return + ind assign lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_ind_assign), 2, "return + overindented x = 1 must be 2 STMT_LINEs")
+
+    var s_kw = "def f():\n    return\n        return\n"
+    var t_kw = parse_source(s_kw, PARSE_FULL)
+    assert_true(t_kw.render_bytes_eq(s_kw), "return + return lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_kw), 2, "return + return must be 2 STMT_LINEs")
+
+    var s_cmt_sib = "def f():\n    return\n# col0 comment\n    foo()\n"
+    var t_cmt_sib = parse_source(s_cmt_sib, PARSE_FULL)
+    assert_true(t_cmt_sib.render_bytes_eq(s_cmt_sib), "return + cmt + sib lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_cmt_sib), 1, "sibling foo() at same indent stays outside")
+
+    # 3. Incremental reparse parity on edit changing `17` -> `42`.
+    var p17 = _find_sub(s_val, "17")
+    var r_edit = reparse_edit(t_val, s_val, p17, p17 + 2, "42")
+    var s_new = _apply_edit(s_val, p17, p17 + 2, "42")
+    var t_full = parse_source(s_new, PARSE_FULL)
+    assert_true(r_edit.tree.render_bytes_eq(s_new), "inc edit roundtrip")
+    assert_true(trees_equal(r_edit.tree, t_full), "inc edit != full parse")
+
+    # 4. Iteration 2 edge cases: reject := and x: Int, allow fn(Int) -> Int,
+    # and absorb multi-line trailing binary operator continuations.
+    var s_walrus = "def f():\n    return\n        x := 2\n"
+    var t_walrus = parse_source(s_walrus, PARSE_FULL)
+    assert_true(t_walrus.render_bytes_eq(s_walrus), "walrus lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_walrus), 2, "return + x := 2 must be 2 STMT_LINEs")
+
+    var s_ann = "def f():\n    return\n        x: Int\n"
+    var t_ann = parse_source(s_ann, PARSE_FULL)
+    assert_true(t_ann.render_bytes_eq(s_ann), "type ann lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_ann), 2, "return + x: Int must be 2 STMT_LINEs")
+
+    var s_fn_ty = "def f() -> type:\n    return\n        fn(Int) -> Int\n"
+    var t_fn_ty = parse_source(s_fn_ty, PARSE_FULL)
+    assert_true(t_fn_ty.render_bytes_eq(s_fn_ty), "fn type lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_fn_ty), 1, "return + fn(Int) -> Int must be 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_fn_ty, SyntaxKind.DECL_FUNC), 0, "fn(Int) -> Int must not emit DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_fn_ty), 1, "fn(Int) -> Int block must have 1 non-trivia child")
+    assert_equal(len(t_fn_ty.diagnostics[]), 0, "fn(Int) -> Int must emit 0 parse diagnostics")
+
+    var s_fn_sp_ty = "def f() -> type:\n    return\n        fn (Int) -> Int\n"
+    var t_fn_sp_ty = parse_source(s_fn_sp_ty, PARSE_FULL)
+    assert_true(t_fn_sp_ty.render_bytes_eq(s_fn_sp_ty), "fn space type lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_fn_sp_ty), 1, "return + fn (Int) -> Int must be 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_fn_sp_ty, SyntaxKind.DECL_FUNC), 0, "fn (Int) -> Int must not emit DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_fn_sp_ty), 1, "fn (Int) -> Int block must have 1 non-trivia child")
+    assert_equal(len(t_fn_sp_ty.diagnostics[]), 0, "fn (Int) -> Int must emit 0 parse diagnostics")
+
+    var s_def_ty = "def f() -> type:\n    return\n        def(Int) -> Int\n"
+    var t_def_ty = parse_source(s_def_ty, PARSE_FULL)
+    assert_true(t_def_ty.render_bytes_eq(s_def_ty), "def type lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_def_ty), 1, "return + def(Int) -> Int must be 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_def_ty, SyntaxKind.DECL_FUNC), 0, "def(Int) -> Int must not emit DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_def_ty), 1, "def(Int) -> Int block must have 1 non-trivia child")
+    assert_equal(len(t_def_ty.diagnostics[]), 0, "def(Int) -> Int must emit 0 parse diagnostics")
+
+    var s_gen_fn_ty = "def f() -> type:\n    return\n        fn[T: AnyType](T) -> T\n"
+    var t_gen_fn_ty = parse_source(s_gen_fn_ty, PARSE_FULL)
+    assert_true(t_gen_fn_ty.render_bytes_eq(s_gen_fn_ty), "generic fn type lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_gen_fn_ty), 1, "return + fn[T: AnyType](T) -> T must be 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_gen_fn_ty, SyntaxKind.DECL_FUNC), 0, "fn[T: AnyType](T) -> T must not emit DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_gen_fn_ty), 1, "fn[T: AnyType](T) -> T block must have 1 non-trivia child")
+    assert_equal(len(t_gen_fn_ty.diagnostics[]), 0, "fn[T: AnyType](T) -> T must emit 0 parse diagnostics")
+
+    var s_gen_def_ty = "def f() -> type:\n    return\n        def[T: AnyType](T) -> T\n"
+    var t_gen_def_ty = parse_source(s_gen_def_ty, PARSE_FULL)
+    assert_true(t_gen_def_ty.render_bytes_eq(s_gen_def_ty), "generic def type lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_gen_def_ty), 1, "return + def[T: AnyType](T) -> T must be 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_gen_def_ty, SyntaxKind.DECL_FUNC), 0, "def[T: AnyType](T) -> T must not emit DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_gen_def_ty), 1, "def[T: AnyType](T) -> T block must have 1 non-trivia child")
+    assert_equal(len(t_gen_def_ty.diagnostics[]), 0, "def[T: AnyType](T) -> T must emit 0 parse diagnostics")
+
+    var s_nested_fn = "def f():\n    return\n        fn foo():\n            pass\n"
+    var t_nested_fn = parse_source(s_nested_fn, PARSE_FULL)
+    assert_true(t_nested_fn.render_bytes_eq(s_nested_fn), "nested fn lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_nested_fn), 1, "return + fn foo(): must have 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_nested_fn, SyntaxKind.DECL_FUNC), 1, "fn foo(): must stay a DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_nested_fn), 2, "return + fn foo(): block must have 2 non-trivia children")
+    assert_equal(len(t_nested_fn.diagnostics[]), 0, "nested fn must emit 0 parse diagnostics")
+
+    var s_nested_def = "def f():\n    return\n        def foo():\n            pass\n"
+    var t_nested_def = parse_source(s_nested_def, PARSE_FULL)
+    assert_true(t_nested_def.render_bytes_eq(s_nested_def), "nested def lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_nested_def), 1, "return + def foo(): must have 1 STMT_LINE")
+    assert_equal(_count_kind_in_first_fn(t_nested_def, SyntaxKind.DECL_FUNC), 1, "def foo(): must stay a DECL_FUNC")
+    assert_equal(_count_non_trivia_in_first_fn(t_nested_def), 2, "return + def foo(): block must have 2 non-trivia children")
+    assert_equal(len(t_nested_def.diagnostics[]), 0, "nested def must emit 0 parse diagnostics")
+
+    var s_binop_ml = "def f() -> Int:\n    return\n        1 +\n            2\n"
+    var t_binop_ml = parse_source(s_binop_ml, PARSE_FULL)
+    assert_true(t_binop_ml.render_bytes_eq(s_binop_ml), "multiline binop lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_binop_ml), 1, "return + 1 +\\n 2 must be 1 STMT_LINE")
+    assert_equal(_count_non_trivia_in_first_fn(t_binop_ml), 1, "multiline binop block has 1 non-trivia child")
+    assert_equal(len(t_binop_ml.diagnostics[]), 0, "multiline binop must emit 0 parse diagnostics")
+
+    var s_binop_sib = "def f() -> Int:\n    return\n        1 +\n            2\n    var sib = 3\n"
+    var t_binop_sib = parse_source(s_binop_sib, PARSE_FULL)
+    assert_true(t_binop_sib.render_bytes_eq(s_binop_sib), "multiline binop + sib lossless")
+    assert_equal(_count_stmt_lines_in_first_fn(t_binop_sib), 1, "sibling after multiline binop stays separate")
+    assert_equal(_count_kind_in_first_fn(t_binop_sib, SyntaxKind.DECL_VAR), 1, "var sib = 3 must stay a DECL_VAR")
+    assert_equal(_count_non_trivia_in_first_fn(t_binop_sib), 2, "multiline binop + sib block has 2 non-trivia children")
+    assert_equal(len(t_binop_sib.diagnostics[]), 0, "multiline binop + sib must emit 0 parse diagnostics")
+
+
 def main() raises:
     var runner = TestRunner("test_cst")
     runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
@@ -1095,4 +1278,5 @@ def main() raises:
     runner.run("ast_views", test_ast_views)
     runner.run("expr_nesting_limit", test_expr_nesting_limit)
     runner.run("trailing_where_headers", test_trailing_where_headers)
+    runner.run("multiline_return_continuation", test_multiline_return_continuation)
     runner.finish()

@@ -91,7 +91,9 @@ from mo_v4.sema_overload import (
     OverloadCandidate,
     OverloadResolutionKind,
     resolve_overload_set,
+    resolve_overload_set_with_ctx,
 )
+from mo_v4.sema_traits import WhereClause, parse_where_clause
 from mo_v4.sig import (
     ArgSig,
     DeclSignature,
@@ -99,6 +101,7 @@ from mo_v4.sig import (
     PassingKind,
     SigMemoCache,
     StructLayout,
+    WhereClauseSig,
     build_decl_signature_from_cst,
     decl_signature_cached_idx,
     struct_layout_cached_idx,
@@ -264,6 +267,8 @@ struct _ExprVal(Copyable, Movable):
     var receiver_from_getattr: Bool
     var place_var_name: String
     var place_field_name: String
+    var tuple_elem_indet: List[Bool]
+    var has_foreign_mlir_origin: Bool
 
     def __init__(
         out self,
@@ -295,6 +300,8 @@ struct _ExprVal(Copyable, Movable):
         receiver_from_getattr: Bool = False,
         place_var_name: String = "",
         place_field_name: String = "",
+        var tuple_elem_indet: List[Bool] = List[Bool](),
+        has_foreign_mlir_origin: Bool = False,
     ):
         self.type_id = type_id
         self.type_name = type_name
@@ -324,6 +331,8 @@ struct _ExprVal(Copyable, Movable):
         self.receiver_from_getattr = receiver_from_getattr
         self.place_var_name = place_var_name
         self.place_field_name = place_field_name
+        self.tuple_elem_indet = tuple_elem_indet^
+        self.has_foreign_mlir_origin = has_foreign_mlir_origin
 
 
     @staticmethod
@@ -683,6 +692,8 @@ def _is_compiler_intrinsic(name: String) -> Bool:
         or name == "ImmutOrigin"
         or name == "AnyOrigin"
         or name == "StaticConstantOrigin"
+        or name == "ImmStaticOrigin"
+        or name == "MutStaticOrigin"
         or name == "MutAnyOrigin"
         or name == "ImmutAnyOrigin"
         or name == "MutExternalOrigin"
@@ -977,6 +988,44 @@ def _split_top_level_commas_into(
         out.append((seg_start, end))
 
 
+def _has_top_level_trailing_comma(
+    toks: List[_FlatTok], start: Int, end: Int
+) -> Bool:
+    """Return True iff the last non-empty top-level token in `[start, end)` is `,`."""
+    if start >= end:
+        return False
+    var depth = 0
+    var in_lambda_header = False
+    var last_was_comma = False
+    var saw_any = False
+    for i in range(start, end):
+        var k = toks[i].kind
+        if k.is_open_delim():
+            depth += 1
+            last_was_comma = False
+            saw_any = True
+        elif k.is_close_delim() and depth > 0:
+            depth -= 1
+            last_was_comma = False
+            saw_any = True
+        elif depth == 0:
+            if k == SyntaxKind.KW_LAMBDA:
+                in_lambda_header = True
+                last_was_comma = False
+                saw_any = True
+            elif k == SyntaxKind.COLON and in_lambda_header:
+                in_lambda_header = False
+                last_was_comma = False
+                saw_any = True
+            elif k == SyntaxKind.COMMA and not in_lambda_header:
+                last_was_comma = True
+                saw_any = True
+            else:
+                last_was_comma = False
+                saw_any = True
+    return saw_any and last_was_comma
+
+
 def _copy_tok_slice(
     toks: List[_FlatTok], start: Int, end: Int
 ) -> List[_FlatTok]:
@@ -1099,8 +1148,43 @@ def _binop_dunder_name(k: SyntaxKind) -> StaticString:
     return ""
 
 
+def _skip_quoted_str_bytes(bs: Span[UInt8, _], start: Int) -> Int:
+    """Skip a single- or triple-quoted string starting at `start`, returning the index after closing quotes (or `len(bs)`)."""
+    var n = len(bs)
+    var q = bs[start]
+    if start + 2 < n and bs[start + 1] == q and bs[start + 2] == q:
+        var i = start + 3
+        while i < n:
+            var c = bs[i]
+            if c == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if i + 2 < n and c == q and bs[i + 1] == q and bs[i + 2] == q:
+                return i + 3
+            i += 1
+        return n
+    var i = start + 1
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("\\")) and i + 1 < n:
+            i += 2
+            continue
+        if c == q:
+            return i + 1
+        i += 1
+    return n
+
+
+def _is_hex_digit_byte(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or (b >= UInt8(ord("a")) and b <= UInt8(ord("f")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("F")))
+    )
+
+
 def _parse_literal_value_type_name(val_text: String) -> String:
-    """Infer primitive type name from an exact literal `alias_value` string (e.g. `False`, `128`)."""
+    """Infer primitive type name from an exact standalone literal `alias_value` string."""
     var v = _trim(val_text)
     if v == "True" or v == "False":
         return String("Bool")
@@ -1110,34 +1194,960 @@ def _parse_literal_value_type_name(val_text: String) -> String:
     var n = len(bs)
     if n == 0:
         return String("")
-    if (bs[0] == UInt8(ord('"')) and bs[n - 1] == UInt8(ord('"'))) or (
-        bs[0] == UInt8(ord("'")) and bs[n - 1] == UInt8(ord("'"))
+    var qs = 0
+    if (
+        n >= 3
+        and (bs[0] == UInt8(ord("r")) or bs[0] == UInt8(ord("R")))
+        and (bs[1] == UInt8(ord('"')) or bs[1] == UInt8(ord("'")))
     ):
-        if n >= 2:
-            return String("StringLiteral")
+        qs = 1
+    if bs[qs] == UInt8(ord('"')) or bs[qs] == UInt8(ord("'")):
+        var q = bs[qs]
+        if qs + 5 < n and bs[qs + 1] == q and bs[qs + 2] == q:
+            var qi = qs + 3
+            while qi < n:
+                var c = bs[qi]
+                if c == UInt8(ord("\\")) and qi + 1 < n:
+                    qi += 2
+                    continue
+                if qi + 2 < n and c == q and bs[qi + 1] == q and bs[qi + 2] == q:
+                    return String("StringLiteral") if qi + 3 == n else String("")
+                qi += 1
+            return String("")
+        if qs + 1 < n:
+            var qi = qs + 1
+            while qi < n:
+                var c = bs[qi]
+                if c == UInt8(ord("\n")) or c == UInt8(ord("\r")):
+                    return String("")
+                if c == UInt8(ord("\\")) and qi + 1 < n:
+                    qi += 2
+                    continue
+                if c == q:
+                    return String("StringLiteral") if qi + 1 == n else String("")
+                qi += 1
+        return String("")
     var i = 0
     if bs[0] == UInt8(ord("-")) or bs[0] == UInt8(ord("+")):
         i = 1
     if i >= n:
         return String("")
+    if i + 1 < n and bs[i] == UInt8(ord("0")):
+        var pfx = bs[i + 1]
+        if pfx == UInt8(ord("x")) or pfx == UInt8(ord("X")):
+            var j = i + 2
+            var has_hex = False
+            while j < n:
+                var hb = bs[j]
+                if _is_hex_digit_byte(hb):
+                    has_hex = True
+                elif hb == UInt8(ord("_")) and has_hex:
+                    pass
+                else:
+                    return String("")
+                j += 1
+            return String("IntLiteral") if has_hex else String("")
+        if pfx == UInt8(ord("b")) or pfx == UInt8(ord("B")):
+            var j = i + 2
+            var has_bin = False
+            while j < n:
+                var bb = bs[j]
+                if bb == UInt8(ord("0")) or bb == UInt8(ord("1")):
+                    has_bin = True
+                elif bb == UInt8(ord("_")) and has_bin:
+                    pass
+                else:
+                    return String("")
+                j += 1
+            return String("IntLiteral") if has_bin else String("")
+        if pfx == UInt8(ord("o")) or pfx == UInt8(ord("O")):
+            var j = i + 2
+            var has_oct = False
+            while j < n:
+                var ob = bs[j]
+                if ob >= UInt8(ord("0")) and ob <= UInt8(ord("7")):
+                    has_oct = True
+                elif ob == UInt8(ord("_")) and has_oct:
+                    pass
+                else:
+                    return String("")
+                j += 1
+            return String("IntLiteral") if has_oct else String("")
     var has_digit = False
     var has_dot = False
+    var has_exp = False
+    var exp_has_digit = False
     while i < n:
         var b = bs[i]
         if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-            has_digit = True
-        elif b == UInt8(ord("_")):
+            if has_exp:
+                exp_has_digit = True
+            else:
+                has_digit = True
+        elif b == UInt8(ord("_")) and (exp_has_digit if has_exp else has_digit):
             pass
-        elif b == UInt8(ord(".")) and not has_dot:
+        elif b == UInt8(ord(".")) and not has_dot and not has_exp:
             has_dot = True
-        elif (b == UInt8(ord("x")) or b == UInt8(ord("X")) or b == UInt8(ord("b")) or b == UInt8(ord("B"))) and i == 1:
-            return String("IntLiteral")
+        elif (b == UInt8(ord("e")) or b == UInt8(ord("E"))) and not has_exp and has_digit:
+            has_exp = True
+            if i + 1 < n and (bs[i + 1] == UInt8(ord("+")) or bs[i + 1] == UInt8(ord("-"))):
+                i += 1
         else:
             return String("")
         i += 1
-    if not has_digit:
+    if not has_digit or (has_exp and not exp_has_digit):
         return String("")
-    return String("FloatLiteral") if has_dot else String("IntLiteral")
+    return String("FloatLiteral") if (has_dot or has_exp) else String("IntLiteral")
+
+
+def _strip_comments_str(raw: String) -> String:
+    """Strip `# ...` comments up to `\n`, preserving quoted strings (incl. triple quotes), raw strings, backticks, and newlines."""
+    if not ("#" in raw):
+        return raw
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var run_s = 0
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("`")):
+            i += 1
+            while i < n and bs[i] != UInt8(ord("`")):
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if c == UInt8(ord("#")):
+            if i > run_s:
+                out += String(raw[byte=run_s:i])
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            run_s = i
+            continue
+        i += 1
+    if run_s == 0:
+        return raw
+    if n > run_s:
+        out += String(raw[byte=run_s:n])
+    return out^
+
+
+def _is_balanced_wrapped_prefix(
+    s: String, prefix: String, open_b: UInt8, close_b: UInt8
+) -> Bool:
+    if not s.startswith(prefix):
+        return False
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var p_len = prefix.byte_length()
+    if n <= p_len or bs[n - 1] != close_b:
+        return False
+    var depth = 1
+    var i = p_len
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == open_b:
+            depth += 1
+        elif c == close_b:
+            depth -= 1
+            if depth == 0:
+                return i == n - 1
+        i += 1
+    return False
+
+
+def _norm_origin_ws(s: String) -> String:
+    """Strip outer parens and whitespace inside `[...]` / `(...)` for origin matching."""
+    var t = _strip_outer_parens(_norm_type_ws(s))
+    var bs = t.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var end_q = _skip_quoted_str_bytes(bs, i)
+            out += String(t[byte=i:end_q])
+            i = end_q
+            continue
+        if c == UInt8(ord(" ")) or c == UInt8(ord("\t")) or c == UInt8(ord("\r")) or c == UInt8(ord("\n")):
+            i += 1
+            continue
+        out += String(t[byte=i : i + 1])
+        i += 1
+    return out
+
+
+def _split_kw_assign(seg: String) -> Tuple[String, String, Bool]:
+    """Split a top-level `name = value` argument (ignoring `==`, `!=`, `<=`, `>=`, quotes, brackets)."""
+    var bs = seg.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif depth == 0 and c == UInt8(ord("=")):
+            var prev_cmp = i > 0 and (
+                bs[i - 1] == UInt8(ord("="))
+                or bs[i - 1] == UInt8(ord("!"))
+                or bs[i - 1] == UInt8(ord("<"))
+                or bs[i - 1] == UInt8(ord(">"))
+            )
+            var next_eq = i + 1 < n and bs[i + 1] == UInt8(ord("="))
+            if not prev_cmp and not next_eq:
+                var lhs = _trim(String(seg[byte=0:i]))
+                var rhs = _trim(String(seg[byte=i + 1 : n]))
+                if _is_ident_str_local(lhs):
+                    return (lhs, rhs, True)
+                return (String(""), String(""), False)
+            if next_eq:
+                i += 2
+                continue
+        i += 1
+    return (String(""), String(""), False)
+
+
+def _strip_kw_prefix(raw: String, kw_name: String) -> String:
+    var s = _strip_outer_parens(_norm_type_ws(raw))
+    var sp = _split_kw_assign(s)
+    if sp[2] and sp[0] == kw_name:
+        return _strip_outer_parens(_norm_type_ws(sp[1]))
+    return s
+
+
+def _strip_kw_prefix_keep_kw(raw: String, kw_name: String) -> String:
+    var s = _strip_outer_parens(_norm_type_ws_keep_kw(raw))
+    var sp = _split_kw_assign(s)
+    if sp[2] and sp[0] == kw_name:
+        return _strip_outer_parens(_norm_type_ws_keep_kw(sp[1]))
+    return s
+
+
+def _origin_mut_args(s_raw: String) -> Tuple[Bool, Bool, List[String], List[Bool]]:
+    """Return `(is_origin_sub, is_any_origin, mut_candidate_args, is_mut_kw)` preserving inner spaces."""
+    var s = _strip_outer_parens(_trim(s_raw))
+    var sbs = s.as_bytes()
+    var sn = len(sbs)
+    var is_any = False
+    var p_end: Int
+    if s.startswith("Origin"):
+        p_end = 6
+    elif s.startswith("AnyOrigin"):
+        p_end = 9
+        is_any = True
+    else:
+        return (False, False, List[String](), List[Bool]())
+    while p_end < sn and (
+        sbs[p_end] == UInt8(ord(" "))
+        or sbs[p_end] == UInt8(ord("\t"))
+        or sbs[p_end] == UInt8(ord("\r"))
+        or sbs[p_end] == UInt8(ord("\n"))
+    ):
+        p_end += 1
+    if p_end >= sn or sbs[p_end] != UInt8(ord("[")):
+        return (False, is_any, List[String](), List[Bool]())
+    var prefix = String(s[byte=0 : p_end + 1])
+    if not _is_balanced_wrapped_prefix(s, prefix, UInt8(ord("[")), UInt8(ord("]"))):
+        return (False, is_any, List[String](), List[Bool]())
+    var inner = _trim(String(s[byte=p_end + 1 : sn - 1]))
+    var out = List[String]()
+    var out_kw = List[Bool]()
+    if inner.byte_length() == 0:
+        return (True, is_any, out^, out_kw^)
+    var ibs = inner.as_bytes()
+    var in_n = len(ibs)
+    var depth = 0
+    var seg_s = 0
+    var has_mut_kw = False
+    var pos_args = List[String]()
+    var i = 0
+    while i <= in_n:
+        var at_end = i == in_n
+        var c = UInt8(ord(",")) if at_end else ibs[i]
+        if not at_end and c == UInt8(ord("#")):
+            while i < in_n and ibs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if not at_end and (c == UInt8(ord('"')) or c == UInt8(ord("'"))):
+            i = _skip_quoted_str_bytes(ibs, i)
+            continue
+        if not at_end:
+            if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
+                depth += 1
+            elif (c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}"))) and depth > 0:
+                depth -= 1
+        if (at_end or c == UInt8(ord(","))) and depth == 0:
+            var seg = _strip_outer_parens(_trim(String(inner[byte=seg_s:i])))
+            if seg.byte_length() > 0:
+                var eq_info = _split_kw_assign(seg)
+                if eq_info[2]:
+                    if eq_info[0] == "mut":
+                        has_mut_kw = True
+                        out.append(_strip_outer_parens(_trim(eq_info[1])))
+                        out_kw.append(True)
+                    else:
+                        # Retain unknown keyword args (e.g. `_mlir_origin=...`, `bad_kw=...`) to fail closed.
+                        out.append(seg)
+                        out_kw.append(True)
+                else:
+                    if is_any:
+                        out.append(seg)
+                        out_kw.append(False)
+                    else:
+                        # Retain all positional args so validation fails closed on extra args.
+                        pos_args.append(seg)
+            seg_s = i + 1
+        i += 1
+    for pi in range(len(pos_args)):
+        var pa = pos_args[pi]
+        # Skip a single `_` placeholder when an explicit `mut=` keyword argument is present.
+        if has_mut_kw and not is_any and pi == 0 and pa == "_":
+            continue
+        out.append(pa)
+        out_kw.append(False)
+    return (True, is_any, out^, out_kw^)
+
+
+def _is_mutable_origin_expr(raw: String) -> Bool:
+    var s = _norm_origin_ws(raw)
+    if (
+        s == "MutOrigin"
+        or s == "MutStaticOrigin"
+        or s == "MutAnyOrigin"
+        or s == "MutExternalOrigin"
+        or s == "MutUnsafeOrigin"
+    ):
+        return True
+    var margs = _origin_mut_args(raw)
+    if margs[0]:
+        for i in range(len(margs[2])):
+            var mn = _norm_origin_ws(margs[2][i])
+            if mn == "True" or mn == "Bool(True)":
+                return True
+    return False
+
+
+def _is_immutable_origin_expr(raw: String) -> Bool:
+    var s = _norm_origin_ws(raw)
+    if (
+        s == "ImmOrigin"
+        or s == "ImmStaticOrigin"
+        or s == "ImmAnyOrigin"
+        or s == "ImmExternalOrigin"
+        or s == "ImmUnsafeOrigin"
+        or s == "ImmutOrigin"
+        or s == "ImmutAnyOrigin"
+        or s == "ImmutExternalOrigin"
+        or s == "ImmutUnsafeOrigin"
+        or s == "StaticConstantOrigin"
+        or s == "StaticOrigin"
+        or s == "UnboundOrigin"
+        or s == "ExternalOrigin"
+    ):
+        return True
+    var margs = _origin_mut_args(raw)
+    if margs[0] and len(margs[2]) > 0 and (margs[1] or len(margs[2]) == 1):
+        var all_false = True
+        for i in range(len(margs[2])):
+            var mn = _norm_origin_ws(margs[2][i])
+            if mn != "False" and mn != "Bool(False)":
+                all_false = False
+                break
+        return all_false
+    return False
+
+
+def _is_exact_origin_atom(raw: String) -> Bool:
+    """Return True iff `raw` is a recognized stdlib origin spelling (never arbitrary types or literal `origin_of(123)`)."""
+    var s = _norm_origin_ws(raw)
+    if (
+        s == "origin"
+        or s == "_mlir_origin"
+        or _is_mutable_origin_expr(raw)
+        or _is_immutable_origin_expr(raw)
+    ):
+        return True
+    if _is_balanced_wrapped_prefix(s, String("origin_of("), UInt8(ord("(")), UInt8(ord(")"))):
+        var sbs = s.as_bytes()
+        var inner = _strip_outer_parens(String(s[byte=10 : len(sbs) - 1]))
+        if inner.byte_length() == 0 or _parse_literal_value_type_name(inner).byte_length() > 0:
+            return False
+        return True
+    return False
+
+
+def _is_ident_str_local(s: String) -> Bool:
+    var bs = s.as_bytes()
+    var n = len(bs)
+    if n == 0:
+        return False
+    var b0 = bs[0]
+    if not (
+        (b0 >= UInt8(ord("a")) and b0 <= UInt8(ord("z")))
+        or (b0 >= UInt8(ord("A")) and b0 <= UInt8(ord("Z")))
+        or b0 == UInt8(ord("_"))
+    ):
+        return False
+    for i in range(1, n):
+        if not _is_ident_byte_local(bs[i]):
+            return False
+    return True
+
+
+def _is_int_scalar_name_local(name: String) -> Bool:
+    return (
+        name == "Int"
+        or name == "UInt"
+        or name == "Int8"
+        or name == "Int16"
+        or name == "Int32"
+        or name == "Int64"
+        or name == "Int128"
+        or name == "Int256"
+        or name == "UInt8"
+        or name == "UInt16"
+        or name == "UInt32"
+        or name == "UInt64"
+        or name == "UInt128"
+        or name == "UInt256"
+        or name == "Byte"
+        or name == "c_int"
+        or name == "c_uint"
+        or name == "c_long"
+        or name == "c_ulong"
+        or name == "c_short"
+        or name == "c_ushort"
+        or name == "c_char"
+        or name == "c_size_t"
+        or name == "c_ssize_t"
+    )
+
+
+def _is_float_scalar_name_local(name: String) -> Bool:
+    return (
+        name == "Float16"
+        or name == "Float32"
+        or name == "Float64"
+        or name == "BFloat16"
+        or name == "c_float"
+        or name == "c_double"
+    )
+
+
+def _is_string_type_name_local(name: String) -> Bool:
+    return (
+        name == "StringLiteral"
+        or name == "String"
+        or name == "StaticString"
+        or name == "StringSlice"
+        or name == "StringSpan"
+    )
+
+
+def _is_builtin_bool_cmp_type(name: String) -> Bool:
+    var b = _strip_type_params(name)
+    return (
+        b == "Bool"
+        or b == "None"
+        or b == "IntLiteral"
+        or b == "FloatLiteral"
+        or b == "StringLiteral"
+        or b == "SIMD"
+        or b == "Scalar"
+        or _is_int_scalar_name_local(b)
+        or _is_float_scalar_name_local(b)
+        or _is_string_type_name_local(b)
+    )
+
+
+def _is_numeric_cmp_type(name: String) -> Bool:
+    var b = _strip_type_params(name)
+    return (
+        b == "IntLiteral"
+        or b == "FloatLiteral"
+        or b == "SIMD"
+        or b == "Scalar"
+        or _is_int_scalar_name_local(b)
+        or _is_float_scalar_name_local(b)
+    )
+
+
+def _bool_cmp_family_match(op_s: String, lt: String, rt: String) -> Bool:
+    if op_s == "and" or op_s == "or":
+        return _is_builtin_bool_cmp_type(lt) and _is_builtin_bool_cmp_type(rt)
+    if op_s == "is" or op_s == "is not":
+        return (
+            lt == "None"
+            or rt == "None"
+            or (_is_builtin_bool_cmp_type(lt) and _is_builtin_bool_cmp_type(rt))
+        )
+    if op_s == "in" or op_s == "not in":
+        return _is_string_type_name_local(lt) and _is_string_type_name_local(rt)
+    if lt == "Bool" and rt == "Bool":
+        return True
+    if _is_numeric_cmp_type(lt) and _is_numeric_cmp_type(rt):
+        return True
+    if _is_string_type_name_local(lt) and _is_string_type_name_local(rt):
+        return True
+    return False
+
+
+def _has_top_level_kw_for_str(s: String) -> Bool:
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif (
+            depth == 0
+            and i + 3 <= n
+            and (i == 0 or not _is_ident_byte_local(bs[i - 1]))
+            and (i + 3 == n or not _is_ident_byte_local(bs[i + 3]))
+            and String(s[byte=i : i + 3]) == "for"
+        ):
+            return True
+        i += 1
+    return False
+
+
+def _split_top_level_commas_expr_str(s: String) -> Tuple[List[String], Bool]:
+    """Split `s` on top-level commas (skipping comments, quotes, and brackets), returning `(parts, has_comma)`."""
+    var out = List[String]()
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var seg_s = 0
+    var has_comma = False
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif c == UInt8(ord(",")) and depth == 0:
+            has_comma = True
+            var part = _trim(String(s[byte=seg_s:i]))
+            if part.byte_length() > 0:
+                out.append(part)
+            seg_s = i + 1
+        i += 1
+    if has_comma:
+        var tail = _trim(String(s[byte=seg_s:n]))
+        if tail.byte_length() > 0:
+            out.append(tail)
+    return (out^, has_comma)
+
+
+def _split_top_level_ternary_str(s: String) -> Tuple[String, String, String, Bool]:
+    """Split top-level `true_expr if cond else false_expr` respecting comments, quotes, and nesting."""
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var if_pos = -1
+    var else_pos = -1
+    var if_depth = 0
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if (
+                i + 2 <= n
+                and (i == 0 or not _is_ident_byte_local(bs[i - 1]))
+                and (i + 2 == n or not _is_ident_byte_local(bs[i + 2]))
+                and String(s[byte=i : i + 2]) == "if"
+            ):
+                if if_pos < 0:
+                    if_pos = i
+                    if_depth = 0
+                else:
+                    if_depth += 1
+                i += 2
+                continue
+            if (
+                if_pos >= 0
+                and i + 4 <= n
+                and not _is_ident_byte_local(bs[i - 1])
+                and (i + 4 == n or not _is_ident_byte_local(bs[i + 4]))
+                and String(s[byte=i : i + 4]) == "else"
+            ):
+                if if_depth == 0:
+                    else_pos = i
+                    break
+                if_depth -= 1
+                i += 4
+                continue
+        i += 1
+    if if_pos > 0 and else_pos > if_pos + 2:
+        var t_part = _trim(String(s[byte=0:if_pos]))
+        var c_part = _trim(String(s[byte=if_pos + 2 : else_pos]))
+        var f_part = _trim(String(s[byte=else_pos + 4 : n]))
+        if t_part.byte_length() > 0 and c_part.byte_length() > 0 and f_part.byte_length() > 0:
+            return (t_part, c_part, f_part, True)
+    return (String(""), String(""), String(""), False)
+
+
+def _split_lowest_top_level_bool_or_cmp_op_str(s: String) -> Tuple[Int, Int, String]:
+    """Find the lowest-precedence top-level boolean/comparison operator outside comments, quotes, and brackets.
+
+    Precedence (lowest first): `or` (1), `and` (2), unary `not` (3), comparisons/`in`/`not in`/`is`/`is not` (4).
+    """
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var best_pos = -1
+    var best_len = 0
+    var best_prec = 999
+    var best_op = String("")
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            var op_len = 0
+            var op_prec = 999
+            var op_str = String("")
+            if i + 1 < n:
+                var c2 = bs[i + 1]
+                if (
+                    (c == UInt8(ord("=")) and c2 == UInt8(ord("=")))
+                    or (c == UInt8(ord("!")) and c2 == UInt8(ord("=")))
+                    or (c == UInt8(ord("<")) and c2 == UInt8(ord("=")))
+                    or (c == UInt8(ord(">")) and c2 == UInt8(ord("=")))
+                ):
+                    op_len = 2
+                    op_prec = 4
+                    op_str = String(s[byte=i : i + 2])
+                elif (c == UInt8(ord("<")) and c2 == UInt8(ord("<"))) or (
+                    c == UInt8(ord(">")) and c2 == UInt8(ord(">"))
+                ):
+                    i += 2
+                    continue
+            if op_len == 0 and (c == UInt8(ord("<")) or c == UInt8(ord(">"))):
+                op_len = 1
+                op_prec = 4
+                op_str = String(s[byte=i : i + 1])
+            if op_len == 0 and (i == 0 or not _is_ident_byte_local(bs[i - 1])):
+                if (
+                    i + 2 <= n
+                    and (i + 2 == n or not _is_ident_byte_local(bs[i + 2]))
+                    and String(s[byte=i : i + 2]) == "or"
+                ):
+                    op_len = 2
+                    op_prec = 1
+                    op_str = String("or")
+                elif (
+                    i + 3 <= n
+                    and (i + 3 == n or not _is_ident_byte_local(bs[i + 3]))
+                    and String(s[byte=i : i + 3]) == "and"
+                ):
+                    op_len = 3
+                    op_prec = 2
+                    op_str = String("and")
+                elif (
+                    i + 3 <= n
+                    and (i + 3 == n or not _is_ident_byte_local(bs[i + 3]))
+                    and String(s[byte=i : i + 3]) == "not"
+                ):
+                    var j = i + 3
+                    while j < n and (bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))):
+                        j += 1
+                    if (
+                        j > i + 3
+                        and j + 2 <= n
+                        and (j + 2 == n or not _is_ident_byte_local(bs[j + 2]))
+                        and String(s[byte=j : j + 2]) == "in"
+                    ):
+                        op_len = (j + 2) - i
+                        op_prec = 4
+                        op_str = String("not in")
+                    elif i == 0:
+                        op_len = 3
+                        op_prec = 3
+                        op_str = String("not")
+                elif (
+                    i + 2 <= n
+                    and (i + 2 == n or not _is_ident_byte_local(bs[i + 2]))
+                    and String(s[byte=i : i + 2]) == "is"
+                ):
+                    var j = i + 2
+                    while j < n and (bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))):
+                        j += 1
+                    if (
+                        j > i + 2
+                        and j + 3 <= n
+                        and (j + 3 == n or not _is_ident_byte_local(bs[j + 3]))
+                        and String(s[byte=j : j + 3]) == "not"
+                    ):
+                        op_len = (j + 3) - i
+                        op_prec = 4
+                        op_str = String("is not")
+                    else:
+                        op_len = 2
+                        op_prec = 4
+                        op_str = String("is")
+                elif (
+                    i + 2 <= n
+                    and (i + 2 == n or not _is_ident_byte_local(bs[i + 2]))
+                    and String(s[byte=i : i + 2]) == "in"
+                ):
+                    op_len = 2
+                    op_prec = 4
+                    op_str = String("in")
+            if op_len > 0:
+                if op_prec < best_prec or (op_prec == best_prec and op_prec != 3):
+                    best_pos = i
+                    best_len = op_len
+                    best_prec = op_prec
+                    best_op = op_str
+                i += op_len
+                continue
+        i += 1
+    return (best_pos, best_len, best_op)
+
+
+def _find_lowest_top_level_arith_op_str(s: String) -> Tuple[Int, Int, String]:
+    """Find the rightmost lowest-precedence top-level binary arithmetic/bitwise op outside comments, quotes, and brackets.
+
+    Returns `(pos, op_len, op_str)`, or `(-1, 0, \"\")`.
+    """
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var best_pos = -1
+    var best_len = 0
+    var best_prec = 999
+    var best_op = String("")
+    var i = 0
+    var prev_is_operand_end = False
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord(" ")) or c == UInt8(ord("\t")) or c == UInt8(ord("\r")) or c == UInt8(ord("\n")):
+            i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            prev_is_operand_end = True
+            continue
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+            prev_is_operand_end = False
+            i += 1
+            continue
+        if c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+            prev_is_operand_end = True
+            i += 1
+            continue
+        if depth == 0 and prev_is_operand_end:
+            var op_len = 0
+            var op_prec = 999
+            if c == UInt8(ord("|")):
+                op_len = 1
+                op_prec = 1
+            elif c == UInt8(ord("^")):
+                op_len = 1
+                op_prec = 2
+            elif c == UInt8(ord("&")):
+                op_len = 1
+                op_prec = 3
+            elif i + 1 < n and c == UInt8(ord("<")) and bs[i + 1] == UInt8(ord("<")):
+                op_len = 2
+                op_prec = 4
+            elif i + 1 < n and c == UInt8(ord(">")) and bs[i + 1] == UInt8(ord(">")):
+                op_len = 2
+                op_prec = 4
+            elif c == UInt8(ord("+")) or c == UInt8(ord("-")):
+                op_len = 1
+                op_prec = 5
+            elif i + 1 < n and c == UInt8(ord("/")) and bs[i + 1] == UInt8(ord("/")):
+                op_len = 2
+                op_prec = 6
+            elif i + 1 < n and c == UInt8(ord("*")) and bs[i + 1] == UInt8(ord("*")):
+                op_len = 2
+                op_prec = 7
+            elif c == UInt8(ord("*")) or c == UInt8(ord("/")) or c == UInt8(ord("%")):
+                op_len = 1
+                op_prec = 6
+            if op_len > 0:
+                if op_prec < best_prec or (op_prec == best_prec and op_prec != 7):
+                    best_pos = i
+                    best_len = op_len
+                    best_prec = op_prec
+                    best_op = String(s[byte=i : i + op_len])
+                i += op_len
+                prev_is_operand_end = False
+                continue
+        if _is_ident_byte_local(c):
+            while i < n and _is_ident_byte_local(bs[i]):
+                i += 1
+            prev_is_operand_end = True
+            continue
+        if (
+            c == UInt8(ord("."))
+            and prev_is_operand_end
+            and (
+                i + 1 == n
+                or (
+                    not _is_ident_byte_local(bs[i + 1])
+                    and bs[i + 1] != UInt8(ord("."))
+                )
+            )
+        ):
+            prev_is_operand_end = True
+            i += 1
+            continue
+        prev_is_operand_end = False
+        i += 1
+    return (best_pos, best_len, best_op)
+
+
+def _split_direct_call_str(s: String) -> Tuple[String, Bool]:
+    """If `s` is a direct call `callee(args)`, return `(callee, True)`."""
+    var bs = s.as_bytes()
+    var n = len(bs)
+    if n < 3 or bs[n - 1] != UInt8(ord(")")):
+        return (String(""), False)
+    var depth = 0
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif c == UInt8(ord("(")):
+            if depth == 0 and i > 0:
+                var inner_d = 1
+                var j = i + 1
+                while j < n:
+                    var cj = bs[j]
+                    if cj == UInt8(ord("#")):
+                        while j < n and bs[j] != UInt8(ord("\n")):
+                            j += 1
+                        continue
+                    if cj == UInt8(ord('"')) or cj == UInt8(ord("'")):
+                        j = _skip_quoted_str_bytes(bs, j)
+                        continue
+                    if cj == UInt8(ord("(")):
+                        inner_d += 1
+                    elif cj == UInt8(ord(")")):
+                        inner_d -= 1
+                        if inner_d == 0:
+                            if j == n - 1:
+                                var callee = _trim(String(s[byte=0:i]))
+                                if callee.byte_length() > 0:
+                                    return (callee, True)
+                            return (String(""), False)
+                    j += 1
+                return (String(""), False)
+            depth += 1
+        elif c == UInt8(ord(")")) and depth > 0:
+            depth -= 1
+        i += 1
+    return (String(""), False)
+
+
+def _materialize_literal_type_name(name: String) -> String:
+    """Materialize compile-time literal types to runtime defaults (including inside `Tuple[...]`)."""
+    if name == "IntLiteral":
+        return String("Int")
+    if name == "FloatLiteral":
+        return String("Float64")
+    if name == "StringLiteral" or (
+        name.byte_length() >= 14 and String(name[byte=0:14]) == "StringLiteral["
+    ):
+        return String("String")
+    if _strip_type_params(name) == "Tuple":
+        var args = _split_type_args_str(name)
+        if len(args) > 0:
+            var out = String("Tuple[")
+            var changed = False
+            for i in range(len(args)):
+                var m = _materialize_literal_type_name(args[i])
+                if m != args[i]:
+                    changed = True
+                if i > 0:
+                    out += ", "
+                out += m
+            if changed:
+                out += "]"
+                return out
+    return name
 
 
 def _join_tok_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> String:
@@ -1168,6 +2178,127 @@ def _join_tok_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> S
     return _trim(out)
 
 
+def _join_cond_text(arena: GreenArena, toks: List[_FlatTok], s: Int, e: Int) -> String:
+    """Format a boolean/constraint condition preserving spaces around keyword/comparison ops."""
+    var out = String("")
+    for i in range(s, e):
+        if i > s:
+            var prev_k = toks[i - 1].kind
+            var cur_k = toks[i].kind
+            var need_space = (
+                prev_k == SyntaxKind.COMMA
+                or prev_k == SyntaxKind.COLON
+                or prev_k == SyntaxKind.ARROW
+                or prev_k == SyntaxKind.KW_NOT
+                or prev_k == SyntaxKind.KW_AND
+                or prev_k == SyntaxKind.KW_OR
+                or prev_k == SyntaxKind.KW_IN
+                or prev_k == SyntaxKind.KW_IS
+                or prev_k == SyntaxKind.KW_IF
+                or prev_k == SyntaxKind.KW_ELSE
+                or prev_k == SyntaxKind.KW_WHERE
+                or prev_k == SyntaxKind.KW_FOR
+                or cur_k == SyntaxKind.KW_AND
+                or cur_k == SyntaxKind.KW_OR
+                or cur_k == SyntaxKind.KW_IN
+                or cur_k == SyntaxKind.KW_IS
+                or cur_k == SyntaxKind.KW_IF
+                or cur_k == SyntaxKind.KW_ELSE
+                or cur_k == SyntaxKind.KW_WHERE
+                or cur_k == SyntaxKind.KW_FOR
+                or cur_k == SyntaxKind.KW_NOT
+                or _is_comparison_op(prev_k)
+                or _is_comparison_op(cur_k)
+            )
+            if (
+                prev_k == SyntaxKind.L_PAREN
+                or prev_k == SyntaxKind.L_BRACKET
+                or prev_k == SyntaxKind.DOT
+                or cur_k == SyntaxKind.R_PAREN
+                or cur_k == SyntaxKind.R_BRACKET
+                or cur_k == SyntaxKind.L_PAREN
+                or cur_k == SyntaxKind.L_BRACKET
+                or cur_k == SyntaxKind.DOT
+                or cur_k == SyntaxKind.COMMA
+            ):
+                need_space = (
+                    prev_k == SyntaxKind.KW_NOT
+                    or prev_k == SyntaxKind.KW_AND
+                    or prev_k == SyntaxKind.KW_OR
+                    or prev_k == SyntaxKind.KW_IN
+                    or prev_k == SyntaxKind.KW_IS
+                    or prev_k == SyntaxKind.KW_IF
+                    or prev_k == SyntaxKind.KW_ELSE
+                    or prev_k == SyntaxKind.KW_WHERE
+                    or prev_k == SyntaxKind.COMMA
+                ) and cur_k == SyntaxKind.L_PAREN
+            if need_space:
+                out += " "
+        out += _strip_comments_str(_node_text(arena, toks[i].handle))
+    return _trim(out)
+
+
+def _all_child_types_valid(types: CoreTypeStore, ty: TypeId) -> Bool:
+    """Return True iff `ty` and all reachable child `TypeId`s are valid and in bounds.
+
+    Uses an iterative worklist with a `seen` cycle-detection set (no depth cap).
+    """
+    if not ty.is_valid():
+        return False
+    var stack = List[TypeId]()
+    var seen = Set[UInt32]()
+    stack.append(ty)
+    while len(stack) > 0:
+        var cur = stack.pop()
+        if not cur.is_valid():
+            return False
+        if cur.raw in seen:
+            continue
+        if Int(cur.raw) >= len(types.records):
+            return False
+        seen.add(cur.raw)
+        var r = types.records[Int(cur.raw)]
+        var k = r.kind
+        if (
+            k == CoreTypeKind.TUPLE
+            or k == CoreTypeKind.STRUCT
+            or k == CoreTypeKind.TRAIT
+            or k == CoreTypeKind.UNION
+            or k == CoreTypeKind.ENUM
+            or k == CoreTypeKind.ALIAS_REF
+            or k == CoreTypeKind.FN
+            or k == CoreTypeKind.MODULE
+            or k == CoreTypeKind.TYPE_PARAM
+            or k == CoreTypeKind.REF_PACK
+        ):
+            var cs = Int(r.child_start)
+            for i in range(Int(r.child_count)):
+                if cs + i < 0 or cs + i >= len(types.children):
+                    return False
+                var ch = types.children[cs + i]
+                if not ch.is_valid():
+                    return False
+                if not (ch.raw in seen):
+                    stack.append(ch)
+        if (
+            k == CoreTypeKind.LIST_TYPE
+            or k == CoreTypeKind.ARRAY
+            or k == CoreTypeKind.POINTER
+            or k == CoreTypeKind.REF
+            or k == CoreTypeKind.META_TYPE
+            or k == CoreTypeKind.VARIADIC_PACK
+            or k == CoreTypeKind.FN
+            or k == CoreTypeKind.ALIAS_REF
+            or k == CoreTypeKind.SIMD
+        ) and r.primary_type != INVALID_RAW_ID:
+            var pt = TypeId(r.primary_type)
+            if not pt.is_valid():
+                return False
+            if not (pt.raw in seen):
+                stack.append(pt)
+    return True
+
+
 def _is_mlir_intrinsic_name(name: String) -> Bool:
     return (
         name == "__mlir_op"
@@ -1181,38 +2312,8 @@ def _is_mlir_intrinsic_name(name: String) -> Bool:
 
 
 def _strip_outer_parens(name: String) -> String:
-    """Strip trailing `# ...` comments and balanced outer parentheses `(...)` from a type display string."""
-    var raw = name
-    if "#" in raw:
-        var rbs = raw.as_bytes()
-        var in_sq = False
-        var in_dq = False
-        var in_bt = False
-        var in_comment = False
-        var cleaned = String("")
-        var run_start = 0
-        for i in range(len(rbs)):
-            var c = rbs[i]
-            if in_comment:
-                if c == UInt8(ord("\n")):
-                    in_comment = False
-                    run_start = i
-                continue
-            if c == UInt8(ord("\\")) and (in_sq or in_dq) and i + 1 < len(rbs):
-                continue
-            if c == UInt8(ord("'")) and not in_dq and not in_bt:
-                in_sq = not in_sq
-            elif c == UInt8(ord("\"")) and not in_sq and not in_bt:
-                in_dq = not in_dq
-            elif c == UInt8(ord("`")) and not in_sq and not in_dq:
-                in_bt = not in_bt
-            elif c == UInt8(ord("#")) and not in_sq and not in_dq and not in_bt:
-                if i > run_start:
-                    cleaned += String(raw[byte=run_start:i])
-                in_comment = True
-        if not in_comment and len(rbs) > run_start:
-            cleaned += String(raw[byte=run_start : len(rbs)])
-        raw = cleaned^
+    """Strip `# ...` comments and balanced outer parentheses `(...)` from a type display string."""
+    var raw = _strip_comments_str(name)
     var cur = _trim(raw)
     while cur.byte_length() >= 2:
         var bs = cur.as_bytes()
@@ -1269,11 +2370,19 @@ def _split_type_args_str(raw_type: String) -> List[String]:
     var n = len(bs)
     var lb = -1
     var d0 = 0
-    for i in range(n):
-        var c = bs[i]
+    var i0 = 0
+    while i0 < n:
+        var c = bs[i0]
+        if c == UInt8(ord("#")):
+            while i0 < n and bs[i0] != UInt8(ord("\n")):
+                i0 += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i0 = _skip_quoted_str_bytes(bs, i0)
+            continue
         if c == UInt8(ord("[")):
             if d0 == 0:
-                lb = i
+                lb = i0
                 break
             d0 += 1
         elif c == UInt8(ord("(")) or c == UInt8(ord("{")):
@@ -1281,12 +2390,23 @@ def _split_type_args_str(raw_type: String) -> List[String]:
         elif c == UInt8(ord(")")) or c == UInt8(ord("}")) or c == UInt8(ord("]")):
             if d0 > 0:
                 d0 -= 1
+        i0 += 1
     if lb < 0 or n <= lb + 1 or bs[n - 1] != UInt8(ord("]")):
         return out^
     var depth = 0
     var seg_s = lb + 1
-    for i in range(lb + 1, n - 1):
+    var i = lb + 1
+    while i < n - 1:
         var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n - 1 and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            if i > n - 1:
+                i = n - 1
+            continue
         if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
             depth += 1
         elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
@@ -1297,11 +2417,39 @@ def _split_type_args_str(raw_type: String) -> List[String]:
             if part.byte_length() > 0:
                 out.append(part)
             seg_s = i + 1
+        i += 1
     if seg_s < n - 1:
         var last = _trim(StringSpan(unsafe_from_utf8=bs[seg_s : n - 1]))
         if last.byte_length() > 0:
             out.append(last)
     return out^
+
+
+def _has_balanced_brackets_after_head(raw_type: String) -> Bool:
+    """Return True if `raw_type` has a balanced top-level `[...]` argument list (incl. empty `[]`)."""
+    var s = _strip_outer_parens(raw_type)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var lb = -1
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_str_bytes(bs, i)
+            continue
+        if c == UInt8(ord("[")):
+            lb = i
+            break
+        i += 1
+    if lb <= 0 or n <= lb + 1 or bs[n - 1] != UInt8(ord("]")):
+        return False
+    return _is_balanced_wrapped_prefix(
+        s, String(s[byte=0 : lb + 1]), UInt8(ord("[")), UInt8(ord("]"))
+    )
 
 
 def _unwrap_metatype_wrapper(raw_expr: String) -> String:
@@ -1427,6 +2575,19 @@ def _resolve_alias_target_step_decl(
     ref so = sig_cache.sig_entries[s_idx_cache].value.value()
     if so.kind != CoreDeclKind.ALIAS:
         return (String(""), DeclId.INVALID)
+    if so.alias_type.byte_length() > 0:
+        var at = _unwrap_metatype_wrapper(so.alias_type)
+        var at_base = _strip_type_params(at)
+        if (
+            at != so.name
+            and (
+                at_base == "Bool"
+                or _is_concrete_scalar_type_name(at_base)
+                or at_base == "String"
+                or at_base == "StaticString"
+            )
+        ):
+            return (at, DeclId.INVALID)
     if so.alias_value.byte_length() > 0:
         var av = _unwrap_metatype_wrapper(so.alias_value)
         if av != so.name:
@@ -1517,40 +2678,38 @@ def _base_alias_declared_type(mut ctx: ResolverContext, decl_id: DeclId) -> Stri
                         match_idx = ii
                         break
             if match_idx >= 0:
-                var start_off = Int(it.items[match_idx].anchor_rel_offset)
-                var ft_opt = ctx.state.vfs.read(fid)
-                if ft_opt:
-                    var src_arc = ft_opt.value()
-                    ref src = src_arc.get().text()
-                    var sb = src.as_bytes()
-                    var n = len(sb)
-                    if start_off >= 0 and start_off < n:
-                        var limit = min(n, start_off + 512)
-                        var d = 0
-                        var eq_p = -1
-                        var col_p = -1
-                        for si in range(start_off, limit):
-                            var b = sb[si]
-                            if b == UInt8(ord("[")) or b == UInt8(ord("(")) or b == UInt8(ord("{")):
-                                d += 1
-                            elif (b == UInt8(ord("]")) or b == UInt8(ord(")")) or b == UInt8(ord("}"))) and d > 0:
-                                d -= 1
-                            elif d == 0:
-                                if b == UInt8(ord("=")):
-                                    eq_p = si
-                                    break
-                                elif b == UInt8(ord(":")):
-                                    col_p = si
-                                elif b == UInt8(ord("\n")):
-                                    break
-                        if col_p >= 0 and eq_p > col_p + 1:
-                            return _trim(String(src[byte=col_p + 1 : eq_p]))
+                if case .some(ref gt) = ctx.state._green_trees.find(fid):
+                    var hdr_opt = _find_child(
+                        gt.arena[],
+                        it.items[match_idx].node_handle,
+                        SyntaxKind.HEADER,
+                    )
+                    if case .some(hp) = hdr_opt:
+                        var stoks = List[_FlatTok]()
+                        _collect_leaf_non_trivia(
+                            gt.arena[], hp[0], UInt32(0), stoks, True
+                        )
+                        var eq_i = _find_top_level_tok(
+                            stoks, 0, len(stoks), SyntaxKind.EQUAL
+                        )
+                        var limit = eq_i if eq_i >= 0 else len(stoks)
+                        var col_i = _find_top_level_tok(
+                            stoks, 0, limit, SyntaxKind.COLON
+                        )
+                        if col_i >= 0 and col_i + 1 < limit:
+                            return _trim(
+                                _join_tok_text(
+                                    gt.arena[], stoks, col_i + 1, limit
+                                )
+                            )
+                return String("")
     _ = mod_name
     return String("")
 
 
-def _norm_type_ws(s: String) -> String:
+def _norm_type_ws(raw_s: String) -> String:
     """Collapse ASCII whitespace and trailing commas inside `[...]` for type equality checks."""
+    var s = _strip_comments_str(raw_s)
     var bs = s.as_bytes()
     var n = len(bs)
     var out = String("")
@@ -1582,6 +2741,60 @@ def _norm_type_ws(s: String) -> String:
             run_start = i + 1
     if run_start < n:
         out += String(s[byte=run_start:n])
+    return out^
+
+
+def _norm_type_ws_keep_kw(raw_s: String) -> String:
+    """Collapse ASCII whitespace inside types while stripping comments, preserving quoted strings, and keeping one space between adjacent identifier/capture tokens."""
+    var s = _strip_comments_str(raw_s)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    var last_was_ident = False
+    var pending_ws = False
+    while i < n:
+        var b = bs[i]
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            var eq = _skip_quoted_str_bytes(bs, i)
+            if pending_ws and last_was_ident:
+                out += " "
+            pending_ws = False
+            out += String(s[byte=i:eq])
+            last_was_ident = False
+            i = eq
+            continue
+        if (
+            b == UInt8(ord(" "))
+            or b == UInt8(ord("\t"))
+            or b == UInt8(ord("\n"))
+            or b == UInt8(ord("\r"))
+        ):
+            pending_ws = out.byte_length() > 0
+            i += 1
+            continue
+        if b == UInt8(ord(",")):
+            var j = i + 1
+            while j < n and (
+                bs[j] == UInt8(ord(" "))
+                or bs[j] == UInt8(ord("\t"))
+                or bs[j] == UInt8(ord("\n"))
+                or bs[j] == UInt8(ord("\r"))
+            ):
+                j += 1
+            if j < n and (bs[j] == UInt8(ord("]")) or bs[j] == UInt8(ord(")"))):
+                pending_ws = False
+                i += 1
+                continue
+        var cur_is_ident = (
+            _is_ident_byte_local(b) or b == UInt8(2) or b == UInt8(3)
+        )
+        if pending_ws and last_was_ident and cur_is_ident:
+            out += " "
+        pending_ws = False
+        out += String(s[byte=i : i + 1])
+        last_was_ident = cur_is_ident
+        i += 1
     return out^
 
 
@@ -1703,7 +2916,7 @@ def _extract_header_return_type(
                         break
                     re += 1
                 if re > rs:
-                    return (True, _join_tok_text(arena, toks, rs, re))
+                    return (True, _join_cond_text(arena, toks, rs, re))
                 return (False, String(""))
         i += 1
     return (False, String(""))
@@ -1933,6 +3146,53 @@ def _parse_param_entries_from_slice(
         out.append(
             (pname, ty_str, toks[s].abs_start, toks[s].abs_end - toks[s].abs_start)
         )
+    return out^
+
+
+def _extract_header_ref_origins(
+    arena: GreenArena, decl_handle: GreenHandle
+) -> Dict[String, String]:
+    """Extract `{arg_name: origin_expr}` for `ref [origin_expr] arg: Type` parameters in a `DECL_FUNC` header."""
+    var out = Dict[String, String]()
+    var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_opt:
+        return out^
+    var toks = List[_FlatTok]()
+    _collect_leaf_non_trivia(arena, hdr_opt.value()[0], hdr_opt.value()[1], toks, True)
+    var n = len(toks)
+    var i = 0
+    while i < n and (
+        toks[i].kind == SyntaxKind.KW_DEF
+        or toks[i].kind == SyntaxKind.KW_FN
+        or toks[i].kind == SyntaxKind.KW_ASYNC
+    ):
+        i += 1
+    if i < n and _is_ident_token_kind(toks[i].kind):
+        i += 1
+    if i < n and toks[i].kind == SyntaxKind.L_BRACKET:
+        var cb = _find_matching_delim(toks, i, n)
+        if cb > i:
+            i = cb + 1
+    if i < n and toks[i].kind == SyntaxKind.L_BRACE:
+        var cc = _find_matching_delim(toks, i, n)
+        if cc >= 0:
+            i = cc + 1
+    if i >= n or toks[i].kind != SyntaxKind.L_PAREN:
+        return out^
+    var cp = _find_matching_delim(toks, i, n)
+    if cp <= i:
+        return out^
+    var segs = _split_top_level_commas(toks, i + 1, cp)
+    for si in range(len(segs)):
+        var s = segs[si][0]
+        var e = segs[si][1]
+        if s + 2 < e and toks[s].kind == SyntaxKind.KW_REF and toks[s + 1].kind == SyntaxKind.L_BRACKET:
+            var rb = _find_matching_delim(toks, s + 1, e)
+            if rb > s + 1 and rb + 1 < e and _is_ident_token_kind(toks[rb + 1].kind):
+                var orig_s = _join_cond_text(arena, toks, s + 2, rb)
+                var anm = _strip_backticks(_node_text(arena, toks[rb + 1].handle))
+                if anm.byte_length() > 0 and orig_s.byte_length() > 0:
+                    out[anm] = orig_s
     return out^
 
 
@@ -2258,7 +3518,12 @@ def _detect_linear_trait_clause(
         if k == SyntaxKind.KW_NOT and i + 1 < end:
             if _is_ident_token_kind(htoks[i + 1].kind) and _node_text(arena, htoks[i + 1].handle) == "Deinitable":
                 is_linear = True
-                if i + 3 < end and htoks[i + 2].kind == SyntaxKind.KW_ELSE and htoks[i + 3].kind.is_string_literal():
+                if (
+                    i + 3 < end
+                    and htoks[i + 2].kind == SyntaxKind.KW_ELSE
+                    and htoks[i + 3].kind.is_string_literal()
+                    and htoks[i + 3].kind != SyntaxKind.TOK_TSTRING
+                ):
                     custom_msg = Optional(_strip_string_literal_value(_node_text(arena, htoks[i + 3].handle)))
                 break
         if _is_ident_token_kind(k) and _node_text(arena, htoks[i].handle) == "Deinitable":
@@ -2268,7 +3533,12 @@ def _detect_linear_trait_clause(
                 and _node_text(arena, htoks[i + 2].handle) == "False"
             ):
                 is_linear = True
-                if i + 4 < end and htoks[i + 3].kind == SyntaxKind.KW_ELSE and htoks[i + 4].kind.is_string_literal():
+                if (
+                    i + 4 < end
+                    and htoks[i + 3].kind == SyntaxKind.KW_ELSE
+                    and htoks[i + 4].kind.is_string_literal()
+                    and htoks[i + 4].kind != SyntaxKind.TOK_TSTRING
+                ):
                     custom_msg = Optional(_strip_string_literal_value(_node_text(arena, htoks[i + 4].handle)))
                 break
         i += 1
@@ -2590,6 +3860,27 @@ struct _TopLevelTypeInfo(Copyable, Movable):
         self.deferred_diags = deferred_diags.copy()
 
 
+comptime _ORIG_SCOPE_BODY: UInt8 = 0
+comptime _ORIG_SCOPE_HEADER: UInt8 = 1
+comptime _ORIG_SCOPE_FILE: UInt8 = 2
+
+
+struct _FileComptimeAliasInfo(Copyable, Movable):
+    var decl_type: String
+    var raw_rhs: String
+    var is_parametric: Bool
+
+    def __init__(
+        out self,
+        decl_type: String,
+        raw_rhs: String,
+        is_parametric: Bool,
+    ):
+        self.decl_type = decl_type
+        self.raw_rhs = raw_rhs
+        self.is_parametric = is_parametric
+
+
 struct FileSemaTables(Copyable, Movable):
     """Reusable Pass-1 per-file semantic tables & resolver caches.
 
@@ -2612,6 +3903,9 @@ struct FileSemaTables(Copyable, Movable):
     var local_alias_targets: Dict[String, String]
     var local_struct_traits: Dict[String, List[String]]
     var file_scope_symbols: Dict[String, LocalBinding]
+    var file_comptime_aliases: Dict[String, _FileComptimeAliasInfo]
+    var unresolved_import_syms: Set[String]
+    var file_alias_rhs_names: Dict[String, String]
     var enum_infos: Dict[String, _EnumOrUnionInfo]
     var top_level_fn_sigs: Dict[UInt32, DeclSignature]
     var top_level_type_infos: Dict[UInt32, _TopLevelTypeInfo]
@@ -2648,6 +3942,9 @@ struct FileSemaTables(Copyable, Movable):
         self.local_alias_targets = Dict[String, String]()
         self.local_struct_traits = Dict[String, List[String]]()
         self.file_scope_symbols = Dict[String, LocalBinding]()
+        self.file_comptime_aliases = Dict[String, _FileComptimeAliasInfo]()
+        self.unresolved_import_syms = Set[String]()
+        self.file_alias_rhs_names = Dict[String, String]()
         self.enum_infos = Dict[String, _EnumOrUnionInfo]()
         self.top_level_fn_sigs = Dict[UInt32, DeclSignature]()
         self.top_level_type_infos = Dict[UInt32, _TopLevelTypeInfo]()
@@ -2831,6 +4128,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var _expr_ir_arg_idxs_pool: List[List[Int]]
     var _expr_ir_arg_xfers_pool: List[List[Bool]]
     var _expr_type_ids_pool: List[List[TypeId]]
+    var _expr_tup_indet_pool: List[List[Bool]]
     var _expr_unary_pool: List[List[Tuple[Bool, UInt32]]]
     var _expr_tok_used: Int
     var _expr_segs_used: Int
@@ -2839,6 +4137,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var _expr_ir_arg_idxs_used: Int
     var _expr_ir_arg_xfers_used: Int
     var _expr_type_ids_used: Int
+    var _expr_tup_indet_used: Int
     var _expr_unary_used: Int
     var _overlay_enum_infos: Dict[String, _EnumOrUnionInfo]
     var _overlay_decorators: Dict[String, DecoratorInfo]
@@ -2848,6 +4147,13 @@ struct _BodyChecker(Deinitable, not Movable):
     var _overlay_alias_targets: Dict[String, String]
     var _overlay_struct_traits: Dict[String, List[String]]
     var _overlay_file_scope_symbols: Dict[String, LocalBinding]
+    var _overlay_unresolved_import_syms: Set[String]
+    var _overlay_file_alias_rhs_names: Dict[String, String]
+    var _unresolved_local_import_idxs: Set[Int]
+    var _local_tup_indet: Dict[Int, List[Bool]]
+    var _local_ct_bool_vals: Dict[Int, String]
+    var _local_ct_alias_vals: Dict[Int, String]
+    var _local_ref_origins: Dict[Int, String]
     var _mutate_tables: Bool
     var _collect_deferred_type_diags: Bool
     var _lowered_callee_decls: Dict[String, DeclId]
@@ -2866,6 +4172,8 @@ struct _BodyChecker(Deinitable, not Movable):
     var _ref_def_ops: Dict[UInt32, OpId]
     var _cur_field_allow_legacy_any_origin: Bool
     var _fn_has_comptime_intrinsic: Bool
+    var _active_assumptions: List[WhereClause]
+    var _scope_assumption_lens: List[Int]
 
     def __init__(
         out self,
@@ -2914,6 +4222,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_ir_arg_idxs_pool = List[List[Int]]()
         self._expr_ir_arg_xfers_pool = List[List[Bool]]()
         self._expr_type_ids_pool = List[List[TypeId]]()
+        self._expr_tup_indet_pool = List[List[Bool]]()
         self._expr_unary_pool = List[List[Tuple[Bool, UInt32]]]()
         self._expr_tok_used = 0
         self._expr_segs_used = 0
@@ -2922,6 +4231,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_ir_arg_idxs_used = 0
         self._expr_ir_arg_xfers_used = 0
         self._expr_type_ids_used = 0
+        self._expr_tup_indet_used = 0
         self._expr_unary_used = 0
         self._overlay_enum_infos = Dict[String, _EnumOrUnionInfo]()
         self._overlay_decorators = Dict[String, DecoratorInfo]()
@@ -2931,6 +4241,13 @@ struct _BodyChecker(Deinitable, not Movable):
         self._overlay_alias_targets = Dict[String, String]()
         self._overlay_struct_traits = Dict[String, List[String]]()
         self._overlay_file_scope_symbols = Dict[String, LocalBinding]()
+        self._overlay_unresolved_import_syms = Set[String]()
+        self._overlay_file_alias_rhs_names = Dict[String, String]()
+        self._unresolved_local_import_idxs = Set[Int]()
+        self._local_tup_indet = Dict[Int, List[Bool]]()
+        self._local_ct_bool_vals = Dict[Int, String]()
+        self._local_ct_alias_vals = Dict[Int, String]()
+        self._local_ref_origins = Dict[Int, String]()
         self._mutate_tables = mutate_tables
         self._collect_deferred_type_diags = collect_deferred_type_diags
         self._lowered_callee_decls = Dict[String, DeclId]()
@@ -2949,6 +4266,8 @@ struct _BodyChecker(Deinitable, not Movable):
         self._ref_def_ops = Dict[UInt32, OpId]()
         self._cur_field_allow_legacy_any_origin = False
         self._fn_has_comptime_intrinsic = False
+        self._active_assumptions = List[WhereClause]()
+        self._scope_assumption_lens = List[Int]()
 
     def _rewrite_ref_to_decl_ref(mut self, vid: ValueId):
         if not vid.is_valid():
@@ -3073,10 +4392,15 @@ struct _BodyChecker(Deinitable, not Movable):
     def _push_scope(mut self):
         var d = UInt32(len(self.scopes))
         self.scopes.append(_ScopeFrame(d))
+        self._scope_assumption_lens.append(len(self._active_assumptions))
 
     def _pop_scope(mut self):
         if len(self.scopes) > 1:
             _ = self.scopes.pop()
+            if len(self._scope_assumption_lens) > 0:
+                var target_len = self._scope_assumption_lens.pop()
+                while len(self._active_assumptions) > target_len:
+                    _ = self._active_assumptions.pop()
 
     def _bind_local(
         mut self,
@@ -3179,6 +4503,65 @@ struct _BodyChecker(Deinitable, not Movable):
             self.tables_ptr[].file_scope_symbols[name] = owned_binding.copy()
         else:
             self._overlay_file_scope_symbols[name] = owned_binding.copy()
+
+    def _set_file_sym_unresolved(mut self, name: String, is_unres: Bool):
+        if self._mutate_tables:
+            if is_unres:
+                self.tables_ptr[].unresolved_import_syms.add(name)
+            else:
+                self.tables_ptr[].unresolved_import_syms.discard(name)
+                if name in self.tables_ptr[].file_alias_rhs_names:
+                    _ = self.tables_ptr[].file_alias_rhs_names.pop(name, String(""))
+        else:
+            if is_unres:
+                self._overlay_unresolved_import_syms.add(name)
+            else:
+                self._overlay_unresolved_import_syms.discard(name)
+                if name in self._overlay_file_alias_rhs_names:
+                    _ = self._overlay_file_alias_rhs_names.pop(name, String(""))
+
+    def _set_file_alias_rhs(mut self, name: String, rhs_target: String):
+        if self._mutate_tables:
+            self.tables_ptr[].file_alias_rhs_names[name] = rhs_target
+        else:
+            self._overlay_file_alias_rhs_names[name] = rhs_target
+
+    def _is_unresolved_import_file_sym(self, name: String) -> Bool:
+        var cur = name
+        var seen = Set[String]()
+        while True:
+            if cur in seen:
+                return False
+            seen.add(cur)
+            if (
+                cur in self._overlay_unresolved_import_syms
+                or cur in self.tables_ptr[].unresolved_import_syms
+            ):
+                return True
+            if "." in cur:
+                var cbs = cur.as_bytes()
+                var dpos = -1
+                for di in range(len(cbs)):
+                    if cbs[di] == UInt8(ord(".")):
+                        dpos = di
+                        break
+                if dpos > 0:
+                    var root = String(cur[byte=0:dpos])
+                    if (
+                        root in self._overlay_unresolved_import_syms
+                        or root in self.tables_ptr[].unresolved_import_syms
+                    ):
+                        return True
+            var next_opt: Optional[String] = None
+            if len(self._overlay_file_alias_rhs_names) > 0:
+                if case .some(rn) = self._overlay_file_alias_rhs_names.find(cur):
+                    next_opt = Optional(rn)
+            if not next_opt:
+                if case .some(rn) = self.tables_ptr[].file_alias_rhs_names.find(cur):
+                    next_opt = Optional(rn)
+            if not next_opt:
+                return False
+            cur = next_opt.value()
 
     def _lookup_member_cached_idx(
         mut self,
@@ -3369,6 +4752,15 @@ struct _BodyChecker(Deinitable, not Movable):
         else:
             self._expr_type_ids_pool[idx].clear()
         self._expr_type_ids_used = idx + 1
+        return idx
+
+    def _alloc_tup_indet_slot(mut self) -> Int:
+        var idx = self._expr_tup_indet_used
+        if idx == len(self._expr_tup_indet_pool):
+            self._expr_tup_indet_pool.append(List[Bool]())
+        else:
+            self._expr_tup_indet_pool[idx].clear()
+        self._expr_tup_indet_used = idx + 1
         return idx
 
     def _alloc_unary_slot(mut self) -> Int:
@@ -4178,12 +5570,11 @@ struct _BodyChecker(Deinitable, not Movable):
                     return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
             if _is_ident_token_kind(k0):
                 var nm = _strip_backticks(_node_text(arena, t0.handle))
-                # Do not evaluate runtime/symbolic local params.
+                # Do not fall through past any local binding to module-scope comptime symbols.
                 for si in range(len(self.scopes) - 1, -1, -1):
                     if case .some(lidx) = self.scopes[si].names.find(nm):
-                        ref lb = self.body.bindings[lidx]
-                        if lb.is_indeterminate or not lb.is_comptime:
-                            return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                        _ = lidx
+                        return ComptimeValue.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
                 var res = self._resolve_symbol_in_scope(ctx, nm)
                 if len(res[0]) == 1 and res[0][0].decl_id.is_valid():
                     var ir = eval_comptime_decl(
@@ -4338,13 +5729,13 @@ struct _BodyChecker(Deinitable, not Movable):
         depth: Int,
     ) -> ComptimeValue:
         var depth_d = 0
-        for i in range(s + 1, e):
+        for i in range(s, e):
             var k = toks[i].kind
             if k.is_open_delim():
                 depth_d += 1
             elif k.is_close_delim() and depth_d > 0:
                 depth_d -= 1
-            elif depth_d == 0 and (
+            elif i > s and depth_d == 0 and (
                 k == SyntaxKind.EQ_EQ
                 or k == SyntaxKind.NEQ
                 or k == SyntaxKind.LESS
@@ -4880,7 +6271,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         CoreOp.make(
                             CoreOpKind.LIT_GETATTR,
                             type_id=eff_rty,
-                            callee_decl=info.decl_id,
+                            callee_decl=DeclId.INVALID,
                             name_sym=sym,
                             span_start=base.abs_start,
                             span_end=attr_end,
@@ -4974,7 +6365,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             CoreOp.make(
                                 CoreOpKind.LIT_GETATTR,
                                 type_id=eff_rty,
-                                callee_decl=info.decl_id,
+                                callee_decl=DeclId.INVALID,
                                 name_sym=sym,
                                 span_start=base.abs_start,
                                 span_end=attr_end,
@@ -5427,7 +6818,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         var op = CoreOp.make(
                             CoreOpKind.LIT_GETATTR,
                             type_id=m_ty,
-                            callee_decl=h0.decl_id,
+                            callee_decl=DeclId.INVALID,
                             name_sym=sym,
                             span_start=base.abs_start,
                             span_end=attr_end,
@@ -5912,6 +7303,1980 @@ struct _BodyChecker(Deinitable, not Movable):
             IndeterminateReason.UNRESOLVED_IMPORT, base.abs_start, attr_end
         )
 
+    def _resolve_decl_for_alias_step_ex(
+        mut self, mut ctx: ResolverContext, name: String
+    ) -> Tuple[DeclId, Bool]:
+        """Resolve `name` in caller scope or prelude, returning `(decl_id, is_unique)`."""
+        if name.byte_length() == 0:
+            return (DeclId.INVALID, False)
+        var res = self._resolve_symbol_in_scope(ctx, name)
+        if len(res[0]) > 0:
+            return (res[0][0].decl_id, len(res[0]) == 1)
+        if case .some(ref pscope) = self.tables_ptr[].prelude_scope:
+            var psym = ctx.intern_sym(name)
+            if case .some(phits) = pscope.lookup_exported(psym, False, name):
+                if len(phits) > 0:
+                    return (phits[0].decl_id, len(phits) == 1)
+        var prel_res = lookup_in_module_scope(
+            ctx,
+            String(PRELUDE_MODULE_NAME),
+            name,
+            include_local=False,
+            is_wildcard=False,
+        )
+        if prel_res.is_known() and len(prel_res.value.value()) > 0:
+            ref ph = prel_res.value.value()
+            return (ph[0].decl_id, len(ph) == 1)
+        return (DeclId.INVALID, False)
+
+    def _lookup_sym_in_decl_module_ex(
+        mut self,
+        mut ctx: ResolverContext,
+        owner_decl: DeclId,
+        sym_name: String,
+    ) -> Tuple[DeclId, Bool]:
+        """Resolve `sym_name` inside `owner_decl`'s declaring module, returning `(decl_id, is_unique)`.
+
+        Never leaks caller-module shadows when `owner_decl` is valid.
+        """
+        if sym_name.byte_length() == 0:
+            return (DeclId.INVALID, False)
+        if owner_decl.is_valid():
+            var mod_name = String("")
+            if case .some(ref bind) = ctx.state._decl_bindings.find(owner_decl):
+                mod_name = bind.module_name
+            if mod_name.byte_length() > 0:
+                var mres = lookup_in_module_scope(
+                    ctx, mod_name, sym_name, include_local=True, is_wildcard=False
+                )
+                if mres.is_known() and len(mres.value.value()) > 0:
+                    ref mhits = mres.value.value()
+                    return (mhits[0].decl_id, len(mhits) == 1)
+            if case .some(ref pscope) = self.tables_ptr[].prelude_scope:
+                var psym = ctx.intern_sym(sym_name)
+                if case .some(phits) = pscope.lookup_exported(psym, False, sym_name):
+                    if len(phits) > 0:
+                        return (phits[0].decl_id, len(phits) == 1)
+            var prel_res = lookup_in_module_scope(
+                ctx,
+                String(PRELUDE_MODULE_NAME),
+                sym_name,
+                include_local=False,
+                is_wildcard=False,
+            )
+            if prel_res.is_known() and len(prel_res.value.value()) > 0:
+                ref ph = prel_res.value.value()
+                return (ph[0].decl_id, len(ph) == 1)
+            return (DeclId.INVALID, False)
+        return self._resolve_decl_for_alias_step_ex(ctx, sym_name)
+
+    def _lookup_sym_in_decl_module(
+        mut self,
+        mut ctx: ResolverContext,
+        owner_decl: DeclId,
+        sym_name: String,
+    ) -> DeclId:
+        return self._lookup_sym_in_decl_module_ex(ctx, owner_decl, sym_name)[0]
+
+    def _classify_alias_rhs_in_decl(
+        mut self,
+        mut ctx: ResolverContext,
+        start_decl: DeclId,
+        start_expr: String,
+        start_file_alias: String = "",
+    ) -> Tuple[String, Bool, Bool]:
+        """Classify an unannotated `ALIAS` RHS honestly across declaring modules.
+
+        Returns `(type_name, is_type_value, is_genuine_indeterminate)`.
+        """
+        var seen_decls = Set[UInt32]()
+        var seen_file_aliases = Set[String]()
+        var seen_exprs = Set[String]()
+        var memo = Dict[String, Tuple[String, Bool, Bool]]()
+        if start_decl.is_valid():
+            seen_decls.add(start_decl.raw)
+        if start_file_alias.byte_length() > 0:
+            seen_file_aliases.add(start_file_alias)
+        return self._classify_alias_rhs_rec(
+            ctx, start_decl, start_expr, seen_decls, seen_file_aliases, seen_exprs, memo
+        )
+
+    def _classify_alias_rhs_rec(
+        mut self,
+        mut ctx: ResolverContext,
+        cur_decl: DeclId,
+        raw_expr: String,
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+        mut seen_exprs: Set[String],
+        mut memo: Dict[String, Tuple[String, Bool, Bool]],
+    ) -> Tuple[String, Bool, Bool]:
+        var s = _strip_outer_parens(raw_expr)
+        if s.byte_length() == 0:
+            return (String(""), False, True)
+        var lit_tn = _parse_literal_value_type_name(s)
+        if lit_tn.byte_length() > 0:
+            return (lit_tn, False, False)
+        var expr_key = String(cur_decl.raw, "\x1f", s)
+        if case .some(cached) = memo.find(expr_key):
+            return cached
+        if expr_key in seen_exprs:
+            return (String(""), False, True)
+        seen_exprs.add(expr_key)
+        var res = self._classify_alias_rhs_body(
+            ctx, cur_decl, s, seen_decls, seen_file_aliases, seen_exprs, memo
+        )
+        seen_exprs.discard(expr_key)
+        if not res[2]:
+            memo[expr_key] = res
+        return res
+
+    def _resolve_declared_alias_value_type(
+        mut self,
+        mut ctx: ResolverContext,
+        owner_decl: DeclId,
+        eff_at: String,
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+        mut seen_exprs: Set[String],
+        mut memo: Dict[String, Tuple[String, Bool, Bool]],
+    ) -> Tuple[String, Bool, Bool]:
+        """Classify a typed `comptime X: T = ...` declaration, unwrapping alias-to-struct/scalar annotations."""
+        var at_clean = _strip_outer_parens(eff_at)
+        var at_base = _strip_type_params(at_clean)
+        if (
+            at_base == "Bool"
+            or _is_concrete_scalar_type_name(at_base)
+            or at_base == "String"
+            or at_base == "StaticString"
+        ):
+            return (at_clean, False, False)
+        if not owner_decl.is_valid():
+            if self._has_local_struct(at_base) or self._has_enum_info(at_base):
+                return (at_clean, False, False)
+            if case .some(ref f_info) = self.tables_ptr[].file_comptime_aliases.find(at_base):
+                var fi_copy = f_info.copy()
+                if not fi_copy.is_parametric and at_base not in seen_file_aliases:
+                    seen_file_aliases.add(at_base)
+                    var sub_r = (String(""), False, True)
+                    if fi_copy.decl_type.byte_length() > 0:
+                        sub_r = self._resolve_declared_alias_value_type(
+                            ctx, DeclId.INVALID, fi_copy.decl_type, seen_decls, seen_file_aliases, seen_exprs, memo
+                        )
+                    elif fi_copy.raw_rhs.byte_length() > 0:
+                        sub_r = self._classify_alias_rhs_rec(
+                            ctx, DeclId.INVALID, fi_copy.raw_rhs, seen_decls, seen_file_aliases, seen_exprs, memo
+                        )
+                    seen_file_aliases.discard(at_base)
+                    if sub_r[2] or sub_r[0].byte_length() == 0:
+                        return (String(""), False, True)
+                    if sub_r[1]:
+                        var sb_t = _strip_type_params(_strip_outer_parens(sub_r[0]))
+                        if (
+                            sb_t == "AnyType"
+                            or sb_t == "type"
+                            or sb_t == "TrivialRegisterPassable"
+                            or sb_t == "Copyable"
+                            or sb_t == "Movable"
+                            or ("&" in sub_r[0])
+                        ):
+                            return (at_clean, True, False)
+                        if sb_t == "Bool" or _is_concrete_scalar_type_name(sb_t) or sb_t == "String" or sb_t == "StaticString":
+                            return (sub_r[0], False, False)
+                        if self._has_local_struct(sb_t) or self._has_enum_info(sb_t):
+                            return (sub_r[0], False, False)
+                        var t_lk_l = self._resolve_decl_for_alias_step_ex(ctx, sb_t)
+                        if t_lk_l[0].is_valid():
+                            var t_si = self._sig_idx(ctx, t_lk_l[0])
+                            if self.sig_cache_ptr[].sig_entries[t_si].is_known():
+                                var tk = self.sig_cache_ptr[].sig_entries[t_si].value.value().kind
+                                if tk == CoreDeclKind.TRAIT:
+                                    return (at_clean, True, False)
+                                if tk == CoreDeclKind.STRUCT or tk == CoreDeclKind.ENUM or tk == CoreDeclKind.UNION:
+                                    return (sub_r[0], False, False)
+                        return (String(""), False, True)
+                    return (String(""), False, True)
+            if case .some(fb) = self._lookup_file_sym(at_base):
+                if fb.decl_id.is_valid():
+                    var fs_i = self._sig_idx(ctx, fb.decl_id)
+                    if self.sig_cache_ptr[].sig_entries[fs_i].is_known():
+                        var fk = self.sig_cache_ptr[].sig_entries[fs_i].value.value().kind
+                        if fk == CoreDeclKind.STRUCT or fk == CoreDeclKind.ENUM or fk == CoreDeclKind.UNION:
+                            return (at_clean, False, False)
+                        if fk == CoreDeclKind.TRAIT:
+                            return (at_clean, True, False)
+                        if fk == CoreDeclKind.ALIAS and fb.decl_id.raw not in seen_decls:
+                            return self._resolve_declared_alias_via_decl(
+                                ctx, fb.decl_id, at_clean, seen_decls, seen_file_aliases, seen_exprs, memo
+                            )
+        var at_lk = self._lookup_sym_in_decl_module_ex(ctx, owner_decl, at_base)
+        var at_decl = at_lk[0]
+        if at_decl.is_valid():
+            var at_sig_idx = self._sig_idx(ctx, at_decl)
+            if self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
+                var ak = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().kind
+                if ak == CoreDeclKind.STRUCT or ak == CoreDeclKind.ENUM or ak == CoreDeclKind.UNION:
+                    return (at_clean, False, False)
+                if ak == CoreDeclKind.TRAIT:
+                    return (at_clean, True, False)
+                if ak == CoreDeclKind.ALIAS and at_decl.raw not in seen_decls:
+                    return self._resolve_declared_alias_via_decl(
+                        ctx, at_decl, at_clean, seen_decls, seen_file_aliases, seen_exprs, memo
+                    )
+        if (
+            at_base == "AnyType"
+            or at_base == "type"
+            or at_base == "TrivialRegisterPassable"
+            or at_base == "Copyable"
+            or at_base == "Movable"
+        ):
+            return (at_clean, True, False)
+        return (String(""), False, True)
+
+    def _resolve_declared_alias_via_decl(
+        mut self,
+        mut ctx: ResolverContext,
+        at_decl: DeclId,
+        orig_clean: String,
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+        mut seen_exprs: Set[String],
+        mut memo: Dict[String, Tuple[String, Bool, Bool]],
+    ) -> Tuple[String, Bool, Bool]:
+        var at_sig_idx = self._sig_idx(ctx, at_decl)
+        if not self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
+            return (String(""), False, True)
+        var at_params_n = len(self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().params)
+        var at_ty = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().alias_type
+        var at_val = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().alias_value
+        if at_params_n > 0:
+            if not ("[" in orig_clean):
+                return (orig_clean, True, False)
+            return (String(""), False, True)
+        seen_decls.add(at_decl.raw)
+        var sub_r: Tuple[String, Bool, Bool]
+        if at_ty.byte_length() > 0:
+            sub_r = self._resolve_declared_alias_value_type(
+                ctx, at_decl, at_ty, seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            seen_decls.discard(at_decl.raw)
+            return sub_r
+        if at_val.byte_length() > 0:
+            sub_r = self._classify_alias_rhs_rec(
+                ctx, at_decl, at_val, seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            seen_decls.discard(at_decl.raw)
+            if sub_r[2] or sub_r[0].byte_length() == 0 or not sub_r[1]:
+                return (String(""), False, True)
+            var sb_t = _strip_type_params(_strip_outer_parens(sub_r[0]))
+            if (
+                sb_t == "AnyType"
+                or sb_t == "type"
+                or sb_t == "TrivialRegisterPassable"
+                or sb_t == "Copyable"
+                or sb_t == "Movable"
+                or ("&" in sub_r[0])
+            ):
+                return (orig_clean, True, False)
+            if (
+                sb_t == "Bool"
+                or _is_concrete_scalar_type_name(sb_t)
+                or sb_t == "String"
+                or sb_t == "StaticString"
+            ):
+                return (sub_r[0], False, False)
+            var t_lk = self._lookup_sym_in_decl_module_ex(ctx, at_decl, sb_t)
+            if t_lk[0].is_valid():
+                var t_si = self._sig_idx(ctx, t_lk[0])
+                if self.sig_cache_ptr[].sig_entries[t_si].is_known():
+                    var tk = self.sig_cache_ptr[].sig_entries[t_si].value.value().kind
+                    if tk == CoreDeclKind.TRAIT:
+                        return (orig_clean, True, False)
+                    if tk == CoreDeclKind.STRUCT or tk == CoreDeclKind.ENUM or tk == CoreDeclKind.UNION:
+                        return (sub_r[0], False, False)
+            return (String(""), False, True)
+        seen_decls.discard(at_decl.raw)
+        return (String(""), False, True)
+
+    def _classify_alias_rhs_body(
+        mut self,
+        mut ctx: ResolverContext,
+        cur_decl: DeclId,
+        s: String,
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+        mut seen_exprs: Set[String],
+        mut memo: Dict[String, Tuple[String, Bool, Bool]],
+    ) -> Tuple[String, Bool, Bool]:
+        # Conditional expression: `a if cond else b`.
+        var tern = _split_top_level_ternary_str(s)
+        if tern[3]:
+            var cond_s = _strip_outer_parens(tern[1])
+            if cond_s == "True":
+                return self._classify_alias_rhs_rec(
+                    ctx, cur_decl, tern[0], seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+            if cond_s == "False":
+                return self._classify_alias_rhs_rec(
+                    ctx, cur_decl, tern[2], seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+            var t_res = self._classify_alias_rhs_rec(
+                ctx, cur_decl, tern[0], seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            var f_res = self._classify_alias_rhs_rec(
+                ctx, cur_decl, tern[2], seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            if (
+                not t_res[2]
+                and not f_res[2]
+                and t_res[0].byte_length() > 0
+                and _norm_type_ws(t_res[0]) == _norm_type_ws(f_res[0])
+                and t_res[1] == f_res[1]
+            ):
+                return (t_res[0], t_res[1], False)
+            return (String(""), False, True)
+
+        # Tuple literal (already unwrapped outer parens so `(1, "hi")` -> `1, "hi"`).
+        var tparts = _split_top_level_commas_expr_str(s)
+        if tparts[1] and len(tparts[0]) > 0:
+            var elem_strs = String("Tuple[")
+            var all_conc = True
+            for ti in range(len(tparts[0])):
+                var eres = self._classify_alias_rhs_rec(
+                    ctx, cur_decl, tparts[0][ti], seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+                if eres[2] or eres[0].byte_length() == 0 or eres[1]:
+                    all_conc = False
+                    break
+                if ti > 0:
+                    elem_strs += ", "
+                elem_strs += eres[0]
+            if all_conc:
+                elem_strs += "]"
+                return (elem_strs, False, False)
+            return (String(""), False, True)
+
+        # List literal `[a, b, ...]` (must be balanced across the entire string; skip comprehensions).
+        var sbs = s.as_bytes()
+        var sn = len(sbs)
+        if _is_balanced_wrapped_prefix(s, String("["), UInt8(ord("[")), UInt8(ord("]"))):
+            var linner = _trim(String(s[byte=1 : sn - 1]))
+            if linner.byte_length() == 0:
+                return (String("List"), False, False)
+            if _has_top_level_kw_for_str(linner):
+                return (String(""), False, True)
+            var lparts = _split_top_level_commas_expr_str(linner)
+            var elems = lparts[0].copy() if lparts[1] else List[String]()
+            if not lparts[1]:
+                elems.append(linner)
+            if len(elems) == 0:
+                return (String(""), False, True)
+            var common_en = String("")
+            var all_ok = True
+            for li in range(len(elems)):
+                var lres = self._classify_alias_rhs_rec(
+                    ctx, cur_decl, elems[li], seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+                if lres[2] or lres[1] or lres[0].byte_length() == 0:
+                    all_ok = False
+                    break
+                var en = lres[0]
+                if en == "IntLiteral":
+                    en = String("Int")
+                elif en == "FloatLiteral":
+                    en = String("Float64")
+                elif en == "StringLiteral":
+                    en = String("String")
+                if li == 0:
+                    common_en = en
+                elif _norm_type_ws(en) != _norm_type_ws(common_en):
+                    all_ok = False
+                    break
+            if all_ok and common_en.byte_length() > 0:
+                return (String("List[", common_en, "]"), False, False)
+            return (String(""), False, True)
+
+        # Top-level boolean/comparison expressions (only return Bool for known builtin operand families).
+        var bcmp = _split_lowest_top_level_bool_or_cmp_op_str(s)
+        if bcmp[1] > 0:
+            var op_b = bcmp[2]
+            if bcmp[0] == 0 and op_b == "not":
+                var rres_b = self._classify_alias_rhs_rec(
+                    ctx, cur_decl, _trim(String(s[byte=bcmp[1] : sn])), seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+                if not rres_b[2] and not rres_b[1] and _is_builtin_bool_cmp_type(rres_b[0]):
+                    return (String("Bool"), False, False)
+                return (String(""), False, True)
+            if bcmp[0] > 0:
+                var lhs_b = _trim(String(s[byte=0 : bcmp[0]]))
+                var rhs_b = _trim(String(s[byte=bcmp[0] + bcmp[1] : sn]))
+                var lres_b = self._classify_alias_rhs_rec(
+                    ctx, cur_decl, lhs_b, seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+                var rres_b = self._classify_alias_rhs_rec(
+                    ctx, cur_decl, rhs_b, seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+                if (
+                    not lres_b[2]
+                    and not rres_b[2]
+                    and not lres_b[1]
+                    and not rres_b[1]
+                    and _bool_cmp_family_match(op_b, lres_b[0], rres_b[0])
+                ):
+                    return (String("Bool"), False, False)
+            return (String(""), False, True)
+
+        # Top-level arithmetic/bitwise/trait-intersection binary expression.
+        var bop = _find_lowest_top_level_arith_op_str(s)
+        if bop[0] > 0:
+            var lhs_s = _trim(String(s[byte=0 : bop[0]]))
+            var rhs_s = _trim(String(s[byte=bop[0] + bop[1] : sn]))
+            var op_s = bop[2]
+            var lres = self._classify_alias_rhs_rec(
+                ctx, cur_decl, lhs_s, seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            var rres = self._classify_alias_rhs_rec(
+                ctx, cur_decl, rhs_s, seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            if op_s == "&" and lres[1] and rres[1]:
+                return (s, True, False)
+            if (
+                not lres[2]
+                and not rres[2]
+                and not lres[1]
+                and not rres[1]
+                and lres[0].byte_length() > 0
+                and rres[0].byte_length() > 0
+            ):
+                var lt = lres[0]
+                var rt = rres[0]
+                if op_s == "/":
+                    if (lt == "IntLiteral" or lt == "FloatLiteral") and (
+                        rt == "IntLiteral" or rt == "FloatLiteral"
+                    ):
+                        return (String("FloatLiteral"), False, False)
+                    if _is_float_scalar_name_local(lt) and rt == "IntLiteral":
+                        return (lt, False, False)
+                    if _is_float_scalar_name_local(rt) and lt == "IntLiteral":
+                        return (rt, False, False)
+                    if lt == rt and _is_float_scalar_name_local(lt):
+                        return (lt, False, False)
+                if op_s == "+" and _is_string_type_name_local(lt) and _is_string_type_name_local(rt):
+                    if lt == "StringLiteral" and rt == "StringLiteral":
+                        return (String("StringLiteral"), False, False)
+                    return (String("String"), False, False)
+                if op_s == "*":
+                    if _is_string_type_name_local(lt) and (rt == "IntLiteral" or _is_int_scalar_name_local(rt)):
+                        return (String("String") if lt == "StringLiteral" else lt, False, False)
+                    if _is_string_type_name_local(rt) and (lt == "IntLiteral" or _is_int_scalar_name_local(lt)):
+                        return (String("String") if rt == "StringLiteral" else rt, False, False)
+                if lt == "IntLiteral" and rt == "IntLiteral":
+                    return (String("IntLiteral"), False, False)
+                if lt == "IntLiteral" and _is_int_scalar_name_local(rt):
+                    return (rt, False, False)
+                if rt == "IntLiteral" and _is_int_scalar_name_local(lt):
+                    return (lt, False, False)
+                if lt == "FloatLiteral" and (rt == "FloatLiteral" or rt == "IntLiteral"):
+                    return (String("FloatLiteral"), False, False)
+                if rt == "FloatLiteral" and lt == "IntLiteral":
+                    return (String("FloatLiteral"), False, False)
+                if lt == "FloatLiteral" and _is_float_scalar_name_local(rt):
+                    return (rt, False, False)
+                if rt == "FloatLiteral" and _is_float_scalar_name_local(lt):
+                    return (lt, False, False)
+                if lt == rt and (
+                    _is_int_scalar_name_local(lt)
+                    or _is_float_scalar_name_local(lt)
+                    or lt == "FloatLiteral"
+                ):
+                    return (lt, False, False)
+            return (String(""), False, True)
+
+        # Unary `-`, `+`, `~`.
+        if sn >= 2 and (
+            sbs[0] == UInt8(ord("-"))
+            or sbs[0] == UInt8(ord("+"))
+            or sbs[0] == UInt8(ord("~"))
+        ):
+            var ures = self._classify_alias_rhs_rec(
+                ctx, cur_decl, String(s[byte=1:sn]), seen_decls, seen_file_aliases, seen_exprs, memo
+            )
+            if not ures[2] and not ures[1] and (
+                ures[0] == "IntLiteral"
+                or ures[0] == "FloatLiteral"
+                or _is_int_scalar_name_local(ures[0])
+                or _is_float_scalar_name_local(ures[0])
+            ):
+                return ures
+            return (String(""), False, True)
+
+        # Direct call `callee(args)` / constructor call `Type[...](args)`.
+        var call_sp = _split_direct_call_str(s)
+        if call_sp[1]:
+            var callee_raw = call_sp[0]
+            var callee_base = _strip_type_params(callee_raw)
+            if _is_compiler_intrinsic(callee_base) or _is_mlir_intrinsic_name(callee_base):
+                return (String(""), False, True)
+            if (
+                callee_base == "Bool"
+                or _is_concrete_scalar_type_name(callee_base)
+                or callee_base == "String"
+                or callee_base == "StaticString"
+            ):
+                return (callee_raw, False, False)
+            if _is_ident_str_local(callee_base):
+                if not cur_decl.is_valid():
+                    if self._has_local_struct(callee_base) or self._has_enum_info(callee_base):
+                        return (callee_raw, False, False)
+                    if case .some(ref lf_list) = self.tables_ptr[].local_fn_sigs.find(callee_base):
+                        if len(lf_list) != 1:
+                            return (String(""), False, True)
+                        ref lfs = lf_list[0]
+                        var lrty = _strip_outer_parens(lfs.return_type)
+                        if (
+                            lrty.byte_length() > 0
+                            and len(lfs.params) == 0
+                            and not ("Self" in lrty)
+                            and not ("_mlir_origin" in lrty)
+                            and not ("Tuple[(" in lrty)
+                            and not (", TypeList]" in lrty)
+                        ):
+                            return (lrty, False, False)
+                        return (String(""), False, True)
+                    if case .some(cfb) = self._lookup_file_sym(callee_base):
+                        if cfb.decl_id.is_valid():
+                            var cfs_i = self._sig_idx(ctx, cfb.decl_id)
+                            if self.sig_cache_ptr[].sig_entries[cfs_i].is_known():
+                                ref cfs = self.sig_cache_ptr[].sig_entries[cfs_i].value.value()
+                                if (
+                                    cfs.kind == CoreDeclKind.STRUCT
+                                    or cfs.kind == CoreDeclKind.ENUM
+                                    or cfs.kind == CoreDeclKind.UNION
+                                ):
+                                    return (callee_raw, False, False)
+                                if cfs.kind == CoreDeclKind.FN:
+                                    # Wait: verify overload uniqueness in caller scope too.
+                                    var clk_f = self._resolve_decl_for_alias_step_ex(ctx, callee_base)
+                                    if clk_f[0].is_valid() and not clk_f[1]:
+                                        return (String(""), False, True)
+                                    var rty_f = _strip_outer_parens(cfs.return_type)
+                                    if (
+                                        rty_f.byte_length() > 0
+                                        and len(cfs.params) == 0
+                                        and not ("Self" in rty_f)
+                                        and not ("_mlir_origin" in rty_f)
+                                        and not ("Tuple[(" in rty_f)
+                                        and not (", TypeList]" in rty_f)
+                                    ):
+                                        return (rty_f, False, False)
+                            return (String(""), False, True)
+                        return (String(""), False, True)
+                var clk = self._lookup_sym_in_decl_module_ex(ctx, cur_decl, callee_base)
+                var cdecl = clk[0]
+                if cdecl.is_valid():
+                    var csig_idx = self._sig_idx(ctx, cdecl)
+                    if self.sig_cache_ptr[].sig_entries[csig_idx].is_known():
+                        ref csig = self.sig_cache_ptr[].sig_entries[csig_idx].value.value()
+                        if (
+                            csig.kind == CoreDeclKind.STRUCT
+                            or csig.kind == CoreDeclKind.ENUM
+                            or csig.kind == CoreDeclKind.UNION
+                        ):
+                            return (callee_raw, False, False)
+                        if csig.kind == CoreDeclKind.FN:
+                            if not clk[1]:
+                                return (String(""), False, True)
+                            var rty = _strip_outer_parens(csig.return_type)
+                            if (
+                                rty.byte_length() > 0
+                                and len(csig.params) == 0
+                                and not ("Self" in rty)
+                                and not ("_mlir_origin" in rty)
+                                and not ("Tuple[(" in rty)
+                                and not (", TypeList]" in rty)
+                            ):
+                                return (rty, False, False)
+            return (String(""), False, True)
+
+        # Plain identifier or subscripted type/alias reference.
+        var av_base = _strip_type_params(s)
+        if (
+            av_base == "Self"
+            or _is_mlir_intrinsic_name(av_base)
+            or (_is_compiler_intrinsic(av_base) and not _is_exact_origin_atom(av_base))
+        ):
+            return (String(""), False, True)
+        if _is_ident_str_local(av_base):
+            if not cur_decl.is_valid():
+                if case .some(ref f_info) = self.tables_ptr[].file_comptime_aliases.find(av_base):
+                    var fi_copy = f_info.copy()
+                    if av_base in seen_file_aliases:
+                        return (String(""), False, True)
+                    seen_file_aliases.add(av_base)
+                    var fa_res = (String(""), False, True)
+                    if fi_copy.is_parametric:
+                        if not ("[" in s):
+                            fa_res = (s, True, False)
+                    elif fi_copy.decl_type.byte_length() > 0:
+                        fa_res = self._resolve_declared_alias_value_type(
+                            ctx, DeclId.INVALID, fi_copy.decl_type, seen_decls, seen_file_aliases, seen_exprs, memo
+                        )
+                    elif fi_copy.raw_rhs.byte_length() > 0:
+                        fa_res = self._classify_alias_rhs_rec(
+                            ctx, DeclId.INVALID, fi_copy.raw_rhs, seen_decls, seen_file_aliases, seen_exprs, memo
+                        )
+                    seen_file_aliases.discard(av_base)
+                    return fa_res
+                if self._has_local_struct(av_base) or self._has_enum_info(av_base):
+                    return (s, True, False)
+                if self._has_local_fn_sig(av_base):
+                    return (s, True, False)
+                if case .some(fb) = self._lookup_file_sym(av_base):
+                    if fb.decl_id.is_valid():
+                        return self._classify_alias_decl_ref(
+                            ctx, fb.decl_id, s, seen_decls, seen_file_aliases, seen_exprs, memo
+                        )
+                    if fb.is_indeterminate:
+                        return (String(""), False, True)
+                    if fb.type_name.byte_length() > 0:
+                        return (fb.type_name, fb.is_type_value, False)
+                    return (String(""), False, True)
+            var av_lk = self._lookup_sym_in_decl_module_ex(ctx, cur_decl, av_base)
+            var av_decl = av_lk[0]
+            if av_decl.is_valid():
+                var av_res = self._classify_alias_decl_ref(
+                    ctx, av_decl, s, seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+                if not av_res[2] or av_res[0].byte_length() > 0:
+                    return av_res
+                return av_res
+            if (
+                av_base == "Bool"
+                or _is_concrete_scalar_type_name(av_base)
+                or av_base == "String"
+                or av_base == "StaticString"
+                or av_base == "AnyType"
+                or av_base == "type"
+                or av_base == "TrivialRegisterPassable"
+                or av_base == "Copyable"
+                or av_base == "Movable"
+            ):
+                return (s, True, False)
+        return (String(""), False, True)
+
+    def _classify_alias_decl_ref(
+        mut self,
+        mut ctx: ResolverContext,
+        av_decl: DeclId,
+        s: String,
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+        mut seen_exprs: Set[String],
+        mut memo: Dict[String, Tuple[String, Bool, Bool]],
+    ) -> Tuple[String, Bool, Bool]:
+        var av_sig_idx = self._sig_idx(ctx, av_decl)
+        if not self.sig_cache_ptr[].sig_entries[av_sig_idx].is_known():
+            return (String(""), False, True)
+        var avk = self.sig_cache_ptr[].sig_entries[av_sig_idx].value.value().kind
+        if (
+            avk == CoreDeclKind.STRUCT
+            or avk == CoreDeclKind.TRAIT
+            or avk == CoreDeclKind.ENUM
+            or avk == CoreDeclKind.UNION
+            or avk == CoreDeclKind.FN
+        ):
+            return (s, True, False)
+        if avk == CoreDeclKind.ALIAS:
+            if av_decl.raw in seen_decls:
+                return (String(""), False, True)
+            var av_params_n = len(self.sig_cache_ptr[].sig_entries[av_sig_idx].value.value().params)
+            var av_at = self.sig_cache_ptr[].sig_entries[av_sig_idx].value.value().alias_type
+            var av_val = self.sig_cache_ptr[].sig_entries[av_sig_idx].value.value().alias_value
+            if av_params_n > 0:
+                if not ("[" in s):
+                    return (s, True, False)
+                return (String(""), False, True)
+            seen_decls.add(av_decl.raw)
+            var eff_at = (
+                av_at
+                if av_at.byte_length() > 0
+                else _base_alias_declared_type(ctx, av_decl)
+            )
+            var ares = (String(""), False, True)
+            if eff_at.byte_length() > 0:
+                ares = self._resolve_declared_alias_value_type(
+                    ctx, av_decl, eff_at, seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+            elif av_val.byte_length() > 0:
+                ares = self._classify_alias_rhs_rec(
+                    ctx, av_decl, av_val, seen_decls, seen_file_aliases, seen_exprs, memo
+                )
+            seen_decls.discard(av_decl.raw)
+            return ares
+        return (String(""), False, True)
+
+    def _step_origin_decl(
+        mut self,
+        mut ctx: ResolverContext,
+        did: DeclId,
+        cur: String,
+    ) -> Tuple[UInt8, String, DeclId, UInt8]:
+        """Resolve one `DeclId` hop for `_unwrap_origin_alias`.
+
+        Returns `(action, next_str, next_decl, next_scope)`:
+          `0` continue unwrapping
+          `1` stop valid (canonical `FrozenBaseImage` origin atom)
+          `2` fail closed (cycle, non-alias, empty RHS, or non-origin base decl)
+        """
+        var is_base_img = False
+        var base_name = String("")
+        if case .some(ref b_orig) = ctx.state._decl_bindings.find(did):
+            if b_orig.base_decl_idx != INVALID_RAW_ID:
+                is_base_img = True
+                if ctx.state.base_image:
+                    var bimg = ctx.state.base_image.value()
+                    if case .some(drec) = bimg.decl_record(b_orig.base_decl_idx):
+                        base_name = String(bimg.get_str(drec.name_sym))
+        if is_base_img:
+            # Verify the resolved FrozenBaseImage declaration's canonical name,
+            # never the caller's import-alias spelling (`MutOrigin as ImmStaticOrigin`).
+            if base_name.byte_length() > 0 and _is_exact_origin_atom(base_name):
+                return (UInt8(1), base_name, did, _ORIG_SCOPE_FILE)
+            var bstep = self._resolve_alias_target_step_decl_cached(ctx, did)
+            var bcand = _strip_outer_parens(_norm_type_ws_keep_kw(bstep[0]))
+            if (
+                bcand.byte_length() == 0
+                or bcand == cur
+                or (base_name.byte_length() > 0 and bcand == base_name)
+            ):
+                var fail_nm = base_name if base_name.byte_length() > 0 else cur
+                return (UInt8(2), fail_nm, did, _ORIG_SCOPE_FILE)
+            return (UInt8(0), bcand, did, _ORIG_SCOPE_FILE)
+        var step = self._resolve_alias_target_step_decl_cached(ctx, did)
+        var cand = _strip_outer_parens(_norm_type_ws_keep_kw(step[0]))
+        if cand.byte_length() == 0 or cand == cur:
+            return (UInt8(2), cur, did, _ORIG_SCOPE_FILE)
+        return (UInt8(0), cand, did, _ORIG_SCOPE_FILE)
+
+    def _unwrap_origin_alias(
+        mut self,
+        mut ctx: ResolverContext,
+        raw_orig: String,
+        start_decl: DeclId,
+        start_scope: UInt8,
+    ) -> Tuple[String, Bool, DeclId, UInt8]:
+        """Unwrap non-parametric alias chains with cycle detection and 3-state lexical scoping.
+
+        Returns `(resolved_origin_expr, hit_cycle, owner_decl, owner_scope)`.
+        """
+        var cur = _strip_outer_parens(_norm_type_ws_keep_kw(raw_orig))
+        var cur_decl = start_decl
+        var cur_scope = start_scope
+        var seen_local = Set[String]()
+        var seen_decls = Set[UInt32]()
+        var seen_mod_exprs = Set[String]()
+        while cur.byte_length() > 0:
+            var next = String("")
+            var next_decl = cur_decl
+            var next_scope = cur_scope
+            if not cur_decl.is_valid():
+                if cur_scope != _ORIG_SCOPE_FILE:
+                    var lidx = self._lookup_local_idx(cur)
+                    if lidx >= 0:
+                        if cur_scope == _ORIG_SCOPE_HEADER:
+                            if self.body.bindings[lidx].is_param:
+                                break
+                        else:
+                            if self.body.bindings[lidx].is_param:
+                                break
+                            if self.body.bindings[lidx].is_comptime:
+                                if cur == "origin" or cur == "_mlir_origin":
+                                    break
+                                if case .some(lv) = self._local_ct_alias_vals.find(lidx):
+                                    var lkey = String("\x1d", lidx)
+                                    if lkey in seen_local:
+                                        return (cur, True, cur_decl, cur_scope)
+                                    seen_local.add(lkey)
+                                    next = _strip_outer_parens(_norm_type_ws_keep_kw(lv))
+                                    next_decl = DeclId.INVALID
+                                    next_scope = _ORIG_SCOPE_BODY
+                                    if next.byte_length() == 0 or next == cur:
+                                        return (cur, True, cur_decl, cur_scope)
+                                    cur = next
+                                    cur_decl = next_decl
+                                    cur_scope = next_scope
+                                    continue
+                                var b_did = self.body.bindings[lidx].decl_id
+                                if b_did.is_valid():
+                                    if b_did.raw in seen_decls:
+                                        return (cur, True, b_did, _ORIG_SCOPE_FILE)
+                                    var br = self._step_origin_decl(ctx, b_did, cur)
+                                    if br[0] == UInt8(1):
+                                        return (br[1], False, br[2], br[3])
+                                    if br[0] == UInt8(2):
+                                        return (br[1], True, br[2], br[3])
+                                    seen_decls.add(b_did.raw)
+                                    cur = br[1]
+                                    cur_decl = br[2]
+                                    cur_scope = br[3]
+                                    continue
+                            # Non-alias local shadow (`var ImmStaticOrigin`, parametric local comptime,
+                            # or unresolved body-local import): fail closed.
+                            return (cur, True, cur_decl, cur_scope)
+                if cur != "origin" and cur != "_mlir_origin":
+                    if case .some(ref f_info) = self.tables_ptr[].file_comptime_aliases.find(cur):
+                        if f_info.is_parametric or f_info.raw_rhs.byte_length() == 0:
+                            return (cur, True, DeclId.INVALID, _ORIG_SCOPE_FILE)
+                        var fkey = String("\x1e", cur)
+                        if fkey in seen_local:
+                            return (cur, True, DeclId.INVALID, _ORIG_SCOPE_FILE)
+                        seen_local.add(fkey)
+                        var f_next = _strip_outer_parens(_norm_type_ws_keep_kw(f_info.raw_rhs))
+                        if f_next.byte_length() == 0 or f_next == cur:
+                            return (cur, True, DeclId.INVALID, _ORIG_SCOPE_FILE)
+                        next = f_next
+                        next_decl = DeclId.INVALID
+                        next_scope = _ORIG_SCOPE_FILE
+                if next.byte_length() == 0 and cur != "origin" and cur != "_mlir_origin":
+                    var did = self._resolve_decl_for_alias_step(ctx, cur)
+                    if did.is_valid():
+                        if did.raw in seen_decls:
+                            return (cur, True, did, _ORIG_SCOPE_FILE)
+                        var dr = self._step_origin_decl(ctx, did, cur)
+                        if dr[0] == UInt8(1):
+                            return (dr[1], False, dr[2], dr[3])
+                        if dr[0] == UInt8(2):
+                            return (dr[1], True, dr[2], dr[3])
+                        seen_decls.add(did.raw)
+                        next = dr[1]
+                        next_decl = dr[2]
+                        next_scope = dr[3]
+                if next.byte_length() == 0 and _is_exact_origin_atom(cur):
+                    return (cur, False, cur_decl, cur_scope)
+            else:
+                if cur == "origin" or cur == "_mlir_origin":
+                    return (cur, False, cur_decl, cur_scope)
+                var mkey = String(cur_decl.raw, "\x1f", cur)
+                if mkey in seen_mod_exprs:
+                    return (cur, True, cur_decl, cur_scope)
+                seen_mod_exprs.add(mkey)
+                var did = self._lookup_sym_in_decl_module(ctx, cur_decl, cur)
+                if did.is_valid():
+                    if did.raw in seen_decls:
+                        return (cur, True, did, _ORIG_SCOPE_FILE)
+                    var dr = self._step_origin_decl(ctx, did, cur)
+                    if dr[0] == UInt8(1):
+                        return (dr[1], False, dr[2], dr[3])
+                    if dr[0] == UInt8(2):
+                        return (dr[1], True, dr[2], dr[3])
+                    seen_decls.add(did.raw)
+                    next = dr[1]
+                    next_decl = dr[2]
+                    next_scope = dr[3]
+                if next.byte_length() == 0 and _is_exact_origin_atom(cur):
+                    return (cur, False, cur_decl, cur_scope)
+            if next.byte_length() == 0:
+                break
+            if next == cur:
+                return (cur, True, cur_decl, cur_scope)
+            cur = next
+            cur_decl = next_decl
+            cur_scope = next_scope
+        return (cur, False, cur_decl, cur_scope)
+
+    def _eval_bool_alias_or_expr(
+        mut self,
+        mut ctx: ResolverContext,
+        raw_expr: String,
+        cur_decl: DeclId,
+        cur_scope: UInt8,
+        mut seen_local: Set[String],
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+    ) -> Int:
+        """Evaluate a `Bool` alias or pure boolean expression (fail-closed, zero speculative inconclusive).
+
+        Returns:
+          `1`  provably `True`
+          `0`  provably `False`
+          `4`  in-scope `comptime` `Bool` parameter
+          `-1` invalid, non-`Bool`, unresolvable, cycle, or unsupported expression
+        """
+        var s = _strip_outer_parens(_trim(raw_expr))
+        if s.byte_length() == 0:
+            return -1
+        var snorm = _norm_origin_ws(s)
+        if snorm == "True" or snorm == "Bool(True)":
+            return 1
+        if snorm == "False" or snorm == "Bool(False)":
+            return 0
+        if snorm == "_":
+            return -1
+        var tern = _split_top_level_ternary_str(s)
+        if tern[3]:
+            var cv = self._eval_bool_alias_or_expr(
+                ctx, tern[1], cur_decl, cur_scope, seen_local, seen_decls, seen_file_aliases
+            )
+            if cv == 1:
+                return self._eval_bool_alias_or_expr(
+                    ctx, tern[0], cur_decl, cur_scope, seen_local, seen_decls, seen_file_aliases
+                )
+            if cv == 0:
+                return self._eval_bool_alias_or_expr(
+                    ctx, tern[2], cur_decl, cur_scope, seen_local, seen_decls, seen_file_aliases
+                )
+            return -1
+        var bcmp = _split_lowest_top_level_bool_or_cmp_op_str(s)
+        if bcmp[1] > 0:
+            var op_b = bcmp[2]
+            if bcmp[0] == 0 and op_b == "not":
+                var rv = self._eval_bool_alias_or_expr(
+                    ctx,
+                    String(s[byte=bcmp[1] : s.byte_length()]),
+                    cur_decl,
+                    cur_scope,
+                    seen_local,
+                    seen_decls,
+                    seen_file_aliases,
+                )
+                if rv == 1:
+                    return 0
+                if rv == 0:
+                    return 1
+                return -1
+            if op_b == "and" or op_b == "or":
+                var lv = self._eval_bool_alias_or_expr(
+                    ctx,
+                    String(s[byte=0 : bcmp[0]]),
+                    cur_decl,
+                    cur_scope,
+                    seen_local,
+                    seen_decls,
+                    seen_file_aliases,
+                )
+                var rv = self._eval_bool_alias_or_expr(
+                    ctx,
+                    String(s[byte=bcmp[0] + bcmp[1] : s.byte_length()]),
+                    cur_decl,
+                    cur_scope,
+                    seen_local,
+                    seen_decls,
+                    seen_file_aliases,
+                )
+                if (lv != 0 and lv != 1) or (rv != 0 and rv != 1):
+                    return -1
+                if op_b == "and":
+                    return 1 if (lv == 1 and rv == 1) else 0
+                return 1 if (lv == 1 or rv == 1) else 0
+            return -1
+        if _parse_literal_value_type_name(s).byte_length() > 0:
+            return -1
+        if _is_ident_str_local(s):
+            if not cur_decl.is_valid():
+                if cur_scope != _ORIG_SCOPE_FILE:
+                    var lidx = self._lookup_local_idx(s)
+                    if lidx >= 0:
+                        var is_p = self.body.bindings[lidx].is_param
+                        var is_ct = self.body.bindings[lidx].is_comptime
+                        var tn = self.body.bindings[lidx].type_name
+                        if cur_scope == _ORIG_SCOPE_HEADER:
+                            if is_p:
+                                if is_ct and tn == "Bool":
+                                    return 4
+                                return -1
+                        else:
+                            if is_p and is_ct and tn == "Bool":
+                                return 4
+                            if is_p:
+                                return -1
+                            if is_ct:
+                                var lv_copy = String("")
+                                var has_lv = False
+                                if case .some(lval) = self._local_ct_bool_vals.find(lidx):
+                                    lv_copy = lval
+                                    has_lv = True
+                                elif case .some(aval) = self._local_ct_alias_vals.find(lidx):
+                                    lv_copy = aval
+                                    has_lv = True
+                                if not has_lv:
+                                    return -1
+                                var lkey = String("\x1d", lidx)
+                                if lkey in seen_local:
+                                    return -1
+                                seen_local.add(lkey)
+                                var lr = self._eval_bool_alias_or_expr(
+                                    ctx,
+                                    lv_copy,
+                                    DeclId.INVALID,
+                                    _ORIG_SCOPE_BODY,
+                                    seen_local,
+                                    seen_decls,
+                                    seen_file_aliases,
+                                )
+                                seen_local.discard(lkey)
+                                return lr
+                if case .some(ref f_info) = self.tables_ptr[].file_comptime_aliases.find(s):
+                    var fi_copy = f_info.copy()
+                    if fi_copy.is_parametric or fi_copy.raw_rhs.byte_length() == 0:
+                        return -1
+                    if s in seen_file_aliases:
+                        return -1
+                    seen_file_aliases.add(s)
+                    var fr = self._eval_bool_alias_or_expr(
+                        ctx,
+                        fi_copy.raw_rhs,
+                        DeclId.INVALID,
+                        _ORIG_SCOPE_FILE,
+                        seen_local,
+                        seen_decls,
+                        seen_file_aliases,
+                    )
+                    seen_file_aliases.discard(s)
+                    return fr
+                if case .some(fb) = self._lookup_file_sym(s):
+                    if fb.decl_id.is_valid():
+                        return self._eval_bool_decl_ref(
+                            ctx, fb.decl_id, seen_local, seen_decls, seen_file_aliases
+                        )
+                    return -1
+                var dlk = self._resolve_decl_for_alias_step_ex(ctx, s)
+                if dlk[0].is_valid():
+                    return self._eval_bool_decl_ref(
+                        ctx, dlk[0], seen_local, seen_decls, seen_file_aliases
+                    )
+                return -1
+            var mlk = self._lookup_sym_in_decl_module_ex(ctx, cur_decl, s)
+            if mlk[0].is_valid():
+                return self._eval_bool_decl_ref(
+                    ctx, mlk[0], seen_local, seen_decls, seen_file_aliases
+                )
+            return -1
+        return -1
+
+    def _eval_bool_decl_ref(
+        mut self,
+        mut ctx: ResolverContext,
+        did: DeclId,
+        mut seen_local: Set[String],
+        mut seen_decls: Set[UInt32],
+        mut seen_file_aliases: Set[String],
+    ) -> Int:
+        if did.raw in seen_decls:
+            return -1
+        var si = self._sig_idx(ctx, did)
+        if not self.sig_cache_ptr[].sig_entries[si].is_known():
+            return -1
+        var dkind = self.sig_cache_ptr[].sig_entries[si].value.value().kind
+        var dparams_n = len(self.sig_cache_ptr[].sig_entries[si].value.value().params)
+        var dval = self.sig_cache_ptr[].sig_entries[si].value.value().alias_value
+        if dkind != CoreDeclKind.ALIAS or dparams_n > 0 or dval.byte_length() == 0:
+            return -1
+        seen_decls.add(did.raw)
+        var res = self._eval_bool_alias_or_expr(
+            ctx, dval, did, _ORIG_SCOPE_FILE, seen_local, seen_decls, seen_file_aliases
+        )
+        seen_decls.discard(did.raw)
+        return res
+
+    def _is_in_scope_origin_param_tri(
+        mut self,
+        mut ctx: ResolverContext,
+        name_raw: String,
+        src_is_imm: Bool,
+        owner_d: DeclId,
+        owner_scope: UInt8,
+        mut seen_ref_params: Set[Int],
+        mut memo_params: Dict[Int, Int],
+        mut cycle_hits: Int,
+    ) -> Int:
+        """Return `1` if `name_raw` is an in-scope origin comptime param compatible with `src_is_imm`, else `-1`."""
+        var name = _strip_outer_parens(_trim(name_raw))
+        if (
+            owner_d.is_valid()
+            or owner_scope == _ORIG_SCOPE_FILE
+            or not _is_ident_str_local(name)
+        ):
+            return -1
+        var lidx = self._lookup_local_idx(name)
+        if lidx < 0:
+            return -1
+        var is_p = self.body.bindings[lidx].is_param
+        var is_ct = self.body.bindings[lidx].is_comptime
+        var tn = self.body.bindings[lidx].type_name
+        if not is_p or not is_ct:
+            return -1
+        if lidx in seen_ref_params:
+            cycle_hits += 1
+            return -1
+        if case .some(cached) = memo_params.find(lidx):
+            return cached
+        var c0 = cycle_hits
+        seen_ref_params.add(lidx)
+        var res = -1
+        var unw = self._unwrap_origin_alias(ctx, tn, DeclId.INVALID, _ORIG_SCOPE_HEADER)
+        if not unw[1]:
+            var bt = _norm_origin_ws(unw[0])
+            # Resolve in-scope origin parameter bounds before checking named stdlib atoms
+            # so `[O1: ImmOrigin, O2: O1]` and `[MutOrigin: ImmOrigin, O: MutOrigin]` work.
+            var bt_param = False
+            if (
+                not unw[2].is_valid()
+                and unw[3] != _ORIG_SCOPE_FILE
+                and _is_ident_str_local(bt)
+            ):
+                var blidx = self._lookup_local_idx(bt)
+                if (
+                    blidx >= 0
+                    and self.body.bindings[blidx].is_param
+                    and self.body.bindings[blidx].is_comptime
+                ):
+                    bt_param = True
+                    res = self._is_in_scope_origin_param_tri(
+                        ctx,
+                        bt,
+                        src_is_imm,
+                        unw[2],
+                        unw[3],
+                        seen_ref_params,
+                        memo_params,
+                        cycle_hits,
+                    )
+            if not bt_param:
+                if (
+                    bt == "MutOrigin"
+                    or bt == "MutStaticOrigin"
+                    or bt == "MutAnyOrigin"
+                    or bt == "MutExternalOrigin"
+                    or bt == "MutUnsafeOrigin"
+                    or _is_mutable_origin_expr(unw[0])
+                ):
+                    res = -1 if src_is_imm else 1
+                elif (
+                    bt == "ImmOrigin"
+                    or bt == "ImmStaticOrigin"
+                    or bt == "ImmAnyOrigin"
+                    or bt == "ImmExternalOrigin"
+                    or bt == "ImmUnsafeOrigin"
+                    or bt == "ImmutOrigin"
+                    or bt == "ImmutAnyOrigin"
+                    or bt == "ImmutExternalOrigin"
+                    or bt == "ImmutUnsafeOrigin"
+                    or bt == "StaticConstantOrigin"
+                    or bt == "StaticOrigin"
+                    or bt == "UnboundOrigin"
+                    or bt == "ExternalOrigin"
+                    or _is_immutable_origin_expr(unw[0])
+                ):
+                    res = 1
+                elif bt == "Origin" or bt == "AnyOrigin":
+                    res = 1
+                elif bt.startswith("Origin[") or bt.startswith("AnyOrigin["):
+                    res = self._is_valid_dest_origin_expr_tri(
+                        ctx,
+                        unw[0],
+                        src_is_imm,
+                        unw[2],
+                        unw[3],
+                        seen_ref_params,
+                        memo_params,
+                        cycle_hits,
+                    )
+        seen_ref_params.discard(lidx)
+        # Only cache results that did not depend on an active-stack cycle.
+        if cycle_hits == c0:
+            memo_params[lidx] = res
+        return res
+
+    def _check_origin_of_tri(
+        mut self,
+        mut ctx: ResolverContext,
+        d_ws: String,
+        src_is_imm: Bool,
+        owner_d: DeclId,
+        owner_scope: UInt8,
+        mut seen_ref_params: Set[Int],
+        mut memo_params: Dict[Int, Int],
+        mut cycle_hits: Int,
+    ) -> Int:
+        """Validate all comma-separated arguments of `origin_of(a, b, ...)` against `src_is_imm` (fail-closed)."""
+        var inner_o = _strip_outer_parens(
+            _trim(String(d_ws[byte=10 : d_ws.byte_length() - 1]))
+        )
+        if inner_o.byte_length() == 0:
+            return -1
+        var sp = _split_top_level_commas_expr_str(inner_o)
+        var parts = List[String]()
+        if sp[1]:
+            parts = sp[0].copy()
+        else:
+            parts.append(inner_o)
+        for pi in range(len(parts)):
+            var p = _strip_outer_parens(_trim(parts[pi]))
+            if p.byte_length() == 0 or _parse_literal_value_type_name(p).byte_length() > 0:
+                return -1
+            if not _is_ident_str_local(p):
+                return -1
+            if not owner_d.is_valid() and owner_scope != _ORIG_SCOPE_FILE:
+                var olidx = self._lookup_local_idx(p)
+                if olidx >= 0:
+                    var ok_bind = (
+                        self.body.bindings[olidx].is_param
+                        if owner_scope == _ORIG_SCOPE_HEADER
+                        else True
+                    )
+                    if ok_bind:
+                        if (
+                            self.body.bindings[olidx].is_comptime
+                            and self.body.bindings[olidx].is_type_value
+                        ):
+                            return -1
+                        if self.body.bindings[olidx].is_mut and src_is_imm:
+                            return -1
+                        if case .some(ref_orig) = self._local_ref_origins.find(olidx):
+                            if olidx in seen_ref_params:
+                                cycle_hits += 1
+                                return -1
+                            seen_ref_params.add(olidx)
+                            var rv = self._is_valid_dest_origin_expr_tri(
+                                ctx,
+                                ref_orig,
+                                src_is_imm,
+                                DeclId.INVALID,
+                                _ORIG_SCOPE_HEADER,
+                                seen_ref_params,
+                                memo_params,
+                                cycle_hits,
+                            )
+                            seen_ref_params.discard(olidx)
+                            if rv != 1:
+                                return -1
+                        continue
+            if not owner_d.is_valid():
+                if case .some(fb) = self._lookup_file_sym(p):
+                    if fb.is_comptime and fb.is_type_value:
+                        return -1
+                    if fb.is_mut and src_is_imm:
+                        return -1
+                    continue
+            return -1
+        return 1
+
+    def _is_valid_dest_origin_expr_tri(
+        mut self,
+        mut ctx: ResolverContext,
+        raw_orig: String,
+        src_is_imm: Bool,
+        start_decl: DeclId,
+        start_scope: UInt8,
+        mut seen_ref_params: Set[Int],
+        mut memo_params: Dict[Int, Int],
+        mut cycle_hits: Int,
+    ) -> Int:
+        """Validate `raw_orig` against `src_is_imm` (fail-closed).
+
+        Returns `1` (provably valid) or `-1` (invalid, mutable, cycle, or unverified).
+        """
+        var unw = self._unwrap_origin_alias(ctx, raw_orig, start_decl, start_scope)
+        if unw[1]:
+            return -1
+        var d = unw[0]
+        var owner_d = unw[2]
+        var owner_scope = unw[3]
+        if d.byte_length() == 0:
+            return -1
+        # Check in-scope parameters before stdlib origin-atom predicates so
+        # `[ImmStaticOrigin: MutOrigin]` fails closed and `[MutOrigin: ImmOrigin]` passes.
+        if (
+            not owner_d.is_valid()
+            and owner_scope != _ORIG_SCOPE_FILE
+            and _is_ident_str_local(d)
+        ):
+            var dlidx = self._lookup_local_idx(d)
+            if dlidx >= 0 and self.body.bindings[dlidx].is_param:
+                if self.body.bindings[dlidx].is_comptime:
+                    return self._is_in_scope_origin_param_tri(
+                        ctx,
+                        d,
+                        src_is_imm,
+                        owner_d,
+                        owner_scope,
+                        seen_ref_params,
+                        memo_params,
+                        cycle_hits,
+                    )
+                return -1
+        if _is_mutable_origin_expr(d):
+            return -1 if src_is_imm else 1
+        if _is_immutable_origin_expr(d):
+            return 1
+        var d_ws = _strip_outer_parens(_norm_type_ws_keep_kw(d))
+        if _is_balanced_wrapped_prefix(d_ws, String("origin_of("), UInt8(ord("(")), UInt8(ord(")"))):
+            return self._check_origin_of_tri(
+                ctx,
+                d_ws,
+                src_is_imm,
+                owner_d,
+                owner_scope,
+                seen_ref_params,
+                memo_params,
+                cycle_hits,
+            )
+        var margs = _origin_mut_args(d)
+        if margs[0]:
+            if len(margs[2]) == 0 or (not margs[1] and len(margs[2]) != 1):
+                return -1
+            for mi in range(len(margs[2])):
+                var ma = margs[2][mi]
+                var is_kw = margs[3][mi]
+                var ma_n = _norm_origin_ws(ma)
+                if ma_n == "_":
+                    if src_is_imm:
+                        return -1
+                    continue
+                if not is_kw:
+                    var ma_ws = _strip_outer_parens(_norm_type_ws_keep_kw(ma))
+                    if _is_balanced_wrapped_prefix(
+                        ma_ws, String("origin_of("), UInt8(ord("(")), UInt8(ord(")"))
+                    ):
+                        if (
+                            self._check_origin_of_tri(
+                                ctx,
+                                ma_ws,
+                                src_is_imm,
+                                owner_d,
+                                owner_scope,
+                                seen_ref_params,
+                                memo_params,
+                                cycle_hits,
+                            )
+                            != 1
+                        ):
+                            return -1
+                        continue
+                    if (
+                        self._is_in_scope_origin_param_tri(
+                            ctx,
+                            ma,
+                            src_is_imm,
+                            owner_d,
+                            owner_scope,
+                            seen_ref_params,
+                            memo_params,
+                            cycle_hits,
+                        )
+                        == 1
+                    ):
+                        continue
+                var seen_l = Set[String]()
+                var seen_d = Set[UInt32]()
+                var seen_fa = Set[String]()
+                var bv = self._eval_bool_alias_or_expr(
+                    ctx, ma, owner_d, owner_scope, seen_l, seen_d, seen_fa
+                )
+                if bv == 1:
+                    if src_is_imm:
+                        return -1
+                elif bv == 0 or bv == 4:
+                    continue
+                else:
+                    return -1
+            return 1
+        return self._is_in_scope_origin_param_tri(
+            ctx,
+            d,
+            src_is_imm,
+            owner_d,
+            owner_scope,
+            seen_ref_params,
+            memo_params,
+            cycle_hits,
+        )
+
+    def _unwrap_single_nonparam_alias_step(
+        mut self,
+        mut ctx: ResolverContext,
+        cur: String,
+        cur_own: DeclId,
+        cur_scope: UInt8,
+    ) -> Tuple[String, DeclId, UInt8]:
+        """Unwrap one step of a non-parametric alias honoring 3-state lexical scope."""
+        var u_nm = String("")
+        var next_o = cur_own
+        var next_scope = cur_scope
+        var skip_unwrap = False
+        if not cur_own.is_valid() and cur_scope != _ORIG_SCOPE_FILE:
+            var lidx = self._lookup_local_idx(cur)
+            if lidx >= 0:
+                if self.body.bindings[lidx].is_param:
+                    skip_unwrap = True
+                elif cur_scope == _ORIG_SCOPE_BODY and self.body.bindings[lidx].is_comptime:
+                    skip_unwrap = True
+                    if cur != "origin" and cur != "_mlir_origin":
+                        if case .some(lv) = self._local_ct_alias_vals.find(lidx):
+                            u_nm = _strip_outer_parens(_norm_type_ws_keep_kw(lv))
+                            next_o = DeclId.INVALID
+                            next_scope = _ORIG_SCOPE_BODY
+        if (
+            not skip_unwrap
+            and u_nm.byte_length() == 0
+            and not cur_own.is_valid()
+            and cur != "origin"
+            and cur != "_mlir_origin"
+        ):
+            if case .some(ref f_info) = self.tables_ptr[].file_comptime_aliases.find(cur):
+                if not f_info.is_parametric and f_info.raw_rhs.byte_length() > 0:
+                    u_nm = _strip_outer_parens(_norm_type_ws_keep_kw(f_info.raw_rhs))
+                    next_o = DeclId.INVALID
+                    next_scope = _ORIG_SCOPE_FILE
+        if (
+            not skip_unwrap
+            and u_nm.byte_length() == 0
+            and cur != "origin"
+            and cur != "_mlir_origin"
+        ):
+            var did = (
+                self._lookup_sym_in_decl_module(ctx, cur_own, cur)
+                if cur_own.is_valid()
+                else self._resolve_decl_for_alias_step(ctx, cur)
+            )
+            var step = self._resolve_alias_target_step_decl_cached(ctx, did)
+            u_nm = _strip_outer_parens(_norm_type_ws_keep_kw(step[0]))
+            next_o = did if did.is_valid() else cur_own
+            next_scope = _ORIG_SCOPE_FILE if did.is_valid() else cur_scope
+        if (
+            not skip_unwrap
+            and not cur_own.is_valid()
+            and cur_scope == _ORIG_SCOPE_BODY
+            and cur != "origin"
+            and cur != "_mlir_origin"
+            and (u_nm.byte_length() == 0 or u_nm == cur)
+        ):
+            var u = self._unwrap_alias_chain_ctx(ctx, cur, cur_own)
+            u_nm = _strip_outer_parens(_norm_type_ws_keep_kw(u[0]))
+            if u[1].is_valid():
+                next_o = u[1]
+                next_scope = _ORIG_SCOPE_FILE
+        return (u_nm, next_o, next_scope)
+
+    def _expr_has_body_ct_shadow(self, expr: String) -> Bool:
+        """Return True if any non-keyword identifier token in `expr` hits a body-local `comptime` alias."""
+        var bs = expr.as_bytes()
+        var n = len(bs)
+        var i = 0
+        while i < n:
+            var c = bs[i]
+            if c == UInt8(ord("#")):
+                while i < n and bs[i] != UInt8(ord("\n")):
+                    i += 1
+                continue
+            if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+                i = _skip_quoted_str_bytes(bs, i)
+                continue
+            if c == UInt8(ord("`")):
+                i += 1
+                while (
+                    i < n
+                    and bs[i] != UInt8(ord("`"))
+                    and bs[i] != UInt8(ord("\n"))
+                    and bs[i] != UInt8(ord("\r"))
+                ):
+                    i += 1
+                if i < n and bs[i] == UInt8(ord("`")):
+                    i += 1
+                continue
+            if _is_ident_byte_local(c) and not (
+                c >= UInt8(ord("0")) and c <= UInt8(ord("9"))
+            ):
+                var s = i
+                i += 1
+                while i < n and _is_ident_byte_local(bs[i]):
+                    i += 1
+                var j = i
+                while j < n and (bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))):
+                    j += 1
+                if j < n and bs[j] == UInt8(ord("=")) and (
+                    j + 1 >= n or bs[j + 1] != UInt8(ord("="))
+                ):
+                    continue
+                var tok = String(expr[byte=s:i])
+                var sl = self._lookup_local_idx(tok)
+                if (
+                    sl >= 0
+                    and self.body.bindings[sl].is_comptime
+                    and not self.body.bindings[sl].is_param
+                ):
+                    return True
+                continue
+            i += 1
+        return False
+
+    def _match_type_with_uninst_mlir_origin(
+        mut self,
+        mut ctx: ResolverContext,
+        src_disp: String,
+        dst_disp: String,
+        dst_is_header: Bool,
+    ) -> Int:
+        """Compare `src_disp` against `dst_disp`, treating only foreign `_mlir_origin` parameter slots as uninstantiated.
+
+        Returns:
+          `1`  if provably compatible (incl. valid origin args & matching iterator `forward`).
+          `-1` if incompatible, cycle, unexpanded parametric alias, invalid origin, or iterator `forward` mismatch.
+          `0`  if unrelated concrete nominal outer base (caller falls through to `can_implicitly_convert`).
+        """
+        var work_kind = List[Int]()
+        var work_s = List[String]()
+        var work_d = List[String]()
+        var work_s_owner = List[DeclId]()
+        var work_d_owner = List[DeclId]()
+        var work_s_scope = List[UInt8]()
+        var work_d_scope = List[UInt8]()
+        var work_is_param = List[Bool]()
+        var work_parent = List[String]()
+        var work_key = List[String]()
+        var init_s = _strip_outer_parens(_norm_type_ws_keep_kw(src_disp))
+        var init_d = _strip_outer_parens(_norm_type_ws_keep_kw(dst_disp))
+        if _strip_type_params(init_d) == "Optional" and _strip_type_params(init_s) != "Optional":
+            var opt_args = _split_type_args_str(init_d)
+            if len(opt_args) == 1:
+                init_d = _strip_outer_parens(_norm_type_ws_keep_kw(opt_args[0]))
+        work_kind.append(0)
+        work_s.append(init_s)
+        work_d.append(init_d)
+        work_s_owner.append(DeclId.INVALID)
+        work_d_owner.append(DeclId.INVALID)
+        work_s_scope.append(_ORIG_SCOPE_BODY)
+        work_d_scope.append(_ORIG_SCOPE_HEADER if dst_is_header else _ORIG_SCOPE_BODY)
+        work_is_param.append(False)
+        work_parent.append(String(""))
+        work_key.append(String(""))
+        var active_pairs = Set[String]()
+        var verified_pairs = Set[String]()
+        while len(work_kind) > 0:
+            var wkind = work_kind.pop()
+            var cur_s = work_s.pop()
+            var cur_d = work_d.pop()
+            var cur_s_own = work_s_owner.pop()
+            var cur_d_own = work_d_owner.pop()
+            var cur_s_scope = work_s_scope.pop()
+            var cur_d_scope = work_d_scope.pop()
+            var is_param = work_is_param.pop()
+            var parent_base = work_parent.pop()
+            var wkey = work_key.pop()
+            if wkind == 1:
+                active_pairs.discard(wkey)
+                verified_pairs.add(wkey)
+                continue
+            cur_s = _strip_outer_parens(_norm_type_ws_keep_kw(cur_s))
+            cur_d = _strip_outer_parens(_norm_type_ws_keep_kw(cur_d))
+            var leaf_scope_same = (
+                cur_s_own.raw == cur_d_own.raw
+                and cur_s_scope == cur_d_scope
+            )
+            var leaf_unshadowed_body_hdr = False
+            if (
+                not leaf_scope_same
+                and cur_s == cur_d
+                and not ("[" in cur_s)
+                and not cur_s_own.is_valid()
+                and not cur_d_own.is_valid()
+                and cur_s_scope == _ORIG_SCOPE_BODY
+                and cur_d_scope == _ORIG_SCOPE_HEADER
+            ):
+                leaf_unshadowed_body_hdr = not self._expr_has_body_ct_shadow(cur_s)
+            if (
+                cur_s == cur_d
+                and (leaf_scope_same or leaf_unshadowed_body_hdr)
+                and not ("_mlir_origin" in cur_s)
+                and not (is_param and (cur_s == "_mlir_origin" or cur_s == "origin"))
+            ):
+                continue
+            var pair_key = String(
+                cur_s,
+                "\x1f",
+                cur_d,
+                "\x1f",
+                "1" if is_param else "0",
+                "\x1f",
+                parent_base,
+                "\x1f",
+                cur_s_own.raw,
+                "\x1f",
+                cur_d_own.raw,
+                "\x1f",
+                Int(cur_s_scope),
+                "\x1f",
+                Int(cur_d_scope),
+            )
+            if pair_key in verified_pairs:
+                continue
+            if pair_key in active_pairs:
+                return -1
+            active_pairs.add(pair_key)
+            work_kind.append(1)
+            work_s.append(String(""))
+            work_d.append(String(""))
+            work_s_owner.append(DeclId.INVALID)
+            work_d_owner.append(DeclId.INVALID)
+            work_s_scope.append(_ORIG_SCOPE_BODY)
+            work_d_scope.append(_ORIG_SCOPE_BODY)
+            work_is_param.append(False)
+            work_parent.append(String(""))
+            work_key.append(pair_key)
+
+            if is_param and (parent_base == "CodepointSliceIter" or parent_base == "GraphemeSliceIter"):
+                var sf = _strip_kw_prefix_keep_kw(cur_s, String("forward"))
+                var df = _strip_kw_prefix_keep_kw(cur_d, String("forward"))
+                var sf_n = _norm_origin_ws(sf)
+                var df_n = _norm_origin_ws(df)
+                var cur_d_is_fwd = _norm_origin_ws(cur_d).startswith("forward=")
+                var cur_s_is_fwd = _norm_origin_ws(cur_s).startswith("forward=")
+                if (
+                    sf_n == "True"
+                    or sf_n == "False"
+                    or df_n == "True"
+                    or df_n == "False"
+                    or cur_s_is_fwd
+                    or cur_d_is_fwd
+                ):
+                    var sl_f = Set[String]()
+                    var sd_f = Set[UInt32]()
+                    var sfa_f = Set[String]()
+                    var dl_f = Set[String]()
+                    var dd_f = Set[UInt32]()
+                    var dfa_f = Set[String]()
+                    var sv = self._eval_bool_alias_or_expr(
+                        ctx, sf, cur_s_own, cur_s_scope, sl_f, sd_f, sfa_f
+                    )
+                    var dv = self._eval_bool_alias_or_expr(
+                        ctx, df, cur_d_own, cur_d_scope, dl_f, dd_f, dfa_f
+                    )
+                    if (sv == 0 or sv == 1) and (dv == 0 or dv == 1) and sv == dv:
+                        continue
+                    return -1
+
+            if is_param and (
+                cur_s == "_mlir_origin"
+                or cur_s == "origin"
+                or (
+                    _is_balanced_wrapped_prefix(cur_s, String("origin_of("), UInt8(ord("(")), UInt8(ord(")")))
+                    and ("origin" in cur_s)
+                )
+                or (
+                    _is_balanced_wrapped_prefix(cur_s, String("Origin["), UInt8(ord("[")), UInt8(ord("]")))
+                    and ("_mlir_origin" in cur_s or "origin" in cur_s)
+                )
+            ):
+                var src_is_imm = False
+                if _is_mutable_origin_expr(cur_s):
+                    src_is_imm = False
+                elif _is_immutable_origin_expr(cur_s):
+                    src_is_imm = True
+                elif (
+                    parent_base == "CodepointsIter"
+                    or parent_base == "CodepointSliceIter"
+                    or parent_base == "GraphemeSliceIter"
+                    or parent_base == "StringSpan"
+                    or parent_base == "CStringSpan"
+                ):
+                    src_is_imm = True
+                var seen_rp = Set[Int]()
+                var memo_rp = Dict[Int, Int]()
+                var cycle_hits_rp = 0
+                var ov = self._is_valid_dest_origin_expr_tri(
+                    ctx,
+                    cur_d,
+                    src_is_imm,
+                    cur_d_own,
+                    cur_d_scope,
+                    seen_rp,
+                    memo_rp,
+                    cycle_hits_rp,
+                )
+                if ov != 1:
+                    return -1
+                continue
+            var s_has_br = "[" in cur_s
+            var d_has_br = "[" in cur_d
+            if not s_has_br and d_has_br:
+                var su = self._unwrap_single_nonparam_alias_step(
+                    ctx, cur_s, cur_s_own, cur_s_scope
+                )
+                if su[0] != cur_s and su[0].byte_length() > 0:
+                    work_kind.append(0)
+                    work_s.append(su[0])
+                    work_d.append(cur_d)
+                    work_s_owner.append(su[1])
+                    work_d_owner.append(cur_d_own)
+                    work_s_scope.append(su[2])
+                    work_d_scope.append(cur_d_scope)
+                    work_is_param.append(is_param)
+                    work_parent.append(parent_base)
+                    work_key.append(String(""))
+                    continue
+            if not d_has_br and s_has_br:
+                var du = self._unwrap_single_nonparam_alias_step(
+                    ctx, cur_d, cur_d_own, cur_d_scope
+                )
+                if du[0] != cur_d and du[0].byte_length() > 0:
+                    work_kind.append(0)
+                    work_s.append(cur_s)
+                    work_d.append(du[0])
+                    work_s_owner.append(cur_s_own)
+                    work_d_owner.append(du[1])
+                    work_s_scope.append(cur_s_scope)
+                    work_d_scope.append(du[2])
+                    work_is_param.append(is_param)
+                    work_parent.append(parent_base)
+                    work_key.append(String(""))
+                    continue
+            var sb = _strip_type_params(cur_s)
+            var db = _strip_type_params(cur_d)
+            if sb != db:
+                var next_s = cur_s
+                var next_d = cur_d
+                var next_so2 = cur_s_own
+                var next_do2 = cur_d_own
+                var next_ss2 = cur_s_scope
+                var next_ds2 = cur_d_scope
+                # Only unwrap when neither side has brackets (the one-sided cases already ran
+                # `_unwrap_single_nonparam_alias_step` above, so re-resolving would bypass shadowing).
+                if not s_has_br and not d_has_br:
+                    var su2 = self._unwrap_single_nonparam_alias_step(
+                        ctx, cur_s, cur_s_own, cur_s_scope
+                    )
+                    if su2[0].byte_length() > 0 and su2[0] != cur_s:
+                        next_s = su2[0]
+                        next_so2 = su2[1]
+                        next_ss2 = su2[2]
+                    var du2 = self._unwrap_single_nonparam_alias_step(
+                        ctx, cur_d, cur_d_own, cur_d_scope
+                    )
+                    if du2[0].byte_length() > 0 and du2[0] != cur_d:
+                        next_d = du2[0]
+                        next_do2 = du2[1]
+                        next_ds2 = du2[2]
+                if next_s != cur_s or next_d != cur_d:
+                    work_kind.append(0)
+                    work_s.append(next_s)
+                    work_d.append(next_d)
+                    work_s_owner.append(next_so2)
+                    work_d_owner.append(next_do2)
+                    work_s_scope.append(next_ss2)
+                    work_d_scope.append(next_ds2)
+                    work_is_param.append(is_param)
+                    work_parent.append(parent_base)
+                    work_key.append(String(""))
+                    continue
+                var db_shadowed_non_ct = False
+                var db_local_ct = False
+                if not cur_d_own.is_valid() and cur_d_scope != _ORIG_SCOPE_FILE:
+                    var dlidx_sh = self._lookup_local_idx(db)
+                    if dlidx_sh >= 0:
+                        if self.body.bindings[dlidx_sh].is_param:
+                            db_shadowed_non_ct = True
+                        elif (
+                            cur_d_scope == _ORIG_SCOPE_BODY
+                            and self.body.bindings[dlidx_sh].is_comptime
+                        ):
+                            db_local_ct = True
+                var d_did2 = DeclId.INVALID
+                if not db_shadowed_non_ct and db != "origin" and db != "_mlir_origin":
+                    d_did2 = (
+                        self._lookup_sym_in_decl_module(ctx, cur_d_own, db)
+                        if cur_d_own.is_valid()
+                        else self._resolve_decl_for_alias_step(ctx, db)
+                    )
+                if d_has_br:
+                    var db_is_alias = db_local_ct
+                    if (
+                        not db_shadowed_non_ct
+                        and not db_is_alias
+                        and not cur_d_own.is_valid()
+                        and db != "origin"
+                        and db != "_mlir_origin"
+                        and db in self.tables_ptr[].file_comptime_aliases
+                    ):
+                        db_is_alias = True
+                    if not db_shadowed_non_ct and not db_is_alias and d_did2.is_valid():
+                        var dsi2 = self._sig_idx(ctx, d_did2)
+                        if (
+                            self.sig_cache_ptr[].sig_entries[dsi2].is_known()
+                            and self.sig_cache_ptr[].sig_entries[dsi2].value.value().kind
+                            == CoreDeclKind.ALIAS
+                        ):
+                            db_is_alias = True
+                    if db_is_alias:
+                        return -1
+                if is_param and sb == "StringSpan" and d_did2.is_valid():
+                    var dsi3 = self._sig_idx(ctx, d_did2)
+                    if self.sig_cache_ptr[].sig_entries[dsi3].is_known():
+                        var dk3 = self.sig_cache_ptr[].sig_entries[dsi3].value.value().kind
+                        if (
+                            dk3 == CoreDeclKind.STRUCT
+                            or dk3 == CoreDeclKind.ENUM
+                            or dk3 == CoreDeclKind.UNION
+                        ):
+                            return -1
+                if (
+                    (sb == "CodepointSliceIter" or sb == "GraphemeSliceIter")
+                    and (db == "CodepointSliceIter" or db == "GraphemeSliceIter")
+                ):
+                    return -1
+                return 0
+            if not s_has_br or not d_has_br:
+                if (
+                    cur_s == cur_d
+                    and not s_has_br
+                    and not d_has_br
+                    and cur_s_scope == _ORIG_SCOPE_BODY
+                    and cur_d_scope == _ORIG_SCOPE_HEADER
+                    and not cur_s_own.is_valid()
+                    and not cur_d_own.is_valid()
+                ):
+                    if (
+                        parent_base == "Origin"
+                        or parent_base == "AnyOrigin"
+                    ) and self._expr_has_body_ct_shadow(cur_s):
+                        var se_b = _strip_kw_prefix_keep_kw(cur_s, String("mut"))
+                        var de_b = _strip_kw_prefix_keep_kw(cur_d, String("mut"))
+                        var sl_o = Set[String]()
+                        var sd_o = Set[UInt32]()
+                        var sfa_o = Set[String]()
+                        var dl_o = Set[String]()
+                        var dd_o = Set[UInt32]()
+                        var dfa_o = Set[String]()
+                        var sv_o = self._eval_bool_alias_or_expr(
+                            ctx, se_b, cur_s_own, cur_s_scope, sl_o, sd_o, sfa_o
+                        )
+                        var dv_o = self._eval_bool_alias_or_expr(
+                            ctx, de_b, cur_d_own, cur_d_scope, dl_o, dd_o, dfa_o
+                        )
+                        if (
+                            (sv_o == 0 or sv_o == 1)
+                            and (dv_o == 0 or dv_o == 1)
+                            and sv_o == dv_o
+                        ):
+                            continue
+                        return -1
+                    var sl_ct = self._lookup_local_idx(cur_s)
+                    if (
+                        sl_ct >= 0
+                        and self.body.bindings[sl_ct].is_comptime
+                        and not self.body.bindings[sl_ct].is_param
+                    ):
+                        var su_b = self._unwrap_origin_alias(
+                            ctx, cur_s, DeclId.INVALID, _ORIG_SCOPE_BODY
+                        )
+                        var du_h = self._unwrap_origin_alias(
+                            ctx, cur_d, DeclId.INVALID, _ORIG_SCOPE_HEADER
+                        )
+                        var has_outer_local_binding = False
+                        for sci in range(len(self.scopes)):
+                            if case .some(outer_idx) = self.scopes[sci].names.find(cur_s):
+                                if outer_idx != sl_ct and (
+                                    self.body.bindings[outer_idx].is_param
+                                    or self.body.bindings[outer_idx].is_comptime
+                                ):
+                                    has_outer_local_binding = True
+                                    break
+                        var has_outer_shadow = (
+                            du_h[0] != cur_d
+                            or du_h[2].is_valid()
+                            or has_outer_local_binding
+                        )
+                        var same_non_origin_type_decl = False
+                        if (
+                            su_b[1]
+                            and du_h[1]
+                            and su_b[2].is_valid()
+                            and du_h[2].is_valid()
+                            and su_b[2].raw == du_h[2].raw
+                            and su_b[0] == du_h[0]
+                            and not _is_exact_origin_atom(su_b[0])
+                        ):
+                            var s_tidx = self._sig_idx(ctx, su_b[2])
+                            if self.sig_cache_ptr[].sig_entries[s_tidx].is_known():
+                                var s_tk = self.sig_cache_ptr[].sig_entries[s_tidx].value.value().kind
+                                if (
+                                    s_tk == CoreDeclKind.STRUCT
+                                    or s_tk == CoreDeclKind.ENUM
+                                    or s_tk == CoreDeclKind.UNION
+                                    or s_tk == CoreDeclKind.TRAIT
+                                ):
+                                    same_non_origin_type_decl = True
+                        if same_non_origin_type_decl:
+                            continue
+                        if (
+                            su_b[1]
+                            or du_h[1]
+                            or (
+                                has_outer_shadow
+                                and _norm_type_ws_keep_kw(su_b[0])
+                                != _norm_type_ws_keep_kw(du_h[0])
+                            )
+                        ):
+                            return -1
+                        continue
+                return 0
+            var raw_sargs = _split_type_args_str(cur_s)
+            var sargs = List[String]()
+            var rsi = 0
+            while rsi < len(raw_sargs):
+                var sa_cur = _strip_outer_parens(_norm_type_ws(raw_sargs[rsi]))
+                if sa_cur == "_mlir_origin" and rsi + 1 < len(raw_sargs):
+                    var sa_nxt = _strip_outer_parens(_norm_type_ws(raw_sargs[rsi + 1]))
+                    if _is_exact_origin_atom(sa_nxt):
+                        sargs.append(raw_sargs[rsi + 1])
+                        rsi += 2
+                        continue
+                sargs.append(raw_sargs[rsi])
+                rsi += 1
+            var dargs = _split_type_args_str(cur_d)
+            if len(dargs) == 0:
+                return 0
+            if len(dargs) != len(sargs):
+                var is_dir_iter = (
+                    sb == "CodepointSliceIter" or sb == "GraphemeSliceIter"
+                )
+                if is_dir_iter and len(sargs) == 2 and len(dargs) == 1:
+                    var sf2 = _strip_kw_prefix_keep_kw(sargs[1], String("forward"))
+                    var sl2 = Set[String]()
+                    var sd2 = Set[UInt32]()
+                    var sfa2 = Set[String]()
+                    var sv2 = self._eval_bool_alias_or_expr(
+                        ctx, sf2, cur_s_own, cur_s_scope, sl2, sd2, sfa2
+                    )
+                    if sv2 != 1:
+                        return -1
+                elif is_dir_iter and len(sargs) == 1 and len(dargs) == 2:
+                    var df2 = _strip_kw_prefix_keep_kw(dargs[1], String("forward"))
+                    var dl2 = Set[String]()
+                    var dd2 = Set[UInt32]()
+                    var dfa2 = Set[String]()
+                    var dv2 = self._eval_bool_alias_or_expr(
+                        ctx, df2, cur_d_own, cur_d_scope, dl2, dd2, dfa2
+                    )
+                    if dv2 != 1:
+                        return -1
+                elif is_dir_iter:
+                    return -1
+                else:
+                    return 0
+            var cmp_n = len(dargs) if len(dargs) < len(sargs) else len(sargs)
+            for ai in range(cmp_n):
+                work_kind.append(0)
+                work_s.append(sargs[ai])
+                work_d.append(dargs[ai])
+                work_s_owner.append(cur_s_own)
+                work_d_owner.append(cur_d_own)
+                work_s_scope.append(cur_s_scope)
+                work_d_scope.append(cur_d_scope)
+                work_is_param.append(True)
+                work_parent.append(sb)
+                work_key.append(String(""))
+        return 1
+
     def _emit_and_check_conversion(
         mut self,
         mut ctx: ResolverContext,
@@ -5938,10 +9303,16 @@ struct _BodyChecker(Deinitable, not Movable):
                 src_disp = tf_self.type_name
             if dst_disp == "Self" and tf_self.type_name.byte_length() > 0:
                 dst_disp = tf_self.type_name
-        if src_disp.byte_length() > 0 and (
+        var same_disp = src_disp.byte_length() > 0 and (
             src_disp == dst_disp
             or _norm_type_ws(src_disp) == _norm_type_ws(dst_disp)
-        ):
+        )
+        var may_shadow_hdr_ct = (
+            same_disp
+            and dest.context == ExprContext.RETURN_VALUE
+            and len(self._local_ct_alias_vals) > 0
+        )
+        if not val.has_foreign_mlir_origin and same_disp and not may_shadow_hdr_ct:
             return val.copy()
         if src_disp == "String" and _strip_type_params(dst_disp) == "StringSpan":
             return val.copy()
@@ -5980,6 +9351,27 @@ struct _BodyChecker(Deinitable, not Movable):
             ref tf = self.type_stack[len(self.type_stack) - 1]
             if _strip_type_params(src_disp) == tf.type_name:
                 return val.copy()
+        # Foreign BaseImage return containing an uninstantiated `_mlir_origin` parameter slot
+        # (e.g. `List[StringSpan[_mlir_origin]]` -> `List[StaticString]`), or body-vs-header
+        # return with body-local `comptime` aliases that could shadow header identifiers.
+        if val.has_foreign_mlir_origin or may_shadow_hdr_ct:
+            var dst_is_header = dest.context == ExprContext.RETURN_VALUE
+            var mo_res = self._match_type_with_uninst_mlir_origin(
+                ctx, src_disp, dst_disp, dst_is_header
+            )
+            if mo_res == 1:
+                return val.copy()
+            if mo_res == -1:
+                var msg_mo = format_implicit_convert_error(src_disp, dst_disp)
+                var did_mo = self._emit_error(
+                    String("E_IMPLICIT_CONVERT"), msg_mo, err_start, err_end
+                )
+                self.body.ir.error_provenance.record_node(
+                    NodeId(self.body.alloc_node_id()), did_mo
+                )
+                return _ExprVal.error_val(err_start, err_end)
+            if may_shadow_hdr_ct and not val.has_foreign_mlir_origin:
+                return val.copy()
         # Element-wise `Tuple[...]` supporting whitespace normalization, bare `Optional`,
         # literal widening, and transitive alias unwrapping (e.g. `StencilPoint = Coord`).
         if _strip_type_params(src_disp) == "Tuple" and _strip_type_params(dst_disp) == "Tuple":
@@ -5987,7 +9379,21 @@ struct _BodyChecker(Deinitable, not Movable):
             var dargs = _split_type_args_str(dst_disp)
             if len(sargs) > 0 and len(sargs) == len(dargs):
                 var all_ok = True
+                var saw_indet_tup_elem = False
+                var saw_unres_imp_elem = False
                 for ti in range(len(sargs)):
+                    if (
+                        ti < len(val.tuple_elem_indet)
+                        and val.tuple_elem_indet[ti]
+                    ):
+                        saw_indet_tup_elem = True
+                        var lidx_e = self._lookup_local_idx(sargs[ti])
+                        if (
+                            (lidx_e >= 0 and lidx_e in self._unresolved_local_import_idxs)
+                            or self._is_unresolved_import_file_sym(sargs[ti])
+                        ):
+                            saw_unres_imp_elem = True
+                        continue
                     var sa = _norm_type_ws(sargs[ti])
                     var da = _norm_type_ws(dargs[ti])
                     if len(self.type_stack) > 0:
@@ -6021,7 +9427,27 @@ struct _BodyChecker(Deinitable, not Movable):
                     all_ok = False
                     break
                 if all_ok:
+                    if saw_indet_tup_elem:
+                        self.body.mark_indeterminate(
+                            IndeterminateReason.UNRESOLVED_IMPORT
+                            if saw_unres_imp_elem
+                            else IndeterminateReason.SYMBOLIC_PARAM
+                        )
                     return val.copy()
+                if not saw_indet_tup_elem:
+                    for kj in range(len(val.tuple_elem_indet)):
+                        if val.tuple_elem_indet[kj]:
+                            saw_indet_tup_elem = True
+                            break
+                if saw_indet_tup_elem:
+                    var msg = format_implicit_convert_error(src_disp, dst_disp)
+                    var did = self._emit_error(
+                        String("E_IMPLICIT_CONVERT"), msg, err_start, err_end
+                    )
+                    self.body.ir.error_provenance.record_node(
+                        NodeId(self.body.alloc_node_id()), did
+                    )
+                    return _ExprVal.error_val(err_start, err_end)
 
         # Substitute `Self.<Alias>` and check direct conversion FIRST so alias-preserving
         # rules (e.g. `StaticString -> Optional[StaticString]`, `c_int -> c_int`) succeed
@@ -6064,7 +9490,18 @@ struct _BodyChecker(Deinitable, not Movable):
             var sb = _strip_type_params(src_chk)
             if "[" in src_chk or sb.byte_length() == 0 or _has_name(src_vis, sb):
                 break
+            if (
+                sb == "StringLiteral"
+                or sb == "IntLiteral"
+                or sb == "FloatLiteral"
+            ):
+                break
             src_vis.append(sb)
+            if src_un_d.is_valid():
+                var chk_idx = self._sig_idx(ctx, src_un_d)
+                if self.sig_cache_ptr[].sig_entries[chk_idx].is_known():
+                    if self.sig_cache_ptr[].sig_entries[chk_idx].value.value().name != sb:
+                        src_un_d = DeclId.INVALID
             if not src_un_d.is_valid():
                 src_un_d = self._resolve_decl_for_alias_step(ctx, sb)
             var step = self._resolve_alias_target_step_decl_cached(ctx, src_un_d)
@@ -6161,7 +9598,7 @@ struct _BodyChecker(Deinitable, not Movable):
         # Emit CoreIR `lit.call` op with body-relative span.
         var call_op = CoreOp.make(
             CoreOpKind.LIT_CALL,
-            callee_decl=callee.decl_id,
+            callee_decl=DeclId.INVALID,
             span_start=callee.abs_start,
             span_end=call_end,
         )
@@ -6244,7 +9681,15 @@ struct _BodyChecker(Deinitable, not Movable):
                             ref ts = self.sig_cache_ptr[].sig_entries[tsig_idx].value.value()
                             if ts.kind == CoreDeclKind.FN:
                                 var frt = _strip_outer_parens(ts.return_type)
-                                if frt.byte_length() > 0:
+                                var frt_is_gen = False
+                                var frt_base = _strip_type_params(frt)
+                                for pi in range(len(ts.params)):
+                                    if ts.params[pi].name == frt_base or _type_mentions_param_name(
+                                        frt, ts.params[pi].name
+                                    ):
+                                        frt_is_gen = True
+                                        break
+                                if frt.byte_length() > 0 and not frt_is_gen:
                                     var fty = _intern_type_for_name(self.body, frt)
                                     call_op.type_id = fty
                                     var frtys = List[TypeId]()
@@ -6267,6 +9712,17 @@ struct _BodyChecker(Deinitable, not Movable):
                                     callee.abs_start,
                                     call_end,
                                 )
+                            elif (
+                                ts.kind != CoreDeclKind.STRUCT
+                                and ts.kind != CoreDeclKind.ENUM
+                                and ts.kind != CoreDeclKind.UNION
+                            ):
+                                _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                                return _ExprVal.indet_val(
+                                    IndeterminateReason.SYMBOLIC_PARAM,
+                                    callee.abs_start,
+                                    call_end,
+                                )
                     else:
                         # Alias target is unimported/symbolic (e.g. `default_accelerator = get_gpu_target[...]`).
                         var raw_a = self._resolve_alias_target_step_decl_cached(ctx, callee.decl_id)[0]
@@ -6277,6 +9733,13 @@ struct _BodyChecker(Deinitable, not Movable):
                                 callee.abs_start,
                                 call_end,
                             )
+            if callee.is_indeterminate:
+                _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
+                return _ExprVal.indet_val(
+                    callee.indeterminate_reason,
+                    callee.abs_start,
+                    call_end,
+                )
             var ret_ty = callee.type_id
             var ret_name = callee.type_name
             call_op.type_id = ret_ty
@@ -6444,6 +9907,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var ret_ty = TypeId.INVALID
         var ret_name = String("")
         var ret_indet = True
+        var has_foreign_mlir_origin = False
         var selected_raises = False
         var selected_sig_idx = -1
 
@@ -6456,17 +9920,65 @@ struct _BodyChecker(Deinitable, not Movable):
                 c_pos[0],
                 c_pos[1],
             )
-            var ores = resolve_overload_set(
-                callee_base,
-                candidates,
-                operands,
-                base_state,
-                self.body.ir.types,
-                self.body.ir.param_exprs,
-                self.body.ir.strings,
-                call_span=call_span,
-                syntax=CallSyntax.DIRECT_CALL,
+            for oi in range(len(operands)):
+                if operands[oi].type_id.is_valid() and not _all_child_types_valid(
+                    self.body.ir.types, operands[oi].type_id
+                ):
+                    operands[oi].type_id = TypeId.INVALID
+            for ci in range(len(candidates)):
+                ref csig_chk = candidates[ci].signature
+                for ai in range(len(csig_chk.args)):
+                    if csig_chk.args[ai].type_id.is_valid() and not _all_child_types_valid(
+                        self.body.ir.types, csig_chk.args[ai].type_id
+                    ):
+                        csig_chk.args[ai].type_id = TypeId.INVALID
+            var ores = (
+                resolve_overload_set_with_ctx(
+                    callee_base,
+                    candidates,
+                    operands,
+                    base_state,
+                    self.body.ir.types,
+                    self.body.ir.param_exprs,
+                    self.body.ir.strings,
+                    ctx,
+                    call_span=call_span,
+                    syntax=CallSyntax.DIRECT_CALL,
+                    assumptions=self._active_assumptions,
+                )
+                if len(self._active_assumptions) > 0
+                else resolve_overload_set(
+                    callee_base,
+                    candidates,
+                    operands,
+                    base_state,
+                    self.body.ir.types,
+                    self.body.ir.param_exprs,
+                    self.body.ir.strings,
+                    call_span=call_span,
+                    syntax=CallSyntax.DIRECT_CALL,
+                )
             )
+            # An unrelated non-"True" `comptime assert` must not turn an ambiguous
+            # opaque `where`-clause overload set into silent INDETERMINATE.
+            if (
+                len(self._active_assumptions) > 0
+                and ores.kind == OverloadResolutionKind.INDETERMINATE
+                and len(ores.candidates) > 1
+            ):
+                var ores_plain = resolve_overload_set(
+                    callee_base,
+                    candidates,
+                    operands,
+                    base_state,
+                    self.body.ir.types,
+                    self.body.ir.param_exprs,
+                    self.body.ir.strings,
+                    call_span=call_span,
+                    syntax=CallSyntax.DIRECT_CALL,
+                )
+                if ores_plain.kind == OverloadResolutionKind.AMBIGUOUS:
+                    ores = ores_plain^
             if ores.kind == OverloadResolutionKind.SELECTED:
                 if case .some(ref win) = ores.selected:
                     for ci in range(len(candidates)):
@@ -6507,12 +10019,27 @@ struct _BodyChecker(Deinitable, not Movable):
                                         var osig_idx = self._sig_idx(ctx, ow_did)
                                         if self.sig_cache_ptr[].sig_entries[osig_idx].is_known():
                                             ref osig = self.sig_cache_ptr[].sig_entries[osig_idx].value.value()
+                                            var matched_origin_only = False
                                             for pi in range(len(osig.params)):
-                                                if osig.params[pi].name == rbase or _type_mentions_param_name(
-                                                    ret_name, osig.params[pi].name
+                                                var op_nm = osig.params[pi].name
+                                                if op_nm == rbase or _type_mentions_param_name(
+                                                    ret_name, op_nm
                                                 ):
-                                                    is_gen_ret = True
-                                                    break
+                                                    if (
+                                                        not used_local_sigs
+                                                        and rbase != op_nm
+                                                        and (
+                                                            osig.params[pi].is_origin
+                                                            or op_nm == "origin"
+                                                            or op_nm == "_mlir_origin"
+                                                        )
+                                                    ):
+                                                        matched_origin_only = True
+                                                    else:
+                                                        is_gen_ret = True
+                                                        break
+                                            if not is_gen_ret and matched_origin_only:
+                                                has_foreign_mlir_origin = True
                                     if (
                                         not is_gen_ret
                                         and rbase.byte_length() == 1
@@ -6535,7 +10062,10 @@ struct _BodyChecker(Deinitable, not Movable):
                                     )
                                     or (
                                         not used_local_sigs
-                                        and ("Tuple[(" in ret_name or ", TypeList]" in ret_name)
+                                        and (
+                                            "Tuple[(" in ret_name
+                                            or ", TypeList]" in ret_name
+                                        )
                                     )
                                 ):
                                     ret_indet = True
@@ -6548,6 +10078,16 @@ struct _BodyChecker(Deinitable, not Movable):
                                         else _intern_type_for_name(self.body, ret_name)
                                     )
                                     ret_indet = False
+                                    if (
+                                        not used_local_sigs
+                                        and (
+                                            "[_mlir_origin]" in ret_name
+                                            or "[_mlir_origin," in ret_name
+                                            or ", _mlir_origin]" in ret_name
+                                            or ", _mlir_origin," in ret_name
+                                        )
+                                    ):
+                                        has_foreign_mlir_origin = True
                             selected_raises = ws.raises
                             selected_sig_idx = ci
                             break
@@ -6678,16 +10218,44 @@ struct _BodyChecker(Deinitable, not Movable):
                                     rc.signature.args[ai].type_id = _intern_type_for_name(self.body, a_un[0], a_un[1])
                         retry_cands.append(rc^)
                     if any_alias_change:
-                        var ores2 = resolve_overload_set(
-                            callee_base,
-                            retry_cands,
-                            retry_ops,
-                            base_state,
-                            self.body.ir.types,
-                            self.body.ir.param_exprs,
-                            self.body.ir.strings,
-                            call_span=call_span,
-                            syntax=CallSyntax.DIRECT_CALL,
+                        for oi in range(len(retry_ops)):
+                            if retry_ops[oi].type_id.is_valid() and not _all_child_types_valid(
+                                self.body.ir.types, retry_ops[oi].type_id
+                            ):
+                                retry_ops[oi].type_id = TypeId.INVALID
+                        for ci in range(len(retry_cands)):
+                            ref rsig_chk = retry_cands[ci].signature
+                            for ai in range(len(rsig_chk.args)):
+                                if rsig_chk.args[ai].type_id.is_valid() and not _all_child_types_valid(
+                                    self.body.ir.types, rsig_chk.args[ai].type_id
+                                ):
+                                    rsig_chk.args[ai].type_id = TypeId.INVALID
+                        var ores2 = (
+                            resolve_overload_set_with_ctx(
+                                callee_base,
+                                retry_cands,
+                                retry_ops,
+                                base_state,
+                                self.body.ir.types,
+                                self.body.ir.param_exprs,
+                                self.body.ir.strings,
+                                ctx,
+                                call_span=call_span,
+                                syntax=CallSyntax.DIRECT_CALL,
+                                assumptions=self._active_assumptions,
+                            )
+                            if len(self._active_assumptions) > 0
+                            else resolve_overload_set(
+                                callee_base,
+                                retry_cands,
+                                retry_ops,
+                                base_state,
+                                self.body.ir.types,
+                                self.body.ir.param_exprs,
+                                self.body.ir.strings,
+                                call_span=call_span,
+                                syntax=CallSyntax.DIRECT_CALL,
+                            )
                         )
                         if ores2.kind != OverloadResolutionKind.NO_VIABLE:
                             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
@@ -6839,12 +10407,27 @@ struct _BodyChecker(Deinitable, not Movable):
                         var osig_idx = self._sig_idx(ctx, ow_did)
                         if self.sig_cache_ptr[].sig_entries[osig_idx].is_known():
                             ref osig = self.sig_cache_ptr[].sig_entries[osig_idx].value.value()
+                            var matched_origin_only = False
                             for pi in range(len(osig.params)):
-                                if osig.params[pi].name == rbase or _type_mentions_param_name(
-                                    ret_name, osig.params[pi].name
+                                var op_nm = osig.params[pi].name
+                                if op_nm == rbase or _type_mentions_param_name(
+                                    ret_name, op_nm
                                 ):
-                                    is_gen_ret = True
-                                    break
+                                    if (
+                                        not used_local_sigs
+                                        and rbase != op_nm
+                                        and (
+                                            osig.params[pi].is_origin
+                                            or op_nm == "origin"
+                                            or op_nm == "_mlir_origin"
+                                        )
+                                    ):
+                                        matched_origin_only = True
+                                    else:
+                                        is_gen_ret = True
+                                        break
+                            if not is_gen_ret and matched_origin_only:
+                                has_foreign_mlir_origin = True
                     if (
                         not is_gen_ret
                         and rbase.byte_length() == 1
@@ -6878,6 +10461,16 @@ struct _BodyChecker(Deinitable, not Movable):
                         else _intern_type_for_name(self.body, ret_name)
                     )
                     ret_indet = False
+                    if (
+                        not used_local_sigs
+                        and (
+                            "[_mlir_origin]" in ret_name
+                            or "[_mlir_origin," in ret_name
+                            or ", _mlir_origin]" in ret_name
+                            or ", _mlir_origin," in ret_name
+                        )
+                    ):
+                        has_foreign_mlir_origin = True
 
         # Effect check: calling a `raises` function outside `try` / non-`raises` fn.
         # upstream: Mojo/lib/MojoParser/UncheckedCallEmission.cpp:1139
@@ -7130,6 +10723,7 @@ struct _BodyChecker(Deinitable, not Movable):
             ),
             abs_start=callee.abs_start,
             abs_end=call_end,
+            has_foreign_mlir_origin=has_foreign_mlir_origin,
         )
 
     def _synth_fn_type_atom(
@@ -7459,6 +11053,48 @@ struct _BodyChecker(Deinitable, not Movable):
                 idx + 1,
             )
 
+        if k == SyntaxKind.TOK_TSTRING:
+            # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:690 (TStringExprNode -> TString)
+            var raw = _node_text(arena, tok.handle)
+            var inner = _strip_string_literal_value(raw)
+            var ts_name = String("TString")
+            var ts_decl = self._resolve_decl_for_alias_step(ctx, ts_name)
+            if not ts_decl.is_valid():
+                var eres = resolve_export_in_module(
+                    ctx, String("std.format.tstring"), ts_name
+                )
+                if eres.is_known() and len(eres.value.value()) > 0:
+                    ts_decl = eres.value.value()[0].decl_id
+            var ty = _intern_type_for_name(self.body, ts_name, ts_decl)
+            var op = CoreOp.make(
+                CoreOpKind.LIT_CALL,
+                type_id=ty,
+                callee_decl=DeclId.INVALID,
+                name_sym=self.body.ir.intern_str(inner),
+                span_start=a_s,
+                span_end=a_e,
+            )
+            var rtys = List[TypeId]()
+            if ty.is_valid():
+                rtys.append(ty)
+            var oid = self._emit_body_op(
+                self.cur_block, op, List[ValueId](), rtys
+            )
+            var vid = self.body.ir.get_op_result(oid, 0)
+            _ = self.body.record_expr(a_s, a_e - a_s, ty, ts_name, ts_decl)
+            return (
+                _ExprVal(
+                    type_id=ty,
+                    type_name=ts_name,
+                    decl_id=ts_decl,
+                    value_id=vid,
+                    literal_text=inner,
+                    abs_start=a_s,
+                    abs_end=a_e,
+                ),
+                idx + 1,
+            )
+
         if k.is_string_literal() or k == SyntaxKind.TOK_BYTES:
             var raw = _node_text(arena, tok.handle)
             var inner = _strip_string_literal_value(raw)
@@ -7631,7 +11267,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var op = CoreOp.make(
                     ref_op_k,
                     type_id=lb_ty,
-                    callee_decl=lb_decl,
+                    callee_decl=DeclId.INVALID,
                     name_sym=sym,
                     span_start=a_s,
                     span_end=a_e,
@@ -7647,6 +11283,12 @@ struct _BodyChecker(Deinitable, not Movable):
                     a_s, a_e - a_s, lb_ty, lb_ty_name, lb_decl, lb_mut
                 )
                 self.body.record_ref(a_s, a_e - a_s, lb_decl, name, False, False)
+                var lb_tup_indet = List[Bool]()
+                if case .some(ref lti) = self._local_tup_indet.find(lb_lidx):
+                    lb_tup_indet = lti.copy()
+                var lb_is_unres_imp = (
+                    lb_is_indet and lb_lidx in self._unresolved_local_import_idxs
+                )
                 return (
                     _ExprVal(
                         type_id=lb_ty,
@@ -7657,14 +11299,19 @@ struct _BodyChecker(Deinitable, not Movable):
                         is_type_value=lb_is_ty,
                         is_indeterminate=lb_is_indet,
                         indeterminate_reason=(
-                            IndeterminateReason.SYMBOLIC_PARAM
-                            if lb_is_indet
-                            else IndeterminateReason.NONE
+                            IndeterminateReason.UNRESOLVED_IMPORT
+                            if lb_is_unres_imp
+                            else (
+                                IndeterminateReason.SYMBOLIC_PARAM
+                                if lb_is_indet
+                                else IndeterminateReason.NONE
+                            )
                         ),
                         abs_start=a_s,
                         abs_end=a_e,
                         is_parametric=lb_is_param,
                         place_var_name=name,
+                        tuple_elem_indet=lb_tup_indet^,
                     ),
                     idx + 1,
                 )
@@ -7674,6 +11321,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var fb_ty_name = fb.type_name
                 var fb_is_ty = fb.is_type_value
                 var fb_is_param = False
+                var fb_is_indet = fb.is_indeterminate
                 if fb.decl_id.is_valid():
                     var fsig_idx = self._sig_idx(ctx, fb.decl_id)
                     if self.sig_cache_ptr[].sig_entries[fsig_idx].is_known():
@@ -7691,7 +11339,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             else String("")
                         )
                         if fsig_is_alias:
-                            fb_is_param = True
+                            fb_is_param = not fsig_no_params
                             if fsig_no_params:
                                 var eff_at = (
                                     fsig_alias_ty
@@ -7699,42 +11347,64 @@ struct _BodyChecker(Deinitable, not Movable):
                                     else _base_alias_declared_type(ctx, fb.decl_id)
                                 )
                                 if eff_at.byte_length() > 0:
-                                    var at_clean = _strip_outer_parens(eff_at)
-                                    var at_base = _strip_type_params(at_clean)
-                                    var is_val_ty = (
-                                        at_base == "Bool"
-                                        or _is_concrete_scalar_type_name(at_base)
-                                        or at_base == "String"
-                                        or at_base == "StaticString"
+                                    var seen_d_1b = Set[UInt32]()
+                                    var seen_fa_1b = Set[String]()
+                                    var seen_e_1b = Set[String]()
+                                    var memo_1b = Dict[String, Tuple[String, Bool, Bool]]()
+                                    seen_d_1b.add(fb.decl_id.raw)
+                                    var dt_res = self._resolve_declared_alias_value_type(
+                                        ctx, fb.decl_id, eff_at, seen_d_1b, seen_fa_1b, seen_e_1b, memo_1b
                                     )
-                                    if (
-                                        not is_val_ty
-                                        and at_base != "AnyType"
-                                        and at_base != "type"
-                                        and at_base != "TrivialRegisterPassable"
-                                        and at_base != "Copyable"
-                                        and at_base != "Movable"
-                                    ):
-                                        var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
-                                        if at_decl.is_valid():
-                                            var at_sig_idx = self._sig_idx(ctx, at_decl)
-                                            if self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
-                                                var ak = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().kind
-                                                if (
-                                                    ak == CoreDeclKind.STRUCT
-                                                    or ak == CoreDeclKind.ENUM
-                                                    or ak == CoreDeclKind.UNION
-                                                ):
-                                                    is_val_ty = True
-                                    if is_val_ty:
-                                        fb_ty_name = at_clean
+                                    if not dt_res[2] and not dt_res[1] and dt_res[0].byte_length() > 0:
+                                        fb_ty_name = dt_res[0]
                                         fb_is_ty = False
+                                        fb_is_indet = False
+                                else:
+                                    var fsig_alias_val = self.sig_cache_ptr[].sig_entries[fsig_idx].value.value().alias_value
+                                    if fsig_alias_val.byte_length() > 0:
+                                        var cls_res = self._classify_alias_rhs_in_decl(
+                                            ctx, fb.decl_id, fsig_alias_val
+                                        )
+                                        if not cls_res[2] and cls_res[0].byte_length() > 0:
+                                            fb_ty_name = cls_res[0]
+                                            fb_is_ty = cls_res[1]
+                                            fb_is_indet = False
+                                        elif cls_res[2]:
+                                            fb_is_indet = True
+                elif fb.is_comptime and fb_is_indet:
+                    if case .some(ref f_info) = self.tables_ptr[].file_comptime_aliases.find(name):
+                        var fi_copy = f_info.copy()
+                        fb_is_param = fi_copy.is_parametric
+                        if not fi_copy.is_parametric:
+                            if fi_copy.decl_type.byte_length() > 0:
+                                var seen_d_sm = Set[UInt32]()
+                                var seen_fa_sm = Set[String]()
+                                var seen_e_sm = Set[String]()
+                                var memo_sm = Dict[String, Tuple[String, Bool, Bool]]()
+                                seen_fa_sm.add(name)
+                                var dt_res_sm = self._resolve_declared_alias_value_type(
+                                    ctx, DeclId.INVALID, fi_copy.decl_type, seen_d_sm, seen_fa_sm, seen_e_sm, memo_sm
+                                )
+                                if not dt_res_sm[2] and dt_res_sm[0].byte_length() > 0:
+                                    fb_ty_name = dt_res_sm[0]
+                                    fb_is_ty = dt_res_sm[1]
+                                    fb_is_indet = False
+                            elif fi_copy.raw_rhs.byte_length() > 0:
+                                var cls_sm = self._classify_alias_rhs_in_decl(
+                                    ctx, DeclId.INVALID, fi_copy.raw_rhs, start_file_alias=name
+                                )
+                                if not cls_sm[2] and cls_sm[0].byte_length() > 0:
+                                    fb_ty_name = cls_sm[0]
+                                    fb_is_ty = cls_sm[1]
+                                    fb_is_indet = False
+                                elif cls_sm[2]:
+                                    fb_is_indet = True
                 var fb_ty = _intern_type_for_name(self.body, fb_ty_name, fb.decl_id)
                 var sym = self.body.ir.intern_str(name)
                 var op = CoreOp.make(
                     CoreOpKind.LIT_DECL_REF,
                     type_id=fb_ty,
-                    callee_decl=fb.decl_id,
+                    callee_decl=DeclId.INVALID,
                     name_sym=sym,
                     span_start=a_s,
                     span_end=a_e,
@@ -7750,6 +11420,10 @@ struct _BodyChecker(Deinitable, not Movable):
                     a_s, a_e - a_s, fb_ty, fb_ty_name, fb.decl_id, fb.is_mut
                 )
                 self.body.record_ref(a_s, a_e - a_s, fb.decl_id, name, False, False)
+                var fb_is_unres_imp = (
+                    fb_is_indet
+                    and self._is_unresolved_import_file_sym(name)
+                )
                 return (
                     _ExprVal(
                         type_id=fb_ty,
@@ -7758,11 +11432,15 @@ struct _BodyChecker(Deinitable, not Movable):
                         value_id=rv,
                         is_mut=fb.is_mut,
                         is_type_value=fb_is_ty,
-                        is_indeterminate=fb.is_indeterminate,
+                        is_indeterminate=fb_is_indet,
                         indeterminate_reason=(
                             IndeterminateReason.UNRESOLVED_IMPORT
-                            if fb.is_indeterminate
-                            else IndeterminateReason.NONE
+                            if fb_is_unres_imp
+                            else (
+                                IndeterminateReason.SYMBOLIC_PARAM
+                                if fb_is_indet
+                                else IndeterminateReason.NONE
+                            )
                         ),
                         abs_start=a_s,
                         abs_end=a_e,
@@ -7910,7 +11588,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var op = CoreOp.make(
                     CoreOpKind.LIT_DECL_REF,
                     type_id=ty,
-                    callee_decl=h0.decl_id,
+                    callee_decl=DeclId.INVALID,
                     name_sym=sym,
                     span_start=a_s,
                     span_end=a_e,
@@ -8504,6 +12182,7 @@ struct _BodyChecker(Deinitable, not Movable):
         var base_iap = self._expr_ir_arg_idxs_used
         var base_itp = self._expr_ir_arg_xfers_used
         var base_typ = self._expr_type_ids_used
+        var base_ti = self._expr_tup_indet_used
         var base_unp = self._expr_unary_used
         var base_dp = self.expr_depth
         if base_fp == 0:
@@ -8692,6 +12371,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         end=frame.end,
                         dest=frame.dest,
                         depth_delta=frame.depth_delta,
+                        i0=frame.i0,
                         i1=frame.i1,
                         u0=frame.u0,
                         u1=frame.u1,
@@ -8710,10 +12390,24 @@ struct _BodyChecker(Deinitable, not Movable):
                 continue
 
             if fk == _EF_IF_COND:
+                var cond_flag: UInt8 = 0
+                var cb_opt: Optional[Bool]
+                if frame.tok_id < 0:
+                    cb_opt = self._eval_const_bool(
+                        ctx, arena, root_toks, frame.i0 + 1, frame.i1
+                    )
+                else:
+                    var cond_toks = self._expr_tok_pool[frame.tok_id].copy()
+                    cb_opt = self._eval_const_bool(
+                        ctx, arena, cond_toks, frame.i0 + 1, frame.i1
+                    )
+                if case .some(cb_val) = cb_opt:
+                    cond_flag = UInt8(1) if cb_val else UInt8(2)
                 self._expr_frames.append(
                     _ExprFrame(
                         kind=_EF_IF_ELSE,
                         depth_delta=frame.depth_delta,
+                        flags=cond_flag,
                         u0=frame.u0,
                         u1=frame.u1,
                         val0=frame.val0,
@@ -8732,7 +12426,11 @@ struct _BodyChecker(Deinitable, not Movable):
 
             if fk == _EF_IF_ELSE:
                 self.expr_depth -= Int(frame.depth_delta)
-                if frame.val0.type_name == res_val.type_name:
+                if frame.flags == UInt8(1):
+                    res_val = frame.val0.copy()
+                elif frame.flags == UInt8(2):
+                    pass
+                elif frame.val0.type_name == res_val.type_name:
                     res_val = frame.val0.copy()
                 else:
                     res_val = _ExprVal.indet_val(
@@ -9129,7 +12827,19 @@ struct _BodyChecker(Deinitable, not Movable):
                                 close_i,
                                 self._expr_segs_pool[tmp_segs_id],
                             )
-                        if len(self._expr_segs_pool[tmp_segs_id]) != 1:
+                        var cur_has_tc = (
+                            _has_top_level_trailing_comma(
+                                root_toks, cur_idx + 1, close_i
+                            )
+                            if tid < 0
+                            else _has_top_level_trailing_comma(
+                                self._expr_tok_pool[tid], cur_idx + 1, close_i
+                            )
+                        )
+                        if (
+                            len(self._expr_segs_pool[tmp_segs_id]) != 1
+                            or cur_has_tc
+                        ):
                             break
                         var is_ = self._expr_segs_pool[tmp_segs_id][0][0]
                         var ie_ = self._expr_segs_pool[tmp_segs_id][0][1]
@@ -9164,7 +12874,11 @@ struct _BodyChecker(Deinitable, not Movable):
                                     res_val = _ExprVal.error_val(
                                         a_s, ctok.abs_end
                                     )
-                                    res_pos = close_i + 1
+                                    res_pos = (
+                                        outer_close + 1
+                                        if outer_close >= 0
+                                        else close_i + 1
+                                    )
                                     hit_paren_limit = True
                                     break
                                 cur_idx = is_
@@ -9240,7 +12954,16 @@ struct _BodyChecker(Deinitable, not Movable):
                                 else 0
                             )
                             self._expr_segs_used = seg_slot
-                            if inner_cnt == 1:
+                            var paren_call_tc = (
+                                _has_top_level_trailing_comma(
+                                    root_toks, idx + 1, e - 1
+                                )
+                                if tid < 0
+                                else _has_top_level_trailing_comma(
+                                    self._expr_tok_pool[tid], idx + 1, e - 1
+                                )
+                            )
+                            if inner_cnt == 1 and not paren_call_tc:
                                 self._expr_frames.append(
                                     _ExprFrame(
                                         kind=_EF_POSTFIX_LOOP,
@@ -9315,8 +13038,17 @@ struct _BodyChecker(Deinitable, not Movable):
                             r_end,
                             self._expr_segs_pool[segs_id],
                         )
+                    var tup_has_tc = (
+                        _has_top_level_trailing_comma(
+                            root_toks, cur_idx + 1, r_end
+                        )
+                        if tid < 0
+                        else _has_top_level_trailing_comma(
+                            self._expr_tok_pool[tid], cur_idx + 1, r_end
+                        )
+                    )
                     var n_segs = len(self._expr_segs_pool[segs_id])
-                    if n_segs == 1:
+                    if n_segs == 1 and not tup_has_tc:
                         var s0 = self._expr_segs_pool[segs_id][0][0]
                         var e0 = self._expr_segs_pool[segs_id][0][1]
                         self._expr_segs_used = segs_id
@@ -9339,7 +13071,11 @@ struct _BodyChecker(Deinitable, not Movable):
                             )
                         )
                         continue
-                    var tup_next_pos = r_end + 1 if close_i >= 0 else e
+                    var tup_next_pos = (
+                        outer_close + 1
+                        if outer_close >= 0
+                        else (r_end + 1 if close_i >= 0 else e)
+                    )
                     if n_segs == 0:
                         self._expr_segs_used = segs_id
                         var empty_tys = List[TypeId]()
@@ -9369,6 +13105,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             )
                         continue
                     var typ_id = self._alloc_type_ids_slot()
+                    var indet_id = self._alloc_tup_indet_slot()
                     var f_s0 = self._expr_segs_pool[segs_id][0][0]
                     var f_e0 = self._expr_segs_pool[segs_id][0][1]
                     self._expr_frames.append(
@@ -9387,6 +13124,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             i0=1,
                             pool_id=segs_id,
                             aux_id=typ_id,
+                            aux2=indet_id,
                             s_sp=segs_id,
                             s_typ=typ_id,
                             u0=a_s,
@@ -10597,7 +14335,17 @@ struct _BodyChecker(Deinitable, not Movable):
             if fk == _EF_TUPLE_SEG_NEXT:
                 var segs_id = frame.pool_id
                 var typ_id = frame.aux_id
+                var indet_id = frame.aux2
                 self._expr_type_ids_pool[typ_id].append(res_val.type_id)
+                self._expr_tup_indet_pool[indet_id].append(
+                    res_val.is_indeterminate
+                    and (
+                        res_val.indeterminate_reason
+                        == IndeterminateReason.UNRESOLVED_IMPORT
+                        or res_val.indeterminate_reason
+                        == IndeterminateReason.SYMBOLIC_PARAM
+                    )
+                )
                 var si = frame.i0
                 if si < len(self._expr_segs_pool[segs_id]):
                     var ts = self._expr_segs_pool[segs_id][si][0]
@@ -10609,6 +14357,7 @@ struct _BodyChecker(Deinitable, not Movable):
                             i0=si + 1,
                             pool_id=segs_id,
                             aux_id=typ_id,
+                            aux2=indet_id,
                             s_sp=frame.s_sp,
                             s_typ=frame.s_typ,
                             u0=frame.u0,
@@ -10627,6 +14376,8 @@ struct _BodyChecker(Deinitable, not Movable):
                     continue
                 var elem_tys = List[TypeId]()
                 swap(elem_tys, self._expr_type_ids_pool[typ_id])
+                var elem_indets = List[Bool]()
+                swap(elem_indets, self._expr_tup_indet_pool[indet_id])
                 var tup_ty = self.body.ir.types.tuple_type(elem_tys)
                 var tup_nm = self.body.ir.types.format_type(
                     tup_ty, self.body.ir.strings
@@ -10637,11 +14388,13 @@ struct _BodyChecker(Deinitable, not Movable):
                 swap(elem_tys, self._expr_type_ids_pool[typ_id])
                 self._expr_segs_used = frame.s_sp
                 self._expr_type_ids_used = frame.s_typ
+                self._expr_tup_indet_used = indet_id
                 res_val = _ExprVal(
                     type_id=tup_ty,
                     type_name=tup_nm,
                     abs_start=frame.u0,
                     abs_end=frame.u1,
+                    tuple_elem_indet=elem_indets^,
                 )
                 continue
 
@@ -11180,6 +14933,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._expr_ir_arg_idxs_used = base_iap
         self._expr_ir_arg_xfers_used = base_itp
         self._expr_type_ids_used = base_typ
+        self._expr_tup_indet_used = base_ti
         self._expr_unary_used = base_unp
         return res_val^
 
@@ -11425,9 +15179,13 @@ struct _BodyChecker(Deinitable, not Movable):
                     else ExprDest.null(ExprContext.RETURN_VALUE)
                 )
                 var rsegs = _split_top_level_commas(toks, start + 1, end)
+                var ret_has_tc = _has_top_level_trailing_comma(
+                    toks, start + 1, end
+                )
                 var rval: _ExprVal
-                if len(rsegs) > 1:
+                if len(rsegs) > 1 or (len(rsegs) == 1 and ret_has_tc):
                     var elem_tys = List[TypeId]()
+                    var elem_indets = List[Bool]()
                     var any_indet = False
                     for rsi in range(len(rsegs)):
                         if rsegs[rsi][0] >= rsegs[rsi][1]:
@@ -11440,7 +15198,17 @@ struct _BodyChecker(Deinitable, not Movable):
                             rsegs[rsi][1],
                             ExprDest.null(ExprContext.TUPLE_ELEMENT),
                         )
-                        if ev.is_indeterminate:
+                        var ev_elem_indet = (
+                            ev.is_indeterminate
+                            and (
+                                ev.indeterminate_reason
+                                == IndeterminateReason.UNRESOLVED_IMPORT
+                                or ev.indeterminate_reason
+                                == IndeterminateReason.SYMBOLIC_PARAM
+                            )
+                        )
+                        elem_indets.append(ev_elem_indet)
+                        if ev.is_indeterminate and not ev_elem_indet:
                             any_indet = True
                         elem_tys.append(ev.type_id)
                     var tup_ty = self.body.ir.types.tuple_type(elem_tys)
@@ -11458,6 +15226,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         ),
                         abs_start=toks[start + 1].abs_start,
                         abs_end=line_end,
+                        tuple_elem_indet=elem_indets^,
                     )
                     if ret_dest.kind != ExprDestKind.NULL and ret_dest.has_expected_name():
                         rval = self._emit_and_check_conversion(
@@ -11642,6 +15411,23 @@ struct _BodyChecker(Deinitable, not Movable):
                         self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
                 else:
                     self.body.mark_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:1449-1457
+                var cond_leaves = List[_FlatTok]()
+                for cti in range(expr_s, cond_e):
+                    _collect_leaf_non_trivia(
+                        arena,
+                        toks[cti].handle,
+                        toks[cti].abs_start,
+                        cond_leaves,
+                        True,
+                    )
+                var cond_txt = _join_cond_text(
+                    arena, cond_leaves, 0, len(cond_leaves)
+                )
+                if cond_txt.byte_length() > 0 and cond_txt != "True":
+                    self._active_assumptions.append(
+                        parse_where_clause(cond_txt)
+                    )
             return
 
         # `guard [case pat =] expr else: [stmt]` when emitted as `STMT_LINE`.
@@ -11839,34 +15625,28 @@ struct _BodyChecker(Deinitable, not Movable):
             var bind_name = ann_name if has_ann else rhs_val.type_name
             var bind_decl = ann_decl if has_ann else rhs_val.decl_id
             if not is_ct and not has_ann:
-                if bind_name == "IntLiteral":
-                    bind_name = String("Int")
-                    bind_ty = _intern_type_for_name(self.body, bind_name)
-                    bind_decl = DeclId.INVALID
-                elif bind_name == "FloatLiteral":
-                    bind_name = String("Float64")
-                    bind_ty = _intern_type_for_name(self.body, bind_name)
-                    bind_decl = DeclId.INVALID
-                elif bind_name == "StringLiteral" or (
-                    bind_name.byte_length() >= 14
-                    and String(bind_name[byte=0:14]) == "StringLiteral["
-                ):
-                    bind_name = String("String")
+                var mat_name = _materialize_literal_type_name(bind_name)
+                if mat_name != bind_name:
+                    bind_name = mat_name
                     bind_ty = _intern_type_for_name(self.body, bind_name)
                     bind_decl = DeclId.INVALID
             var bind_indet = (
                 (ann_indet or has_ct_params)
                 if has_ann
-                else (rhs_val.is_indeterminate or is_ct)
+                else rhs_val.is_indeterminate
             )
             if has_ann and ann_name.byte_length() > 0 and not ann_indet and not has_ct_params:
                 bind_indet = False
             if is_ct and alias_target_base.byte_length() > 0 and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
                 var anm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
-                self._set_local_alias(anm, alias_target_base)
+                if has_rhs and (alias_target_base == "Origin" or alias_target_base == "AnyOrigin"):
+                    var raw_orig_loc = _join_cond_text(arena, toks, eq_i + 1, end)
+                    self._set_local_alias(anm, raw_orig_loc)
+                else:
+                    self._set_local_alias(anm, alias_target_base)
             elif is_ct and has_rhs and decl_s < pat_end and _is_ident_token_kind(toks[decl_s].kind):
-                var raw_rhs_loc = _join_tok_text(arena, toks, eq_i + 1, end)
-                if _is_conditional_alias_expr(raw_rhs_loc):
+                var raw_rhs_loc = _join_cond_text(arena, toks, eq_i + 1, end)
+                if (bind_indet or rhs_val.is_type_value) and _is_conditional_alias_expr(raw_rhs_loc):
                     var anm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
                     self._set_local_alias(anm, raw_rhs_loc)
 
@@ -11897,6 +15677,36 @@ struct _BodyChecker(Deinitable, not Movable):
                 is_indet=bind_indet,
                 is_comptime=is_ct,
             )
+            if (
+                is_ct
+                and has_rhs
+                and not has_ct_params
+                and pat_end == decl_s + 1
+                and pre_bind_name_str.byte_length() > 0
+                and pre_bind_name_str != "_"
+            ):
+                var bl_idx = self._lookup_local_idx(pre_bind_name_str)
+                if bl_idx >= 0:
+                    var loc_rhs_ct = _join_cond_text(arena, toks, eq_i + 1, end)
+                    self._local_ct_alias_vals[bl_idx] = loc_rhs_ct
+                    if bind_name == "Bool" or rhs_val.type_name == "Bool":
+                        self._local_ct_bool_vals[bl_idx] = loc_rhs_ct
+            if (
+                not has_ann
+                and pat_end == decl_s + 1
+                and len(rhs_val.tuple_elem_indet) > 0
+                and pre_bind_name_str.byte_length() > 0
+                and pre_bind_name_str != "_"
+            ):
+                var any_tup_indet = False
+                for _ti in range(len(rhs_val.tuple_elem_indet)):
+                    if rhs_val.tuple_elem_indet[_ti]:
+                        any_tup_indet = True
+                        break
+                if any_tup_indet:
+                    var t_lidx = self._lookup_local_idx(pre_bind_name_str)
+                    if t_lidx >= 0:
+                        self._local_tup_indet[t_lidx] = rhs_val.tuple_elem_indet.copy()
 
             # Struct/trait/enum/union field declarations are not runtime stack allocas in the module body.
             if not is_ct and len(self.type_stack) > 0 and len(self.fn_stack) == 0:
@@ -12118,6 +15928,52 @@ struct _BodyChecker(Deinitable, not Movable):
                 var rhs_val = self._synth_expr_slice(
                     ctx, arena, toks, eq_i + 1, end, rhs_dest
                 )
+                if lhs_idx >= 0:
+                    if case .some(ref old_ref) = self._local_tup_indet.find(lhs_idx):
+                        var old_indet = old_ref.copy()
+                        var old_ty_nm = self.body.bindings[lhs_idx].type_name
+                        var old_is_indet = self.body.bindings[lhs_idx].is_indeterminate
+                        if (
+                            not old_is_indet
+                            and not rhs_val.is_error
+                            and not rhs_val.is_indeterminate
+                            and _strip_type_params(old_ty_nm) == "Tuple"
+                            and _strip_type_params(rhs_val.type_name) == "Tuple"
+                        ):
+                            var dargs_r = _split_type_args_str(old_ty_nm)
+                            var sargs_r = _split_type_args_str(rhs_val.type_name)
+                            if len(sargs_r) > 0 and len(sargs_r) == len(dargs_r):
+                                var tup_re_ok = True
+                                for ti in range(len(sargs_r)):
+                                    if ti < len(old_indet) and old_indet[ti]:
+                                        continue
+                                    if ti < len(rhs_val.tuple_elem_indet) and rhs_val.tuple_elem_indet[ti]:
+                                        continue
+                                    if _norm_type_ws(sargs_r[ti]) == _norm_type_ws(dargs_r[ti]):
+                                        continue
+                                    if can_implicitly_convert_names(sargs_r[ti], dargs_r[ti]).is_convertible():
+                                        continue
+                                    var su_r = self._unwrap_alias_chain_ctx(ctx, sargs_r[ti], DeclId.INVALID)
+                                    var du_r = self._unwrap_alias_chain_ctx(ctx, dargs_r[ti], DeclId.INVALID)
+                                    if su_r[2] or du_r[2] or _norm_type_ws(su_r[0]) == _norm_type_ws(du_r[0]) or can_implicitly_convert_names(su_r[0], du_r[0]).is_convertible():
+                                        continue
+                                    tup_re_ok = False
+                                    break
+                                if not tup_re_ok:
+                                    var msg_r = format_implicit_convert_error(rhs_val.type_name, old_ty_nm)
+                                    var did_r = self._emit_error(
+                                        String("E_IMPLICIT_CONVERT"),
+                                        msg_r,
+                                        rhs_val.abs_start,
+                                        rhs_val.abs_end,
+                                    )
+                                    self.body.ir.error_provenance.record_node(
+                                        NodeId(self.body.alloc_node_id()), did_r
+                                    )
+                        if len(rhs_val.tuple_elem_indet) > 0:
+                            self._local_tup_indet[lhs_idx] = rhs_val.tuple_elem_indet.copy()
+                        elif lhs_idx in self._local_tup_indet:
+                            _ = self._local_tup_indet.pop(lhs_idx, List[Bool]())
                 var store_flags = LIFE_FLAG_CONSUME if rhs_val.is_transfer else UInt8(0)
                 var ops = List[ValueId]()
                 if rhs_val.value_id.is_valid():
@@ -12244,6 +16100,16 @@ struct _BodyChecker(Deinitable, not Movable):
                         ops.append(rhs_val.value_id)
                 elif lhs_val.value_id.is_valid():
                     ops.append(lhs_val.value_id)
+                if (
+                    lhs_val.place_var_name.byte_length() > 0
+                    and lhs_val.place_field_name.byte_length() == 0
+                ):
+                    var re_lidx = self._lookup_local_idx(lhs_val.place_var_name)
+                    if re_lidx >= 0:
+                        if len(rhs_val.tuple_elem_indet) > 0:
+                            self._local_tup_indet[re_lidx] = rhs_val.tuple_elem_indet.copy()
+                        elif re_lidx in self._local_tup_indet:
+                            _ = self._local_tup_indet.pop(re_lidx, List[Bool]())
                 _ = self._emit_body_op(
                     self.cur_block,
                     CoreOp.make(
@@ -12302,7 +16168,11 @@ struct _BodyChecker(Deinitable, not Movable):
                 return
 
         # Bare expression statement (including docstrings).
-        if end - start == 1 and toks[start].kind.is_string_literal():
+        if (
+            end - start == 1
+            and toks[start].kind.is_string_literal()
+            and toks[start].kind != SyntaxKind.TOK_TSTRING
+        ):
             if self.options.enable_lints:
                 check_docstring_summary(
                     _node_text(arena, toks[start].handle),
@@ -12330,6 +16200,7 @@ struct _BodyChecker(Deinitable, not Movable):
         is_indet: Bool,
         is_ty: Bool,
         to_file_scope: Bool,
+        is_unresolved_import: Bool = False,
     ):
         if nm.byte_length() == 0 or nm == "_":
             return
@@ -12353,6 +16224,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     is_type_value=is_ty,
                 ),
             )
+            self._set_file_sym_unresolved(nm, is_unresolved_import)
         else:
             self._bind_local(
                 ctx,
@@ -12366,6 +16238,10 @@ struct _BodyChecker(Deinitable, not Movable):
                 abs_offset=abs_offset,
                 length=length,
             )
+            if is_unresolved_import:
+                var lb_idx = self._lookup_local_idx(nm)
+                if lb_idx >= 0:
+                    self._unresolved_local_import_idxs.add(lb_idx)
 
     def _bind_local_import_tokens(
         mut self,
@@ -12386,10 +16262,15 @@ struct _BodyChecker(Deinitable, not Movable):
                 var as_i = _find_top_level_tok(toks, s, e, SyntaxKind.KW_AS)
                 if as_i >= 0 and as_i + 1 < e and _is_ident_token_kind(toks[as_i + 1].kind):
                     var alias_nm = _strip_backticks(_node_text(arena, toks[as_i + 1].handle))
+                    var unres_ty = (
+                        TypeId.INVALID
+                        if to_file_scope
+                        else _intern_type_for_name(self.body, alias_nm)
+                    )
                     self._record_imported_binding(
                         ctx,
                         alias_nm,
-                        TypeId.INVALID,
+                        unres_ty,
                         alias_nm,
                         DeclId.INVALID,
                         toks[as_i + 1].abs_start,
@@ -12397,13 +16278,19 @@ struct _BodyChecker(Deinitable, not Movable):
                         True,
                         False,
                         to_file_scope,
+                        is_unresolved_import=True,
                     )
                 elif s < e and _is_ident_token_kind(toks[s].kind):
                     var nm = _strip_backticks(_node_text(arena, toks[s].handle))
+                    var unres_ty = (
+                        TypeId.INVALID
+                        if to_file_scope
+                        else _intern_type_for_name(self.body, nm)
+                    )
                     self._record_imported_binding(
                         ctx,
                         nm,
-                        TypeId.INVALID,
+                        unres_ty,
                         nm,
                         DeclId.INVALID,
                         toks[s].abs_start,
@@ -12411,6 +16298,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         True,
                         False,
                         to_file_scope,
+                        is_unresolved_import=True,
                     )
             return
 
@@ -12512,10 +16400,15 @@ struct _BodyChecker(Deinitable, not Movable):
             else:
                 # Module unresolved or missing export (already diagnosed by `resolve`).
                 # Mark as indeterminate so downstream uses don't cascade duplicate E_UNKNOWN_DECL.
+                var unres_ty = (
+                    TypeId.INVALID
+                    if to_file_scope
+                    else _intern_type_for_name(self.body, bind_nm)
+                )
                 self._record_imported_binding(
                     ctx,
                     bind_nm,
-                    TypeId.INVALID,
+                    unres_ty,
                     bind_nm,
                     DeclId.INVALID,
                     bind_tok.abs_start,
@@ -12523,6 +16416,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     True,
                     False,
                     to_file_scope,
+                    is_unresolved_import=True,
                 )
 
     # ===-------------------------------------------------------------------===#
@@ -13060,6 +16954,7 @@ struct _BodyChecker(Deinitable, not Movable):
             var colon_i = _find_top_level_tok(toks, 0, len(toks), SyntaxKind.COLON)
             var cond_end = colon_i if colon_i >= 0 else len(toks)
             if kw == SyntaxKind.KW_TRY:
+                var saved_try_assumps = len(self._active_assumptions)
                 if len(self.fn_stack) > 0:
                     self.fn_stack[len(self.fn_stack) - 1].try_depth += 1
                 if colon_i >= 0 and colon_i + 1 < len(toks):
@@ -13068,6 +16963,8 @@ struct _BodyChecker(Deinitable, not Movable):
                     self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
                 if len(self.fn_stack) > 0:
                     self.fn_stack[len(self.fn_stack) - 1].try_depth -= 1
+                while len(self._active_assumptions) > saved_try_assumps:
+                    _ = self._active_assumptions.pop()
             elif kw == SyntaxKind.KW_EXCEPT:
                 self._push_scope()
                 var as_i = _find_top_level_tok(toks, 1, cond_end, SyntaxKind.KW_AS)
@@ -13093,10 +16990,13 @@ struct _BodyChecker(Deinitable, not Movable):
                     self.fn_stack[len(self.fn_stack) - 1].except_depth -= 1
                 self._pop_scope()
             else:
+                var saved_ef_assumps = len(self._active_assumptions)
                 if colon_i >= 0 and colon_i + 1 < len(toks):
                     self._check_single_stmt(ctx, arena, toks, colon_i + 1, len(toks))
                 if case .some(bp) = blk_opt:
                     self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
+                while len(self._active_assumptions) > saved_ef_assumps:
+                    _ = self._active_assumptions.pop()
         self.cur_block = prev_blk
         self.cur_region = prev_reg
 
@@ -14297,11 +18197,14 @@ struct _BodyChecker(Deinitable, not Movable):
                 self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
             self._pop_scope()
         else:
-            # `else:`, `finally:`
+            # `else:`, `finally:` (e.g. `for ... else:`, `while ... else:`)
+            var saved_ef_assumps = len(self._active_assumptions)
             if colon_i >= 0 and colon_i + 1 < len(toks):
                 self._check_single_stmt(ctx, arena, toks, colon_i + 1, len(toks))
             if case .some(bp) = blk_opt:
                 self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
+            while len(self._active_assumptions) > saved_ef_assumps:
+                _ = self._active_assumptions.pop()
 
         self.in_comptime_branch = prev_ct
         self.cur_block = prev_blk
@@ -14504,6 +18407,57 @@ struct _BodyChecker(Deinitable, not Movable):
             if not sig.has_explicit_return and oty.byte_length() > 0:
                 sig.has_explicit_return = True
                 sig.return_type = oty
+        # Fallback: extract trailing `where` clauses after the arg list's matching `)`
+        # when `sig.where_clauses` was not populated by `build_decl_signature_from_cst`.
+        if len(sig.where_clauses) == 0:
+            var wh_hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+            if case .some(wh_hp) = wh_hdr_opt:
+                var wh_toks = List[_FlatTok]()
+                _collect_leaf_non_trivia(arena, wh_hp[0], wh_hp[1], wh_toks, True)
+                var wh_n = len(wh_toks)
+                var wh_i = 0
+                while wh_i < wh_n and (
+                    wh_toks[wh_i].kind == SyntaxKind.KW_DEF
+                    or wh_toks[wh_i].kind == SyntaxKind.KW_FN
+                    or wh_toks[wh_i].kind == SyntaxKind.KW_ASYNC
+                ):
+                    wh_i += 1
+                if wh_i < wh_n and _is_ident_token_kind(wh_toks[wh_i].kind):
+                    wh_i += 1
+                if wh_i < wh_n and wh_toks[wh_i].kind == SyntaxKind.L_BRACKET:
+                    var wh_cb = _find_matching_delim(wh_toks, wh_i, wh_n)
+                    if wh_cb > wh_i:
+                        wh_i = wh_cb + 1
+                if wh_i < wh_n and wh_toks[wh_i].kind == SyntaxKind.L_BRACE:
+                    var wh_cc = _find_matching_delim(wh_toks, wh_i, wh_n)
+                    if wh_cc >= 0:
+                        wh_i = wh_cc + 1
+                if wh_i < wh_n and wh_toks[wh_i].kind == SyntaxKind.L_PAREN:
+                    var wh_cp = _find_matching_delim(wh_toks, wh_i, wh_n)
+                    if wh_cp >= 0:
+                        wh_i = wh_cp + 1
+                var wh_depth = 0
+                var wh_col = _find_top_level_tok(
+                    wh_toks, wh_i, wh_n, SyntaxKind.COLON
+                )
+                var wh_end = wh_col if wh_col >= 0 else wh_n
+                var cur_ws = -1
+                for wi in range(wh_i, wh_end):
+                    var wk = wh_toks[wi].kind
+                    if wk.is_open_delim():
+                        wh_depth += 1
+                    elif wk.is_close_delim() and wh_depth > 0:
+                        wh_depth -= 1
+                    elif wh_depth == 0 and wk == SyntaxKind.KW_WHERE:
+                        if cur_ws >= 0 and wi > cur_ws:
+                            var wt = _join_cond_text(arena, wh_toks, cur_ws, wi)
+                            if wt.byte_length() > 0:
+                                sig.where_clauses.append(WhereClauseSig(wt))
+                        cur_ws = wi + 1
+                if cur_ws >= 0 and wh_end > cur_ws:
+                    var wt = _join_cond_text(arena, wh_toks, cur_ws, wh_end)
+                    if wt.byte_length() > 0:
+                        sig.where_clauses.append(WhereClauseSig(wt))
         dec.decl_offset = abs_off
         dec.decl_len = arena.child_text_len(decl_handle)
         if self._collect_deferred_type_diags:
@@ -15038,20 +18992,99 @@ struct _BodyChecker(Deinitable, not Movable):
                     elif decl_s < len(toks) and _is_ident_token_kind(toks[decl_s].kind):
                         var nm = _strip_backticks(_node_text(arena, toks[decl_s].handle))
                         if nm.byte_length() > 0 and nm != "_":
-                            var tbase = (
-                                _extract_target_type_base(arena, toks, eq_i + 1, len(toks))
+                            var pr_is_param = False
+                            if is_ct and decl_s + 1 < pat_end:
+                                if toks[decl_s + 1].kind == SyntaxKind.SUBSCRIPT_LIST:
+                                    pr_is_param = True
+                                elif toks[decl_s + 1].kind == SyntaxKind.L_BRACKET:
+                                    var cb_pr = _find_matching_delim(toks, decl_s + 1, pat_end)
+                                    if cb_pr > decl_s + 1:
+                                        pr_is_param = True
+                            var ann_ty_nm = String("")
+                            var ann_is_val_ty = False
+                            var raw_decl_ty_pr = (
+                                _join_cond_text(arena, toks, col_i + 1, lhs_end)
+                                if is_ct and col_i == decl_s + 1 and col_i + 1 < lhs_end
+                                else String("")
+                            )
+                            if is_ct and raw_decl_ty_pr.byte_length() > 0:
+                                var at_clean = _strip_outer_parens(raw_decl_ty_pr)
+                                var at_base = _strip_type_params(at_clean)
+                                if (
+                                    at_clean.byte_length() > 0
+                                    and not _is_conditional_alias_expr(at_clean)
+                                    and not ("type_of(" in at_clean)
+                                    and at_base != "AnyType"
+                                    and at_base != "type"
+                                    and at_base != "TrivialRegisterPassable"
+                                    and at_base != "Copyable"
+                                    and at_base != "Movable"
+                                ):
+                                    var is_val_ty = (
+                                        at_base == "Bool"
+                                        or _is_concrete_scalar_type_name(at_base)
+                                        or at_base == "String"
+                                        or at_base == "StaticString"
+                                    )
+                                    if not is_val_ty:
+                                        var at_decl = self._resolve_decl_for_alias_step(ctx, at_base)
+                                        if at_decl.is_valid():
+                                            var at_sig_idx = self._sig_idx(ctx, at_decl)
+                                            if self.sig_cache_ptr[].sig_entries[at_sig_idx].is_known():
+                                                var ak = self.sig_cache_ptr[].sig_entries[at_sig_idx].value.value().kind
+                                                if (
+                                                    ak == CoreDeclKind.STRUCT
+                                                    or ak == CoreDeclKind.ENUM
+                                                    or ak == CoreDeclKind.UNION
+                                                ):
+                                                    is_val_ty = True
+                                    if is_val_ty:
+                                        ann_ty_nm = at_clean
+                                        ann_is_val_ty = True
+                            var raw_rhs_pr = (
+                                _join_cond_text(arena, toks, eq_i + 1, len(toks))
                                 if is_ct and eq_i >= 0 and eq_i + 1 < len(toks)
                                 else String("")
                             )
+                            if is_ct and self._mutate_tables:
+                                self.tables_ptr[].file_comptime_aliases[nm] = _FileComptimeAliasInfo(
+                                    raw_decl_ty_pr,
+                                    raw_rhs_pr,
+                                    pr_is_param,
+                                )
+                            if is_ct and not ann_is_val_ty and not pr_is_param and raw_rhs_pr.byte_length() > 0:
+                                var lit_tn_pr = _parse_literal_value_type_name(raw_rhs_pr)
+                                if (
+                                    lit_tn_pr == "IntLiteral"
+                                    or lit_tn_pr == "FloatLiteral"
+                                    or lit_tn_pr == "StringLiteral"
+                                    or lit_tn_pr == "Bool"
+                                ):
+                                    ann_ty_nm = lit_tn_pr
+                                    ann_is_val_ty = True
+                            var tbase = (
+                                _extract_target_type_base(arena, toks, eq_i + 1, len(toks))
+                                if is_ct and not ann_is_val_ty and eq_i >= 0 and eq_i + 1 < len(toks)
+                                else String("")
+                            )
                             var has_tbase = tbase.byte_length() > 0
+                            self._set_file_sym_unresolved(nm, False)
                             if has_tbase:
-                                self._set_local_alias(nm, tbase)
-                            elif is_ct and eq_i >= 0 and eq_i + 1 < len(toks):
-                                var raw_rhs = _join_tok_text(arena, toks, eq_i + 1, len(toks))
-                                if _is_conditional_alias_expr(raw_rhs):
-                                    self._set_local_alias(nm, raw_rhs)
+                                if (tbase == "Origin" or tbase == "AnyOrigin") and raw_rhs_pr.byte_length() > 0:
+                                    self._set_local_alias(nm, raw_rhs_pr)
+                                else:
+                                    self._set_local_alias(nm, tbase)
+                                self._set_file_alias_rhs(nm, tbase)
+                            elif is_ct and not ann_is_val_ty and raw_rhs_pr.byte_length() > 0:
+                                if _is_conditional_alias_expr(raw_rhs_pr):
+                                    self._set_local_alias(nm, raw_rhs_pr)
                             var sym = ctx.intern_sym(nm)
-                            var ty_nm = tbase if has_tbase else nm
+                            var binding_ty_nm = ann_ty_nm if ann_is_val_ty else nm
+                            var ty_nm = (
+                                ann_ty_nm
+                                if ann_is_val_ty
+                                else (tbase if has_tbase else nm)
+                            )
                             var ty = _intern_type_for_name(self.body, ty_nm)
                             self._set_file_sym(
                                 nm,
@@ -15059,7 +19092,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                     name=sym,
                                     name_str=nm,
                                     type_id=ty,
-                                    type_name=nm,
+                                    type_name=binding_ty_nm,
                                     decl_id=DeclId.INVALID,
                                     is_mut=not is_ct,
                                     is_param=False,
@@ -15067,7 +19100,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                     decl_offset=toks[decl_s].abs_start,
                                     decl_len=toks[decl_s].abs_end - toks[decl_s].abs_start,
                                     scope_depth=UInt32(0),
-                                    is_indeterminate=is_ct,
+                                    is_indeterminate=is_ct and not ann_is_val_ty,
                                     is_type_value=has_tbase,
                                 ),
                             )
@@ -15235,6 +19268,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     is_indeterminate=True,
                     is_type_value=(p.type_name == "AnyType" or p.type_name == "TrivialRegisterPassable" or p.type_name == "Copyable" or p.type_name == "Movable"),
                 )
+            var hdr_ref_origins = _extract_header_ref_origins(arena, decl_handle)
             for ai in range(len(sig.args)):
                 var a = sig.args[ai].copy()
                 var aty_name = a.type_name
@@ -15281,6 +19315,11 @@ struct _BodyChecker(Deinitable, not Movable):
                     length=UInt32(0),
                     is_indeterminate=a_indet,
                 )
+                if a.name.byte_length() > 0:
+                    if case .some(ref_orig_s) = hdr_ref_origins.find(a.name):
+                        var ro_lidx = self._lookup_local_idx(a.name)
+                        if ro_lidx >= 0:
+                            self._local_ref_origins[ro_lidx] = ref_orig_s
                 if is_top_body_root and a.name.byte_length() > 0 and a.name != "_":
                     var is_out_self = (
                         a.name == "self" and a.convention == ArgConvention.OUT

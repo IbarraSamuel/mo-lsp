@@ -945,6 +945,144 @@ def test_zero_copy_lookup_apis() raises:
     ctx.db.debug_reverify = False
 
 
+def test_wildcard_reexported_extensions() raises:
+    var mem = InMemoryFileSystem(working_dir="/proj")
+    mem.write_file(
+        "/proj/wc_fwd/__init__.mojo",
+        "from .str_ext import *\nfrom .widget_ext import *\n",
+    )
+    mem.write_file(
+        "/proj/wc_fwd/str_ext.mojo",
+        "__extension String:\n    def m_fwd(self) -> Int:\n        return 1\n",
+    )
+    mem.write_file(
+        "/proj/wc_fwd/widget_ext.mojo",
+        "struct Widget:\n    pass\n__extension Widget:\n    def w_fwd(self) -> Int:\n        return 2\n",
+    )
+    mem.write_file(
+        "/proj/wc_rev/__init__.mojo",
+        "from .gizmo_ext import *\nfrom .str_ext import *\n",
+    )
+    mem.write_file(
+        "/proj/wc_rev/str_ext.mojo",
+        "__extension String:\n    def m_rev(self) -> Int:\n        return 3\n",
+    )
+    mem.write_file(
+        "/proj/wc_rev/gizmo_ext.mojo",
+        "struct Gizmo:\n    pass\n__extension Gizmo:\n    def g_rev(self) -> Int:\n        return 4\n",
+    )
+    mem.write_file(
+        "/proj/wc_cyc/__init__.mojo",
+        "from .a import *\nstruct Hub:\n    pass\n",
+    )
+    mem.write_file(
+        "/proj/wc_cyc/a.mojo",
+        "from .b import *\n__extension String:\n    def cyc_a(self) -> Int:\n        return 5\n",
+    )
+    mem.write_file(
+        "/proj/wc_cyc/b.mojo",
+        "from .a import *\n__extension String:\n    def cyc_b(self) -> Int:\n        return 6\n",
+    )
+    mem.write_file(
+        "/proj/main.mojo",
+        "from wc_fwd import Widget\nfrom wc_rev import Gizmo\nfrom wc_cyc import Hub\n",
+    )
+    var roots = List[String]()
+    roots.append("/proj")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/proj",
+    )
+    var ms = module_scope(ctx, "main").unwrap()
+    # Expect exactly all 6 extensions collected:
+    # wc_fwd.{str_ext,widget_ext}, wc_rev.{str_ext,gizmo_ext}, wc_cyc.{a,b}.
+    assert_equal(
+        len(ms.extension_decls),
+        6,
+        String(t"expected exactly 6 transitive wildcard extensions, got {len(ms.extension_decls)}"),
+    )
+    var seen_mods = List[String]()
+    for ei in range(len(ms.extension_decls)):
+        var edid = ms.extension_decls[ei]
+        if case .some(ref eb) = ctx.state._decl_bindings.find(edid):
+            seen_mods.append(eb.module_name)
+    var expected_mods = List[String]()
+    expected_mods.append("wc_fwd.str_ext")
+    expected_mods.append("wc_fwd.widget_ext")
+    expected_mods.append("wc_rev.str_ext")
+    expected_mods.append("wc_rev.gizmo_ext")
+    expected_mods.append("wc_cyc.a")
+    expected_mods.append("wc_cyc.b")
+    for mi in range(len(expected_mods)):
+        var found_m = False
+        for si in range(len(seen_mods)):
+            if seen_mods[si] == expected_mods[mi]:
+                found_m = True
+                break
+        assert_true(
+            found_m,
+            String(t"missing expected extension module {expected_mods[mi]}"),
+        )
+    # Resolving a prelude/missing export through mutual wildcard cycle must not emit E_QUERY_CYCLE.
+    var diag_before = len(ctx.db.diagnostics.records)
+    var cyc_res = resolve_export_in_module(ctx, "wc_cyc.a", "String")
+    assert_false(
+        cyc_res.is_indeterminate() and cyc_res.reason == IndeterminateReason.CYCLE,
+        "mutual wildcard cycle must not return IndeterminateReason.CYCLE",
+    )
+    for di in range(diag_before, len(ctx.db.diagnostics.records)):
+        assert_true(
+            ctx.db.diagnostics.records[di].code != "E_QUERY_CYCLE",
+            String(t"unexpected E_QUERY_CYCLE: {ctx.db.diagnostics.records[di].message}"),
+        )
+    # Wildcard cycle lookup must also find an export defined in the sibling module.
+    var mem2 = InMemoryFileSystem(working_dir="/proj")
+    mem2.write_file("/proj/wc_cyc/__init__.mojo", "from .a import *\n")
+    mem2.write_file(
+        "/proj/wc_cyc/a.mojo",
+        "from .b import *\nfrom .c import *\n",
+    )
+    mem2.write_file("/proj/wc_cyc/b.mojo", "from .a import *\n")
+    mem2.write_file("/proj/wc_cyc/c.mojo", "struct FoundViaWc:\n    pass\n")
+    var roots2 = List[String]()
+    roots2.append("/proj")
+    var ctx2 = ResolverContext(
+        VfsStore.in_memory(mem2^),
+        include_roots=roots2^,
+        working_dir="/proj",
+    )
+    var found_res = resolve_export_in_module(ctx2, "wc_cyc.a", "FoundViaWc")
+    assert_true(found_res.is_known() and len(found_res.unwrap()) == 1)
+    for di in range(len(ctx2.db.diagnostics.records)):
+        assert_true(
+            ctx2.db.diagnostics.records[di].code != "E_QUERY_CYCLE",
+            "wildcard sibling lookup must not emit E_QUERY_CYCLE",
+        )
+    # Explicit `from ... import X` cycle must still report E_QUERY_CYCLE.
+    var mem3 = InMemoryFileSystem(working_dir="/proj")
+    mem3.write_file("/proj/exp_cyc/__init__.mojo", "")
+    mem3.write_file("/proj/exp_cyc/x.mojo", "from .y import Ping\n")
+    mem3.write_file("/proj/exp_cyc/y.mojo", "from .x import Ping\n")
+    var roots3 = List[String]()
+    roots3.append("/proj")
+    var ctx3 = ResolverContext(
+        VfsStore.in_memory(mem3^),
+        include_roots=roots3^,
+        working_dir="/proj",
+    )
+    var exp_res = resolve_export_in_module(ctx3, "exp_cyc.x", "Ping")
+    assert_true(
+        exp_res.is_indeterminate() and exp_res.reason == IndeterminateReason.CYCLE,
+        "explicit import cycle must still report CYCLE",
+    )
+    var saw_exp_cycle = False
+    for di in range(len(ctx3.db.diagnostics.records)):
+        if ctx3.db.diagnostics.records[di].code == "E_QUERY_CYCLE":
+            saw_exp_cycle = True
+    assert_true(saw_exp_cycle, "expected E_QUERY_CYCLE for explicit import cycle")
+
+
 def main() raises:
     var runner = TestRunner("resolve")
     runner.run(
@@ -982,5 +1120,9 @@ def main() raises:
     runner.run(
         "test_zero_copy_lookup_apis",
         test_zero_copy_lookup_apis,
+    )
+    runner.run(
+        "test_wildcard_reexported_extensions",
+        test_wildcard_reexported_extensions,
     )
     runner.finish()

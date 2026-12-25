@@ -807,26 +807,28 @@ def _split_top_level(text: String, sep: UInt8) -> List[String]:
     var paren = 0
     var bracket = 0
     var brace = 0
-    var in_quote: UInt8 = 0
     var start = 0
     var i = 0
     while i < n:
         var c = b[i]
-        if in_quote != 0:
-            if c == UInt8(ord("\\")) and i + 1 < n:
-                i += 2
-                continue
-            if c == in_quote:
-                in_quote = 0
-            i += 1
-            continue
         if c == UInt8(ord("#")):
             while i < n and b[i] != UInt8(ord("\n")):
                 i += 1
             continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
-            in_quote = c
+            i = _skip_quoted_bytes(b, i)
+            continue
+        if c == UInt8(ord("`")):
             i += 1
+            while (
+                i < n
+                and b[i] != UInt8(ord("`"))
+                and b[i] != UInt8(ord("\n"))
+                and b[i] != UInt8(ord("\r"))
+            ):
+                i += 1
+            if i < n and b[i] == UInt8(ord("`")):
+                i += 1
             continue
         if c == UInt8(ord("(")):
             paren += 1
@@ -856,25 +858,27 @@ def _find_top_level_char(text: String, target: UInt8) -> Int:
     var paren = 0
     var bracket = 0
     var brace = 0
-    var in_quote: UInt8 = 0
     var i = 0
     while i < n:
         var c = b[i]
-        if in_quote != 0:
-            if c == UInt8(ord("\\")) and i + 1 < n:
-                i += 2
-                continue
-            if c == in_quote:
-                in_quote = 0
-            i += 1
-            continue
         if c == UInt8(ord("#")):
             while i < n and b[i] != UInt8(ord("\n")):
                 i += 1
             continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
-            in_quote = c
+            i = _skip_quoted_bytes(b, i)
+            continue
+        if c == UInt8(ord("`")):
             i += 1
+            while (
+                i < n
+                and b[i] != UInt8(ord("`"))
+                and b[i] != UInt8(ord("\n"))
+                and b[i] != UInt8(ord("\r"))
+            ):
+                i += 1
+            if i < n and b[i] == UInt8(ord("`")):
+                i += 1
             continue
         if c == UInt8(ord("(")):
             paren += 1
@@ -999,7 +1003,9 @@ def _parse_single_entry(
     var def_expr = String("")
     var eq_pos = _find_top_level_char(rest, UInt8(ord("=")))
     if eq_pos >= 0:
-        def_expr = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[eq_pos + 1 :]))
+        def_expr = _strip_trailing_top_level_comment(
+            String(StringSpan(unsafe_from_utf8=rest.as_bytes()[eq_pos + 1 :]))
+        )
         var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[:eq_pos]))
         rest = tmp^
 
@@ -1088,26 +1094,114 @@ def _parse_entry_list(
     return (args^, params^)
 
 
-def _parse_header_effects(
-    hdr_text: String, mut sig: DeclSignature
-):
-    """Extract `raises`, return type (`-> ...`), and `where ...` clauses from a def header."""
-    # Find end of arg list `)` at top level.
-    var b = hdr_text.as_bytes()
+def _skip_quoted_bytes(b: Span[UInt8, _], start: Int) -> Int:
     var n = len(b)
-    var paren_depth = 0
-    var bracket_depth = 0
-    var last_close_paren = -1
-    var in_quote: UInt8 = 0
-    var i = 0
-    while i < n:
-        var c = b[i]
-        if in_quote != 0:
+    var q = b[start]
+    if start + 2 < n and b[start + 1] == q and b[start + 2] == q:
+        var i = start + 3
+        while i < n:
+            var c = b[i]
             if c == UInt8(ord("\\")) and i + 1 < n:
                 i += 2
                 continue
-            if c == in_quote:
-                in_quote = 0
+            if i + 2 < n and c == q and b[i + 1] == q and b[i + 2] == q:
+                return i + 3
+            i += 1
+        return n
+    var i = start + 1
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("\\")) and i + 1 < n:
+            i += 2
+            continue
+        if c == q:
+            return i + 1
+        i += 1
+    return n
+
+
+def _find_matching_delim_bytes(
+    b: Span[UInt8, _], start: Int, open_c: UInt8, close_c: UInt8
+) -> Int:
+    var n = len(b)
+    var depth = 0
+    var i = start
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_bytes(b, i)
+            continue
+        if c == UInt8(ord("`")):
+            i += 1
+            while (
+                i < n
+                and b[i] != UInt8(ord("`"))
+                and b[i] != UInt8(ord("\n"))
+                and b[i] != UInt8(ord("\r"))
+            ):
+                i += 1
+            if i < n and b[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        if c == open_c:
+            depth += 1
+        elif c == close_c:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _skip_ws_and_comments_bytes(b: Span[UInt8, _], start: Int) -> Int:
+    var n = len(b)
+    var i = start
+    while i < n:
+        var c = b[i]
+        if (
+            c == UInt8(ord(" "))
+            or c == UInt8(ord("\t"))
+            or c == UInt8(ord("\r"))
+            or c == UInt8(ord("\n"))
+        ):
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        break
+    return i
+
+
+def _is_ident_byte(c: UInt8) -> Bool:
+    return (
+        (c >= UInt8(ord("a")) and c <= UInt8(ord("z")))
+        or (c >= UInt8(ord("A")) and c <= UInt8(ord("Z")))
+        or (c >= UInt8(ord("0")) and c <= UInt8(ord("9")))
+        or c == UInt8(ord("_"))
+    )
+
+
+def _norm_where_text(raw: String) -> String:
+    """Canonicalize whitespace in a `where` clause to match `_join_cond_text`."""
+    var b = raw.as_bytes()
+    var n = len(b)
+    var toks = List[String]()
+    var kinds = List[UInt8]()  # 0=other, 1=kw, 2=cmp, 3=comma, 4=colon, 5=lp, 6=rp, 7=lb, 8=rb, 9=dot, 10=arrow
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if (
+            c == UInt8(ord(" "))
+            or c == UInt8(ord("\t"))
+            or c == UInt8(ord("\r"))
+            or c == UInt8(ord("\n"))
+        ):
             i += 1
             continue
         if c == UInt8(ord("#")):
@@ -1115,98 +1209,655 @@ def _parse_header_effects(
                 i += 1
             continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
-            in_quote = c
-            i += 1
+            var end_q = _skip_quoted_bytes(b, i)
+            toks.append(String(StringSpan(unsafe_from_utf8=b[i:end_q])))
+            kinds.append(UInt8(0))
+            i = end_q
             continue
-        if c == UInt8(ord("[")):
-            bracket_depth += 1
-        elif c == UInt8(ord("]")) and bracket_depth > 0:
-            bracket_depth -= 1
-        elif c == UInt8(ord("(")) and bracket_depth == 0:
-            paren_depth += 1
-        elif c == UInt8(ord(")")) and bracket_depth == 0 and paren_depth > 0:
-            paren_depth -= 1
-            if paren_depth == 0:
-                last_close_paren = i
+        if _is_ident_byte(c):
+            var s = i
+            while i < n and _is_ident_byte(b[i]):
+                i += 1
+            var t = String(StringSpan(unsafe_from_utf8=b[s:i]))
+            var k = UInt8(0)
+            if (
+                t == "not"
+                or t == "and"
+                or t == "or"
+                or t == "in"
+                or t == "is"
+                or t == "if"
+                or t == "else"
+                or t == "where"
+            ):
+                k = UInt8(1)
+            toks.append(t^)
+            kinds.append(k)
+            continue
+        if i + 1 < n:
+            var c2 = b[i + 1]
+            if c == UInt8(ord("-")) and c2 == UInt8(ord(">")):
+                toks.append(String("->"))
+                kinds.append(UInt8(10))
+                i += 2
+                continue
+            if (
+                (c == UInt8(ord("=")) and c2 == UInt8(ord("=")))
+                or (c == UInt8(ord("!")) and c2 == UInt8(ord("=")))
+                or (c == UInt8(ord("<")) and c2 == UInt8(ord("=")))
+                or (c == UInt8(ord(">")) and c2 == UInt8(ord("=")))
+            ):
+                toks.append(String(StringSpan(unsafe_from_utf8=b[i : i + 2])))
+                kinds.append(UInt8(2))
+                i += 2
+                continue
+            if (
+                (c == UInt8(ord("<")) and c2 == UInt8(ord("<")))
+                or (c == UInt8(ord(">")) and c2 == UInt8(ord(">")))
+                or (c == UInt8(ord("*")) and c2 == UInt8(ord("*")))
+                or (c == UInt8(ord("/")) and c2 == UInt8(ord("/")))
+            ):
+                toks.append(String(StringSpan(unsafe_from_utf8=b[i : i + 2])))
+                kinds.append(UInt8(0))
+                i += 2
+                continue
+        var k1 = UInt8(0)
+        if c == UInt8(ord("<")) or c == UInt8(ord(">")):
+            k1 = UInt8(2)
+        elif c == UInt8(ord(",")):
+            k1 = UInt8(3)
+        elif c == UInt8(ord(":")):
+            k1 = UInt8(4)
+        elif c == UInt8(ord("(")):
+            k1 = UInt8(5)
+        elif c == UInt8(ord(")")):
+            k1 = UInt8(6)
+        elif c == UInt8(ord("[")):
+            k1 = UInt8(7)
+        elif c == UInt8(ord("]")):
+            k1 = UInt8(8)
+        elif c == UInt8(ord(".")):
+            k1 = UInt8(9)
+        toks.append(String(StringSpan(unsafe_from_utf8=b[i : i + 1])))
+        kinds.append(k1)
         i += 1
+    var out = String("")
+    for ti in range(len(toks)):
+        if ti > 0:
+            var pk = kinds[ti - 1]
+            var ck = kinds[ti]
+            var need_space = (
+                pk == UInt8(3)
+                or pk == UInt8(4)
+                or pk == UInt8(10)
+                or pk == UInt8(1)
+                or ck == UInt8(1)
+                or pk == UInt8(2)
+                or ck == UInt8(2)
+            )
+            if (
+                pk == UInt8(5)
+                or pk == UInt8(7)
+                or pk == UInt8(9)
+                or ck == UInt8(6)
+                or ck == UInt8(8)
+                or ck == UInt8(5)
+                or ck == UInt8(7)
+                or ck == UInt8(9)
+                or ck == UInt8(3)
+            ):
+                need_space = (pk == UInt8(1) or pk == UInt8(3)) and ck == UInt8(5)
+            if need_space:
+                out += " "
+        out += toks[ti]
+    return _trim(out)
 
-    if last_close_paren < 0 or last_close_paren + 1 >= n:
-        return
-    var tail = _trim(StringSpan(unsafe_from_utf8=b[last_close_paren + 1 :]))
-    var tb = tail.as_bytes()
-    if len(tb) > 0 and tb[len(tb) - 1] == UInt8(ord(":")):
-        var tmp_tail = _trim(StringSpan(unsafe_from_utf8=tb[: len(tb) - 1]))
-        tail = tmp_tail^
 
-    # Split off `where ...` clauses.
-    var where_pos = -1
-    var wb = tail.as_bytes()
-    for wi in range(len(wb)):
-        if wi + 6 <= len(wb) and (
-            wi == 0
-            or wb[wi - 1] == UInt8(ord(" "))
-            or wb[wi - 1] == UInt8(ord("\t"))
-        ):
-            var sub = StringSpan(unsafe_from_utf8=wb[wi : wi + 6])
-            if sub == "where " or sub == "where\t":
-                where_pos = wi
+def _starts_with_fn_type_head(
+    rb: Span[UInt8, _], start: Int, rn: Int
+) -> Bool:
+    """Return True if the type segment at `start` begins with a `fn`/`def` function type."""
+    var i = _skip_ws_and_comments_bytes(rb, start)
+    while i < rn:
+        var s = i
+        if not _is_ident_byte(rb[i]):
+            return False
+        while i < rn and _is_ident_byte(rb[i]):
+            i += 1
+        var kw = StringSpan(unsafe_from_utf8=rb[s:i])
+        if kw == "async":
+            i = _skip_ws_and_comments_bytes(rb, i)
+            continue
+        if kw == "fn" or kw == "def":
+            if i < rn and (
+                rb[i] == UInt8(ord("("))
+                or rb[i] == UInt8(ord("["))
+                or rb[i] == UInt8(ord(" "))
+                or rb[i] == UInt8(ord("\t"))
+                or rb[i] == UInt8(ord("\r"))
+                or rb[i] == UInt8(ord("\n"))
+            ):
+                return True
+        return False
+    return False
+
+
+def _has_top_level_arrow_after(
+    rb: Span[UInt8, _], start: Int, rn: Int
+) -> Bool:
+    """Return True if a top-level `->` appears after `start` before an outer `raises` boundary."""
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var i = start
+    while i < rn:
+        var c = rb[i]
+        if c == UInt8(ord("#")):
+            while i < rn and rb[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_bytes(rb, i)
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif pd == 0 and bd == 0 and cd == 0:
+            if i + 1 < rn and c == UInt8(ord("-")) and rb[i + 1] == UInt8(ord(">")):
+                return True
+            if (
+                i + 11 <= rn
+                and (i == 0 or not _is_ident_byte(rb[i - 1]))
+                and StringSpan(unsafe_from_utf8=rb[i : i + 11]) == "__accesses("
+            ):
+                var end_p = _find_matching_delim_bytes(
+                    rb, i + 10, UInt8(ord("(")), UInt8(ord(")"))
+                )
+                if end_p < 0:
+                    return False
+                i = end_p + 1
+                continue
+            if (
+                i + 6 <= rn
+                and (i == 0 or not _is_ident_byte(rb[i - 1]))
+                and (i + 6 == rn or not _is_ident_byte(rb[i + 6]))
+                and StringSpan(unsafe_from_utf8=rb[i : i + 6]) == "raises"
+            ):
+                return False
+        i += 1
+    return False
+
+
+def _skip_leading_decorators_bytes(b: Span[UInt8, _], start: Int = 0) -> Int:
+    """Skip leading whitespace/comments and `@decorator` lines (matching `ParserStmts.cpp:172`)."""
+    var n = len(b)
+    var i = _skip_ws_and_comments_bytes(b, start)
+    while i < n and b[i] == UInt8(ord("@")):
+        i += 1
+        var paren = 0
+        var bracket = 0
+        var brace = 0
+        while i < n:
+            var c = b[i]
+            if c == UInt8(ord("#")):
+                while i < n and b[i] != UInt8(ord("\n")):
+                    i += 1
+                continue
+            if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+                i = _skip_quoted_bytes(b, i)
+                continue
+            if c == UInt8(ord("`")):
+                i += 1
+                while (
+                    i < n
+                    and b[i] != UInt8(ord("`"))
+                    and b[i] != UInt8(ord("\n"))
+                    and b[i] != UInt8(ord("\r"))
+                ):
+                    i += 1
+                if i < n and b[i] == UInt8(ord("`")):
+                    i += 1
+                continue
+            if c == UInt8(ord("\\")) and i + 1 < n and b[i + 1] == UInt8(ord("\n")):
+                i += 2
+                continue
+            if (
+                c == UInt8(ord("\\"))
+                and i + 2 < n
+                and b[i + 1] == UInt8(ord("\r"))
+                and b[i + 2] == UInt8(ord("\n"))
+            ):
+                i += 3
+                continue
+            if c == UInt8(ord("(")):
+                paren += 1
+            elif c == UInt8(ord(")")) and paren > 0:
+                paren -= 1
+            elif c == UInt8(ord("[")):
+                bracket += 1
+            elif c == UInt8(ord("]")) and bracket > 0:
+                bracket -= 1
+            elif c == UInt8(ord("{")):
+                brace += 1
+            elif c == UInt8(ord("}")) and brace > 0:
+                brace -= 1
+            elif c == UInt8(ord("\n")) and paren == 0 and bracket == 0 and brace == 0:
                 break
-    var before_where = tail
-    if where_pos >= 0:
-        before_where = _trim(StringSpan(unsafe_from_utf8=wb[:where_pos]))
-        var wtext = _trim(StringSpan(unsafe_from_utf8=wb[where_pos + 6 :]))
-        if wtext.byte_length() > 0:
-            sig.where_clauses.append(WhereClauseSig(wtext))
+            i += 1
+        i = _skip_ws_and_comments_bytes(b, i)
+    return i
 
-    # Extract `-> <return_type>`.
+
+def _strip_trailing_top_level_comment(text: String) -> String:
+    """Strip a trailing `# ...` comment at depth 0 while preserving quoted/backtick tokens and interior comments."""
+    var b = text.as_bytes()
+    var n = len(b)
+    var paren = 0
+    var bracket = 0
+    var brace = 0
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_bytes(b, i)
+            continue
+        if c == UInt8(ord("`")):
+            i += 1
+            while (
+                i < n
+                and b[i] != UInt8(ord("`"))
+                and b[i] != UInt8(ord("\n"))
+                and b[i] != UInt8(ord("\r"))
+            ):
+                i += 1
+            if i < n and b[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        if c == UInt8(ord("#")):
+            var c_start = i
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            if (
+                paren == 0
+                and bracket == 0
+                and brace == 0
+                and _skip_ws_and_comments_bytes(b, i) >= n
+            ):
+                return _trim(StringSpan(unsafe_from_utf8=b[:c_start]))
+            continue
+        if c == UInt8(ord("(")):
+            paren += 1
+        elif c == UInt8(ord(")")) and paren > 0:
+            paren -= 1
+        elif c == UInt8(ord("[")):
+            bracket += 1
+        elif c == UInt8(ord("]")) and bracket > 0:
+            bracket -= 1
+        elif c == UInt8(ord("{")):
+            brace += 1
+        elif c == UInt8(ord("}")) and brace > 0:
+            brace -= 1
+        i += 1
+    return _trim(text)
+
+
+def _parse_header_effects(
+    hdr_text: String, mut sig: DeclSignature
+):
+    """Extract `raises`, return type (`-> ...`), and `where ...` clauses from a def header."""
+    # Find matching `)` of the function's own argument list (never `last_close_paren`,
+    # which swallows `where fn(X):` and inline suites like `where P: return x`).
+    var b = hdr_text.as_bytes()
+    var n = len(b)
+    var i = _skip_leading_decorators_bytes(b, 0)
+    while i < n:
+        var s = i
+        if _is_ident_byte(b[i]):
+            while i < n and _is_ident_byte(b[i]):
+                i += 1
+            var kw = StringSpan(unsafe_from_utf8=b[s:i])
+            if kw == "async" or kw == "def" or kw == "fn":
+                i = _skip_ws_and_comments_bytes(b, i)
+                continue
+            i = s
+            break
+        break
+    # Skip function name (identifier or backtick-quoted name).
+    if i < n and b[i] == UInt8(ord("`")):
+        i += 1
+        while i < n and b[i] != UInt8(ord("`")):
+            i += 1
+        if i < n:
+            i += 1
+    else:
+        while i < n and _is_ident_byte(b[i]):
+            i += 1
+    i = _skip_ws_and_comments_bytes(b, i)
+    # Skip optional `[params]` and `{...}`.
+    if i < n and b[i] == UInt8(ord("[")):
+        var cb = _find_matching_delim_bytes(b, i, UInt8(ord("[")), UInt8(ord("]")))
+        if cb >= 0:
+            i = _skip_ws_and_comments_bytes(b, cb + 1)
+    if i < n and b[i] == UInt8(ord("{")):
+        var cc = _find_matching_delim_bytes(b, i, UInt8(ord("{")), UInt8(ord("}")))
+        if cc >= 0:
+            i = _skip_ws_and_comments_bytes(b, cc + 1)
+    var arg_close_paren = -1
+    if i < n and b[i] == UInt8(ord("(")):
+        arg_close_paren = _find_matching_delim_bytes(
+            b, i, UInt8(ord("(")), UInt8(ord(")"))
+        )
+    if arg_close_paren < 0 or arg_close_paren + 1 >= n:
+        return
+
+    # Stop tail cleanly at the first top-level `:` (excludes single-line suites).
+    var tail_start = arg_close_paren + 1
+    var tail_end = n
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var ti = tail_start
+    while ti < n:
+        var c = b[ti]
+        if c == UInt8(ord("#")):
+            while ti < n and b[ti] != UInt8(ord("\n")):
+                ti += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            ti = _skip_quoted_bytes(b, ti)
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif c == UInt8(ord(":")) and pd == 0 and bd == 0 and cd == 0:
+            tail_end = ti
+            break
+        ti += 1
+    var tail = _trim(StringSpan(unsafe_from_utf8=b[tail_start:tail_end]))
+
+    # Split off one or more depth-0 `where ...` clauses.
+    var wb = tail.as_bytes()
+    var wn = len(wb)
+    var w_starts = List[Int]()
+    var w_ends = List[Int]()
+    var first_where = -1
+    var cur_ws = -1
+    pd = 0
+    bd = 0
+    cd = 0
+    var wi = 0
+    while wi < wn:
+        var c = wb[wi]
+        if c == UInt8(ord("#")):
+            while wi < wn and wb[wi] != UInt8(ord("\n")):
+                wi += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            wi = _skip_quoted_bytes(wb, wi)
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif pd == 0 and bd == 0 and cd == 0 and wi + 5 <= wn:
+            var prev_ok = (wi == 0) or not _is_ident_byte(wb[wi - 1])
+            var next_ok = (wi + 5 < wn) and (
+                wb[wi + 5] == UInt8(ord(" "))
+                or wb[wi + 5] == UInt8(ord("\t"))
+                or wb[wi + 5] == UInt8(ord("\r"))
+                or wb[wi + 5] == UInt8(ord("\n"))
+                or wb[wi + 5] == UInt8(ord("("))
+            )
+            if (
+                prev_ok
+                and next_ok
+                and StringSpan(unsafe_from_utf8=wb[wi : wi + 5]) == "where"
+            ):
+                if first_where < 0:
+                    first_where = wi
+                if cur_ws >= 0:
+                    w_ends.append(wi)
+                w_starts.append(wi + 5)
+                cur_ws = wi + 5
+                wi += 5
+                continue
+        wi += 1
+    if cur_ws >= 0:
+        w_ends.append(wn)
+    var before_where = tail
+    if first_where >= 0:
+        before_where = _trim(StringSpan(unsafe_from_utf8=wb[:first_where]))
+        for wsi in range(len(w_starts)):
+            var wtext = _norm_where_text(
+                _trim(
+                    StringSpan(
+                        unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]]
+                    )
+                )
+            )
+            if wtext.byte_length() > 0:
+                sig.where_clauses.append(WhereClauseSig(wtext))
+
+    # Extract `-> <return_type>` (Mojo 1.3.0 allows trailing `raises` / `__accesses(...)` after `-> T`).
     var arrow_pos = -1
     var ab = before_where.as_bytes()
-    for ai in range(len(ab) - 1):
-        if ab[ai] == UInt8(ord("-")) and ab[ai + 1] == UInt8(ord(">")):
+    var an = len(ab)
+    pd = 0
+    bd = 0
+    cd = 0
+    var ai = 0
+    while ai < an:
+        var ac = ab[ai]
+        if ac == UInt8(ord("#")):
+            while ai < an and ab[ai] != UInt8(ord("\n")):
+                ai += 1
+            continue
+        if ac == UInt8(ord('"')) or ac == UInt8(ord("'")):
+            ai = _skip_quoted_bytes(ab, ai)
+            continue
+        if ac == UInt8(ord("(")):
+            pd += 1
+        elif ac == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif ac == UInt8(ord("[")):
+            bd += 1
+        elif ac == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif ac == UInt8(ord("{")):
+            cd += 1
+        elif ac == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif (
+            pd == 0
+            and bd == 0
+            and cd == 0
+            and ai + 1 < an
+            and ac == UInt8(ord("-"))
+            and ab[ai + 1] == UInt8(ord(">"))
+        ):
             arrow_pos = ai
             break
+        ai += 1
     var effects_part = before_where
     if arrow_pos >= 0:
         effects_part = _trim(StringSpan(unsafe_from_utf8=ab[:arrow_pos]))
         var rtype = _trim(StringSpan(unsafe_from_utf8=ab[arrow_pos + 2 :]))
+        # Split off any top-level trailing `__accesses(...)` or `raises` following `rtype`,
+        # preserving effects that belong to a `fn(...) raises [Err] -> Ret` return type.
+        var rb = rtype.as_bytes()
+        var rn = len(rb)
+        var rt_end = rn
+        pd = 0
+        bd = 0
+        cd = 0
+        var seg_is_fn_type = _starts_with_fn_type_head(rb, 0, rn)
+        var ri = 0
+        while ri < rn:
+            var rc = rb[ri]
+            if rc == UInt8(ord("#")):
+                while ri < rn and rb[ri] != UInt8(ord("\n")):
+                    ri += 1
+                continue
+            if rc == UInt8(ord('"')) or rc == UInt8(ord("'")):
+                ri = _skip_quoted_bytes(rb, ri)
+                continue
+            if rc == UInt8(ord("(")):
+                pd += 1
+            elif rc == UInt8(ord(")")) and pd > 0:
+                pd -= 1
+            elif rc == UInt8(ord("[")):
+                bd += 1
+            elif rc == UInt8(ord("]")) and bd > 0:
+                bd -= 1
+            elif rc == UInt8(ord("{")):
+                cd += 1
+            elif rc == UInt8(ord("}")) and cd > 0:
+                cd -= 1
+            elif pd == 0 and bd == 0 and cd == 0:
+                if (
+                    ri + 1 < rn
+                    and rc == UInt8(ord("-"))
+                    and rb[ri + 1] == UInt8(ord(">"))
+                ):
+                    seg_is_fn_type = _starts_with_fn_type_head(rb, ri + 2, rn)
+                    ri += 2
+                    continue
+                if (
+                    ri + 11 <= rn
+                    and (ri == 0 or not _is_ident_byte(rb[ri - 1]))
+                    and StringSpan(unsafe_from_utf8=rb[ri : ri + 11])
+                    == "__accesses("
+                ):
+                    if seg_is_fn_type:
+                        var end_p = _find_matching_delim_bytes(
+                            rb, ri + 10, UInt8(ord("(")), UInt8(ord(")"))
+                        )
+                        if end_p >= 0 and _has_top_level_arrow_after(
+                            rb, end_p + 1, rn
+                        ):
+                            ri = end_p + 1
+                            continue
+                    rt_end = ri
+                    break
+                if (
+                    ri + 6 <= rn
+                    and ri > 0
+                    and not _is_ident_byte(rb[ri - 1])
+                    and (
+                        ri + 6 == rn
+                        or not _is_ident_byte(rb[ri + 6])
+                    )
+                    and StringSpan(unsafe_from_utf8=rb[ri : ri + 6])
+                    == "raises"
+                ):
+                    if seg_is_fn_type and _has_top_level_arrow_after(
+                        rb, ri + 6, rn
+                    ):
+                        ri += 6
+                        continue
+                    rt_end = ri
+                    break
+            ri += 1
+        if rt_end < rn:
+            var tail_eff = _trim(StringSpan(unsafe_from_utf8=rb[rt_end:]))
+            if tail_eff.byte_length() > 0:
+                effects_part = String(effects_part, "\n", tail_eff)
+            var tmp_rt = _trim(StringSpan(unsafe_from_utf8=rb[:rt_end]))
+            rtype = tmp_rt^
         if rtype.byte_length() > 0:
             sig.return_type = rtype
             sig.has_explicit_return = True
 
-    if _contains(effects_part, "raises"):
-        sig.raises = True
-    if _contains(effects_part, "__accesses("):
-        var eb = effects_part.as_bytes()
-        for xi in range(len(eb)):
-            if xi + 11 <= len(eb) and StringSpan(
-                unsafe_from_utf8=eb[xi : xi + 11]
-            ) == "__accesses(":
-                var end_p = xi + 11
-                while end_p < len(eb) and eb[end_p] != UInt8(ord(")")):
-                    end_p += 1
-                var inner = _trim(
-                    StringSpan(unsafe_from_utf8=eb[xi + 11 : end_p])
-                )
-                var acc_parts = _split_top_level(inner, UInt8(ord(",")))
-                for ai in range(len(acc_parts)):
-                    var ap = acc_parts[ai]
-                    if _starts_with(ap, "mut "):
-                        sig.accesses.append(
-                            AccessSig(
-                                ACCESS_MUTABLE,
-                                _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
-                            )
-                        )
-                    elif _starts_with(ap, "read "):
-                        sig.accesses.append(
-                            AccessSig(
-                                ACCESS_IMMUTABLE,
-                                _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
-                            )
-                        )
-                    elif ap.byte_length() > 0:
-                        sig.accesses.append(AccessSig(ACCESS_IMMUTABLE, ap))
+    var eb = effects_part.as_bytes()
+    var en = len(eb)
+    var ei = 0
+    while ei < en:
+        var ec = eb[ei]
+        if ec == UInt8(ord("#")):
+            while ei < en and eb[ei] != UInt8(ord("\n")):
+                ei += 1
+            continue
+        if ec == UInt8(ord('"')) or ec == UInt8(ord("'")):
+            ei = _skip_quoted_bytes(eb, ei)
+            continue
+        var prev_ident = ei > 0 and _is_ident_byte(eb[ei - 1])
+        if (
+            not prev_ident
+            and ei + 11 <= en
+            and StringSpan(unsafe_from_utf8=eb[ei : ei + 11]) == "__accesses("
+        ):
+            var end_p = _find_matching_delim_bytes(
+                eb, ei + 10, UInt8(ord("(")), UInt8(ord(")"))
+            )
+            if end_p < 0:
                 break
+            var inner = _trim(
+                StringSpan(unsafe_from_utf8=eb[ei + 11 : end_p])
+            )
+            var acc_parts = _split_top_level(inner, UInt8(ord(",")))
+            for ai in range(len(acc_parts)):
+                var ap = acc_parts[ai]
+                if _starts_with(ap, "mut "):
+                    sig.accesses.append(
+                        AccessSig(
+                            ACCESS_MUTABLE,
+                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                        )
+                    )
+                elif _starts_with(ap, "read "):
+                    sig.accesses.append(
+                        AccessSig(
+                            ACCESS_IMMUTABLE,
+                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                        )
+                    )
+                elif _starts_with(ap, "imm ") or _starts_with(ap, "imm\t"):
+                    sig.accesses.append(
+                        AccessSig(
+                            ACCESS_IMMUTABLE,
+                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                        )
+                    )
+                elif ap.byte_length() > 0:
+                    sig.accesses.append(AccessSig(ACCESS_IMMUTABLE, ap))
+            ei = end_p + 1
+            continue
+        if (
+            not prev_ident
+            and ei + 6 <= en
+            and (ei + 6 == en or not _is_ident_byte(eb[ei + 6]))
+            and StringSpan(unsafe_from_utf8=eb[ei : ei + 6]) == "raises"
+        ):
+            sig.raises = True
+            ei += 6
+            continue
+        ei += 1
 
 
 def _item_kind_to_core_decl_kind(ik: ItemKind) -> CoreDeclKind:
@@ -1261,7 +1912,8 @@ def _build_decl_signature_from_cst_named(
     var hdr = GreenHandle.INVALID
     if case .some(fn_view) = FnDef.cast(arena, item.node_handle):
         sig.is_async = fn_view.is_async(arena)
-        sig.raises = fn_view.has_raises(arena)
+        if not _find_child(arena, item.node_handle, SyntaxKind.HEADER).is_valid():
+            sig.raises = fn_view.has_raises(arena)
         var pls = fn_view.param_lists(arena)
         for i in range(len(pls)):
             var raw_pl = _node_text(arena, pls[i].handle)
@@ -1325,24 +1977,105 @@ def _build_decl_signature_from_cst_named(
                 sig.args[i].is_self = True
                 sig.has_out_self_result = True
     elif kind == CoreDeclKind.ALIAS:
-        var eq_pos = _find_top_level_char(hdr_text, UInt8(ord("=")))
+        var alias_off = _skip_leading_decorators_bytes(hdr_text.as_bytes(), 0)
+        var alias_hdr = _trim(
+            StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[alias_off:])
+        )
+        var eq_pos = _find_top_level_char(alias_hdr, UInt8(ord("=")))
         if eq_pos >= 0:
-            sig.alias_value = _trim(
-                StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[eq_pos + 1 :])
+            sig.alias_value = _strip_trailing_top_level_comment(
+                String(
+                    StringSpan(
+                        unsafe_from_utf8=alias_hdr.as_bytes()[eq_pos + 1 :]
+                    )
+                )
             )
             var lhs = _trim(
-                StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[:eq_pos])
+                StringSpan(unsafe_from_utf8=alias_hdr.as_bytes()[:eq_pos])
             )
+            var lb_bytes = lhs.as_bytes()
+            var lb_pos = -1
+            var lp_d = 0
+            var br_d = 0
+            var bk_d = 0
+            var li_p = _skip_ws_and_comments_bytes(lb_bytes, 0)
+            if li_p < len(lb_bytes) and _is_ident_byte(lb_bytes[li_p]):
+                var ks = li_p
+                while li_p < len(lb_bytes) and _is_ident_byte(lb_bytes[li_p]):
+                    li_p += 1
+                var kw = StringSpan(unsafe_from_utf8=lb_bytes[ks:li_p])
+                if kw == "comptime" or kw == "alias":
+                    li_p = _skip_ws_and_comments_bytes(lb_bytes, li_p)
+                else:
+                    li_p = ks
+            while li_p < len(lb_bytes):
+                var lc = lb_bytes[li_p]
+                if lc == UInt8(ord("#")):
+                    while li_p < len(lb_bytes) and lb_bytes[li_p] != UInt8(ord("\n")):
+                        li_p += 1
+                    continue
+                if lc == UInt8(ord('"')) or lc == UInt8(ord("'")):
+                    li_p = _skip_quoted_bytes(lb_bytes, li_p)
+                    continue
+                if lc == UInt8(ord("`")):
+                    li_p += 1
+                    while (
+                        li_p < len(lb_bytes)
+                        and lb_bytes[li_p] != UInt8(ord("`"))
+                        and lb_bytes[li_p] != UInt8(ord("\n"))
+                        and lb_bytes[li_p] != UInt8(ord("\r"))
+                    ):
+                        li_p += 1
+                    if li_p < len(lb_bytes) and lb_bytes[li_p] == UInt8(ord("`")):
+                        li_p += 1
+                    continue
+                if lc == UInt8(ord("(")):
+                    lp_d += 1
+                elif lc == UInt8(ord(")")) and lp_d > 0:
+                    lp_d -= 1
+                elif lc == UInt8(ord("{")):
+                    br_d += 1
+                elif lc == UInt8(ord("}")) and br_d > 0:
+                    br_d -= 1
+                elif lc == UInt8(ord("[")):
+                    if lp_d == 0 and br_d == 0 and bk_d == 0:
+                        lb_pos = li_p
+                        break
+                    bk_d += 1
+                elif lc == UInt8(ord("]")) and bk_d > 0:
+                    bk_d -= 1
+                elif (
+                    lc == UInt8(ord(":"))
+                    and lp_d == 0
+                    and br_d == 0
+                    and bk_d == 0
+                ):
+                    break
+                li_p += 1
+            if lb_pos >= 0:
+                var rb_pos = _find_matching_delim_bytes(
+                    lb_bytes, lb_pos, UInt8(ord("[")), UInt8(ord("]"))
+                )
+                if rb_pos > lb_pos:
+                    var parsed_ap = _parse_entry_list(
+                        String(
+                            StringSpan(
+                                unsafe_from_utf8=lb_bytes[lb_pos : rb_pos + 1]
+                            )
+                        ),
+                        True,
+                    )
+                    sig.params = parsed_ap[1].copy()
             var cp = _find_top_level_char(lhs, UInt8(ord(":")))
             if cp >= 0:
-                sig.alias_type = _trim(
-                    StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :])
+                sig.alias_type = _strip_trailing_top_level_comment(
+                    String(StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :]))
                 )
         else:
-            var cp = _find_top_level_char(hdr_text, UInt8(ord(":")))
+            var cp = _find_top_level_char(alias_hdr, UInt8(ord(":")))
             if cp >= 0:
-                sig.alias_type = _trim(
-                    StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[cp + 1 :])
+                sig.alias_type = _strip_trailing_top_level_comment(
+                    String(StringSpan(unsafe_from_utf8=alias_hdr.as_bytes()[cp + 1 :]))
                 )
     elif kind == CoreDeclKind.FIELD or kind == CoreDeclKind.GLOBAL:
         var eq_pos = _find_top_level_char(hdr_text, UInt8(ord("=")))

@@ -128,6 +128,8 @@ DEPTH_GUARD_ALLOWLIST: dict[tuple[str, str], str] = {
     ("src/mo_v4/lsp/protocol.mojo", "_write_doc_symbol_node"): "documentSymbol outline recursion safety cap",
     ("src/mo_v4/mojoc_base/base_image.mojo", "format_param_expr"): "display formatter cycle guard ('')",
     ("src/mo_v4/mojoc_base/base_image.mojo", "format_type"): "display formatter cycle guard ('')",
+    ("src/mo_v4/mojoc_base/lower.mojo", "_format_core_type"): "display formatter cycle guard ('')",
+    ("src/mo_v4/mojoc_base/lower.mojo", "_format_param_expr_full"): "display formatter cycle guard ('')",
     ("src/mo_v4/mojoc_base/lower.mojo", "_format_type_for_value"): "decoder display-name cycle guard ('')",
     ("src/mo_v4/mojoc_base/lower.mojo", "_lower_param_attr_to_expr"): "returns ParamExprId.INVALID on cyclic MLIR attr",
     ("src/mo_v4/mojoc_base/lower.mojo", "_lower_type_to_id"): "returns ERROR_TYPE_ID on cyclic MLIR type",

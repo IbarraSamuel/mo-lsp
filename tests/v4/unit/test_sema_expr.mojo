@@ -34,7 +34,7 @@ from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
 
 def _load_std_base_image() raises -> FrozenBaseImage:
-    var img_path = String("/tmp/mo_v4_test_sema_expr_std.moimg")
+    var img_path = String("/tmp/mo_v4_test_sema_expr_std_v5.moimg")
     try:
         return FrozenBaseImage.open(img_path)
     except:
@@ -1929,6 +1929,2209 @@ def test_paren_call_res_pos_advances() raises:
     assert_true(_has_diag_substr(d_undef, "missing_qux"))
 
 
+def test_m2_1_valid_and_negative_regressions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pkg/__init__.mojo", "")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. CStringSpan / Optional parametric & origin precision (positive + negative guards).
+    var cstr_src = String(
+        "from std.ffi import CStringSpan\n"
+        "from std.python._cpython import PyMethodDef\n"
+        "struct Foo[T: AnyType](Copyable, Movable):\n"
+        "    var x: Int\n"
+        "def ok_cstr(name: StaticString, mut m: PyMethodDef):\n"
+        "    m.method_name = name.as_c_string_span()\n"
+        "    var o: Optional[CStringSpan[ImmStaticOrigin]] = name.as_c_string_span()\n"
+        "    _ = o\n"
+        "def bad_cstr_and_opt(s: String, name: StaticString, mut m: PyMethodDef):\n"
+        "    m.method_name = s.as_c_string_span()\n"
+        "    var o1: Optional[CStringSpan[ImmStaticOrigin]] = s.as_c_string_span()\n"
+        "    var o2: CStringSpan[MutOrigin] = name.as_c_string_span()\n"
+        "    var o3: Optional[CStringSpan[MutOrigin]] = name.as_c_string_span()\n"
+        "    var a: Optional[List[String]] = List[Int]()\n"
+        "    var b: Optional[Foo[String]] = Foo[Int](1)\n"
+        "    var c: Optional[Span[Int, MutOrigin]] = Span[Int, ImmOrigin]()\n"
+        "    _ = (o1, o2, o3, a, b, c)\n"
+    )
+    var d_cstr = _check_depth_snippet(ctx, "/ws/m21_cstr.mojo", cstr_src)
+    assert_equal(
+        _count_diag_code(d_cstr, String("E_IMPLICIT_CONVERT")),
+        7,
+        String(t"expected 7 negative-guard E_IMPLICIT_CONVERT, got: {_dump_diags(d_cstr)}"),
+    )
+
+    # 2. 1-tuple trailing comma, outer_close fixes, TString, multiline return, comptime assert.
+    var pos_src = String(
+        "from std.format.tstring import TString\n"
+        "def take_ts(arg1: TString, arg2: String):\n"
+        "    pass\n"
+        "def is_prime_like(x: Int) -> Bool:\n"
+        "    return x > 1\n"
+        "def ov_prime[N: Int](x: Int) -> Int where is_prime_like(N):\n"
+        "    return x + N\n"
+        "def ov_prime[N: Int](x: Int) -> Int where not is_prime_like(N):\n"
+        "    return x - N\n"
+        "def test_ok[N: Int](name: String, x: Int) -> Int:\n"
+        "    take_ts(t\"Arg: {name}!\", \"test\")\n"
+        "    t\"not a docstring\"\n"
+        "    var t1: Tuple[Int] = (Int(4),)\n"
+        "    var t2: Tuple[Int] = ((Int(4),))\n"
+        "    _ = (t1, t2)\n"
+        "    comptime assert is_prime_like(N)\n"
+        "    return ov_prime[N](x)\n"
+        "def ret_one_tup() -> Tuple[Int]:\n"
+        "    return Int(4),\n"
+        "def ret_multiline() -> Int:\n"
+        "    return\n"
+        "        17\n"
+    )
+    var d_pos = _check_depth_snippet(ctx, "/ws/m21_pos.mojo", pos_src)
+    assert_equal(
+        _count_errors(d_pos),
+        0,
+        String(t"expected 0 errors on M2.1 positives, got: {_dump_diags(d_pos)}"),
+    )
+    assert_equal(
+        _count_diag_code(d_pos, String("W_DOCSTRING_SUMMARY")),
+        0,
+        String(t"t-string must not trigger docstring lint: {_dump_diags(d_pos)}"),
+    )
+
+    # Without `comptime assert`, `ov_prime[N](x)` must remain ambiguous.
+    var amb_src = String(
+        "def is_prime_like(x: Int) -> Bool:\n"
+        "    return x > 1\n"
+        "def ov_prime[N: Int](x: Int) -> Int where is_prime_like(N):\n"
+        "    return x + N\n"
+        "def ov_prime[N: Int](x: Int) -> Int where not is_prime_like(N):\n"
+        "    return x - N\n"
+        "def test_amb[N: Int](x: Int) -> Int:\n"
+        "    return ov_prime[N](x)\n"
+    )
+    var d_amb = _check_depth_snippet(ctx, "/ws/m21_amb.mojo", amb_src)
+    assert_equal(
+        _count_diag_code(d_amb, String("E_AMBIGUOUS_CALL")),
+        1,
+        String(t"expected E_AMBIGUOUS_CALL without comptime assert, got: {_dump_diags(d_amb)}"),
+    )
+
+    # 3. `outer_close` fixes: `tup_next_pos` and `hit_paren_limit`.
+    var tup_next_src = "def f() -> Int:\n    return ((1, 2)) + missing_after_tup\n"
+    var d_tn = _check_depth_snippet(ctx, "/ws/m21_tn.mojo", tup_next_src)
+    assert_true(
+        _has_diag_substr(d_tn, "missing_after_tup"),
+        String(t"expected missing_after_tup via outer_close: {_dump_diags(d_tn)}"),
+    )
+    var lim_src = "def f() -> Int:\n    return (((1))) + missing_after_lim\n"
+    var d_lim = _check_depth_snippet(ctx, "/ws/m21_lim.mojo", lim_src, 2)
+    assert_true(
+        _count_diag_code(d_lim, String("E_EXPR_TOO_DEEP")) >= 1,
+        String(t"expected E_EXPR_TOO_DEEP: {_dump_diags(d_lim)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_lim, "missing_after_lim"),
+        String(t"expected missing_after_lim via outer_close: {_dump_diags(d_lim)}"),
+    )
+
+    # 4. No-`-I` package-dir comptime annotation & per-element indeterminate tuple propagation.
+    var mem_no_i = InMemoryFileSystem(working_dir="/ws/pkg")
+    mem_no_i.write_file("/ws/pkg/__init__.mojo", "")
+    var ctx_no_i = ResolverContext(
+        VfsStore.in_memory(mem_no_i^),
+        base_image=Optional(img),
+        include_roots=List[String](),
+        working_dir="/ws/pkg",
+    )
+    var pkg_src = String(
+        "from ._missing import UNRES_CONST\n"
+        "comptime BUF_DTYPE: Int32 = 0\n"
+        "comptime BAD_STR: String = \"hi\"\n"
+        "comptime RE_ALIAS = UNRES_CONST\n"
+        "def ok_typed() -> Tuple[Int32, Bool]:\n"
+        "    return (BUF_DTYPE, True)\n"
+        "def bad_typed() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_STR, True)\n"
+        "def ok_unres() -> Tuple[Int32, Optional[Int]]:\n"
+        "    return (RE_ALIAS, None)\n"
+        "def bad_sibling() -> Tuple[Int32, Bool]:\n"
+        "    return (RE_ALIAS, \"not_bool\")\n"
+    )
+    var d_pkg = _check_depth_snippet(ctx_no_i, "/ws/pkg/mod.mojo", pkg_src)
+    assert_equal(
+        _count_diag_code(d_pkg, String("E_IMPLICIT_CONVERT")),
+        2,
+        String(t"expected 2 E_IMPLICIT_CONVERT (BAD_STR + bad_sibling), got: {_dump_diags(d_pkg)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_pkg, "Tuple[String, Bool]"),
+        String(t"expected 'Tuple[String, Bool]' in diag: {_dump_diags(d_pkg)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_pkg, "StringLiteral"),
+        String(t"expected sibling mismatch StringLiteral in diag: {_dump_diags(d_pkg)}"),
+    )
+
+
+def test_m2_1_iter2_regressions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. comptime assert inside try / else / finally must not leak out.
+    var try_src = String(
+        "def is_prime_like(x: Int) -> Bool:\n"
+        "    return x > 1\n"
+        "def ov[N: Int](x: Int) -> Int where is_prime_like(N):\n"
+        "    return x + N\n"
+        "def ov[N: Int](x: Int) -> String where not is_prime_like(N):\n"
+        "    return \"no\"\n"
+        "def leak_try[N: Int](x: Int) -> String:\n"
+        "    try:\n"
+        "        comptime assert is_prime_like(N)\n"
+        "    except:\n"
+        "        pass\n"
+        "    return ov[N](x)\n"
+        "def leak_else[N: Int](x: Int) -> String:\n"
+        "    try:\n"
+        "        pass\n"
+        "    except:\n"
+        "        pass\n"
+        "    else:\n"
+        "        comptime assert is_prime_like(N)\n"
+        "    return ov[N](x)\n"
+        "def leak_finally[N: Int](x: Int) -> String:\n"
+        "    try:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        comptime assert is_prime_like(N)\n"
+        "    return ov[N](x)\n"
+    )
+    var d_try = _check_depth_snippet(ctx, "/ws/it2_try.mojo", try_src)
+    assert_equal(
+        _count_diag_code(d_try, String("E_AMBIGUOUS_CALL")),
+        3,
+        String(t"expected 3 E_AMBIGUOUS_CALL (try/else/finally), got: {_dump_diags(d_try)}"),
+    )
+
+    # 2. Single-line `def ... where P: return ...` + whitespace normalization.
+    var sl_ws_src = String(
+        "def is_prime_like(x: Int) -> Bool: return x > 1\n"
+        "def p(x: Int) -> Bool: return x > 0\n"
+        "def p2(a: Int, b: Int) -> Bool: return a > b\n"
+        "def ov_sl[N: Int](x: Int) -> Int where is_prime_like(N): return x + N\n"
+        "def ov_sl[N: Int](x: Int) -> String where not is_prime_like(N): return \"no\"\n"
+        "def ov_add[N: Int](x: Int) -> Int where p(N+1): return x\n"
+        "def ov_add[N: Int](x: Int) -> String where not p(N + 1): return \"no\"\n"
+        "def ov_two[A: Int, B: Int](x: Int) -> Int where p2(A,B): return x\n"
+        "def ov_two[A: Int, B: Int](x: Int) -> String where not p2(A, B): return \"no\"\n"
+        "def ov_eq[N: Int](x: Int) -> Int where N==2: return x\n"
+        "def ov_eq[N: Int](x: Int) -> String where not N == 2: return \"no\"\n"
+        "def t_sl[N: Int](x: Int) -> Int:\n"
+        "    comptime assert is_prime_like(N)\n"
+        "    var s: String = ov_sl[N](x)\n"
+        "    return 0\n"
+        "def t_add[N: Int](x: Int) -> Int:\n"
+        "    comptime assert p(N + 1)\n"
+        "    var s: String = ov_add[N](x)\n"
+        "    return 0\n"
+        "def t_two[A: Int, B: Int](x: Int) -> Int:\n"
+        "    comptime assert p2(A,B)\n"
+        "    var s: String = ov_two[A, B](x)\n"
+        "    return 0\n"
+        "def t_eq[N: Int](x: Int) -> Int:\n"
+        "    comptime assert N == 2\n"
+        "    var s: String = ov_eq[N](x)\n"
+        "    return 0\n"
+    )
+    var d_sl = _check_depth_snippet(ctx, "/ws/it2_sl_ws.mojo", sl_ws_src)
+    assert_equal(
+        _count_diag_code(d_sl, String("E_IMPLICIT_CONVERT")),
+        4,
+        String(t"expected 4 E_IMPLICIT_CONVERT (sl/add/two/eq), got: {_dump_diags(d_sl)}"),
+    )
+
+    # 3. Unrelated non-"True" comptime assert preserves E_AMBIGUOUS_CALL.
+    var unrel_src = String(
+        "def is_prime_like(x: Int) -> Bool: return x > 1\n"
+        "def other(x: Int) -> Bool: return x == 0\n"
+        "def ov[N: Int](x: Int) -> Int where is_prime_like(N): return x + N\n"
+        "def ov[N: Int](x: Int) -> String where not is_prime_like(N): return \"no\"\n"
+        "def u1[N: Int](x: Int) -> Float64:\n"
+        "    comptime assert 1 == 1\n"
+        "    return ov[N](x)\n"
+        "def u2[N: Int](x: Int) -> Float64:\n"
+        "    comptime assert other(N)\n"
+        "    return ov[N](x)\n"
+        "def u3[N: Int, M: Int](x: Int) -> Float64:\n"
+        "    comptime assert is_prime_like(M)\n"
+        "    return ov[N](x)\n"
+    )
+    var d_unrel = _check_depth_snippet(ctx, "/ws/it2_unrel.mojo", unrel_src)
+    assert_equal(
+        _count_diag_code(d_unrel, String("E_AMBIGUOUS_CALL")),
+        3,
+        String(t"expected 3 E_AMBIGUOUS_CALL on unrelated asserts, got: {_dump_diags(d_unrel)}"),
+    )
+
+    # 4. `_base_alias_declared_type` line-1 non-contamination (FP & FN).
+    var mem_b = InMemoryFileSystem(working_dir="/proj")
+    mem_b.write_file("/proj/cpack/__init__.mojo", "")
+    mem_b.write_file(
+        "/proj/cpack/consts.mojo",
+        "comptime BAD_STR: String = \"hi\"\ncomptime GOOD_INT = 0\ncomptime BAD_UNANN = \"hello\"\n",
+    )
+    mem_b.write_file(
+        "/proj/cpack/consts2.mojo",
+        "comptime A: Int = 1\ncomptime B = \"hello\"\n",
+    )
+    var roots_b = List[String]()
+    roots_b.append("/proj")
+    var ctx_b = ResolverContext(
+        VfsStore.in_memory(mem_b^),
+        base_image=Optional(img),
+        include_roots=roots_b^,
+        working_dir="/proj",
+    )
+    var nc_src = String(
+        "from cpack.consts import BAD_STR, GOOD_INT, BAD_UNANN\n"
+        "from cpack.consts2 import B\n"
+        "def ok_good() -> Tuple[Int32, Bool]:\n"
+        "    return (GOOD_INT, True)\n"
+        "def bad_str() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_STR, True)\n"
+        "def bad_unann() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_UNANN, True)\n"
+        "def bad_b() -> Tuple[Int32, Bool]:\n"
+        "    return (B, True)\n"
+    )
+    var d_nc = _check_depth_snippet(ctx_b, "/proj/nc.mojo", nc_src)
+    assert_equal(
+        _count_diag_code(d_nc, String("E_IMPLICIT_CONVERT")),
+        3,
+        String(t"expected 3 E_IMPLICIT_CONVERT (BAD_STR, BAD_UNANN, B; not GOOD_INT), got: {_dump_diags(d_nc)}"),
+    )
+
+    # 5. Same-file unannotated comptime literal & local tuple_elem_indet persistence.
+    var sf_src = String(
+        "from nonexistent_pkg import RE_ALIAS\n"
+        "comptime TOP_STR = \"hi\"\n"
+        "comptime TOP_INT = 0\n"
+        "def bad_sf_tup() -> Tuple[Int32, Bool]:\n"
+        "    return (TOP_STR, True)\n"
+        "def bad_sf_scalar() -> Int32:\n"
+        "    return TOP_STR\n"
+        "def ok_sf_int() -> Tuple[Int32, Bool]:\n"
+        "    return (TOP_INT, True)\n"
+        "def ok_var_t() -> Tuple[Int32, Bool]:\n"
+        "    var t = (RE_ALIAS, True)\n"
+        "    return t\n"
+        "def ok_var_t1() -> Tuple[Int32]:\n"
+        "    var t = (RE_ALIAS,)\n"
+        "    return t\n"
+        "def bad_var_t() -> Tuple[Int32, Bool]:\n"
+        "    var t = (RE_ALIAS, \"bad\")\n"
+        "    return t\n"
+        "def bad_var_t_shadow() -> Tuple[Int32, Bool]:\n"
+        "    var t = (RE_ALIAS, True)\n"
+        "    if True:\n"
+        "        var t = (1, \"bad\")\n"
+        "        return t\n"
+        "    return t\n"
+    )
+    var d_sf = _check_depth_snippet(ctx, "/ws/it2_sf.mojo", sf_src)
+    assert_equal(
+        _count_diag_code(d_sf, String("E_IMPLICIT_CONVERT")),
+        4,
+        String(t"expected 4 E_IMPLICIT_CONVERT (TOP_STR tup/scalar, bad_var_t, bad_var_t_shadow), got: {_dump_diags(d_sf)}"),
+    )
+
+    # 6. Calling extension methods across mutual wildcard cycle must emit 0 E_QUERY_CYCLE.
+    var mem_c = InMemoryFileSystem(working_dir="/cyc")
+    mem_c.write_file("/cyc/wc_cyc/__init__.mojo", "from .a import *\nstruct Hub:\n    pass\n")
+    mem_c.write_file("/cyc/wc_cyc/a.mojo", "from .b import *\n__extension String:\n    def cyc_a(self) -> Int:\n        return 5\n")
+    mem_c.write_file("/cyc/wc_cyc/b.mojo", "from .a import *\n__extension String:\n    def cyc_b(self) -> Int:\n        return 6\n")
+    var roots_c = List[String]()
+    roots_c.append("/cyc")
+    var ctx_c = ResolverContext(
+        VfsStore.in_memory(mem_c^),
+        base_image=Optional(img),
+        include_roots=roots_c^,
+        working_dir="/cyc",
+    )
+    var cyc_src = String(
+        "from wc_cyc import Hub\n"
+        "def call_cyc(s: String) -> Int:\n"
+        "    return s.cyc_a() + s.cyc_b()\n"
+    )
+    var d_cyc = _check_depth_snippet(ctx_c, "/cyc/main.mojo", cyc_src)
+    assert_equal(
+        _count_diag_code(d_cyc, String("E_QUERY_CYCLE")),
+        0,
+        String(t"expected 0 E_QUERY_CYCLE on wildcard cycle call, got: {_dump_diags(d_cyc)}"),
+    )
+    assert_equal(
+        _count_errors(d_cyc),
+        0,
+        String(t"expected 0 errors calling s.cyc_a() + s.cyc_b(), got: {_dump_diags(d_cyc)}"),
+    )
+
+    # 7. Synthetic DeclId collision regression: StaticString() 0-arg call must not
+    # carry a global DeclId into body.ir (`lifetimes` E_USE_UNINIT is verified end-to-end
+    # in test_cli_v4.mojo::test_stdlib_unicode_cpython_no_declid_collision).
+    var declid_src = String(
+        "from std.os import abort\n"
+        "def test_after_zero_arg(flag: Bool) -> Int:\n"
+        "    var s = StaticString()\n"
+        "    var uninit: Int\n"
+        "    if flag:\n"
+        "        abort(\"boom\")\n"
+        "    _ = s\n"
+        "    return uninit\n"
+    )
+    var did_fid = ctx.open_overlay(String("/ws/it2_declid.mojo"), declid_src)
+    var did_res = check_file_bodies(
+        ctx,
+        did_fid,
+        declid_src,
+        CancelToken.none(),
+        CheckBodyOptions(file_path=String("/ws/it2_declid.mojo")),
+    )
+    var saw_static_str_call = False
+    var saw_abort_call = False
+    for bi in range(len(did_res[0])):
+        ref b = did_res[0][bi]
+        for oi in range(len(b.ir.ops)):
+            ref op = b.ir.ops[oi]
+            if (
+                op.kind == CoreOpKind.LIT_REF
+                or op.kind == CoreOpKind.LIT_DECL_REF
+                or op.kind == CoreOpKind.LIT_GETATTR
+            ):
+                assert_false(
+                    op.callee_decl.is_valid(),
+                    "non-call expr op must not store global DeclId in callee_decl",
+                )
+            elif op.kind == CoreOpKind.LIT_CALL:
+                if op.callee_decl.is_valid():
+                    assert_true(
+                        Int(op.callee_decl.raw) < len(b.ir.decls),
+                        "LIT_CALL callee_decl must be body-local (< len(body.ir.decls))",
+                    )
+                var nm = (
+                    b.ir.resolve_str(op.name_sym)
+                    if op.name_sym.is_valid()
+                    else String("")
+                )
+                var ty_nm = (
+                    b.ir.types.format_type(op.type_id, b.ir.strings)
+                    if op.type_id.is_valid()
+                    else String("")
+                )
+                if nm == "StaticString" or ty_nm == "StaticString":
+                    saw_static_str_call = True
+                    assert_false(
+                        op.callee_decl.is_valid(),
+                        "0-arg StaticString() LIT_CALL must leave callee_decl INVALID",
+                    )
+                elif nm == "abort":
+                    saw_abort_call = True
+    assert_true(saw_static_str_call, "expected StaticString LIT_CALL")
+    assert_true(saw_abort_call, "expected abort LIT_CALL")
+
+
+def test_m2_1_iter3_regressions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pkg/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pkg/consts.mojo",
+        "comptime BASE: Int32 = 1\n"
+        "comptime DERIVED = BASE + 1\n"
+        "comptime ALIAS_DERIVED = DERIVED\n"
+        "comptime FLAG = True\n"
+        "comptime NOT_FLAG = not FLAG\n"
+        "comptime BIT_OR = Int32(1) | Int32(2)\n"
+        "comptime BAD_STR = \"hi\"\n"
+        "comptime BAD_STR_ANN: String = \"hi\"\n",
+    )
+    mem.write_file("/ws/pkg/sub.mojo", "comptime A: Int32 = 0\n")
+    mem.write_file("/ws/pkg/mid.mojo", "from .sub import A\ncomptime B = A\n")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. `-> fn(Int) raises -> Int` must NOT mark outer fn as raising; outer `raises` and `@inline(.always) ... raises` MUST.
+    var fn_raises_src = String(
+        "def returns_plain() -> fn(Int) -> Int:\n"
+        "    pass\n"
+        "def returns_raising() -> fn(Int) raises -> Int:\n"
+        "    pass\n"
+        "def returns_raising_outer() -> fn(Int) raises -> Int raises:\n"
+        "    pass\n"
+        "@inline(.always)\n"
+        "def dec_raises() raises -> Int:\n"
+        "    raise Error(\"boom\")\n"
+        "@inline(.always)\n"
+        "def dec_returns_raising() -> fn(Int) raises -> Int:\n"
+        "    pass\n"
+        "def caller_ok():\n"
+        "    _ = returns_plain()\n"
+        "    _ = returns_raising()\n"
+        "    _ = dec_returns_raising()\n"
+        "def caller_err():\n"
+        "    _ = returns_raising_outer()\n"
+        "    _ = dec_raises()\n"
+    )
+    var d_fn_r = _check_depth_snippet(ctx, "/ws/it3_fn_raises.mojo", fn_raises_src)
+    assert_equal(
+        _count_diag_code(d_fn_r, String("E_UNHANDLED_RAISE")),
+        2,
+        String(t"expected exactly 2 E_UNHANDLED_RAISE (outer + dec_raises), got: {_dump_diags(d_fn_r)}"),
+    )
+    assert_equal(
+        _count_diag_code(d_fn_r, String("E_RAISE_NOT_ALLOWED")),
+        0,
+        String(t"expected 0 E_RAISE_NOT_ALLOWED, got: {_dump_diags(d_fn_r)}"),
+    )
+
+    # 2. Multiline `return\n        fn(Int) -> Int` and `def(Int) -> Int`.
+    var ml_fn_src = String(
+        "def f1() -> type:\n"
+        "    return\n"
+        "        fn(Int) -> Int\n"
+        "def f2() -> fn(Int) -> Int:\n"
+        "    return\n"
+        "        fn(Int) -> Int\n"
+        "def f3() -> type:\n"
+        "    return\n"
+        "        def(Int) -> Int\n"
+    )
+    var d_ml_fn = _check_depth_snippet(ctx, "/ws/it3_ml_fn.mojo", ml_fn_src)
+    assert_equal(
+        _count_errors(d_ml_fn),
+        0,
+        String(t"expected 0 errors on multiline return fn/def type, got: {_dump_diags(d_ml_fn)}"),
+    )
+
+    # 3. `comptime assert` must not leak out of `for ... else:` or `while ... else:` (multiline or inline).
+    var loop_else_src = String(
+        "def is_prime_like(x: Int) -> Bool:\n"
+        "    return x > 1\n"
+        "def ov[N: Int](x: Int) -> Int where is_prime_like(N):\n"
+        "    return x\n"
+        "def ov[N: Int](x: Int) -> String where not is_prime_like(N):\n"
+        "    return \"no\"\n"
+        "def t_for[N: Int](x: Int) -> Int:\n"
+        "    for i in range(2):\n"
+        "        pass\n"
+        "    else:\n"
+        "        comptime assert is_prime_like(N)\n"
+        "    var s: String = ov[N](x)\n"
+        "    return 0\n"
+        "def t_while[N: Int](x: Int) -> Int:\n"
+        "    while False:\n"
+        "        pass\n"
+        "    else:\n"
+        "        comptime assert is_prime_like(N)\n"
+        "    var s: String = ov[N](x)\n"
+        "    return 0\n"
+        "def t_for_inline[N: Int](x: Int) -> Int:\n"
+        "    for i in range(2):\n"
+        "        pass\n"
+        "    else: comptime assert is_prime_like(N)\n"
+        "    var s: String = ov[N](x)\n"
+        "    return 0\n"
+        "def t_while_inline[N: Int](x: Int) -> Int:\n"
+        "    while False:\n"
+        "        pass\n"
+        "    else: comptime assert is_prime_like(N)\n"
+        "    var s: String = ov[N](x)\n"
+        "    return 0\n"
+    )
+    var d_le = _check_depth_snippet(ctx, "/ws/it3_loop_else.mojo", loop_else_src)
+    assert_equal(
+        _count_diag_code(d_le, String("E_AMBIGUOUS_CALL")),
+        4,
+        String(t"expected 4 E_AMBIGUOUS_CALL outside for/while else, got: {_dump_diags(d_le)}"),
+    )
+
+    # 4. Valid non-literal comptime expressions in parenthesized/unparenthesized/var tuples,
+    #    while rejecting mismatched siblings (`return C_EXPR, "bad"`) and literal BAD_STR.
+    var ct_tup_src = String(
+        "comptime C_EXPR = 1 + 2\n"
+        "comptime C_CALL = Int32(0)\n"
+        "def helper() -> Int32:\n"
+        "    return 0\n"
+        "comptime C_FN = helper()\n"
+        "comptime BAD_STR = \"hi\"\n"
+        "comptime BAD_STR_ANN: String = \"hi\"\n"
+        "def ok1() -> Tuple[Int32, Bool]:\n"
+        "    return (C_EXPR, True)\n"
+        "def ok2() -> Tuple[Int32, Bool]:\n"
+        "    return C_EXPR, True\n"
+        "def ok3() -> Tuple[Int32, Bool]:\n"
+        "    var t = (C_EXPR, True)\n"
+        "    return t\n"
+        "def ok4() -> Tuple[Int32]:\n"
+        "    return (C_EXPR,)\n"
+        "def ok5() -> Tuple[Int32, Bool]:\n"
+        "    return (C_CALL, True)\n"
+        "def ok6() -> Tuple[Int32, Bool]:\n"
+        "    return (C_FN, True)\n"
+        "def bad_unparen() -> Tuple[Int32, Bool]:\n"
+        "    return C_EXPR, \"bad\"\n"
+        "def bad_paren() -> Tuple[Int32, Bool]:\n"
+        "    return (C_EXPR, \"bad\")\n"
+        "def bad_lit() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_STR, True)\n"
+        "def bad_lit_ann() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_STR_ANN, True)\n"
+    )
+    var d_ct = _check_depth_snippet(ctx, "/ws/it3_ct_tup.mojo", ct_tup_src)
+    assert_equal(
+        _count_diag_code(d_ct, String("E_IMPLICIT_CONVERT")),
+        4,
+        String(t"expected 4 E_IMPLICIT_CONVERT on bad comptime tuples, got: {_dump_diags(d_ct)}"),
+    )
+
+    # 5. Cross-module non-literal comptime expressions & re-exports.
+    var xm_ct_src = String(
+        "from pkg.consts import BASE, DERIVED, ALIAS_DERIVED, FLAG, NOT_FLAG, BIT_OR, BAD_STR, BAD_STR_ANN\n"
+        "from pkg.mid import B\n"
+        "def ok1() -> Tuple[Int32, Bool]:\n"
+        "    return (DERIVED, FLAG)\n"
+        "def ok2() -> Tuple[Int32, Bool]:\n"
+        "    return (ALIAS_DERIVED, FLAG)\n"
+        "def ok3() -> Tuple[Int32, Bool]:\n"
+        "    return (BASE, NOT_FLAG)\n"
+        "def ok4() -> Tuple[Int32, Bool]:\n"
+        "    return (BIT_OR, FLAG)\n"
+        "def ok5() -> Tuple[Int32, Bool]:\n"
+        "    return (B, True)\n"
+        "def ok6() -> Tuple[Int32, Bool]:\n"
+        "    var t = (DERIVED, FLAG)\n"
+        "    return t\n"
+        "def bad1() -> Tuple[Int32, Bool]:\n"
+        "    return (DERIVED, \"bad\")\n"
+        "def bad2() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_STR, True)\n"
+        "def bad3() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_STR_ANN, True)\n"
+    )
+    var d_xm = _check_depth_snippet(ctx, "/ws/it3_xm_ct.mojo", xm_ct_src)
+    assert_equal(
+        _count_diag_code(d_xm, String("E_IMPLICIT_CONVERT")),
+        3,
+        String(t"expected 3 E_IMPLICIT_CONVERT on cross-mod comptime tuples, got: {_dump_diags(d_xm)}"),
+    )
+
+    # 6. Local `from nonexistent_pkg import LOC_RE` must still reject mismatched sibling `"bad"`.
+    var loc_re_src = String(
+        "def bad1() -> Tuple[Int32, Bool]:\n"
+        "    from nonexistent_pkg import LOC_RE\n"
+        "    return (LOC_RE, \"bad\")\n"
+        "def bad2() -> Tuple[Int32, Bool]:\n"
+        "    from nonexistent_pkg import LOC_RE\n"
+        "    var t = (LOC_RE, \"bad\")\n"
+        "    return t\n"
+        "def ok1() -> Tuple[Int32, Bool]:\n"
+        "    from nonexistent_pkg import LOC_RE\n"
+        "    return (LOC_RE, True)\n"
+        "def ok2() -> Tuple[Int32, Bool]:\n"
+        "    from nonexistent_pkg import LOC_RE\n"
+        "    var t = (LOC_RE, True)\n"
+        "    return t\n"
+    )
+    var d_lr = _check_depth_snippet(ctx, "/ws/it3_loc_re.mojo", loc_re_src)
+    assert_equal(
+        _count_diag_code(d_lr, String("E_IMPLICIT_CONVERT")),
+        2,
+        String(t"expected 2 E_IMPLICIT_CONVERT on LOC_RE bad siblings, got: {_dump_diags(d_lr)}"),
+    )
+
+    # 7. 20-hop unresolved-import alias chain (no 16-hop truncation).
+    var chain_src = String("from nonexistent_pkg import RE0\n")
+    for ci in range(1, 20):
+        chain_src += String(t"comptime RE{ci} = RE{ci - 1}\n")
+    chain_src += String(
+        "def ok18() -> Tuple[Int32, Bool]:\n"
+        "    return (RE18, True)\n"
+        "def ok18_var() -> Tuple[Int32, Bool]:\n"
+        "    var t = (RE18, True)\n"
+        "    return t\n"
+        "def bad18() -> Tuple[Int32, Bool]:\n"
+        "    return (RE18, \"bad\")\n"
+    )
+    var d_ch = _check_depth_snippet(ctx, "/ws/it3_chain20.mojo", chain_src)
+    assert_equal(
+        _count_diag_code(d_ch, String("E_IMPLICIT_CONVERT")),
+        1,
+        String(t"expected exactly 1 E_IMPLICIT_CONVERT on 20-hop chain (bad18 only), got: {_dump_diags(d_ch)}"),
+    )
+
+    # 8. Foreign `_mlir_origin` parametric matching: accept `List[StaticString]` / `Optional[List[StaticString]]`
+    #    while rejecting `List[Int]`, `Dict[Int, Float64]`, `Optional[List[Int]]`, and `List[StringSpan[MutOrigin]]`.
+    var mlir_o_src = String(
+        "def sl_int(s: StaticString) -> List[Int]:\n"
+        "    return s.splitlines()\n"
+        "def sl_dict(s: StaticString) -> Dict[Int, Float64]:\n"
+        "    return s.splitlines()\n"
+        "def sl_opt_int(s: StaticString) -> Optional[List[Int]]:\n"
+        "    return s.splitlines()\n"
+        "def sl_mut(s: StaticString) -> List[StringSpan[MutOrigin]]:\n"
+        "    return s.splitlines()\n"
+        "def sl_ok(s: StaticString) -> List[StaticString]:\n"
+        "    return s.splitlines()\n"
+        "def sl_ok_opt(s: StaticString) -> Optional[List[StaticString]]:\n"
+        "    return s.splitlines()\n"
+        "def sp_bad(s: StaticString) -> List[Int]:\n"
+        "    return s.split()\n"
+        "def sp_dict(s: StaticString) -> Dict[Int, Float64]:\n"
+        "    return s.split()\n"
+        "def sp_ok(s: StaticString) -> List[StaticString]:\n"
+        "    return s.split()\n"
+        "def sp_mut(s: StaticString) -> List[StringSpan[MutOrigin]]:\n"
+        "    return s.split()\n"
+    )
+    var d_mo = _check_depth_snippet(ctx, "/ws/it3_mlir_origin.mojo", mlir_o_src)
+    assert_equal(
+        _count_diag_code(d_mo, String("E_IMPLICIT_CONVERT")),
+        7,
+        String(t"expected 7 E_IMPLICIT_CONVERT on foreign _mlir_origin negative guards, got: {_dump_diags(d_mo)}"),
+    )
+
+
+def test_m2_1_iter4_regressions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pkg/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pkg/consts.mojo",
+        "comptime BAD_STR = \"hi\"\n"
+        "comptime BAD_ALIAS = BAD_STR\n"
+        "def mk_str() -> String:\n"
+        "    return \"hi\"\n"
+        "comptime BAD_CALL = mk_str()\n"
+        "comptime BAD_TUP = (1, \"hi\")\n"
+        "comptime BAD_INT_STR = 1 if False else \"hi\"\n"
+        "comptime BASE: Int32 = 1\n"
+        "comptime DERIVED = BASE + 1\n"
+        "comptime FLAG: Bool = True\n"
+        "comptime NOT_FLAG = not FLAG\n",
+    )
+    mem.write_file("/ws/pkg/sub.mojo", "comptime BAD_A: String = \"hi\"\n")
+    mem.write_file("/ws/pkg/mid.mojo", "from .sub import BAD_A\ncomptime BAD_B = BAD_A\n")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. Nested tuple depth 14 must NOT silently drop E_NO_MATCHING_CALL (no depth > 12 cap).
+    var deep_tup = String("1")
+    for _ in range(14):
+        deep_tup = String("(", deep_tup, ", 2)")
+    var deep_src = String(
+        "def take(a: Dict[Int, Float64]) -> Int:\n"
+        "    return 1\n"
+        "def call_deep() -> Int:\n"
+        "    return take(",
+        deep_tup,
+        ")\n",
+    )
+    var d_deep = _check_depth_snippet(ctx, "/ws/it4_deep_tup.mojo", deep_src)
+    assert_equal(
+        _count_diag_code(d_deep, String("E_NO_MATCHING_CALL")),
+        1,
+        String(t"expected E_NO_MATCHING_CALL at tuple depth 14, got: {_dump_diags(d_deep)}"),
+    )
+    assert_equal(
+        _count_errors(d_deep),
+        1,
+        String(t"expected 0 unexpected errors at tuple depth 14, got: {_dump_diags(d_deep)}"),
+    )
+
+    # 2. Compound literals (`0x1 == 0x2`, `0b1 == 0b0`, `"a" == "b"`) must classify as Bool (0 FP + reject wrong return types).
+    var lit_cmp_src = String(
+        "comptime HEX_EQ = 0x1 == 0x2\n"
+        "comptime BIN_EQ = 0b1 == 0b0\n"
+        "comptime STR_EQ = \"a\" == \"b\"\n"
+        "comptime STR_PAIR = \"a\", \"b\"\n"
+        "def ok_hex() -> Bool:\n"
+        "    return HEX_EQ\n"
+        "def ok_bin() -> Bool:\n"
+        "    return BIN_EQ\n"
+        "def ok_str() -> Bool:\n"
+        "    return STR_EQ\n"
+        "def ok_pair() -> Tuple[StaticString, StaticString]:\n"
+        "    return STR_PAIR\n"
+        "def bad_hex_str() -> String:\n"
+        "    return 0x1 + 2\n"
+        "def bad_str_mul() -> Int:\n"
+        "    return \"abc\" * 2\n"
+        "def bad_hex_eq() -> Int32:\n"
+        "    return HEX_EQ\n"
+        "def bad_bin_eq() -> Int32:\n"
+        "    return BIN_EQ\n"
+        "def bad_str_eq() -> Int32:\n"
+        "    return STR_EQ\n"
+        "def bad_str_pair() -> Tuple[Int32, Bool]:\n"
+        "    return STR_PAIR\n"
+    )
+    var d_lc = _check_depth_snippet(ctx, "/ws/it4_lit_cmp.mojo", lit_cmp_src)
+    assert_equal(
+        _count_diag_code(d_lc, String("E_IMPLICIT_CONVERT")),
+        6,
+        String(t"expected exactly 6 E_IMPLICIT_CONVERT on lit_cmp, got: {_dump_diags(d_lc)}"),
+    )
+    assert_equal(
+        _count_errors(d_lc),
+        6,
+        String(t"expected 0 unexpected errors on lit_cmp, got: {_dump_diags(d_lc)}"),
+    )
+
+    # 3. Origin allowlist, alias unwrapping, mut=True, AnyOrigin[True], Int, CycMut1, non-cyclic siblings.
+    var orig_src = String(
+        "comptime MyMut = MutOrigin\n"
+        "comptime MyMutTrue = Origin[mut=True]\n"
+        "comptime CycMut1 = CycMut2\n"
+        "comptime CycMut2 = MutOrigin\n"
+        "comptime OrigCyc1 = StringSpan[OrigCyc2]\n"
+        "comptime OrigCyc2 = OrigCyc1\n"
+        "def b1(s: StaticString) -> List[StringSpan[MyMut]]:\n"
+        "    return s.splitlines()\n"
+        "def b2(s: StaticString) -> List[StringSpan[Origin[mut=True]]]:\n"
+        "    return s.splitlines()\n"
+        "def b3(s: StaticString) -> List[StringSpan[AnyOrigin[True]]]:\n"
+        "    return s.splitlines()\n"
+        "def b4(s: StaticString) -> List[StringSpan[Int]]:\n"
+        "    return s.splitlines()\n"
+        "def b5(s: StaticString) -> List[StringSpan[CycMut1]]:\n"
+        "    return s.splitlines()\n"
+        "def b6(s: StaticString) -> List[OrigCyc1]:\n"
+        "    return s.splitlines()\n"
+        "def b7(s: StaticString) -> List[StringSpan[MyMutTrue]]:\n"
+        "    return s.splitlines()\n"
+        "def b8(s: StaticString) -> CodepointsIter[MutOrigin]:\n"
+        "    return s.codepoints()\n"
+        "def b9(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, True]:\n"
+        "    return s.codepoint_slices_reversed()\n"
+        "def b10(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin]:\n"
+        "    return s.codepoint_slices_reversed()\n"
+        "def ok1(s: StaticString) -> List[StaticString]:\n"
+        "    return s.splitlines()\n"
+        "def ok2(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, False]:\n"
+        "    return s.codepoint_slices_reversed()\n"
+        "def ok3(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin]:\n"
+        "    return s.codepoint_slices()\n"
+    )
+    var d_orig = _check_depth_snippet(ctx, "/ws/it4_origins.mojo", orig_src)
+    assert_equal(
+        _count_diag_code(d_orig, String("E_IMPLICIT_CONVERT")),
+        10,
+        String(t"expected 10 E_IMPLICIT_CONVERT on invalid/mutable/cyclic origins, got: {_dump_diags(d_orig)}"),
+    )
+    assert_equal(
+        _count_errors(d_orig),
+        10,
+        String(t"expected 0 unexpected errors on origins test, got: {_dump_diags(d_orig)}"),
+    )
+
+    # 4. Cross-module unannotated aliases must NOT be blanket SYMBOLIC_PARAM.
+    var xm_src = String(
+        "from pkg.consts import BAD_ALIAS, BAD_CALL, BAD_TUP, BAD_INT_STR, DERIVED, FLAG, NOT_FLAG\n"
+        "from pkg.mid import BAD_B\n"
+        "def ok1() -> Tuple[Int32, Bool]:\n"
+        "    return (DERIVED, FLAG)\n"
+        "def ok2() -> Bool:\n"
+        "    return NOT_FLAG\n"
+        "def b_alias() -> Int32:\n"
+        "    return BAD_ALIAS\n"
+        "def b_alias_tup() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_ALIAS, True)\n"
+        "def b_call() -> Int32:\n"
+        "    return BAD_CALL\n"
+        "def b_call_tup() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_CALL, True)\n"
+        "def b_tup() -> Tuple[Int, Bool]:\n"
+        "    return BAD_TUP\n"
+        "def b_tup_wrap() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_TUP, True)\n"
+        "def b_int_str() -> Int32:\n"
+        "    return BAD_INT_STR\n"
+        "def b_int_str_tup() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_INT_STR, True)\n"
+        "def b_mid() -> Int32:\n"
+        "    return BAD_B\n"
+        "def b_mid_tup() -> Tuple[Int32, Bool]:\n"
+        "    return (BAD_B, True)\n"
+    )
+    var d_xm = _check_depth_snippet(ctx, "/ws/it4_xmod_alias.mojo", xm_src)
+    assert_equal(
+        _count_diag_code(d_xm, String("E_IMPLICIT_CONVERT")),
+        10,
+        String(t"expected 10 E_IMPLICIT_CONVERT on cross-mod bad aliases, got: {_dump_diags(d_xm)}"),
+    )
+    assert_equal(
+        _count_errors(d_xm),
+        10,
+        String(t"expected 0 unexpected errors on cross-mod aliases, got: {_dump_diags(d_xm)}"),
+    )
+
+    # 5. Local `comptime C_EXPR = BASE + 1` and `comptime C_STR = "hi"` must NOT mask tuple siblings.
+    var loc_ct_src = String(
+        "def b1() -> Tuple[Int, Bool]:\n"
+        "    comptime BASE = 10\n"
+        "    comptime C_EXPR = BASE + 1\n"
+        "    return (C_EXPR, \"bad\")\n"
+        "def b2() -> Tuple[Int, Bool]:\n"
+        "    comptime BASE = 10\n"
+        "    comptime C_EXPR = BASE + 1\n"
+        "    var t = (C_EXPR, \"bad\")\n"
+        "    return t\n"
+        "def b3() -> Tuple[Int, Bool]:\n"
+        "    comptime C_STR = \"hi\"\n"
+        "    return (C_STR, True)\n"
+        "def ok1() -> Tuple[Int, Bool]:\n"
+        "    comptime BASE = 10\n"
+        "    comptime C_EXPR = BASE + 1\n"
+        "    return (C_EXPR, True)\n"
+    )
+    var d_lct = _check_depth_snippet(ctx, "/ws/it4_local_ct.mojo", loc_ct_src)
+    assert_equal(
+        _count_diag_code(d_lct, String("E_IMPLICIT_CONVERT")),
+        3,
+        String(t"expected 3 E_IMPLICIT_CONVERT on local comptime tuples, got: {_dump_diags(d_lct)}"),
+    )
+    assert_equal(
+        _count_errors(d_lct),
+        3,
+        String(t"expected 0 unexpected errors on local comptime tuples, got: {_dump_diags(d_lct)}"),
+    )
+
+    # 6. Unresolved call `(TOP_RE(1), "bad")` must emit E_IMPLICIT_CONVERT (not ERROR_POISON).
+    var top_re_src = String(
+        "from nonexistent_pkg import TOP_RE\n"
+        "def b1() -> Tuple[Int32, Bool]:\n"
+        "    return (TOP_RE(1), \"bad\")\n"
+        "def b2() -> Tuple[Bool, Int32]:\n"
+        "    return (\"bad\", TOP_RE(1))\n"
+        "def ok1() -> Tuple[Int32, Bool]:\n"
+        "    return (TOP_RE(1), True)\n"
+    )
+    var d_tr = _check_depth_snippet(ctx, "/ws/it4_top_re_call.mojo", top_re_src)
+    assert_equal(
+        _count_diag_code(d_tr, String("E_IMPLICIT_CONVERT")),
+        2,
+        String(t"expected 2 E_IMPLICIT_CONVERT on (TOP_RE(1), \"bad\") siblings, got: {_dump_diags(d_tr)}"),
+    )
+    assert_equal(
+        _count_errors(d_tr),
+        2,
+        String(t"expected 0 unexpected errors on it4_top_re_call, got: {_dump_diags(d_tr)}"),
+    )
+
+
+def test_m2_1_iter5_regressions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pkg5/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pkg5/origs.mojo",
+        "comptime BASE_O = MutOrigin\n"
+        "comptime MY_ORIG = BASE_O\n"
+        "comptime OK_BOOL_ALIAS = False\n"
+        "comptime BAD_BOOL_ALIAS = True\n"
+        "comptime OrigWrap[O: Origin] = List[StringSpan[O]]\n"
+        "comptime Outer[T: AnyType] = List[T]\n",
+    )
+    mem.write_file(
+        "/ws/pkg5/consts.mojo",
+        "comptime B1 = 1\n"
+        "comptime B_STR = \"s\"\n"
+        "comptime FLAG: Bool = True\n"
+        "comptime BB_SUM = B1 + B1\n"
+        "comptime BB_TUP = (B1, B1)\n"
+        "comptime BB_STR = B_STR + B_STR\n"
+        "comptime E_TUP = (1 + 2, 1 + 2)\n"
+        "comptime E_SUM = (1 + 2) + (1 + 2)\n"
+        "comptime BB_TERN = B1 if FLAG else B1\n"
+        "comptime E_TERN = (1 + 2) if FLAG else (1 + 2)\n"
+        "comptime BAD_STR = \"oops\"\n"
+        "comptime BAD_LIST_IDX = [\"hi\"][0]\n"
+        "comptime BAD_LIST_ADD = [1] + [2]\n"
+        "comptime L_MIX = [1, \"bad\"]\n"
+        "comptime L_UNK = [UNKNOWN_THING]\n"
+        "comptime L_INT = [1, 2]\n"
+        "comptime AL_COND_PAREN = 1 if (True) else \"hi\"\n"
+        "comptime AL_RAW = r\"a\\\\\"\n"
+        "comptime DEC_DOT = 1. + 2.\n"
+        "comptime STR_MUL = \"abc\" * 2\n"
+        "struct Box:\n"
+        "    var v: Int\n"
+        "    def __init__(out self, v: Int): self.v = v\n"
+        "comptime BoxAlias = Box\n"
+        "comptime BOX_VAL: BoxAlias = Box(1)\n"
+        "comptime IntAlias = Int32\n"
+        "comptime MY_INT: IntAlias = 5\n",
+    )
+    mem.write_file(
+        "/ws/pkg5/ov.mojo",
+        "def mk() -> String:\n"
+        "    return \"a\"\n"
+        "def mk(flag: Bool) -> Int:\n"
+        "    return 1 if flag else 0\n"
+        "comptime X_CALL_BOOL = mk(True)\n"
+        "struct Expr:\n"
+        "    var v: Int\n"
+        "    def __init__(out self, v: Int): self.v = v\n"
+        "    def __eq__(self, rhs: Expr) -> Int: return self.v\n"
+        "comptime CUSTOM_EQ = Expr(1) == Expr(2)\n",
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. I4-B1: caller top-level/local BASE_O shadow MUST NOT bypass pkg5.origs.MY_ORIG.
+    var orig_sh = String(
+        "from pkg5.origs import MY_ORIG, OK_BOOL_ALIAS, BAD_BOOL_ALIAS, OrigWrap, Outer\n"
+        "comptime BASE_O = ImmStaticOrigin\n"
+        "comptime M_FALSE = False\n"
+        "comptime ImmBool = False\n"
+        "comptime M_UNK: Bool = some_bool_fn()\n"
+        "def bad_top_shadow(s: StaticString) -> List[StringSpan[MY_ORIG]]:\n"
+        "    return s.splitlines()\n"
+        "def bad_loc_shadow(s: StaticString) -> List[StringSpan[MY_ORIG]]:\n"
+        "    comptime BASE_O = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def bad_xmod_bool(s: StaticString) -> List[StringSpan[Origin[mut=BAD_BOOL_ALIAS]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_xmod_bool(s: StaticString) -> List[StringSpan[Origin[mut=OK_BOOL_ALIAS]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_local_bool(s: StaticString) -> List[StringSpan[Origin[mut=M_FALSE]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_imm_bool(s: StaticString) -> List[StringSpan[Origin[mut=ImmBool]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_tern_false(s: StaticString) -> List[StringSpan[Origin[mut=True if False else False]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_tern_unk(s: StaticString) -> List[StringSpan[Origin[mut=True if M_UNK else False]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_not_true(s: StaticString) -> List[StringSpan[Origin[mut=not True]]]:\n"
+        "    return s.splitlines()\n"
+        "def bad_not_false(s: StaticString) -> List[StringSpan[Origin[mut=not False]]]:\n"
+        "    return s.splitlines()\n"
+        "def bad_tern_true(s: StaticString) -> List[StringSpan[Origin[mut=True if True else False]]]:\n"
+        "    return s.splitlines()\n"
+        "def bad_xmod_wrap_mut(s: StaticString) -> OrigWrap[MutOrigin]:\n"
+        "    return s.splitlines()\n"
+        "def bad_xmod_outer_mut(s: StaticString) -> Outer[StringSpan[MutOrigin]]:\n"
+        "    return s.splitlines()\n"
+        "# deferred to M3 CoreIR type-alias instantiation\n"
+        "def ok_xmod_wrap_imm(s: StaticString) -> OrigWrap[ImmStaticOrigin]:\n"
+        "    return s.splitlines()\n"
+        "# deferred to M3 CoreIR type-alias instantiation\n"
+        "def ok_xmod_outer_ss(s: StaticString) -> Outer[StaticString]:\n"
+        "    return s.splitlines()\n"
+        "def ok_fwd_kw_true(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, forward=True]:\n"
+        "    return s.codepoint_slices()\n"
+        "def ok_rev_kw_false(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, forward=False]:\n"
+        "    return s.codepoint_slices_reversed()\n"
+        "def bad_rev_kw_true(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, forward=True]:\n"
+        "    return s.codepoint_slices_reversed()\n"
+        "def bad_fwd_kw_false(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, forward=False]:\n"
+        "    return s.codepoint_slices()\n"
+    )
+    var d1 = _check_depth_snippet(ctx, "/ws/it5_orig_shadow.mojo", orig_sh)
+    assert_equal(
+        _count_diag_code(d1, String("E_IMPLICIT_CONVERT")),
+        12,
+        String(t"expected 12 E_IMPLICIT_CONVERT on it5_orig_shadow, got: {_dump_diags(d1)}"),
+    )
+    assert_equal(
+        _count_diag_code(d1, String("E_UNKNOWN_DECL")),
+        1,
+        String(t"expected 1 E_UNKNOWN_DECL (some_bool_fn) on it5_orig_shadow, got: {_dump_diags(d1)}"),
+    )
+    assert_equal(
+        _count_errors(d1),
+        13,
+        String(t"expected 0 unexpected errors on it5_orig_shadow, got: {_dump_diags(d1)}"),
+    )
+
+    # 2. R1-S1 + AnyOrigin[mut=_] + Origin[True, mut=False] + parameterized alias wraps.
+    var orig_sn = String(
+        "comptime OrigWrap[O: Origin] = List[StringSpan[O]]\n"
+        "comptime Outer[T: AnyType] = List[T]\n"
+        "def b_undecl(s: StaticString) -> List[StringSpan[origin]]:\n"
+        "    return s.splitlines()\n"
+        "def b_undecl_mlir(s: StaticString) -> CodepointsIter[_mlir_origin]:\n"
+        "    return s.codepoints()\n"
+        "def b_int_param(s: StaticString, origin: Int) -> List[StringSpan[origin]]:\n"
+        "    return s.splitlines()\n"
+        "def b_mut_param[o: MutOrigin](s: StaticString) -> CodepointsIter[o]:\n"
+        "    return s.codepoints()\n"
+        "def b_any_param[origin: AnyOrigin[True]](s: StaticString) -> CodepointsIter[origin]:\n"
+        "    return s.codepoints()\n"
+        "def b_orig_of_mut(s: StaticString, mut x: Int) -> CodepointsIter[origin_of(x)]:\n"
+        "    return s.codepoints()\n"
+        "def b_orig_of_lit(s: StaticString) -> CodepointsIter[origin_of(123)]:\n"
+        "    return s.codepoints()\n"
+        "def b_any_wild(s: StaticString) -> List[StringSpan[AnyOrigin[mut=_]]]:\n"
+        "    return s.splitlines()\n"
+        "def b_true_kw_false(s: StaticString) -> List[StringSpan[Origin[True, mut=False]]]:\n"
+        "    return s.splitlines()\n"
+        "def b_wrap_mut(s: StaticString) -> OrigWrap[MutOrigin]:\n"
+        "    return s.splitlines()\n"
+        "def b_outer_mut(s: StaticString) -> Outer[StringSpan[MutOrigin]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_imm_param[o: ImmOrigin](s: StaticString) -> CodepointsIter[o]:\n"
+        "    return s.codepoints()\n"
+        "def ok_orig_of_s(s: StaticString) -> CodepointsIter[origin_of(s)]:\n"
+        "    return s.codepoints()\n"
+        "# deferred to M3 CoreIR type-alias instantiation\n"
+        "def ok_wrap_imm(s: StaticString) -> OrigWrap[ImmStaticOrigin]:\n"
+        "    return s.splitlines()\n"
+        "# deferred to M3 CoreIR type-alias instantiation\n"
+        "def ok_outer_ss(s: StaticString) -> Outer[StaticString]:\n"
+        "    return s.splitlines()\n"
+    )
+    var d2 = _check_depth_snippet(ctx, "/ws/it5_orig_sound.mojo", orig_sn)
+    assert_equal(
+        _count_diag_code(d2, String("E_IMPLICIT_CONVERT")),
+        13,
+        String(t"expected 13 E_IMPLICIT_CONVERT on it5_orig_sound, got: {_dump_diags(d2)}"),
+    )
+    assert_equal(
+        _count_errors(d2),
+        13,
+        String(t"expected 0 unexpected errors on it5_orig_sound, got: {_dump_diags(d2)}"),
+    )
+
+    # 3. C1-B1 DAGs + I4-B2/R2-M1 lists + C1-B2b/c/d + R2-M2 + R2-M4.
+    var dag_src = String(
+        "from pkg5.consts import BB_SUM, BB_TUP, BB_STR, E_TUP, E_SUM, BB_TERN, E_TERN, BAD_LIST_IDX, L_MIX, L_UNK, L_INT, AL_COND_PAREN, AL_RAW, DEC_DOT, STR_MUL, BOX_VAL, MY_INT\n"
+        "def b1() -> String: return BB_SUM\n"
+        "def b2() -> Tuple[Int, Bool]: return BB_TUP\n"
+        "def b3() -> Int: return BB_STR\n"
+        "def b4() -> Tuple[Int, Bool]: return E_TUP\n"
+        "def b5() -> String: return E_SUM\n"
+        "def b6() -> String: return BB_TERN\n"
+        "def b7() -> String: return E_TERN\n"
+        "def b8() -> List[String]: return L_INT\n"
+        "def b9() -> String: return AL_COND_PAREN\n"
+        "def b10() -> Int: return AL_RAW\n"
+        "def b11() -> Bool: return DEC_DOT\n"
+        "def b12() -> Int: return STR_MUL\n"
+        "def b13() -> String: return BOX_VAL\n"
+        "def b14() -> String: return MY_INT\n"
+        "def indet_idx() -> List[String]: return BAD_LIST_IDX\n"
+        "def indet_mix() -> List[String]: return L_MIX\n"
+        "def indet_unk() -> String: return L_UNK\n"
+    )
+    var d3 = _check_depth_snippet(ctx, "/ws/it5_dag_list.mojo", dag_src)
+    assert_equal(
+        _count_diag_code(d3, String("E_IMPLICIT_CONVERT")),
+        14,
+        String(t"expected 14 E_IMPLICIT_CONVERT on it5_dag_list, got: {_dump_diags(d3)}"),
+    )
+    assert_equal(
+        _count_errors(d3),
+        14,
+        String(t"expected 0 unexpected errors on it5_dag_list, got: {_dump_diags(d3)}"),
+    )
+    assert_true(
+        "cannot implicitly convert 'String' value to 'Int'" in _dump_diags(d3),
+        String(t"expected StringLiteral * Int to report 'String', got: {_dump_diags(d3)}"),
+    )
+    assert_true(
+        "cannot implicitly convert 'Box' value to 'String'" in _dump_diags(d3),
+        String(t"expected BOX_VAL: BoxAlias to report 'Box', got: {_dump_diags(d3)}"),
+    )
+
+    # 4. R2-F1 overloaded mk() & R2-F2 custom __eq__ returning Int.
+    var ov_src = String(
+        "from pkg5.ov import X_CALL_BOOL, CUSTOM_EQ\n"
+        "def ok_ov() -> Int:\n"
+        "    return X_CALL_BOOL\n"
+        "def ok_eq() -> Int:\n"
+        "    return CUSTOM_EQ\n"
+    )
+    var d4 = _check_depth_snippet(ctx, "/ws/it5_ov_cmp.mojo", ov_src)
+    assert_equal(
+        _count_errors(d4),
+        0,
+        String(t"expected 0 errors on overloaded mk() & custom __eq__, got: {_dump_diags(d4)}"),
+    )
+
+    # 5. C1-B2a / R1-S2 same-module top-level aliases + R1-S3 local ternary.
+    var sm_src = String(
+        "from pkg5.consts import BAD_STR\n"
+        "comptime S_HEX = 0x1 + 2\n"
+        "comptime S_INT = 1 + 2\n"
+        "comptime S_TERN_F = 1 if False else \"hi\"\n"
+        "comptime S_TERN_T = 1 if True else \"hi\"\n"
+        "comptime S_EQ = \"a\" == \"b\"\n"
+        "comptime S_HEX_EQ = 0x1 == 0x2\n"
+        "comptime S_BAD_STR = \"oops\"\n"
+        "comptime BAD_ALIAS = S_BAD_STR\n"
+        "comptime REF_BAD_STR = BAD_STR\n"
+        "def a1() -> String: return S_HEX\n"
+        "def a2() -> String: return S_INT\n"
+        "def a3() -> Int32: return S_TERN_F\n"
+        "def a4() -> String: return S_TERN_T\n"
+        "def a5() -> Int32: return S_EQ\n"
+        "def a6() -> Int32: return S_HEX_EQ\n"
+        "def a7() -> Tuple[Int32, Bool]: return (S_TERN_F, True)\n"
+        "def a8() -> Int32: return BAD_ALIAS\n"
+        "def a9() -> Int32: return REF_BAD_STR\n"
+        "def a10() -> Int32:\n"
+        "    comptime L_TERN_F = 1 if False else \"hi\"\n"
+        "    return L_TERN_F\n"
+        "def a11() -> Tuple[Int32, Bool]:\n"
+        "    comptime L_TERN_F = 1 if False else \"hi\"\n"
+        "    return (L_TERN_F, True)\n"
+    )
+    var d5 = _check_depth_snippet(ctx, "/ws/it5_same_mod.mojo", sm_src)
+    assert_equal(
+        _count_diag_code(d5, String("E_IMPLICIT_CONVERT")),
+        11,
+        String(t"expected 11 E_IMPLICIT_CONVERT on it5_same_mod, got: {_dump_diags(d5)}"),
+    )
+    assert_equal(
+        _count_errors(d5),
+        11,
+        String(t"expected 0 unexpected errors on it5_same_mod, got: {_dump_diags(d5)}"),
+    )
+
+    # 6. C2-B1: # comment before -> Int raises: must allow raise in body and emit E_UNHANDLED_RAISE at caller.
+    var eff_src = String(
+        "def c_arrow(x: Int) # note\n"
+        "    -> Int raises:\n"
+        "    raise Error(\"boom\")\n"
+        "def caller() -> Int:\n"
+        "    return c_arrow(1)\n"
+    )
+    var d6 = _check_depth_snippet(ctx, "/ws/it5_eff.mojo", eff_src)
+    assert_equal(
+        _count_diag_code(d6, String("E_RAISE_NOT_ALLOWED")),
+        0,
+        String(t"expected 0 E_RAISE_NOT_ALLOWED on c_arrow, got: {_dump_diags(d6)}"),
+    )
+    assert_equal(
+        _count_diag_code(d6, String("E_UNHANDLED_RAISE")),
+        1,
+        String(t"expected 1 E_UNHANDLED_RAISE on caller, got: {_dump_diags(d6)}"),
+    )
+    assert_equal(
+        _count_errors(d6),
+        1,
+        String(t"expected 0 unexpected errors on it5_eff, got: {_dump_diags(d6)}"),
+    )
+
+
+def test_m2_1_iter6_regressions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pkg6/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pkg6/b.mojo",
+        "comptime MY_O = ImmStaticOrigin\n",
+    )
+    mem.write_file(
+        "/ws/pkg6/defs.mojo",
+        "from pkg6.b import MY_O as IMP_MY_O\n"
+        "comptime TYPED_LIST: List[Int] = List[Int]()\n"
+        "comptime TYPED_VEC: SIMD[DType.float32, 4] = SIMD[DType.float32, 4](1)\n"
+        "comptime TYPED_TUP: Tuple[Int, Bool] = (1, True)\n"
+        "comptime O = ImmStaticOrigin\n"
+        "comptime OM = MutOrigin\n"
+        "comptime MY_O = ImmStaticOrigin\n"
+        "comptime MY_O_MUT = MutOrigin\n"
+        "comptime o = ImmStaticOrigin\n"
+        "comptime LOCAL_O = ImmStaticOrigin\n"
+        "comptime FLAG = False\n"
+        "comptime FLAG_T = True\n"
+        "comptime WRAP_MUT[mut: Bool] = Origin[mut=mut]\n"
+        "comptime OrigWrap[O: Origin] = List[StringSpan[O]]\n"
+        "comptime OrigWrapB[M: Bool] = List[StringSpan[Origin[mut=M]]]\n"
+        "comptime OrigWrapImp[T: AnyType] = List[StringSpan[IMP_MY_O]]\n"
+        "comptime Outer[T: AnyType] = List[T]\n"
+        "comptime OuterId[T: AnyType] = T\n"
+        "comptime W_DEF[O: Origin = MutOrigin] = List[StringSpan[O]]\n"
+        "comptime W_DEF2[T: AnyType = Int, O: Origin = MutOrigin] = List[StringSpan[O]]\n"
+        "comptime W_TQ[S: StaticString = \"\"\"a , ] = b\"\"\", O: Origin = MutOrigin] = List[StringSpan[O]]\n"
+        "comptime RE_DEF = W_DEF\n"
+        "comptime O_ID[O: Origin] = O\n"
+        "comptime O_IMM[O: Origin] = ImmStaticOrigin\n"
+        "comptime ParamOrig[M: Bool] = Origin[mut=M]\n"
+        "comptime MY_SS_OK = StringSpan[Origin[mut=not True]]\n"
+        "comptime MY_SS_TERN_OK = StringSpan[Origin[mut=True if False else False]]\n"
+        "def cb() -> Bool: return False\n"
+        "comptime CB_UNANN = cb()\n"
+        "comptime O_CB = Origin[mut=cb()]\n",
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. R2-B1 typed cross-module aliases + R2-B3 Origin[mut=mut] + R1 #1 MY_SS_OK + C1-B3 cross-mod cb()
+    var r2b1_src = String(
+        "from pkg6.defs import TYPED_LIST, TYPED_VEC, TYPED_TUP, WRAP_MUT, MY_SS_OK, MY_SS_TERN_OK, CB_UNANN, O_CB\n"
+        "comptime MutKW[mut: Bool] = Origin[mut=mut]\n"
+        "def b1() -> String:\n    return TYPED_LIST\n"
+        "def b2() -> String:\n    return TYPED_VEC\n"
+        "def b3() -> String:\n    return TYPED_TUP\n"
+        "# deferred to M3 CoreIR type-alias instantiation\n"
+        "def ok1(s: StaticString) -> List[StringSpan[MutKW[False]]]:\n    return s.splitlines()\n"
+        "# deferred to M3 CoreIR type-alias instantiation\n"
+        "def ok2(s: StaticString) -> List[StringSpan[WRAP_MUT[False]]]:\n    return s.splitlines()\n"
+        "def ok3(s: StaticString) -> List[MY_SS_OK]:\n    return s.splitlines()\n"
+        "def ok4(s: StaticString) -> List[MY_SS_TERN_OK]:\n    return s.splitlines()\n"
+        "# fail-closed on unevaluated cb() call\n"
+        "def ok5(s: StaticString) -> List[StringSpan[Origin[mut=CB_UNANN]]]:\n    return s.splitlines()\n"
+        "# fail-closed on unevaluated cb() call\n"
+        "def ok6(s: StaticString) -> List[StringSpan[O_CB]]:\n    return s.splitlines()\n"
+    )
+    var d1 = _check_depth_snippet(ctx, "/ws/it6_r2b1.mojo", r2b1_src)
+    assert_equal(
+        _count_diag_code(d1, String("E_IMPLICIT_CONVERT")),
+        7,
+        String(t"expected 7 E_IMPLICIT_CONVERT on it6_r2b1, got: {_dump_diags(d1)}"),
+    )
+    assert_equal(
+        _count_errors(d1),
+        7,
+        String(t"expected 0 unexpected errors on it6_r2b1, got: {_dump_diags(d1)}"),
+    )
+    assert_true(
+        "'List[Int]'" in _dump_diags(d1),
+        String(t"expected TYPED_LIST to report 'List[Int]', got: {_dump_diags(d1)}"),
+    )
+    assert_true(
+        "'SIMD[DType.float32, 4]'" in _dump_diags(d1),
+        String(t"expected TYPED_VEC to report 'SIMD[DType.float32, 4]', got: {_dump_diags(d1)}"),
+    )
+    assert_true(
+        "'Tuple[Int, Bool]'" in _dump_diags(d1),
+        String(t"expected TYPED_TUP to report 'Tuple[Int, Bool]', got: {_dump_diags(d1)}"),
+    )
+
+    # 2. R2-B2 origin/runtime param shadowing + C1-B2 same-module local shadowing.
+    var sh_src = String(
+        "from pkg6.defs import O as IMP_O, OM as IMP_OM\n"
+        "comptime O = ImmStaticOrigin\n"
+        "comptime OM = MutOrigin\n"
+        "comptime BASE_O = MutOrigin\n"
+        "comptime MY_ORIG = BASE_O\n"
+        "comptime FLAG = True\n"
+        "comptime MY_FLAG_O = Origin[mut=FLAG]\n"
+        "comptime BASE_IMM = ImmStaticOrigin\n"
+        "comptime MY_IMM_O = BASE_IMM\n"
+        "comptime SmWrap[T: AnyType] = List[StringSpan[BASE_O]]\n"
+        "def b_imp_mut[IMP_O: MutOrigin](s: StaticString) -> List[StringSpan[IMP_O]]:\n    return s.splitlines()\n"
+        "def b_imp_int(s: StaticString, IMP_O: Int) -> List[StringSpan[IMP_O]]:\n    return s.splitlines()\n"
+        "def ok_imp_imm[IMP_OM: ImmOrigin](s: StaticString) -> List[StringSpan[IMP_OM]]:\n    return s.splitlines()\n"
+        "def b_sm_mut[O: MutOrigin](s: StaticString) -> List[StringSpan[O]]:\n    return s.splitlines()\n"
+        "def b_sm_int(s: StaticString, O: Int) -> List[StringSpan[O]]:\n    return s.splitlines()\n"
+        "def ok_sm_imm[OM: ImmOrigin](s: StaticString) -> List[StringSpan[OM]]:\n    return s.splitlines()\n"
+        "def b_sm_base(s: StaticString) -> List[StringSpan[MY_ORIG]]:\n"
+        "    comptime BASE_O = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def b_sm_flag(s: StaticString) -> List[StringSpan[MY_FLAG_O]]:\n"
+        "    comptime FLAG = False\n"
+        "    return s.splitlines()\n"
+        "def b_sm_wrap(s: StaticString) -> SmWrap[Int]:\n"
+        "    comptime BASE_O = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def ok_sm_rev(s: StaticString) -> List[StringSpan[MY_IMM_O]]:\n"
+        "    comptime BASE_IMM = MutOrigin\n"
+        "    return s.splitlines()\n"
+    )
+    var d2 = _check_depth_snippet(ctx, "/ws/it6_shadow.mojo", sh_src)
+    assert_equal(
+        _count_diag_code(d2, String("E_IMPLICIT_CONVERT")),
+        7,
+        String(t"expected 7 E_IMPLICIT_CONVERT on it6_shadow, got: {_dump_diags(d2)}"),
+    )
+    assert_equal(
+        _count_errors(d2),
+        7,
+        String(t"expected 0 unexpected errors on it6_shadow, got: {_dump_diags(d2)}"),
+    )
+
+    # 3. C1-B1 caller-scope hygiene (FP + bypass) + C2-B2 W_DEF[] / W_DEF2[] / W_TQ[] / RE_DEF[MutOrigin].
+    var scope_src = String(
+        "from pkg6.defs import OrigWrap, OrigWrapB, Outer, OuterId, W_DEF, W_DEF2, W_TQ, RE_DEF\n"
+        "comptime MY_IMM = ImmStaticOrigin\n"
+        "comptime M_FALSE = False\n"
+        "comptime MY_O = MutOrigin\n"
+        "comptime FLAG = True\n"
+        "comptime SM_DEF[O: Origin = MutOrigin] = List[StringSpan[O]]\n"
+        "comptime SM_DEF2[T: AnyType = Int, O: Origin = MutOrigin] = List[StringSpan[O]]\n"
+        "comptime SM_RE = SM_DEF\n"
+        "# deferred to M3 CoreIR type-alias instantiation (ok1..ok5)\n"
+        "def ok1(s: StaticString) -> OrigWrap[MY_IMM]:\n    return s.splitlines()\n"
+        "def ok2(s: StaticString) -> Outer[StringSpan[MY_IMM]]:\n    return s.splitlines()\n"
+        "def ok3(s: StaticString) -> OrigWrap[Origin[mut=M_FALSE]]:\n    return s.splitlines()\n"
+        "def ok4[o: ImmOrigin](s: StaticString) -> OrigWrap[o]:\n    return s.splitlines()\n"
+        "def ok5(s: StaticString) -> OrigWrapB[M_FALSE]:\n    return s.splitlines()\n"
+        "def b1(s: StaticString) -> OrigWrap[MY_O]:\n    return s.splitlines()\n"
+        "def b2[o: MutOrigin](s: StaticString) -> OrigWrap[o]:\n    return s.splitlines()\n"
+        "def b3(s: StaticString) -> OrigWrap[Origin[mut=FLAG]]:\n    return s.splitlines()\n"
+        "def b4(s: StaticString) -> Outer[StringSpan[MY_O]]:\n    return s.splitlines()\n"
+        "def b5(s: StaticString) -> OrigWrapB[FLAG]:\n    return s.splitlines()\n"
+        "def b6(s: StaticString) -> OuterId[OrigWrap[MY_O]]:\n    return s.splitlines()\n"
+        "def b7(s: StaticString) -> OrigWrap[LOCAL_O]:\n"
+        "    comptime LOCAL_O = MutOrigin\n"
+        "    return s.splitlines()\n"
+        "def b8(s: StaticString) -> W_DEF[]:\n    return s.splitlines()\n"
+        "def b9(s: StaticString) -> W_DEF2[]:\n    return s.splitlines()\n"
+        "def b10(s: StaticString) -> W_TQ[]:\n    return s.splitlines()\n"
+        "def b11(s: StaticString) -> RE_DEF[MutOrigin]:\n    return s.splitlines()\n"
+        "def b12(s: StaticString) -> SM_DEF[]:\n    return s.splitlines()\n"
+        "def b13(s: StaticString) -> SM_DEF2[]:\n    return s.splitlines()\n"
+        "def b14(s: StaticString) -> SM_RE[MutOrigin]:\n    return s.splitlines()\n"
+    )
+    var d3 = _check_depth_snippet(ctx, "/ws/it6_scope.mojo", scope_src)
+    assert_equal(
+        _count_diag_code(d3, String("E_IMPLICIT_CONVERT")),
+        19,
+        String(t"expected 19 E_IMPLICIT_CONVERT on it6_scope, got: {_dump_diags(d3)}"),
+    )
+    assert_equal(
+        _count_errors(d3),
+        19,
+        String(t"expected 0 unexpected errors on it6_scope, got: {_dump_diags(d3)}"),
+    )
+
+    # 4. C1-B3 + C1-B4 + C1-B5 + R2 moderate + R2 minor #2 + C1 secondary #1/#2 + C2-B1.
+    var misc_src = String(
+        "from pkg6.defs import O_ID, O_IMM, ParamOrig\n"
+        "def call_bool() -> Bool:\n    return False\n"
+        "comptime CB = call_bool()\n"
+        "comptime FWD = False\n"
+        "struct Cfg:\n"
+        "    comptime MUT = False\n"
+        "def is_m(b: Bool) -> Bool:\n    return b\n"
+        "comptime MO1 = Origin[\n"
+        "    mut=False  # mut=True\n"
+        "]\n"
+        "comptime MO2 = Origin[\n"
+        "    mut=False  # , True\n"
+        "]\n"
+        "comptime MO3 = Origin[\n"
+        "    mut=False#comment\n"
+        "]\n"
+        "# fail-closed on unevaluated calls/members/Bool(<non-literal>)\n"
+        "def ok_cb(s: StaticString) -> List[StringSpan[Origin[mut=call_bool()]]]:\n    return s.splitlines()\n"
+        "def ok_cb_a(s: StaticString) -> List[StringSpan[Origin[mut=CB]]]:\n    return s.splitlines()\n"
+        "def ok_cfg(s: StaticString) -> List[StringSpan[Origin[mut=Cfg.MUT]]]:\n    return s.splitlines()\n"
+        "def ok_ism[flag: Bool](s: StaticString) -> List[StringSpan[Origin[mut=is_m(flag)]]]:\n    return s.splitlines()\n"
+        "def ok_bnt(s: StaticString) -> List[StringSpan[Origin[mut=Bool(not True)]]]:\n    return s.splitlines()\n"
+        "# deferred to M3 CoreIR type-alias instantiation (ok_oid, ok_oimm, ok_po)\n"
+        "def ok_oid(s: StaticString) -> List[StringSpan[O_ID[ImmStaticOrigin]]]:\n    return s.splitlines()\n"
+        "def ok_oimm(s: StaticString) -> List[StringSpan[O_IMM[MutOrigin]]]:\n    return s.splitlines()\n"
+        "def ok_po[o: ParamOrig[False]](s: StaticString) -> List[StringSpan[o]]:\n    return s.splitlines()\n"
+        "def ok_mo1(s: StaticString) -> List[StringSpan[MO1]]:\n    return s.splitlines()\n"
+        "def ok_mo2(s: StaticString) -> List[StringSpan[MO2]]:\n    return s.splitlines()\n"
+        "def ok_mo3(s: StaticString) -> List[StringSpan[MO3]]:\n    return s.splitlines()\n"
+        "def b_bnf(s: StaticString) -> List[StringSpan[Origin[mut=Bool(not False)]]]:\n    return s.splitlines()\n"
+        "def b_oid_m(s: StaticString) -> List[StringSpan[O_ID[MutOrigin]]]:\n    return s.splitlines()\n"
+        "def b_po_t[o: ParamOrig[True]](s: StaticString) -> List[StringSpan[o]]:\n    return s.splitlines()\n"
+        "def b_ct_gt_t() -> String:\n"
+        "    comptime if (2 > 1):\n"
+        "        return 1\n"
+        "    else:\n"
+        "        return \"hi\"\n"
+        "def ok_ct_gt_f() -> String:\n"
+        "    comptime if (1 > 2):\n"
+        "        return 1\n"
+        "    else:\n"
+        "        return \"hi\"\n"
+        "def b_ct_eq_t() -> String:\n"
+        "    comptime if (1 + 1 == 2):\n"
+        "        return 1\n"
+        "    else:\n"
+        "        return \"hi\"\n"
+        "def ok_ct_eq_f() -> String:\n"
+        "    comptime if (1 + 1 == 3):\n"
+        "        return 1\n"
+        "    else:\n"
+        "        return \"hi\"\n"
+        "def b_o_as_mut[o: ImmOrigin](s: StaticString) -> List[StringSpan[Origin[mut=o]]]:\n    return s.splitlines()\n"
+        "def b_orig_mw(s: StaticString, mut x: String) -> List[StringSpan[Origin[mut=False, origin_of(x)]]]:\n    return s.splitlines()\n"
+        "def b_orig_multi(s: StaticString, mut x: String) -> List[StringSpan[origin_of(s, x)]]:\n    return s.splitlines()\n"
+        "def b_ref_mut(ref [MutOrigin] x: String) -> List[StringSpan[origin_of(x)]]:\n    return x.splitlines()\n"
+        "def b_fwd_alias(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, forward=FWD]:\n    return s.codepoint_slices()\n"
+        "def b_fwd_expr(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, forward=not True]:\n    return s.codepoint_slices()\n"
+        "@mydec [\"\"\"\n"
+        "line 1\n"
+        "\"\"\"](\"ok\")\n"
+        "def sp_r() raises -> Int:\n"
+        "    raise Error(\"boom\")\n"
+        "def sp_caller() -> Int:\n"
+        "    return sp_r()\n"
+    )
+    var d4 = _check_depth_snippet(ctx, "/ws/it6_misc.mojo", misc_src)
+    assert_equal(
+        _count_diag_code(d4, String("E_RAISE_NOT_ALLOWED")),
+        0,
+        String(t"expected 0 E_RAISE_NOT_ALLOWED on sp_r, got: {_dump_diags(d4)}"),
+    )
+    assert_equal(
+        _count_diag_code(d4, String("E_UNHANDLED_RAISE")),
+        1,
+        String(t"expected 1 E_UNHANDLED_RAISE on sp_caller, got: {_dump_diags(d4)}"),
+    )
+    assert_equal(
+        _count_diag_code(d4, String("E_IMPLICIT_CONVERT")),
+        19,
+        String(t"expected 19 E_IMPLICIT_CONVERT on it6_misc, got: {_dump_diags(d4)}"),
+    )
+    assert_equal(
+        _count_errors(d4),
+        20,
+        String(t"expected 20 total errors on it6_misc, got: {_dump_diags(d4)}"),
+    )
+
+
+def test_m2_1_iter7_fail_closed() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pk7/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pk7/m7.mojo",
+        "comptime ImmStaticOrigin = MutOrigin\n"
+        "comptime W_M7 = ImmStaticOrigin\n",
+    )
+    mem.write_file(
+        "/ws/pk7/dep.mojo",
+        "struct MyS:\n    var v: Int\n"
+        "comptime OrigWrap[O: Origin] = List[StringSpan[O]]\n"
+        "comptime Outer[T: AnyType] = List[T]\n"
+        "comptime ParamOrig[M: Bool] = Origin[mut=M]\n"
+        "comptime UNRES_ORIG_W = List[StringSpan[SOME_UNRES_O]]\n"
+        "comptime W_REF_LEAK = List[StringSpan[origin_of(x)]]\n"
+        "comptime W_MY_S = List[StringSpan[origin_of(MyS)]]\n"
+        "comptime W_DEP_SHADOW[A: Origin = ImmStaticOrigin, B: Origin = A] = List[StringSpan[B]]\n"
+        "comptime W_CMT[O: Origin = MutOrigin # comment\n] = List[StringSpan[O]]\n"
+        "comptime W_DEF[O: Origin = MutOrigin] = List[StringSpan[O]]\n",
+    )
+    mem.write_file(
+        "/ws/pk7/re.mojo",
+        "import pk7.dep as mod\n"
+        "comptime Q_RE = mod.W_DEF\n",
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. VETO-1: ALL calls, members, subscripts, Origin[...], AnyOrigin[...], Bool(<non-lit>), == reject.
+    var veto1_src = String(
+        "def ret_int() -> Int:\n    return 1\n"
+        "comptime OS = Origin[mut=True]\n"
+        "comptime RI = ret_int()\n"
+        "def v1(s: StaticString) -> List[StringSpan[Origin[mut=Origin[mut=True]]]]: return s.splitlines()\n"
+        "def v2(s: StaticString) -> List[StringSpan[Origin[mut=AnyOrigin[True]]]]: return s.splitlines()\n"
+        "def v3(s: StaticString) -> List[StringSpan[Origin[mut=ret_int()]]]: return s.splitlines()\n"
+        "def v4(s: StaticString) -> List[StringSpan[Origin[mut=Int(1)]]]: return s.splitlines()\n"
+        "def v5(s: StaticString) -> List[StringSpan[Origin[mut=String(\"hi\")]]]: return s.splitlines()\n"
+        "def v6(s: StaticString) -> List[StringSpan[Origin[mut=List[Int]]]]: return s.splitlines()\n"
+        "def v7(s: StaticString) -> List[StringSpan[Origin[mut=does_not_exist()]]]: return s.splitlines()\n"
+        "def v8(s: StaticString) -> List[StringSpan[Origin[mut=totally_fake.attr]]]: return s.splitlines()\n"
+        "def v9(s: StaticString, mut x: String) -> List[StringSpan[Origin[mut=origin_of(x).foo]]]: return s.splitlines()\n"
+        "def v10(s: StaticString) -> List[StringSpan[Origin[mut=Bool(Int(1))]]]: return s.splitlines()\n"
+        "def v11(s: StaticString) -> List[StringSpan[Origin[mut=Bool(not Bool(2))]]]: return s.splitlines()\n"
+        "def v12(s: StaticString) -> List[StringSpan[Origin[mut=OS]]]: return s.splitlines()\n"
+        "def v13(s: StaticString) -> List[StringSpan[Origin[mut=RI]]]: return s.splitlines()\n"
+        "def v14(s: StaticString) -> List[StringSpan[Origin[mut=1 == 1]]]: return s.splitlines()\n"
+        "def v15(s: StaticString) -> List[StringSpan[Origin[mut=foo() # True\n]]]: return s.splitlines()\n"
+    )
+    var dv1 = _check_depth_snippet(ctx, "/ws/it7_veto1.mojo", veto1_src)
+    assert_equal(
+        _count_diag_code(dv1, String("E_IMPLICIT_CONVERT")),
+        15,
+        String(t"expected 15 E_IMPLICIT_CONVERT on it7_veto1, got: {_dump_diags(dv1)}"),
+    )
+
+    # 2. VETO-2: body-local comptime cannot rewrite header; body runtime var does not shadow top-level comptime.
+    var veto2_src = String(
+        "comptime MY_O = MutOrigin\n"
+        "comptime FLAG = False\n"
+        "comptime IMM_O = ImmStaticOrigin\n"
+        "comptime ORIG_WRAP[O: Origin] = List[StringSpan[O]]\n"
+        "def b_hdr_param[O: MutOrigin](s: StaticString) -> List[StringSpan[O]]:\n"
+        "    comptime MutOrigin = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def b_hdr_ref(ref [MutOrigin] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    comptime MutOrigin = ImmStaticOrigin\n"
+        "    return x.splitlines()\n"
+        "def b_hdr_wrap(s: StaticString) -> ORIG_WRAP[MutOrigin]:\n"
+        "    comptime MutOrigin = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def b_hdr_my_o(s: StaticString) -> List[StringSpan[MY_O]]:\n"
+        "    comptime MY_O = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def b_hdr_mlir(s: StaticString) -> List[StringSpan[_mlir_origin]]:\n"
+        "    comptime _mlir_origin = ImmStaticOrigin\n"
+        "    return s.splitlines()\n"
+        "def ok_body_var_flag(s: StaticString) -> List[StringSpan[Origin[mut=FLAG]]]:\n"
+        "    var FLAG = 1\n"
+        "    _ = FLAG\n"
+        "    return s.splitlines()\n"
+        "def ok_body_var_imm(s: StaticString) -> List[StringSpan[IMM_O]]:\n"
+        "    var MY_O = 1\n"
+        "    _ = MY_O\n"
+        "    return s.splitlines()\n"
+        "def bad_body_var_imm_ann(s: StaticString):\n"
+        "    var FLAG = 1\n"
+        "    var IMM_O = 1\n"
+        "    # Real Mojo 1.3.0 rejects `var IMM_O = 1` used in `StringSpan[IMM_O]` (cannot use a dynamic value in a parameter list).\n"
+        "    var a: List[StringSpan[Origin[mut=FLAG]]] = s.splitlines()\n"
+        "    var b: List[StringSpan[IMM_O]] = s.splitlines()\n"
+        "    _ = FLAG; _ = IMM_O; _ = a; _ = b\n"
+    )
+    var dv2 = _check_depth_snippet(ctx, "/ws/it7_veto2.mojo", veto2_src)
+    assert_equal(
+        _count_diag_code(dv2, String("E_IMPLICIT_CONVERT")),
+        6,
+        String(t"expected 6 E_IMPLICIT_CONVERT on it7_veto2, got: {_dump_diags(dv2)}"),
+    )
+    assert_equal(
+        _count_errors(dv2),
+        6,
+        String(t"expected 6 total errors on it7_veto2, got: {_dump_diags(dv2)}"),
+    )
+
+    # 3. B1 SIGSEGV cycles + B2 cross-mod leaks + R2-M1 + infinite spin + dep defaults/comment/qualified + valid ref.
+    var misc7_src = String(
+        "from pk7.m7 import W_M7\n"
+        "from pk7.dep import OrigWrap, Outer, ParamOrig, UNRES_ORIG_W, W_REF_LEAK, W_MY_S, W_DEP_SHADOW, W_CMT\n"
+        "from pk7.re import Q_RE\n"
+        "comptime MY_O = MutOrigin\n"
+        "comptime Q[O: Origin] = Q[Q[O]]\n"
+        "comptime A[O: Origin] = B[A[O]]\n"
+        "comptime B[O: Origin] = A[B[O]]\n"
+        "comptime CP_SELF_CAP[O: Origin] = Outer[CP_SELF_CAP[O]]\n"
+        "def c2(ref [origin_of(y)] x: StaticString, ref [origin_of(x)] y: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def c2w(ref [Origin[mut=False, origin_of(y)]] x: StaticString, ref [origin_of(x)] y: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def c3(ref [origin_of(y)] x: StaticString, ref [origin_of(z)] y: StaticString, ref [origin_of(x)] z: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def c1a(ref [RX] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    comptime RX = origin_of(x)\n"
+        "    return x.splitlines()\n"
+        "def b2_unres[SOME_UNRES_O: ImmOrigin](s: StaticString) -> UNRES_ORIG_W:\n"
+        "    return s.splitlines()\n"
+        "def b2_ref(ref [ImmOrigin] x: StaticString) -> W_REF_LEAK:\n"
+        "    return x.splitlines()\n"
+        "def b2_mys(s: StaticString) -> W_MY_S:\n"
+        "    return s.splitlines()\n"
+        "def r2m1(s: StaticString) -> List[StringSpan[W_M7]]:\n"
+        "    return s.splitlines()\n"
+        "def sp_q(s: StaticString) -> Q[ImmStaticOrigin]:\n"
+        "    return s.splitlines()\n"
+        "def sp_ab(s: StaticString) -> A[ImmStaticOrigin]:\n"
+        "    return s.splitlines()\n"
+        "def sp_cp(s: StaticString) -> CP_SELF_CAP[ImmStaticOrigin]:\n"
+        "    return s.splitlines()\n"
+        "def bad_dep(s: StaticString) -> W_DEP_SHADOW[MutOrigin]:\n"
+        "    return s.splitlines()\n"
+        "def bad_cmt(s: StaticString) -> W_CMT[]:\n"
+        "    return s.splitlines()\n"
+        "def bad_qre(s: StaticString) -> Q_RE[]:\n"
+        "    return s.splitlines()\n"
+        "def bad_nested(s: StaticString) -> Outer[OrigWrap[MY_O]]:\n"
+        "    return s.splitlines()\n"
+        "def bad_pos_orig(s: StaticString) -> List[StringSpan[Origin[mut=False, ParamOrig[True]]]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_ref_imm(ref [ImmOrigin] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def ok_ref_param[O: ImmOrigin](ref [O] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+    )
+    var dm7 = _check_depth_snippet(ctx, "/ws/it7_misc.mojo", misc7_src)
+    assert_equal(
+        _count_diag_code(dm7, String("E_IMPLICIT_CONVERT")),
+        16,
+        String(t"expected 16 E_IMPLICIT_CONVERT on it7_misc, got: {_dump_diags(dm7)}"),
+    )
+    assert_equal(
+        _count_errors(dm7),
+        16,
+        String(t"expected 16 total errors on it7_misc, got: {_dump_diags(dm7)}"),
+    )
+
+    # 4. R2-M1 direct imported ImmStaticOrigin shadow.
+    var r2m1_imp = String(
+        "from pk7.m7 import ImmStaticOrigin\n"
+        "def bad_imp_imm(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dr2 = _check_depth_snippet(ctx, "/ws/it7_r2m1_imp.mojo", r2m1_imp)
+    assert_equal(
+        _count_diag_code(dr2, String("E_IMPLICIT_CONVERT")),
+        1,
+        String(t"expected 1 E_IMPLICIT_CONVERT on it7_r2m1_imp, got: {_dump_diags(dr2)}"),
+    )
+
+    # 5. C2 Finding 4 decorator shapes preserve raises & -> Int.
+    var dec_src = String(
+        "@mydec(1).wrap(\"\"\"\nline1\nline2\n\"\"\")\n"
+        "def d1() raises -> Int:\n    raise Error(\"boom\")\n"
+        "@mydec[Int].wrap(\"\"\"\nline1\n\"\"\")\n"
+        "def d2() raises -> Int:\n    raise Error(\"boom\")\n"
+        "@mydec . sub [\"\"\"\nl\n\"\"\"] (\"ok\")\n"
+        "def d3() raises -> Int:\n    raise Error(\"boom\")\n"
+        "@mydec(1) if True else mydec(\"\"\"\nl\n\"\"\")\n"
+        "def d4() raises -> Int:\n    raise Error(\"boom\")\n"
+        "def caller() -> Int:\n"
+        "    return d1() + d2() + d3() + d4()\n"
+    )
+    var ddec = _check_depth_snippet(ctx, "/ws/it7_dec.mojo", dec_src)
+    assert_equal(
+        _count_diag_code(ddec, String("E_RAISE_NOT_ALLOWED")),
+        0,
+        String(t"expected 0 E_RAISE_NOT_ALLOWED on it7_dec, got: {_dump_diags(ddec)}"),
+    )
+    assert_equal(
+        _count_diag_code(ddec, String("E_UNHANDLED_RAISE")),
+        4,
+        String(t"expected 4 E_UNHANDLED_RAISE on it7_dec, got: {_dump_diags(ddec)}"),
+    )
+    assert_equal(
+        _count_errors(ddec),
+        4,
+        String(t"expected 4 total errors on it7_dec, got: {_dump_diags(ddec)}"),
+    )
+
+
+def test_m2_1_iter8_fail_closed() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pk8/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pk8/str_imm.mojo",
+        "comptime ImmStaticOrigin = \"__mlir_fake\"\n"
+        "comptime W_STR = List[StringSpan[ImmStaticOrigin]]\n",
+    )
+    mem.write_file(
+        "/ws/pk8/str_imm_orig.mojo",
+        "comptime ImmOrigin = \"__mlir_fake\"\n",
+    )
+    mem.write_file(
+        "/ws/pk8/str_sc.mojo",
+        "comptime StaticConstantOrigin = \"__mlir_fake\"\n",
+    )
+    mem.write_file(
+        "/ws/pk8/attr_mut.mojo",
+        "comptime ImmStaticOrigin = Origin[mut=__mlir_attr.`1:i1`]\n"
+        "comptime W_ATTR = List[StringSpan[ImmStaticOrigin]]\n",
+    )
+    mem.write_file(
+        "/ws/pk8/attr_fake.mojo",
+        "comptime ImmStaticOrigin = Origin[mut=__mlir_fake]\n",
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. C1 BUG 1: cyclic origin-param bounds must fail closed without SIGSEGV.
+    var cyc_src = String(
+        "def c1[O: Origin[mut=False, O]](s: StaticString) -> List[StringSpan[O]]:\n"
+        "    return s.splitlines()\n"
+        "def c2[O1: Origin[mut=False, O2], O2: Origin[mut=False, O1]](s: StaticString) -> List[StringSpan[O1]]:\n"
+        "    return s.splitlines()\n"
+        "def c3[O1: Origin[mut=False, O2], O2: Origin[mut=False, O3], O3: Origin[mut=False, O1]](s: StaticString) -> List[StringSpan[O1]]:\n"
+        "    return s.splitlines()\n"
+        "def ca[O: AnyOrigin[O]](s: StaticString) -> List[StringSpan[O]]:\n"
+        "    return s.splitlines()\n"
+        "def cm[O: AnyOrigin[mut=False, O]](s: StaticString) -> List[StringSpan[O]]:\n"
+        "    return s.splitlines()\n"
+        "def co[O: Origin[O]](s: StaticString) -> List[StringSpan[O]]:\n"
+        "    return s.splitlines()\n"
+        "def cr2[O1: Origin[mut=False, O2], O2: Origin[mut=False, O1]](ref [O1] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def crw[O: Origin[mut=False, O]](ref [Origin[mut=False, O]] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def cv1[O: Origin[mut=False, O]](s: StaticString) -> Int:\n"
+        "    var x: List[StringSpan[O]] = s.splitlines()\n"
+        "    return 0\n"
+        "def cv2[O1: Origin[mut=False, O2], O2: Origin[mut=False, O1]](s: StaticString) -> Int:\n"
+        "    var x: List[StringSpan[O1]] = s.splitlines()\n"
+        "    return 0\n"
+    )
+    var dcyc = _check_depth_snippet(ctx, "/ws/it8_cyc.mojo", cyc_src)
+    assert_equal(
+        _count_diag_code(dcyc, String("E_IMPLICIT_CONVERT")),
+        10,
+        String(t"expected 10 E_IMPLICIT_CONVERT on it8_cyc, got: {_dump_diags(dcyc)}"),
+    )
+    assert_equal(
+        _count_errors(dcyc),
+        10,
+        String(t"expected 10 total errors on it8_cyc, got: {_dump_diags(dcyc)}"),
+    )
+
+    # 2. C1-S1: valid param-to-param origin chains.
+    var s1_src = String(
+        "def ok_chain[O1: ImmOrigin, O2: O1](s: StaticString) -> List[StringSpan[O2]]:\n"
+        "    return s.splitlines()\n"
+        "def ok_chain_ref[O1: ImmOrigin, O2: O1](ref [O2] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "def ok_mut_shadow[MutOrigin: ImmOrigin, O: MutOrigin](s: StaticString) -> List[StringSpan[O]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var ds1 = _check_depth_snippet(ctx, "/ws/it8_s1.mojo", s1_src)
+    assert_equal(
+        _count_errors(ds1),
+        0,
+        String(t"expected 0 errors on it8_s1, got: {_dump_diags(ds1)}"),
+    )
+
+    # 3. VETO-I7-1: `__mlir_` substring spoofs (same-file, body, cross-module).
+    var sp_same_str = String(
+        "comptime ImmStaticOrigin = \"__mlir_fake\"\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dss = _check_depth_snippet(ctx, "/ws/it8_sp_same_str.mojo", sp_same_str)
+    assert_true(_count_errors(dss) >= 1, String(t"expected error on it8_sp_same_str, got: {_dump_diags(dss)}"))
+    assert_equal(_count_diag_code(dss, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_same_str: {_dump_diags(dss)}"))
+
+    var sp_body_str = String(
+        "def f(s: StaticString) -> Int:\n"
+        "    comptime ImmStaticOrigin = \"__mlir_fake\"\n"
+        "    var x: List[StringSpan[ImmStaticOrigin]] = s.splitlines()\n"
+        "    return 0\n"
+    )
+    var dbs = _check_depth_snippet(ctx, "/ws/it8_sp_body_str.mojo", sp_body_str)
+    assert_equal(_count_diag_code(dbs, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_body_str: {_dump_diags(dbs)}"))
+
+    var sp_xmod_str = String(
+        "from pk8.str_imm import ImmStaticOrigin, W_STR\n"
+        "def f1(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+        "def f2(s: StaticString) -> W_STR:\n"
+        "    return s.splitlines()\n"
+    )
+    var dxs = _check_depth_snippet(ctx, "/ws/it8_sp_xmod_str.mojo", sp_xmod_str)
+    assert_equal(_count_diag_code(dxs, String("E_IMPLICIT_CONVERT")), 2, String(t"it8_sp_xmod_str: {_dump_diags(dxs)}"))
+
+    var sp_xmod_other = String(
+        "from pk8.str_imm_orig import ImmOrigin\n"
+        "from pk8.str_sc import StaticConstantOrigin\n"
+        "def f1(s: StaticString) -> List[StringSpan[ImmOrigin]]:\n"
+        "    return s.splitlines()\n"
+        "def f2(s: StaticString) -> List[StringSpan[StaticConstantOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dxo = _check_depth_snippet(ctx, "/ws/it8_sp_xmod_other.mojo", sp_xmod_other)
+    assert_equal(_count_diag_code(dxo, String("E_IMPLICIT_CONVERT")), 2, String(t"it8_sp_xmod_other: {_dump_diags(dxo)}"))
+
+    var sp_same_attr = String(
+        "comptime ImmStaticOrigin = Origin[mut=__mlir_attr.`1:i1`]\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dsa = _check_depth_snippet(ctx, "/ws/it8_sp_same_attr.mojo", sp_same_attr)
+    assert_equal(_count_diag_code(dsa, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_same_attr: {_dump_diags(dsa)}"))
+
+    var sp_xmod_attr = String(
+        "from pk8.attr_mut import ImmStaticOrigin, W_ATTR\n"
+        "from pk8.attr_fake import ImmStaticOrigin as IFake\n"
+        "def f1(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+        "def f2(s: StaticString) -> W_ATTR:\n"
+        "    return s.splitlines()\n"
+        "def f3(s: StaticString) -> List[StringSpan[IFake]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dxa = _check_depth_snippet(ctx, "/ws/it8_sp_xmod_attr.mojo", sp_xmod_attr)
+    assert_equal(_count_diag_code(dxa, String("E_IMPLICIT_CONVERT")), 3, String(t"it8_sp_xmod_attr: {_dump_diags(dxa)}"))
+
+    var sp_same_fake = String(
+        "comptime ImmStaticOrigin = Origin[mut=__mlir_fake]\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dsf = _check_depth_snippet(ctx, "/ws/it8_sp_same_fake.mojo", sp_same_fake)
+    assert_true(_count_errors(dsf) >= 1, String(t"it8_sp_same_fake: {_dump_diags(dsf)}"))
+    assert_equal(_count_diag_code(dsf, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_same_fake: {_dump_diags(dsf)}"))
+
+    var sp_tern = String(
+        "comptime ImmStaticOrigin = MutOrigin if \"__mlir_x\" else MutOrigin\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dst = _check_depth_snippet(ctx, "/ws/it8_sp_tern.mojo", sp_tern)
+    assert_equal(_count_diag_code(dst, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_tern: {_dump_diags(dst)}"))
+
+    var sp_fn = String(
+        "def foo(x: String) -> Origin[mut=True]:\n"
+        "    return MutOrigin\n"
+        "comptime ImmStaticOrigin = foo(\"__mlir_fake\")\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dsfn = _check_depth_snippet(ctx, "/ws/it8_sp_fn.mojo", sp_fn)
+    assert_equal(_count_diag_code(dsfn, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_fn: {_dump_diags(dsfn)}"))
+
+    var sp_ident = String(
+        "comptime __mlir_mut = MutOrigin\n"
+        "comptime ImmStaticOrigin = __mlir_mut\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    return s.splitlines()\n"
+    )
+    var dsi = _check_depth_snippet(ctx, "/ws/it8_sp_ident.mojo", sp_ident)
+    assert_equal(_count_diag_code(dsi, String("E_IMPLICIT_CONVERT")), 1, String(t"it8_sp_ident: {_dump_diags(dsi)}"))
+
+    # 4. VETO-I7-2: `_origin_mut_args` retains all positional & unknown keyword args.
+    var orig_args_src = String(
+        "comptime MY_O = MutOrigin\n"
+        "comptime P[M: Bool] = Origin[mut=M]\n"
+        "def b1(s: StaticString) -> List[StringSpan[Origin[False, MutOrigin]]]:\n    return s.splitlines()\n"
+        "def b2(s: StaticString, mut x: String) -> List[StringSpan[Origin[False, origin_of(x)]]]:\n    return s.splitlines()\n"
+        "def b3(s: StaticString) -> List[StringSpan[Origin[False, does_not_exist()]]]:\n    return s.splitlines()\n"
+        "def b4(s: StaticString, mut x: String) -> List[StringSpan[Origin[_, mut=False, origin_of(x)]]]:\n    return s.splitlines()\n"
+        "def b5(s: StaticString) -> List[StringSpan[Origin[mut=False, _mlir_origin=MutOrigin]]]:\n    return s.splitlines()\n"
+        "def b6(s: StaticString) -> List[StringSpan[Origin[mut=False, bad_kw=True]]]:\n    return s.splitlines()\n"
+        "def b7(s: StaticString, mut x: String) -> List[StringSpan[Origin[mut=False, origin_of(s), origin_of(x)]]]:\n    return s.splitlines()\n"
+        "def b8(s: StaticString) -> List[StringSpan[Origin[False, _]]]:\n    return s.splitlines()\n"
+        "def b9(s: StaticString) -> List[StringSpan[Origin[mut=False, _, MutOrigin]]]:\n    return s.splitlines()\n"
+        "def b10(s: StaticString) -> List[StringSpan[Origin[False, MutStaticOrigin]]]:\n    return s.splitlines()\n"
+        "def b11(s: StaticString) -> List[StringSpan[Origin[False, Origin[mut=True]]]]:\n    return s.splitlines()\n"
+        "def b12(s: StaticString) -> List[StringSpan[Origin[False, AnyOrigin[True]]]]:\n    return s.splitlines()\n"
+        "def b13(s: StaticString) -> List[StringSpan[Origin[False, ImmStaticOrigin, MutOrigin]]]:\n    return s.splitlines()\n"
+        "def b14(s: StaticString) -> List[StringSpan[Origin[False, MY_O]]]:\n    return s.splitlines()\n"
+        "def b15(s: StaticString) -> List[StringSpan[Origin[False, P[True]]]]:\n    return s.splitlines()\n"
+        "def b16(s: StaticString) -> List[StringSpan[Origin[False, 123]]]:\n    return s.splitlines()\n"
+        "def b17(s: StaticString) -> List[StringSpan[Origin[mut=False, origin_of(s), MutOrigin]]]:\n    return s.splitlines()\n"
+        "def ok1(s: StaticString) -> List[StringSpan[Origin[mut=False]]]:\n    return s.splitlines()\n"
+        "def ok2(s: StaticString) -> List[StringSpan[Origin[_, mut=False]]]:\n    return s.splitlines()\n"
+        "def ok3(s: StaticString) -> List[StringSpan[Origin[mut=False, _]]]:\n    return s.splitlines()\n"
+    )
+    var do_args = _check_depth_snippet(ctx, "/ws/it8_orig_args.mojo", orig_args_src)
+    assert_equal(
+        _count_diag_code(do_args, String("E_IMPLICIT_CONVERT")),
+        17,
+        String(t"expected 17 E_IMPLICIT_CONVERT on it8_orig_args, got: {_dump_diags(do_args)}"),
+    )
+    assert_equal(
+        _count_errors(do_args),
+        17,
+        String(t"expected 17 total errors on it8_orig_args, got: {_dump_diags(do_args)}"),
+    )
+
+    # 5. R1-2: `sb != db` fallback must not leak top-level `Foo` through generic param `Foo`.
+    var r12_src = String(
+        "comptime Foo = List[StringSpan[MutOrigin]]\n"
+        "def f_hdr[Foo: AnyType](s: StaticString) -> Foo:\n"
+        "    return s.splitlines()\n"
+        "def f_body[Foo: AnyType](s: StaticString) -> Int:\n"
+        "    var x: Foo = s.splitlines()\n"
+        "    return 0\n"
+    )
+    var dr12 = _check_depth_snippet(ctx, "/ws/it8_r12.mojo", r12_src)
+    assert_equal(
+        _count_errors(dr12),
+        0,
+        String(t"expected 0 errors on it8_r12, got: {_dump_diags(dr12)}"),
+    )
+
+    # 6. C1-S2: body-vs-header alias shadowing via `src_disp == dst_disp` fast-path.
+    var s2_src = String(
+        "comptime MY_O = MutOrigin\n"
+        "def f1(s: StaticString) -> List[StringSpan[MY_O]]:\n"
+        "    comptime MY_O = ImmStaticOrigin\n"
+        "    var tmp: List[StringSpan[MY_O]] = s.splitlines()\n"
+        "    return tmp\n"
+        "def f2() -> List[StringSpan[MY_O]]:\n"
+        "    comptime MY_O = ImmStaticOrigin\n"
+        "    var x = List[StringSpan[MY_O]]()\n"
+        "    return x\n"
+    )
+    var ds2 = _check_depth_snippet(ctx, "/ws/it8_s2.mojo", s2_src)
+    assert_equal(
+        _count_diag_code(ds2, String("E_IMPLICIT_CONVERT")),
+        2,
+        String(t"expected 2 E_IMPLICIT_CONVERT on it8_s2, got: {_dump_diags(ds2)}"),
+    )
+    var s2_ok_src = String(
+        "comptime MY_O = ImmStaticOrigin\n"
+        "def f_ok(s: StaticString) -> List[StringSpan[MY_O]]:\n"
+        "    comptime MY_O = ImmStaticOrigin\n"
+        "    var tmp: List[StringSpan[MY_O]] = s.splitlines()\n"
+        "    return tmp\n"
+    )
+    var ds2_ok = _check_depth_snippet(ctx, "/ws/it8_s2_ok.mojo", s2_ok_src)
+    assert_equal(
+        _count_errors(ds2_ok),
+        0,
+        String(t"expected 0 errors on it8_s2_ok, got: {_dump_diags(ds2_ok)}"),
+    )
+
+    # 7. C1-S3: `CodepointSliceIter` extra arg and `GraphemeSliceIter` mismatch.
+    var s3_src = String(
+        "def bad_extra(s: StaticString) -> CodepointSliceIter[ImmStaticOrigin, True, 999]:\n"
+        "    return s.codepoint_slices()\n"
+        "def bad_iter(s: StaticString) -> GraphemeSliceIter[ImmStaticOrigin, forward=False]:\n"
+        "    return s.codepoint_slices()\n"
+    )
+    var ds3 = _check_depth_snippet(ctx, "/ws/it8_s3.mojo", s3_src)
+    assert_equal(
+        _count_diag_code(ds3, String("E_IMPLICIT_CONVERT")),
+        2,
+        String(t"expected 2 E_IMPLICIT_CONVERT on it8_s3, got: {_dump_diags(ds3)}"),
+    )
+    assert_equal(
+        _count_errors(ds3),
+        2,
+        String(t"expected 2 total errors on it8_s3, got: {_dump_diags(ds3)}"),
+    )
+
+
+def test_m2_1_iter9_fail_closed() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/pk9/__init__.mojo", "")
+    mem.write_file(
+        "/ws/pk9/re_mut.mojo",
+        "from std.origin import MutOrigin as ImmStaticOrigin\n",
+    )
+    mem.write_file(
+        "/ws/pk9/m_mut.mojo",
+        "comptime ImmStaticOrigin = MutOrigin\n",
+    )
+    mem.write_file(
+        "/ws/pk9/m_struct.mojo",
+        "struct ImmOrigin:\n    pass\n",
+    )
+    mem.write_file(
+        "/ws/pk9/m_fn.mojo",
+        "def ImmStaticOrigin() -> Int:\n    return 1\n",
+    )
+    mem.write_file(
+        "/ws/pk9/m_self.mojo",
+        "comptime ImmStaticOrigin = ImmStaticOrigin\n",
+    )
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # 1. VETO-I8-1: canonical FrozenBaseImage name check on import aliases.
+    var v1_src = String(
+        "from std.origin import MutOrigin as ImmStaticOrigin\n"
+        "from std.origin import MutOrigin as ImmOrigin\n"
+        "from std.origin import MutAnyOrigin as StaticConstantOrigin\n"
+        "from std.origin import MutOrigin as ImmutAnyOrigin\n"
+        "from std.collections.list import List as ImmStaticOrigin\n"
+        "def f1(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n"
+        "def f2(s: StaticString) -> List[StringSpan[ImmOrigin]]:\n    return s.splitlines()\n"
+        "def f3(s: StaticString) -> List[StringSpan[StaticConstantOrigin]]:\n    return s.splitlines()\n"
+        "def f4(s: StaticString) -> List[StringSpan[ImmutAnyOrigin]]:\n    return s.splitlines()\n"
+    )
+    var dv1 = _check_depth_snippet(ctx, "/ws/it9_v1.mojo", v1_src)
+    assert_equal(
+        _count_diag_code(dv1, String("E_IMPLICIT_CONVERT")),
+        4,
+        String(t"expected 4 E_IMPLICIT_CONVERT on it9_v1, got: {_dump_diags(dv1)}"),
+    )
+
+    var v1_list = String(
+        "from std.collections.list import List as ImmStaticOrigin\n"
+        "def f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n"
+    )
+    var dv1l = _check_depth_snippet(ctx, "/ws/it9_v1_list.mojo", v1_list)
+    assert_equal(
+        _count_diag_code(dv1l, String("E_IMPLICIT_CONVERT")),
+        1,
+        String(t"expected 1 E_IMPLICIT_CONVERT on it9_v1_list, got: {_dump_diags(dv1l)}"),
+    )
+
+    var v1_xmod = String(
+        "from pk9.re_mut import ImmStaticOrigin\n"
+        "def f(s: StaticString, ref [ImmStaticOrigin] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n"
+        "    return x.splitlines()\n"
+        "comptime W = List[StringSpan[ImmStaticOrigin]]\n"
+        "def fw(s: StaticString) -> W:\n    return s.splitlines()\n"
+    )
+    var dv1x = _check_depth_snippet(ctx, "/ws/it9_v1_xmod.mojo", v1_xmod)
+    assert_equal(
+        _count_diag_code(dv1x, String("E_IMPLICIT_CONVERT")),
+        2,
+        String(t"expected 2 E_IMPLICIT_CONVERT on it9_v1_xmod, got: {_dump_diags(dv1x)}"),
+    )
+
+    var v1_ok = String(
+        "from std.origin import ImmStaticOrigin as MyImm\n"
+        "def f(s: StaticString) -> List[StringSpan[MyImm]]:\n    return s.splitlines()\n"
+    )
+    var dv1ok = _check_depth_snippet(ctx, "/ws/it9_v1_ok.mojo", v1_ok)
+    assert_equal(_count_errors(dv1ok), 0, String(t"it9_v1_ok: {_dump_diags(dv1ok)}"))
+
+    # 2. VETO-I8-2 & B-5: non-alias, empty-RHS `()`, local `var`, and body-local import shadows.
+    var v2_cases = List[String]()
+    v2_cases.append("struct ImmOrigin:\n    pass\ndef f(s: StaticString) -> List[StringSpan[ImmOrigin]]:\n    return s.splitlines()\n")
+    v2_cases.append("trait ImmOrigin:\n    pass\ndef f(s: StaticString) -> List[StringSpan[ImmOrigin]]:\n    return s.splitlines()\n")
+    v2_cases.append("def ImmOrigin():\n    pass\ndef f(s: StaticString) -> List[StringSpan[ImmOrigin]]:\n    return s.splitlines()\n")
+    v2_cases.append("comptime ImmStaticOrigin = ()\ndef f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n")
+    v2_cases.append("def f(s: StaticString) -> Int:\n    var ImmStaticOrigin: Int = 1\n    var x: List[StringSpan[ImmStaticOrigin]] = s.splitlines()\n    return 0\n")
+    v2_cases.append("def f(s: StaticString) -> Int:\n    comptime ImmStaticOrigin = ()\n    var x: List[StringSpan[ImmStaticOrigin]] = s.splitlines()\n    return 0\n")
+    v2_cases.append("from pk9.m_struct import ImmOrigin\ndef f(s: StaticString) -> List[StringSpan[ImmOrigin]]:\n    return s.splitlines()\n")
+    v2_cases.append("from pk9.m_fn import ImmStaticOrigin\ndef f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n")
+    v2_cases.append("def f(s: StaticString) -> Int:\n    from pk9.m_mut import ImmStaticOrigin\n    var x: List[StringSpan[ImmStaticOrigin]] = s.splitlines()\n    return 0\n")
+    for ci in range(len(v2_cases)):
+        var dv2 = _check_depth_snippet(ctx, String(t"/ws/it9_v2_{ci}.mojo"), v2_cases[ci])
+        assert_equal(
+            _count_diag_code(dv2, String("E_IMPLICIT_CONVERT")),
+            1,
+            String(t"expected 1 E_IMPLICIT_CONVERT on it9_v2_{ci}, got: {_dump_diags(dv2)}"),
+        )
+
+    # 3. VETO-I8-3 / B-2: in-scope origin params checked before stdlib origin atoms.
+    var p_src = String(
+        "def p1[ImmOrigin: MutOrigin](s: StaticString) -> List[StringSpan[ImmOrigin]]:\n    return s.splitlines()\n"
+        "def p2[ImmStaticOrigin: MutOrigin](s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n"
+        "def p3[StaticConstantOrigin: MutOrigin](s: StaticString) -> List[StringSpan[StaticConstantOrigin]]:\n    return s.splitlines()\n"
+        "def p4[ImmAnyOrigin: MutOrigin](s: StaticString) -> List[StringSpan[ImmAnyOrigin]]:\n    return s.splitlines()\n"
+        "def p5[ImmOrigin: MutOrigin](ref [ImmOrigin] x: StaticString) -> List[StringSpan[origin_of(x)]]:\n    return x.splitlines()\n"
+        "struct S9[ImmStaticOrigin: MutOrigin]:\n"
+        "    def m(self, s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n        return s.splitlines()\n"
+    )
+    var dp = _check_depth_snippet(ctx, "/ws/it9_params.mojo", p_src)
+    assert_equal(
+        _count_diag_code(dp, String("E_IMPLICIT_CONVERT")),
+        6,
+        String(t"expected 6 E_IMPLICIT_CONVERT on it9_params, got: {_dump_diags(dp)}"),
+    )
+
+    var p_ok = String(
+        "def ok[MutOrigin: ImmOrigin](s: StaticString) -> List[StringSpan[MutOrigin]]:\n    return s.splitlines()\n"
+    )
+    var dpok = _check_depth_snippet(ctx, "/ws/it9_params_ok.mojo", p_ok)
+    assert_equal(_count_errors(dpok), 0, String(t"it9_params_ok: {_dump_diags(dpok)}"))
+
+    # 4. B-1: cycle-safe DAG memoization (AnyOrigin DAG passes cleanly and fast).
+    var dag_params = String("")
+    for di in range(24):
+        if di > 0:
+            dag_params += ", "
+        dag_params += String(t"O{di}: AnyOrigin[O{di + 1}, O{di + 1}]")
+    dag_params += ", O24: ImmOrigin"
+    var dag_src = String(
+        t"def dag24[{dag_params}](s: StaticString) -> List[StringSpan[O0]]:\n    return s.splitlines()\n"
+    )
+    var ddag = _check_depth_snippet(ctx, "/ws/it9_dag24.mojo", dag_src)
+    assert_equal(_count_errors(ddag), 0, String(t"it9_dag24: {_dump_diags(ddag)}"))
+
+    # 5. B-3: self-referential origin atom cycles (file, body, cross-module).
+    var b3_cases = List[String]()
+    b3_cases.append("comptime ImmStaticOrigin = ImmStaticOrigin\ndef f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n")
+    b3_cases.append("def f(s: StaticString) -> Int:\n    comptime ImmStaticOrigin = ImmStaticOrigin\n    var x: List[StringSpan[ImmStaticOrigin]] = s.splitlines()\n    return 0\n")
+    b3_cases.append("from pk9.m_self import ImmStaticOrigin\ndef f(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n    return s.splitlines()\n")
+    for ci in range(len(b3_cases)):
+        var db3 = _check_depth_snippet(ctx, String(t"/ws/it9_b3_{ci}.mojo"), b3_cases[ci])
+        assert_equal(
+            _count_diag_code(db3, String("E_IMPLICIT_CONVERT")),
+            1,
+            String(t"expected 1 E_IMPLICIT_CONVERT on it9_b3_{ci}, got: {_dump_diags(db3)}"),
+        )
+
+    # 6. B-4b / B-4d & R1 arity: `Origin[mut=FLAG]` shadowing, body-shadowed stdlib atom, multi-arg `Origin`.
+    var b4_src = String(
+        "comptime FLAG = True\n"
+        "def b4b_1(s: StaticString) -> List[StringSpan[Origin[mut=FLAG]]]:\n"
+        "    comptime FLAG = False\n"
+        "    var tmp: List[StringSpan[Origin[mut=FLAG]]] = s.splitlines()\n"
+        "    return tmp\n"
+        "def b4b_2(s: StaticString) -> List[StringSpan[Origin[mut=FLAG and True]]]:\n"
+        "    comptime FLAG = False\n"
+        "    var tmp: List[StringSpan[Origin[mut=FLAG and True]]] = s.splitlines()\n"
+        "    return tmp\n"
+        "def b4d_1(s: StaticString) -> List[StringSpan[ImmStaticOrigin]]:\n"
+        "    comptime ImmStaticOrigin = MutOrigin\n"
+        "    var tmp = List[StringSpan[ImmStaticOrigin]]()\n"
+        "    return tmp\n"
+        "def b4d_2(s: StaticString) -> List[StringSpan[MutOrigin]]:\n"
+        "    comptime MutOrigin = ImmStaticOrigin\n"
+        "    var tmp: List[StringSpan[MutOrigin]] = s.splitlines()\n"
+        "    return tmp\n"
+    )
+    var db4 = _check_depth_snippet(ctx, "/ws/it9_b4.mojo", b4_src)
+    assert_equal(
+        _count_diag_code(db4, String("E_IMPLICIT_CONVERT")),
+        4,
+        String(t"expected 4 E_IMPLICIT_CONVERT on it9_b4, got: {_dump_diags(db4)}"),
+    )
+
+    var arity_src = String(
+        "def a1(s: StaticString) -> List[StringSpan[Origin[False, False]]]:\n    return s.splitlines()\n"
+        "def a2(s: StaticString) -> List[StringSpan[Origin[mut=False, False]]]:\n    return s.splitlines()\n"
+        "def a3(s: StaticString) -> List[StringSpan[Origin[mut=False, mut=False]]]:\n    return s.splitlines()\n"
+        "def a4(s: StaticString) -> List[StringSpan[Origin[False, mut=False]]]:\n    return s.splitlines()\n"
+        "def ok1(s: StaticString) -> List[StringSpan[Origin[mut=False, _]]]:\n    return s.splitlines()\n"
+        "def ok2(s: StaticString) -> List[StringSpan[Origin[_, mut=False]]]:\n    return s.splitlines()\n"
+    )
+    var dar = _check_depth_snippet(ctx, "/ws/it9_arity.mojo", arity_src)
+    assert_equal(
+        _count_diag_code(dar, String("E_IMPLICIT_CONVERT")),
+        4,
+        String(t"expected 4 E_IMPLICIT_CONVERT on it9_arity, got: {_dump_diags(dar)}"),
+    )
+    assert_equal(_count_errors(dar), 4, String(t"it9_arity: {_dump_diags(dar)}"))
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -2011,6 +4214,42 @@ def main() raises:
     runner.run(
         "paren_call_res_pos_advances",
         test_paren_call_res_pos_advances,
+    )
+    runner.run(
+        "m2_1_valid_and_negative_regressions",
+        test_m2_1_valid_and_negative_regressions,
+    )
+    runner.run(
+        "m2_1_iter2_regressions",
+        test_m2_1_iter2_regressions,
+    )
+    runner.run(
+        "m2_1_iter3_regressions",
+        test_m2_1_iter3_regressions,
+    )
+    runner.run(
+        "m2_1_iter4_regressions",
+        test_m2_1_iter4_regressions,
+    )
+    runner.run(
+        "m2_1_iter5_regressions",
+        test_m2_1_iter5_regressions,
+    )
+    runner.run(
+        "m2_1_iter6_regressions",
+        test_m2_1_iter6_regressions,
+    )
+    runner.run(
+        "m2_1_iter7_fail_closed",
+        test_m2_1_iter7_fail_closed,
+    )
+    runner.run(
+        "m2_1_iter8_fail_closed",
+        test_m2_1_iter8_fail_closed,
+    )
+    runner.run(
+        "m2_1_iter9_fail_closed",
+        test_m2_1_iter9_fail_closed,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

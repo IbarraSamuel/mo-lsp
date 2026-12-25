@@ -817,6 +817,40 @@ def test_fuel_exhaustion_and_cycle_detection() raises:
     assert_not_equal(fc, f3[0])
 
 
+def test_match_param_type_invalid_and_oob_ids() raises:
+    var types = CoreTypeStore()
+    var exprs = ParamExprStore()
+    var strings = StringInterner()
+    var int_alias = _make_int_alias(types, exprs, strings)[0]
+    var r_inv = match_param_type(
+        InferenceState(),
+        TypeId.INVALID,
+        int_alias,
+        types,
+        exprs,
+        strings,
+    )
+    assert_true(r_inv.is_indeterminate(), "INVALID actual must return indeterminate")
+    var r_oob = match_param_type(
+        InferenceState(),
+        TypeId(UInt32(999999)),
+        int_alias,
+        types,
+        exprs,
+        strings,
+    )
+    assert_true(r_oob.is_indeterminate(), "OOB actual must return indeterminate")
+    var r_oob_exp = match_param_type(
+        InferenceState(),
+        int_alias,
+        TypeId(UInt32(999999)),
+        types,
+        exprs,
+        strings,
+    )
+    assert_true(r_oob_exp.is_indeterminate(), "OOB expected must return indeterminate")
+
+
 def main() raises:
     var filter = String("")
     var args = argv()
@@ -842,5 +876,9 @@ def main() raises:
     runner.run(
         "fuel_exhaustion_and_cycle_detection",
         test_fuel_exhaustion_and_cycle_detection,
+    )
+    runner.run(
+        "match_param_type_invalid_and_oob_ids",
+        test_match_param_type_invalid_and_oob_ids,
     )
     runner.finish()

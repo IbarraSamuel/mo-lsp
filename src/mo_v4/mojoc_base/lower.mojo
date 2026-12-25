@@ -72,6 +72,8 @@ from mo_v4.core_ir import (
     ParamOpKind,
     ParamSpec,
     RegionId,
+    TYPE_FLAG_MUT,
+    TYPE_FLAG_RAISES,
     VIS_INTERNAL,
     VIS_PRIVATE,
     VIS_PUBLIC,
@@ -2536,9 +2538,14 @@ struct _MojocLowerer(Movable):
         var tid = self._lower_type_to_id(bc, type_idx, depth + 1)
         return self._format_core_type(tid)
 
-    def _format_core_type(self, tid: TypeId) -> String:
+    def _format_core_type(self, tid: TypeId, depth: Int = 0) -> String:
+        # Mirrors `base_image.mojo:format_type` so `WRAPPED_TYPE_PARAM_ATTR` preserves
+        # nominal parameter arguments (e.g. `CStringSpan[ImmStaticOrigin]`, `Pointer[...]`).
+        if depth > 16 or not tid.is_valid():
+            return String("")
         var rec = self.mod.types.get(tid)
-        if rec.kind == CoreTypeKind.SIMD:
+        var k = rec.kind
+        if k == CoreTypeKind.SIMD:
             var dt_rec = self.mod.types.get(TypeId(rec.primary_type))
             var dt_s = (
                 self.mod.resolve_str(SymId(dt_rec.name_sym))
@@ -2563,7 +2570,227 @@ struct _MojocLowerer(Movable):
                     return String("BFloat16")
                 return String("Scalar[", dt_s, "]")
             return String("SIMD[", dt_s, ", ", w_s, "]")
-        return self.mod.types.format_type(tid, self.mod.strings)
+        if (
+            k == CoreTypeKind.ALIAS_REF
+            or k == CoreTypeKind.STRUCT
+            or k == CoreTypeKind.TRAIT
+            or k == CoreTypeKind.UNION
+            or k == CoreTypeKind.ENUM
+            or k == CoreTypeKind.MODULE
+            or k == CoreTypeKind.TYPE_PARAM
+        ):
+            var name = (
+                self.mod.resolve_str(SymId(rec.name_sym))
+                if rec.name_sym != INVALID_RAW_ID
+                else String("")
+            )
+            if rec.child_count == 0 and rec.param_count == 0:
+                return name^
+            var params_out = String("")
+            var emitted = 0
+            var cstart = Int(rec.child_start)
+            for i in range(Int(rec.child_count)):
+                var cs = self._format_core_type(
+                    self.mod.types.children[cstart + i], depth + 1
+                )
+                if cs.byte_length() == 0:
+                    continue
+                if emitted > 0:
+                    params_out += ", "
+                params_out += cs
+                emitted += 1
+            var pstart = Int(rec.param_start)
+            var pcount = Int(rec.param_count)
+            if pcount > 0:
+                var raw_ps = List[ParamExprId](capacity=pcount)
+                for pi in range(pcount):
+                    raw_ps.append(self.mod.types.param_args[pstart + pi])
+                var canon_ps = self._canonicalize_origin_param_exprs(
+                    raw_ps, depth + 1
+                )
+                for pi in range(len(canon_ps)):
+                    var ps = self._format_param_expr_full(
+                        canon_ps[pi], depth + 1
+                    )
+                    if ps.byte_length() == 0:
+                        continue
+                    if emitted > 0:
+                        params_out += ", "
+                    params_out += ps
+                    emitted += 1
+            if emitted == 0:
+                return name^
+            return String(name, "[", params_out, "]")
+        if k == CoreTypeKind.TUPLE:
+            var out = String("Tuple[")
+            var cstart = Int(rec.child_start)
+            for i in range(Int(rec.child_count)):
+                if i > 0:
+                    out += ", "
+                out += self._format_core_type(
+                    self.mod.types.children[cstart + i], depth + 1
+                )
+            out += "]"
+            return out^
+        if k == CoreTypeKind.LIST_TYPE:
+            return String(
+                "List[",
+                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+                "]",
+            )
+        if k == CoreTypeKind.ARRAY:
+            return String(
+                "InlineArray[",
+                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+                "]",
+            )
+        if k == CoreTypeKind.POINTER:
+            return String(
+                "Pointer[",
+                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+                "]",
+            )
+        if k == CoreTypeKind.REF:
+            var kw = "mut " if (rec.flags & TYPE_FLAG_MUT) != 0 else ""
+            return String(
+                "ref ",
+                kw,
+                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+            )
+        if k == CoreTypeKind.FN:
+            var out = String("fn(")
+            var cstart = Int(rec.child_start)
+            for i in range(Int(rec.child_count)):
+                if i > 0:
+                    out += ", "
+                out += self._format_core_type(
+                    self.mod.types.children[cstart + i], depth + 1
+                )
+            out += ")"
+            if (rec.flags & TYPE_FLAG_RAISES) != 0:
+                out += " raises"
+            if rec.primary_type != INVALID_RAW_ID:
+                out += " -> "
+                out += self._format_core_type(
+                    TypeId(rec.primary_type), depth + 1
+                )
+            return out^
+        if k == CoreTypeKind.META_TYPE:
+            return String(
+                "type[",
+                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+                "]",
+            )
+        if k == CoreTypeKind.VARIADIC_PACK:
+            return String(
+                "*",
+                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+            )
+        return self.mod.types.format_type(tid, self.mod.strings, depth)
+
+    def _canonicalize_origin_param_exprs(
+        self, p_exprs: List[ParamExprId], depth: Int = 0
+    ) -> List[ParamExprId]:
+        """Drop compiler-internal `Origin[mut, _mlir_origin]` wrapper duplicate
+        immediately following its raw `_mlir_origin` parameter (matches `mojo doc`)."""
+        if len(p_exprs) < 2:
+            return p_exprs.copy()
+        var out = List[ParamExprId](capacity=len(p_exprs))
+        var pi = 0
+        while pi < len(p_exprs):
+            var ps = self._format_param_expr_full(p_exprs[pi], depth)
+            if pi + 1 < len(p_exprs):
+                var pn = self._format_param_expr_full(p_exprs[pi + 1], depth)
+                if (
+                    pn.startswith("Origin[")
+                    and ps.byte_length() > 0
+                    and pn.endswith(String(", ", ps, "]"))
+                ):
+                    out.append(p_exprs[pi])
+                    pi += 2
+                    continue
+            out.append(p_exprs[pi])
+            pi += 1
+        return out^
+
+    def _format_param_expr_full(self, pid: ParamExprId, depth: Int = 0) -> String:
+        if depth > 16 or not pid.is_valid():
+            return String("")
+        var n = self.mod.param_exprs.get(pid)
+        var op = n.op
+        if op == ParamOpKind.INT_CONST:
+            return String(n.as_int())
+        if op == ParamOpKind.BOOL_CONST:
+            return String("True") if n.as_bool() else String("False")
+        if op == ParamOpKind.STRING_CONST:
+            if n.sym_id != INVALID_RAW_ID:
+                return self.mod.resolve_str(SymId(n.sym_id))
+            return String("")
+        if op == ParamOpKind.DTYPE_CONST:
+            if n.sym_id != INVALID_RAW_ID:
+                return self.mod.resolve_str(SymId(n.sym_id))
+            return String("DType")
+        if op == ParamOpKind.UNIT_CONST:
+            return String("None")
+        if op == ParamOpKind.PARAM_REF or op == ParamOpKind.UNKNOWN_SYMBOLIC:
+            if n.sym_id != INVALID_RAW_ID:
+                return self.mod.resolve_str(SymId(n.sym_id))
+            return String("")
+        if op == ParamOpKind.DEBRUIJN:
+            return self._resolve_debruijn_name(
+                Int(n.debruijn_depth()), Int(n.debruijn_index())
+            )
+        var args = self.mod.param_exprs.get_args(pid)
+        if op == ParamOpKind.TUPLE:
+            var out = String("(")
+            for i in range(len(args)):
+                if i > 0:
+                    out += ", "
+                out += self._format_param_expr_full(args[i], depth + 1)
+            out += ")"
+            return out^
+        if op == ParamOpKind.LIST:
+            var out = String("[")
+            for i in range(len(args)):
+                if i > 0:
+                    out += ", "
+                out += self._format_param_expr_full(args[i], depth + 1)
+            out += "]"
+            return out^
+        if len(args) == 2:
+            var lhs = self._format_param_expr_full(args[0], depth + 1)
+            var rhs = self._format_param_expr_full(args[1], depth + 1)
+            if op == ParamOpKind.ADD:
+                return String(lhs, " + ", rhs)
+            if op == ParamOpKind.SUB:
+                return String(lhs, " - ", rhs)
+            if op == ParamOpKind.MUL:
+                return String(lhs, " * ", rhs)
+            if op == ParamOpKind.DIV:
+                return String(lhs, " / ", rhs)
+            if op == ParamOpKind.FLOOR_DIV:
+                return String(lhs, " // ", rhs)
+            if op == ParamOpKind.MOD:
+                return String(lhs, " % ", rhs)
+            if op == ParamOpKind.EQ:
+                return String(lhs, " == ", rhs)
+            if op == ParamOpKind.NE:
+                return String(lhs, " != ", rhs)
+            if op == ParamOpKind.LT:
+                return String(lhs, " < ", rhs)
+            if op == ParamOpKind.LE:
+                return String(lhs, " <= ", rhs)
+            if op == ParamOpKind.GT:
+                return String(lhs, " > ", rhs)
+            if op == ParamOpKind.GE:
+                return String(lhs, " >= ", rhs)
+            if op == ParamOpKind.LOG_AND:
+                return String(lhs, " and ", rhs)
+            if op == ParamOpKind.LOG_OR:
+                return String(lhs, " or ", rhs)
+        if n.sym_id != INVALID_RAW_ID:
+            return self.mod.resolve_str(SymId(n.sym_id))
+        return String(op.as_str())
 
     def _format_param_expr_short(self, pid: ParamExprId) -> String:
         if not pid.is_valid():
@@ -2808,13 +3035,52 @@ struct _MojocLowerer(Movable):
                             self.mod.intern_str(fname)
                         )
                 return ParamExprId.INVALID
+            if rec.tag == LitAttrTag.WRAPPED_ORIGIN_FIELD_ATTR:
+                # upstream: Mojo/include/Mojo/LITDialect/LITDialectBytecode.td:231
+                # WrappedOriginFieldAttr(base, field, type)
+                var bf = self._field_at(rec, 0)
+                var ff = self._field_at(rec, 1)
+                var fname = (
+                    self._get_string_attr(bc, Int(ff.ref_idx))
+                    if ff.ref_idx >= 0
+                    else String("")
+                )
+                if bf.ref_idx >= 0:
+                    self.decode_attr(bc, Int(bf.ref_idx))
+                    var br = self.attrs[Int(bf.ref_idx)].copy()
+                    if (
+                        br.dialect_id == DIALECT_ID_LIT
+                        and br.tag == LitAttrTag.STATIC_ORIGIN_ATTR
+                        and fname == "__constants__"
+                    ):
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str("ImmStaticOrigin")
+                        )
+                    var base_e = self._lower_param_attr_to_expr(
+                        bc, Int(bf.ref_idx), depth + 1
+                    )
+                    if base_e.is_valid():
+                        var base_s = self._format_param_expr_full(base_e)
+                        if base_s.byte_length() > 0 and fname.byte_length() > 0:
+                            return self.mod.param_exprs.unknown_symbolic(
+                                self.mod.intern_str(
+                                    String('origin_of(', base_s, '["', fname, '"])')
+                                )
+                            )
+                if fname.byte_length() > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(
+                            String('origin_of(["', fname, '"])')
+                        )
+                    )
+                return ParamExprId.INVALID
             if rec.tag == LitAttrTag.ANY_ORIGIN_ATTR:
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("AnyOrigin")
                 )
             if rec.tag == LitAttrTag.STATIC_ORIGIN_ATTR:
                 return self.mod.param_exprs.unknown_symbolic(
-                    self.mod.intern_str("StaticConstantOrigin")
+                    self.mod.intern_str("ImmStaticOrigin")
                 )
             if rec.tag == LitAttrTag.ELLIPSIS_ATTR:
                 return self.mod.param_exprs.unknown_symbolic(
@@ -3019,8 +3285,11 @@ struct _MojocLowerer(Movable):
                             dt_ty, p_exprs[1], decl_id=d_id
                         )
                 else:
+                    var canon_p_exprs = self._canonicalize_origin_param_exprs(
+                        p_exprs
+                    )
                     var st_ty = self.mod.types.struct_type(
-                        d_id, self.mod.intern_str(leaf), List[TypeId](), p_exprs
+                        d_id, self.mod.intern_str(leaf), List[TypeId](), canon_p_exprs
                     )
                     if len(p_exprs) == 0:
                         var alias_ty = self._try_alias_from_struct_name(fq, leaf, st_ty)

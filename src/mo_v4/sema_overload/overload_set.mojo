@@ -863,8 +863,13 @@ def _evaluate_candidate_impl(
             inc_reason = IndeterminateReason.UPSTREAM_ERROR
             continue
 
-        var exact_type_match = True
-        if expected_ty.is_valid() and actual_ty.is_valid():
+        var exact_type_match = False
+        if not expected_ty.is_valid() or not actual_ty.is_valid():
+            is_inconclusive = True
+            if inc_reason == IndeterminateReason.NONE:
+                inc_reason = IndeterminateReason.UPSTREAM_ERROR
+        else:
+            exact_type_match = True
             var match_res = match_param_type(
                 trial_state,
                 actual_ty,
@@ -1105,6 +1110,7 @@ def _apply_trait_and_where_checks(
     mut ctx: ResolverContext,
     mut strings: StringInterner,
     call_span: TextSpan,
+    assumptions: List[WhereClause] = List[WhereClause](),
 ):
     """Evaluate parameter trait bounds and trailing `where` clauses via `mo_v4.sema_traits`."""
     if res.is_failed():
@@ -1125,7 +1131,7 @@ def _apply_trait_and_where_checks(
             for t_idx in range(len(p.traits)):
                 var tb = TraitBound.from_sig(p.traits[t_idx])
                 var conf = satisfies_trait_bound(
-                    ctx, res.state, binding.type_id, tb
+                    ctx, res.state, binding.type_id, tb, assumptions=assumptions
                 )
                 if conf.is_indeterminate():
                     is_inc = True
@@ -1151,7 +1157,9 @@ def _apply_trait_and_where_checks(
         var wc = WhereClause.from_sig(
             candidate.signature.where_clauses[w_idx]
         )
-        var conf = check_where_clause(ctx, res.state, wc)
+        var conf = check_where_clause(
+            ctx, res.state, wc, assumptions=assumptions
+        )
         if conf.is_indeterminate():
             is_inc = True
             inc_reason = conf.indeterminate_reason
@@ -1204,6 +1212,7 @@ def evaluate_candidate_with_ctx(
     syntax: CallSyntax = CallSyntax.DIRECT_CALL,
     explicit_type_args: List[TypeId] = List[TypeId](),
     has_self_operand: Bool = False,
+    assumptions: List[WhereClause] = List[WhereClause](),
 ) -> CandidateResult:
     """Evaluate a candidate with `ResolverContext`-backed trait/where checking."""
     var res = evaluate_candidate(
@@ -1219,7 +1228,13 @@ def evaluate_candidate_with_ctx(
         has_self_operand=has_self_operand,
     )
     _apply_trait_and_where_checks(
-        candidate, base_state, res, ctx, strings, call_span
+        candidate,
+        base_state,
+        res,
+        ctx,
+        strings,
+        call_span,
+        assumptions=assumptions,
     )
     return res^
 
@@ -1720,6 +1735,7 @@ def resolve_overload_set_with_ctx(
     syntax: CallSyntax = CallSyntax.DIRECT_CALL,
     explicit_type_args: List[TypeId] = List[TypeId](),
     has_self_operand: Bool = False,
+    assumptions: List[WhereClause] = List[WhereClause](),
 ) -> OverloadResolution:
     """Resolve an overload set with `ResolverContext`-backed trait/where checking."""
     var dedup = _deduplicate_candidates(candidates)
@@ -1738,6 +1754,7 @@ def resolve_overload_set_with_ctx(
                 syntax=syntax,
                 explicit_type_args=explicit_type_args,
                 has_self_operand=has_self_operand,
+                assumptions=assumptions,
             )
         )
     return _finalize_overload_resolution(

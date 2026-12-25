@@ -1002,6 +1002,375 @@ def _build_stmt_node(
     return arena.intern_node(SyntaxKind.STMT_LINE, indent_cols, raw, flags)
 
 
+def _is_bare_return_line(
+    bytes: Span[UInt8, _], start: Int, end: Int
+) -> Bool:
+    """Return True iff the logical line `[start, end)` contains only `return` (and trivia/comment)."""
+    var p = _line_first_code_pos(bytes, start, end)
+    if not _starts_with_kw(bytes, p, end, "return"):
+        return False
+    p += 6
+    while p < end:
+        var b = bytes[p]
+        if (
+            b == UInt8(ord(" "))
+            or b == UInt8(ord("\t"))
+            or b == UInt8(ord("\r"))
+            or b == UInt8(ord("\n"))
+        ):
+            p += 1
+            continue
+        if b == UInt8(ord("#")):
+            return True
+        return False
+    return True
+
+
+def _has_top_level_assign_or_semi(
+    bytes: Span[UInt8, _], start: Int, end: Int
+) -> Bool:
+    """Return True iff `[start, end)` has a depth-0 assignment (`=`, `+=`, ...) or `;`."""
+    var p = start
+    var depth = 0
+    var in_quote: UInt8 = 0
+    var triple = False
+    while p < end:
+        var b = bytes[p]
+        if in_quote != 0:
+            if b == UInt8(ord("\\")) and p + 1 < end:
+                p += 2
+                continue
+            if triple:
+                if (
+                    p + 2 < end
+                    and bytes[p] == in_quote
+                    and bytes[p + 1] == in_quote
+                    and bytes[p + 2] == in_quote
+                ):
+                    in_quote = 0
+                    triple = False
+                    p += 3
+                    continue
+                p += 1
+                continue
+            if b == in_quote:
+                in_quote = 0
+            p += 1
+            continue
+        if b == UInt8(ord("#")):
+            while (
+                p < end
+                and bytes[p] != UInt8(ord("\n"))
+                and bytes[p] != UInt8(ord("\r"))
+            ):
+                p += 1
+            continue
+        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+            in_quote = b
+            if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
+                triple = True
+                p += 3
+            else:
+                triple = False
+                p += 1
+            continue
+        if b == UInt8(ord("(")) or b == UInt8(ord("[")) or b == UInt8(ord("{")):
+            depth += 1
+            p += 1
+            continue
+        if b == UInt8(ord(")")) or b == UInt8(ord("]")) or b == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+            p += 1
+            continue
+        if depth == 0:
+            if b == UInt8(ord(";")) or b == UInt8(ord(":")):
+                return True
+            if b == UInt8(ord("=")):
+                var prev_b: UInt8 = bytes[p - 1] if p > start else UInt8(0)
+                var next_b: UInt8 = bytes[p + 1] if p + 1 < end else UInt8(0)
+                if (
+                    next_b == UInt8(ord("="))
+                    or prev_b == UInt8(ord("="))
+                    or prev_b == UInt8(ord("!"))
+                    or prev_b == UInt8(ord("<"))
+                    or prev_b == UInt8(ord(">"))
+                ):
+                    p += 1
+                    continue
+                return True
+        p += 1
+    return False
+
+
+def _is_fn_decl_start(
+    bytes: Span[UInt8, _], p: Int, end: Int
+) -> Bool:
+    """Return True for `fn name...` / `def name...`, False for `fn(...)` / `fn[...](...)` / `def(...)` / `def[...](...)` type expressions."""
+    var kw_len: Int
+    if _starts_with_kw(bytes, p, end, "fn"):
+        kw_len = 2
+    elif _starts_with_kw(bytes, p, end, "def"):
+        kw_len = 3
+    else:
+        return False
+    var q = p + kw_len
+    while q < end and (
+        bytes[q] == UInt8(ord(" ")) or bytes[q] == UInt8(ord("\t"))
+    ):
+        q += 1
+    if q < end and bytes[q] == UInt8(ord("(")):
+        return False
+    if q < end and bytes[q] == UInt8(ord("[")):
+        # Generic function-type expression: `fn[T: AnyType](T) -> T` / `def[...](...)`.
+        # upstream: Mojo/lib/MojoParser/ParserExprs.cpp:1432
+        var depth = 0
+        var r = q
+        while r < end:
+            var c = bytes[r]
+            if c == UInt8(ord("#")):
+                while r < end and bytes[r] != UInt8(ord("\n")):
+                    r += 1
+                continue
+            if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+                var qc = c
+                if r + 2 < end and bytes[r + 1] == qc and bytes[r + 2] == qc:
+                    r += 3
+                    while r < end:
+                        if bytes[r] == UInt8(ord("\\")) and r + 1 < end:
+                            r += 2
+                            continue
+                        if (
+                            r + 2 < end
+                            and bytes[r] == qc
+                            and bytes[r + 1] == qc
+                            and bytes[r + 2] == qc
+                        ):
+                            r += 3
+                            break
+                        r += 1
+                else:
+                    r += 1
+                    while r < end:
+                        if bytes[r] == UInt8(ord("\\")) and r + 1 < end:
+                            r += 2
+                            continue
+                        if bytes[r] == qc:
+                            r += 1
+                            break
+                        r += 1
+                continue
+            if c == UInt8(ord("[")):
+                depth += 1
+            elif c == UInt8(ord("]")):
+                depth -= 1
+                if depth == 0:
+                    r += 1
+                    break
+            r += 1
+        if depth == 0:
+            while r < end and (
+                bytes[r] == UInt8(ord(" ")) or bytes[r] == UInt8(ord("\t"))
+            ):
+                r += 1
+            if r < end and bytes[r] == UInt8(ord("(")):
+                return False
+    return True
+
+
+def _ends_with_kw_at(
+    bytes: Span[UInt8, _], start: Int, last_end: Int, kw: StaticString
+) -> Bool:
+    var kb = kw.as_bytes()
+    var kl = len(kb)
+    var ks = last_end - kl
+    if ks < start:
+        return False
+    if ks > start:
+        var pb = bytes[ks - 1]
+        if (
+            (pb >= UInt8(ord("a")) and pb <= UInt8(ord("z")))
+            or (pb >= UInt8(ord("A")) and pb <= UInt8(ord("Z")))
+            or (pb >= UInt8(ord("0")) and pb <= UInt8(ord("9")))
+            or pb == UInt8(ord("_"))
+        ):
+            return False
+    for i in range(kl):
+        if bytes[ks + i] != kb[i]:
+            return False
+    return True
+
+
+def _line_ends_with_continuation_op(
+    bytes: Span[UInt8, _], start: Int, end: Int, flags: UInt16
+) -> Bool:
+    """Return True if a logical line ends with an incomplete operator or unclosed delimiter."""
+    if (flags & _FLAG_DELIM_IMBALANCE) != 0:
+        return True
+    var last_end = -1
+    var p = start
+    var in_quote: UInt8 = 0
+    var triple = False
+    while p < end:
+        var b = bytes[p]
+        if in_quote != 0:
+            if b == UInt8(ord("\\")) and p + 1 < end:
+                p += 2
+                last_end = p
+                continue
+            if triple:
+                if (
+                    p + 2 < end
+                    and bytes[p] == in_quote
+                    and bytes[p + 1] == in_quote
+                    and bytes[p + 2] == in_quote
+                ):
+                    in_quote = 0
+                    triple = False
+                    p += 3
+                    last_end = p
+                    continue
+                p += 1
+                last_end = p
+                continue
+            if b == in_quote:
+                in_quote = 0
+            p += 1
+            last_end = p
+            continue
+        if b == UInt8(ord("#")):
+            while (
+                p < end
+                and bytes[p] != UInt8(ord("\n"))
+                and bytes[p] != UInt8(ord("\r"))
+            ):
+                p += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            in_quote = b
+            if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
+                triple = True
+                p += 3
+            else:
+                triple = False
+                p += 1
+            last_end = p
+            continue
+        if (
+            b == UInt8(ord(" "))
+            or b == UInt8(ord("\t"))
+            or b == UInt8(ord("\r"))
+            or b == UInt8(ord("\n"))
+        ):
+            p += 1
+            continue
+        p += 1
+        last_end = p
+    if last_end <= start:
+        return False
+    var c = bytes[last_end - 1]
+    if (
+        c == UInt8(ord("+"))
+        or c == UInt8(ord("-"))
+        or c == UInt8(ord("*"))
+        or c == UInt8(ord("/"))
+        or c == UInt8(ord("%"))
+        or c == UInt8(ord("|"))
+        or c == UInt8(ord("&"))
+        or c == UInt8(ord("^"))
+        or c == UInt8(ord("~"))
+        or c == UInt8(ord(","))
+        or c == UInt8(ord("."))
+        or c == UInt8(ord("\\"))
+        or c == UInt8(ord("<"))
+        or c == UInt8(ord(">"))
+    ):
+        return True
+    if c == UInt8(ord("=")) and last_end - 2 >= start:
+        var pb = bytes[last_end - 2]
+        if (
+            pb == UInt8(ord("="))
+            or pb == UInt8(ord("!"))
+            or pb == UInt8(ord("<"))
+            or pb == UInt8(ord(">"))
+        ):
+            return True
+    return (
+        _ends_with_kw_at(bytes, start, last_end, "and")
+        or _ends_with_kw_at(bytes, start, last_end, "or")
+        or _ends_with_kw_at(bytes, start, last_end, "in")
+        or _ends_with_kw_at(bytes, start, last_end, "is")
+        or _ends_with_kw_at(bytes, start, last_end, "not")
+        or _ends_with_kw_at(bytes, start, last_end, "if")
+        or _ends_with_kw_at(bytes, start, last_end, "else")
+    )
+
+
+def _is_return_expr_continuation_line(
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    kind: UInt8,
+    hdr_kind: UInt8,
+    has_block_colon: Bool,
+) -> Bool:
+    """Return True iff the line can serve as an over-indented operand line for a bare `return`.
+
+    # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:1462-1470
+    # upstream: Mojo/lib/MojoParser/ParserBase.h:202-215
+    """
+    if kind != LINE_CODE or has_block_colon:
+        return False
+    if hdr_kind != HDR_NONE and hdr_kind != HDR_DECL_FUNC:
+        return False
+    var p = _line_first_code_pos(bytes, start, end)
+    if p >= end:
+        return False
+    if bytes[p] == UInt8(ord("@")):
+        return False
+    if (
+        _starts_with_kw(bytes, p, end, "return")
+        or _starts_with_kw(bytes, p, end, "raise")
+        or _starts_with_kw(bytes, p, end, "break")
+        or _starts_with_kw(bytes, p, end, "continue")
+        or _starts_with_kw(bytes, p, end, "pass")
+        or _starts_with_kw(bytes, p, end, "assert")
+        or _starts_with_kw(bytes, p, end, "del")
+        or _starts_with_kw(bytes, p, end, "import")
+        or _starts_with_kw(bytes, p, end, "from")
+        or _starts_with_kw(bytes, p, end, "yield")
+        or _starts_with_kw(bytes, p, end, "guard")
+        or _starts_with_kw(bytes, p, end, "if")
+        or _starts_with_kw(bytes, p, end, "elif")
+        or _starts_with_kw(bytes, p, end, "else")
+        or _starts_with_kw(bytes, p, end, "for")
+        or _starts_with_kw(bytes, p, end, "while")
+        or _starts_with_kw(bytes, p, end, "with")
+        or _starts_with_kw(bytes, p, end, "try")
+        or _starts_with_kw(bytes, p, end, "except")
+        or _starts_with_kw(bytes, p, end, "finally")
+        or _starts_with_kw(bytes, p, end, "match")
+        or _starts_with_kw(bytes, p, end, "case")
+        or _is_fn_decl_start(bytes, p, end)
+        or _starts_with_kw(bytes, p, end, "struct")
+        or _starts_with_kw(bytes, p, end, "trait")
+        or _starts_with_kw(bytes, p, end, "enum")
+        or _starts_with_kw(bytes, p, end, "union")
+        or _starts_with_kw(bytes, p, end, "extension")
+        or _starts_with_kw(bytes, p, end, "__extension")
+        or _starts_with_kw(bytes, p, end, "alias")
+        or _starts_with_kw(bytes, p, end, "comptime")
+        or _starts_with_kw(bytes, p, end, "var")
+        or _starts_with_kw(bytes, p, end, "let")
+        or _starts_with_kw(bytes, p, end, "async")
+        or _starts_with_kw(bytes, p, end, "__async")
+    ):
+        return False
+    if _has_top_level_assign_or_semi(bytes, p, end):
+        return False
+    return True
+
+
 def _build_skipped_block(
     mut arena: GreenArena,
     bytes: Span[UInt8, _],
@@ -1270,20 +1639,53 @@ def _parse_block_contents(
             )
             continue
 
+        var stmt_end = cur.end
+        var stmt_flags = cur.flags
+        if _is_bare_return_line(bytes, cur.start, cur.end):
+            var p2 = cur.end
+            var pending_flags = stmt_flags
+            while p2 < end:
+                var nxt = scan_logical_line(bytes, p2, end)
+                if nxt.kind == LINE_BLANK or nxt.kind == LINE_COMMENT:
+                    pending_flags |= nxt.flags
+                    p2 = nxt.end
+                    continue
+                if (
+                    nxt.indent_cols > cur.indent_cols
+                    and not nxt.is_decorator
+                    and not nxt.has_inline_suite
+                    and _is_return_expr_continuation_line(
+                        bytes,
+                        nxt.start,
+                        nxt.end,
+                        nxt.kind,
+                        nxt.header_kind,
+                        nxt.has_block_colon,
+                    )
+                ):
+                    stmt_end = nxt.end
+                    stmt_flags = pending_flags | nxt.flags
+                    pending_flags = stmt_flags
+                    p2 = nxt.end
+                    if _line_ends_with_continuation_op(
+                        bytes, nxt.start, nxt.end, nxt.flags
+                    ):
+                        continue
+                break
         children.append(
             _build_stmt_node(
                 arena,
                 bytes,
                 cur.start,
-                cur.end,
+                stmt_end,
                 Int16(cur.indent_cols),
-                cur.flags,
+                stmt_flags,
                 mode,
                 diags,
                 eff_max,
             )
         )
-        pos = cur.end
+        pos = stmt_end
 
     return arena.intern_node(block_kind, block_indent, children)
 
