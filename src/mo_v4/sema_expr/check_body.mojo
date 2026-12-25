@@ -175,6 +175,24 @@ from mo_v4.sema_expr.lint import (
     check_unavailable_and_error,
     parse_decorators_from_header,
 )
+from mo_v4.sema_expr.match_checks import (
+    EXHAUSTIVE_FALSE,
+    EXHAUSTIVE_TRUE,
+    EXHAUSTIVE_UNKNOWN,
+    MATCH_BIND_VAR,
+    MatchEnumInfo,
+    MatchStructInfo,
+    MatchTok,
+    MatchTypeEnv,
+    build_optional_enum_info,
+    check_case_pattern_enum_name,
+    check_match_pattern,
+    format_implicit_copy_error,
+    format_match_outside_fn_error,
+    is_parametric_enum_existential,
+    needs_var_binding_implicit_copy,
+    parse_enum_exhaustive_state,
+)
 from mo_v4.sema_expr.origin_checks import (
     ANY_ORIGIN_CAPTURE_NOTE,
     canonicalize_type_origin_display,
@@ -585,7 +603,11 @@ struct _EnumOrUnionInfo(Copyable, Movable):
     var variants: List[String]
     var is_union: Bool
     var is_exhaustive: Bool
+    var exhaustive_state: UInt8
     var variant_arities: List[Int]
+    var exhaustive_param: String
+    var param_names: List[String]
+    var param_defaults: List[String]
 
     def __init__(
         out self,
@@ -595,13 +617,24 @@ struct _EnumOrUnionInfo(Copyable, Movable):
         is_union: Bool = False,
         is_exhaustive: Bool = True,
         variant_arities: List[Int] = List[Int](),
+        exhaustive_state: UInt8 = UInt8(255),
+        exhaustive_param: String = "",
+        param_names: List[String] = List[String](),
+        param_defaults: List[String] = List[String](),
     ):
         self.name = name
         self.decl_id = decl_id
         self.variants = variants.copy()
         self.is_union = is_union
-        self.is_exhaustive = is_exhaustive
+        if exhaustive_state == UInt8(255):
+            self.exhaustive_state = EXHAUSTIVE_TRUE if is_exhaustive else EXHAUSTIVE_FALSE
+        else:
+            self.exhaustive_state = exhaustive_state
+        self.is_exhaustive = self.exhaustive_state == EXHAUSTIVE_TRUE
         self.variant_arities = variant_arities.copy()
+        self.exhaustive_param = exhaustive_param
+        self.param_names = param_names.copy()
+        self.param_defaults = param_defaults.copy()
 
 
 struct _StructLifeInfo(Copyable, Movable):
@@ -3805,6 +3838,68 @@ def _extract_type_decl_name_and_params(
     return (String(""), params^)
 
 
+def _extract_enum_exhaustive_param(rhs_text: String) -> String:
+    var t = _strip_outer_parens(_trim(rhs_text))
+    if t.startswith("Self."):
+        t = _trim(String(t[byte=5 : t.byte_length()]))
+    if _is_ident_str_local(t):
+        return t
+    return String("")
+
+
+def _extract_type_param_names_and_defaults(
+    arena: GreenArena, decl_handle: GreenHandle, abs_off: UInt32
+) -> Tuple[List[String], List[String]]:
+    var names = List[String]()
+    var defs = List[String]()
+    var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_opt:
+        return (names^, defs^)
+    var toks = List[_FlatTok]()
+    _collect_leaf_non_trivia(
+        arena, hdr_opt.value()[0], abs_off + hdr_opt.value()[1], toks, True
+    )
+    var n = len(toks)
+    var i = 0
+    while i < n:
+        var k = toks[i].kind
+        if (
+            k == SyntaxKind.KW_STRUCT
+            or k == SyntaxKind.KW_TRAIT
+            or k == SyntaxKind.KW_ENUM
+            or k == SyntaxKind.KW_UNION
+            or k == SyntaxKind.KW_EXTENSION
+        ):
+            i += 1
+            continue
+        if _is_ident_token_kind(k):
+            if i + 1 < n and toks[i + 1].kind == SyntaxKind.L_BRACKET:
+                var close_b = _find_matching_delim(toks, i + 1, n)
+                if close_b > i + 1:
+                    var segs = _split_top_level_commas(toks, i + 2, close_b)
+                    for si in range(len(segs)):
+                        var s = segs[si][0]
+                        var e = segs[si][1]
+                        while s < e and (
+                            toks[s].kind == SyntaxKind.STAR
+                            or toks[s].kind == SyntaxKind.STAR_STAR
+                            or toks[s].kind == SyntaxKind.SLASH
+                            or toks[s].kind == SyntaxKind.SLASH_SLASH
+                        ):
+                            s += 1
+                        if s >= e or not _is_ident_token_kind(toks[s].kind):
+                            continue
+                        names.append(_strip_backticks(_node_text(arena, toks[s].handle)))
+                        var eq_i = _find_top_level_tok(toks, s + 1, e, SyntaxKind.EQUAL)
+                        if eq_i >= 0 and eq_i + 1 < e:
+                            defs.append(_join_tok_text(arena, toks, eq_i + 1, e))
+                        else:
+                            defs.append(String(""))
+            break
+        i += 1
+    return (names^, defs^)
+
+
 def _extract_target_type_base(
     arena: GreenArena, toks: List[_FlatTok], start: Int, end: Int
 ) -> String:
@@ -4130,6 +4225,7 @@ def _stmt_slice_may_fall_through(
     if k0 == SyntaxKind.KW_COMPTIME and start + 1 < end and (
         toks[start + 1].kind == SyntaxKind.KW_ASSERT
         or toks[start + 1].kind == SyntaxKind.KW_MATCH
+        or toks[start + 1].kind == SyntaxKind.KW___MATCH
         or toks[start + 1].kind == SyntaxKind.KW_IF
     ):
         return False
@@ -4235,6 +4331,7 @@ def _block_may_fall_through(
                     for dti in range(len(dtoks)):
                         if (
                             dtoks[dti].kind == SyntaxKind.KW_MATCH
+                            or dtoks[dti].kind == SyntaxKind.KW___MATCH
                             or dtoks[dti].kind == SyntaxKind.KW_IF
                             or dtoks[dti].kind == SyntaxKind.KW_ASSERT
                         ):
@@ -4251,7 +4348,13 @@ def _block_may_fall_through(
             var is_ct = lead[1]
             # Conservatively treat `comptime if`, `match`, `while True`, `try`, and `__mlir_region`
             # as non-falling-through to guarantee zero false positives on stdlib/kernels.
-            if is_ct or kw == SyntaxKind.KW_MATCH or kw == SyntaxKind.KW_TRY or kw == SyntaxKind.KW_MLIR_REGION:
+            if (
+                is_ct
+                or kw == SyntaxKind.KW_MATCH
+                or kw == SyntaxKind.KW___MATCH
+                or kw == SyntaxKind.KW_TRY
+                or kw == SyntaxKind.KW_MLIR_REGION
+            ):
                 return False
             if kw == SyntaxKind.KW_WITH:
                 var w_blk = _find_child(arena, ch, SyntaxKind.BLOCK)
@@ -15936,6 +16039,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         _ExprFrame(
                             kind=_EF_TUPLE_SEG_NEXT,
                             tok_id=tid,
+                            flags=UInt8(1),
                             i0=1,
                             pool_id=segs_id,
                             aux_id=typ_id,
@@ -17196,6 +17300,9 @@ struct _BodyChecker(Deinitable, not Movable):
                 var segs_id = frame.pool_id
                 var typ_id = frame.aux_id
                 var indet_id = frame.aux2
+                var tup_all_consumed = (frame.flags & UInt8(1)) != UInt8(0)
+                if not (res_val.is_transfer or res_val.is_rvalue):
+                    tup_all_consumed = False
                 self._expr_type_ids_pool[typ_id].append(res_val.type_id)
                 self._expr_tup_indet_pool[indet_id].append(
                     res_val.is_indeterminate
@@ -17214,6 +17321,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         _ExprFrame(
                             kind=_EF_TUPLE_SEG_NEXT,
                             tok_id=frame.tok_id,
+                            flags=UInt8(1) if tup_all_consumed else UInt8(0),
                             i0=si + 1,
                             pool_id=segs_id,
                             aux_id=typ_id,
@@ -17255,6 +17363,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     abs_start=frame.u0,
                     abs_end=frame.u1,
                     tuple_elem_indet=elem_indets^,
+                    is_rvalue=tup_all_consumed,
                 )
                 continue
 
@@ -17911,10 +18020,46 @@ struct _BodyChecker(Deinitable, not Movable):
             var pipe_i = _find_top_level_tok(toks, s, e, SyntaxKind.PIPE)
             if pipe_i > s and pipe_i + 1 < e:
                 self._bind_pattern_names(
-                    ctx, arena, toks, s, pipe_i, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope
+                    ctx, arena, toks, s, pipe_i, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope, is_comptime
                 )
                 self._bind_pattern_names(
-                    ctx, arena, toks, pipe_i + 1, e, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope
+                    ctx, arena, toks, pipe_i + 1, e, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope, is_comptime
+                )
+                continue
+            # Handle `pattern as name` (`match.mojo:638`).
+            var as_i = -1
+            var as_depth = 0
+            for ai in range(s, e):
+                var ak = toks[ai].kind
+                if ak.is_open_delim():
+                    as_depth += 1
+                elif ak.is_close_delim() and as_depth > 0:
+                    as_depth -= 1
+                elif ak == SyntaxKind.KW_AS and as_depth == 0:
+                    as_i = ai
+            if as_i > s and as_i + 1 < e:
+                if as_i + 2 == e and _is_ident_token_kind(toks[as_i + 1].kind):
+                    var anm = _strip_backticks(_node_text(arena, toks[as_i + 1].handle))
+                    if anm != "_":
+                        var bty = TypeId.INVALID if is_tuple_pat else type_id
+                        var bnm = String("") if is_tuple_pat else type_name
+                        var bdecl = DeclId.INVALID if is_tuple_pat else decl_id
+                        var bind_indet = True if is_tuple_pat else is_indet
+                        if not to_file_scope:
+                            self._bind_local(
+                                ctx,
+                                anm,
+                                bty,
+                                bnm,
+                                bdecl,
+                                is_mut=is_mut,
+                                is_comptime=is_comptime,
+                                abs_offset=toks[as_i + 1].abs_start,
+                                length=toks[as_i + 1].abs_end - toks[as_i + 1].abs_start,
+                                is_indeterminate=bind_indet,
+                            )
+                self._bind_pattern_names(
+                    ctx, arena, toks, s, as_i, type_id, type_name, decl_id, is_mut, is_indet, to_file_scope, is_comptime
                 )
                 continue
             while s < e and (
@@ -17994,7 +18139,27 @@ struct _BodyChecker(Deinitable, not Movable):
             if toks[s].kind == SyntaxKind.DOT:
                 if s + 1 < e and toks[s + 1].kind == SyntaxKind.CALL_EXPR:
                     self._bind_pattern_names(
-                        ctx, arena, toks, s + 1, e, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope
+                        ctx, arena, toks, s + 1, e, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope, is_comptime
+                    )
+                continue
+            # Qualified enum/union pattern `Optional.some(ref elt)` or `Optional.none`.
+            if (
+                s + 2 < e
+                and _is_ident_token_kind(toks[s].kind)
+                and toks[s + 1].kind == SyntaxKind.DOT
+            ):
+                if toks[s + 2].kind == SyntaxKind.CALL_EXPR:
+                    self._bind_pattern_names(
+                        ctx, arena, toks, s + 2, e, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope, is_comptime
+                    )
+                elif s + 3 < e and toks[s + 3].kind == SyntaxKind.ARG_LIST:
+                    var akids = _collect_non_trivia(
+                        arena, toks[s + 3].handle, toks[s + 3].abs_start
+                    )
+                    var alo = 1 if (len(akids) > 0 and akids[0].kind == SyntaxKind.L_PAREN) else 0
+                    var ahi = len(akids) - 1 if (len(akids) > 0 and akids[len(akids) - 1].kind == SyntaxKind.R_PAREN) else len(akids)
+                    self._bind_pattern_names(
+                        ctx, arena, akids, alo, ahi, TypeId.INVALID, String(""), DeclId.INVALID, is_mut, True, to_file_scope, is_comptime
                     )
                 continue
             if _is_ident_token_kind(toks[s].kind):
@@ -18425,14 +18590,19 @@ struct _BodyChecker(Deinitable, not Movable):
                     toks, start + 2, rhs_end, SyntaxKind.EQUAL
                 )
                 if eq_i > start + 2:
+                    var guard_sv = _ExprVal()
                     if eq_i + 1 < rhs_end:
-                        _ = self._synth_expr_slice(
+                        guard_sv = self._synth_expr_slice(
                             ctx,
                             arena,
                             toks,
                             eq_i + 1,
                             rhs_end,
                             ExprDest.null(ExprContext.BOOL_CONDITION),
+                        )
+                    if not guard_sv.is_error and guard_sv.type_name.byte_length() > 0:
+                        self._check_case_enum_name_slice(
+                            ctx, arena, toks, start + 2, eq_i, guard_sv.type_name
                         )
                     self._bind_pattern_names(
                         ctx,
@@ -18470,14 +18640,19 @@ struct _BodyChecker(Deinitable, not Movable):
         if k0 == SyntaxKind.KW_CASE:
             var case_eq_i = _find_top_level_tok(toks, start + 1, end, SyntaxKind.EQUAL)
             if case_eq_i > start + 1:
+                var case_sv = _ExprVal()
                 if case_eq_i + 1 < end:
-                    _ = self._synth_expr_slice(
+                    case_sv = self._synth_expr_slice(
                         ctx,
                         arena,
                         toks,
                         case_eq_i + 1,
                         end,
                         ExprDest.null(ExprContext.BOOL_CONDITION),
+                    )
+                if not case_sv.is_error and case_sv.type_name.byte_length() > 0:
+                    self._check_case_enum_name_slice(
+                        ctx, arena, toks, start + 1, case_eq_i, case_sv.type_name
                     )
                 self._bind_pattern_names(
                     ctx,
@@ -19791,7 +19966,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     off = next_off
                     i = j
                     continue
-                if lead_kw == SyntaxKind.KW_MATCH:
+                if lead_kw == SyntaxKind.KW_MATCH or lead_kw == SyntaxKind.KW___MATCH:
                     var sib_cases = List[GreenHandle]()
                     var sib_offs = List[UInt32]()
                     var has_indented_cases = False
@@ -20044,9 +20219,14 @@ struct _BodyChecker(Deinitable, not Movable):
                     if kw_idx + 1 < cond_end and toks[kw_idx + 1].kind == SyntaxKind.KW_CASE:
                         var ceq = _find_top_level_tok(toks, kw_idx + 2, cond_end, SyntaxKind.EQUAL)
                         if ceq > kw_idx + 2:
+                            var if_case_sv = _ExprVal()
                             if ceq + 1 < cond_end:
-                                _ = self._synth_expr_slice(
+                                if_case_sv = self._synth_expr_slice(
                                     ctx, arena, toks, ceq + 1, cond_end, ExprDest.null(cond_dest_kind)
+                                )
+                            if not if_case_sv.is_error and if_case_sv.type_name.byte_length() > 0:
+                                self._check_case_enum_name_slice(
+                                    ctx, arena, toks, kw_idx + 2, ceq, if_case_sv.type_name
                                 )
                             self._bind_pattern_names(
                                 ctx, arena, toks, kw_idx + 2, ceq, TypeId.INVALID, String(""), DeclId.INVALID, is_mut=False, is_indet=True
@@ -20090,9 +20270,14 @@ struct _BodyChecker(Deinitable, not Movable):
                         if toks[cs].kind == SyntaxKind.KW_CASE:
                             var ceq = _find_top_level_tok(toks, cs + 1, ce, SyntaxKind.EQUAL)
                             if ceq > cs + 1:
+                                var elif_case_sv = _ExprVal()
                                 if ceq + 1 < ce:
-                                    _ = self._synth_expr_slice(
+                                    elif_case_sv = self._synth_expr_slice(
                                         ctx, arena, toks, ceq + 1, ce, ExprDest.null(cond_dest_kind)
+                                    )
+                                if not elif_case_sv.is_error and elif_case_sv.type_name.byte_length() > 0:
+                                    self._check_case_enum_name_slice(
+                                        ctx, arena, toks, cs + 1, ceq, elif_case_sv.type_name
                                     )
                                 self._bind_pattern_names(
                                     ctx, arena, toks, cs + 1, ceq, TypeId.INVALID, String(""), DeclId.INVALID, is_mut=False, is_indet=True
@@ -20218,6 +20403,286 @@ struct _BodyChecker(Deinitable, not Movable):
         self.cur_block = prev_blk
         self.cur_region = prev_reg
 
+    def _lookup_enum_or_union_info(self, base: String) -> Optional[_EnumOrUnionInfo]:
+        if len(self._overlay_enum_infos) > 0:
+            if case .some(ref ei_ov) = self._overlay_enum_infos.find(base):
+                return Optional(ei_ov.copy())
+        if case .some(ref ei_tb) = self.tables_ptr[].enum_infos.find(base):
+            return Optional(ei_tb.copy())
+        return None
+
+    def _resolve_enum_exhaustive_state(
+        self, einfo: _EnumOrUnionInfo, clean_type_name: String
+    ) -> UInt8:
+        if einfo.exhaustive_state != EXHAUSTIVE_UNKNOWN:
+            return einfo.exhaustive_state
+        if einfo.exhaustive_param.byte_length() == 0:
+            return EXHAUSTIVE_UNKNOWN
+        var pidx = -1
+        for pi in range(len(einfo.param_names)):
+            if einfo.param_names[pi] == einfo.exhaustive_param:
+                pidx = pi
+                break
+        if pidx < 0:
+            return EXHAUSTIVE_UNKNOWN
+        var targs = _split_type_args_str(clean_type_name)
+        var pos_i = 0
+        for ai in range(len(targs)):
+            var kw = _split_kw_assign(targs[ai])
+            if kw[2]:
+                if kw[0] == einfo.exhaustive_param:
+                    return parse_enum_exhaustive_state(kw[1])
+            else:
+                if pos_i == pidx:
+                    return parse_enum_exhaustive_state(_trim(targs[ai]))
+                pos_i += 1
+        if pidx < len(einfo.param_defaults) and einfo.param_defaults[pidx].byte_length() > 0:
+            return parse_enum_exhaustive_state(einfo.param_defaults[pidx])
+        return EXHAUSTIVE_UNKNOWN
+
+    def _to_match_enum_info(self, type_name: String) -> Optional[MatchEnumInfo]:
+        var clean = _strip_outer_parens(type_name)
+        var base = _strip_type_params(clean)
+        if case .some(ref opt_ei) = build_optional_enum_info(clean):
+            return opt_ei.copy()
+        if case .some(ref einfo) = self._lookup_enum_or_union_info(base):
+            return MatchEnumInfo(
+                name=clean if clean.byte_length() > 0 else einfo.name,
+                variants=einfo.variants,
+                variant_arities=einfo.variant_arities,
+                is_union=einfo.is_union,
+                exhaustive_state=self._resolve_enum_exhaustive_state(einfo, clean),
+            )
+        return None
+
+    def _is_known_outer_match_type(self, type_name: String) -> Bool:
+        var clean = _strip_outer_parens(type_name)
+        var base = _strip_type_params(clean)
+        if base.byte_length() == 0:
+            return False
+        if (
+            base == "Bool"
+            or base == "Optional"
+            or base == "OptionalReg"
+            or base == "String"
+            or base == "StaticString"
+            or base == "Tuple"
+            or _is_concrete_scalar_type_name(base)
+            or is_parametric_enum_existential(clean)
+        ):
+            return True
+        if self._lookup_enum_or_union_info(base):
+            return True
+        if self._find_sli(base):
+            return True
+        return False
+
+    def _is_definitely_not_implicitly_copyable(
+        mut self, mut ctx: ResolverContext, type_name: String
+    ) -> Bool:
+        var base = _strip_type_params(_strip_outer_parens(type_name))
+        if (
+            base.byte_length() == 0
+            or base == "Tuple"
+            or base == "Optional"
+            or base == "OptionalReg"
+            or base == "String"
+            or base == "StaticString"
+            or _is_concrete_scalar_type_name(base)
+        ):
+            return False
+        var sli_opt = self._find_sli(base)
+        var queue = List[String]()
+        var visited = List[String]()
+        var found_local = False
+        if len(self._overlay_struct_traits) > 0:
+            if case .some(ref ov_t) = self._overlay_struct_traits.find(base):
+                for j in range(len(ov_t)):
+                    queue.append(ov_t[j])
+                found_local = True
+        if not found_local:
+            if case .some(ref loc_t) = self.tables_ptr[].local_struct_traits.find(base):
+                for j in range(len(loc_t)):
+                    queue.append(loc_t[j])
+                found_local = True
+        if found_local:
+            var qi = 0
+            while qi < len(queue):
+                var cur = _strip_type_params(queue[qi])
+                qi += 1
+                if cur.byte_length() == 0 or _has_name(visited, cur):
+                    continue
+                visited.append(cur)
+                if (
+                    cur == "ImplicitlyCopyable"
+                    or cur == "TrivialRegisterPassable"
+                ):
+                    return False
+                var sub_found = False
+                if len(self._overlay_struct_traits) > 0:
+                    if case .some(ref ov_s) = self._overlay_struct_traits.find(cur):
+                        for j in range(len(ov_s)):
+                            if not _has_name(visited, ov_s[j]):
+                                queue.append(ov_s[j])
+                        sub_found = True
+                if not sub_found:
+                    if case .some(ref loc_s) = self.tables_ptr[].local_struct_traits.find(cur):
+                        for j in range(len(loc_s)):
+                            if not _has_name(visited, loc_s[j]):
+                                queue.append(loc_s[j])
+                        sub_found = True
+                if not sub_found:
+                    if is_subtrait_by_name(
+                        ctx, self.tables_ptr[].scope, cur, String("ImplicitlyCopyable")
+                    ):
+                        return False
+            if case .some(ref sli) = sli_opt:
+                if not sli.is_trait and not sli.is_parametric:
+                    return True
+            return False
+        return conforms_by_name(
+            ctx,
+            self.tables_ptr[].scope,
+            base,
+            String("ImplicitlyCopyable"),
+            InferenceState(),
+        ).is_does_not_conform()
+
+    def _is_enum_like_struct(self, base: String) -> Bool:
+        if len(self._overlay_struct_traits) > 0:
+            if case .some(ref ov_t) = self._overlay_struct_traits.find(base):
+                for j in range(len(ov_t)):
+                    if _strip_type_params(ov_t[j]) == "EnumLike":
+                        return True
+        if case .some(ref loc_t) = self.tables_ptr[].local_struct_traits.find(base):
+            for j in range(len(loc_t)):
+                if _strip_type_params(loc_t[j]) == "EnumLike":
+                    return True
+        if len(self._overlay_struct_members) > 0:
+            if case .some(ref ov_m) = self._overlay_struct_members.find(base):
+                if "_enum_case_names" in ov_m or "_get_enum_discriminant" in ov_m:
+                    return True
+        if case .some(ref loc_m) = self.tables_ptr[].local_struct_members.find(base):
+            if "_enum_case_names" in loc_m or "_get_enum_discriminant" in loc_m:
+                return True
+        return False
+
+    def _register_match_type_in_env(
+        mut self,
+        mut ctx: ResolverContext,
+        type_name: String,
+        mut env: MatchTypeEnv,
+        mut visited: List[String],
+    ):
+        var clean = _strip_outer_parens(type_name)
+        var base = _strip_type_params(clean)
+        if base.byte_length() == 0 or _has_name(visited, base):
+            return
+        visited.append(base)
+        if (
+            _is_concrete_scalar_type_name(base)
+            or base == "String"
+            or base == "StaticString"
+            or base == "Tuple"
+            or base == "Optional"
+            or base == "OptionalReg"
+            or base == "List"
+            or base == "Dict"
+            or base == "Set"
+        ):
+            env.add_known_type(base)
+            if _is_concrete_scalar_type_name(base):
+                env.scalar_types.append(base)
+            var targs = _split_type_args_str(clean)
+            for ai in range(len(targs)):
+                var arg = _trim(targs[ai])
+                if not arg.startswith("*"):
+                    self._register_match_type_in_env(ctx, arg, env, visited)
+            return
+        if case .some(ref ei) = self._to_match_enum_info(clean):
+            env.add_known_type(base)
+            env.enums[base] = ei.copy()
+            return
+        if case .some(ref sli) = self._find_sli(base):
+            if not sli.is_trait:
+                env.add_known_type(base)
+                env.structs[base] = MatchStructInfo(name=clean, fields=sli.fields)
+                for fi in range(len(sli.fields)):
+                    self._register_match_type_in_env(ctx, sli.fields[fi][1], env, visited)
+                return
+        var d = self._resolve_decl_for_alias_step(ctx, base)
+        var is_alias_decl = False
+        if d.is_valid():
+            var sidx = self._sig_idx(ctx, d)
+            if self.sig_cache_ptr[].sig_entries[sidx].is_known():
+                var dk = self.sig_cache_ptr[].sig_entries[sidx].value.value().kind
+                if dk == CoreDeclKind.STRUCT or dk == CoreDeclKind.ENUM or dk == CoreDeclKind.UNION:
+                    env.add_known_type(base)
+                    return
+                if dk == CoreDeclKind.ALIAS:
+                    is_alias_decl = True
+        if is_alias_decl or self._has_local_alias(base):
+            var resolved = self._unwrap_alias_chain_ctx(ctx, base, d)
+            var tgt_base = _strip_type_params(_strip_outer_parens(resolved[0]))
+            if tgt_base.byte_length() > 0 and tgt_base != base and not resolved[2]:
+                self._register_match_type_in_env(ctx, resolved[0], env, visited)
+                if env.has_known_type(tgt_base):
+                    env.add_known_type(base)
+                    env.type_aliases[base] = tgt_base
+
+    def _collect_match_call_heads(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        start: Int,
+        end: Int,
+        mut env: MatchTypeEnv,
+        mut visited: List[String],
+    ):
+        for i in range(start, end):
+            var k = toks[i].kind
+            if k == SyntaxKind.CALL_EXPR:
+                var ckids = _collect_non_trivia(arena, toks[i].handle, toks[i].abs_start)
+                if len(ckids) >= 2 and _is_ident_token_kind(ckids[0].kind) and ckids[len(ckids) - 1].kind == SyntaxKind.ARG_LIST:
+                    var nm = _strip_backticks(_node_text(arena, ckids[0].handle))
+                    if nm.byte_length() > 0 and nm != "_":
+                        self._register_match_type_in_env(ctx, nm, env, visited)
+                if len(ckids) >= 2 and ckids[len(ckids) - 1].kind == SyntaxKind.ARG_LIST:
+                    var akids = _collect_non_trivia(arena, ckids[len(ckids) - 1].handle, ckids[len(ckids) - 1].abs_start)
+                    self._collect_match_call_heads(ctx, arena, akids, 0, len(akids), env, visited)
+            elif k == SyntaxKind.SUBSCRIPT_LIST:
+                var skids = _collect_non_trivia(arena, toks[i].handle, toks[i].abs_start)
+                self._collect_match_call_heads(ctx, arena, skids, 0, len(skids), env, visited)
+
+    def _check_case_enum_name_slice(
+        mut self,
+        mut ctx: ResolverContext,
+        arena: GreenArena,
+        pat_toks: List[_FlatTok],
+        pat_start: Int,
+        pat_end: Int,
+        subj_type: String,
+    ):
+        if pat_start >= pat_end or subj_type.byte_length() == 0:
+            return
+        if case .some(einfo) = self._to_match_enum_info(subj_type):
+            var mtoks = List[MatchTok](capacity=pat_end - pat_start)
+            for i in range(pat_start, pat_end):
+                mtoks.append(
+                    MatchTok(
+                        pat_toks[i].handle,
+                        pat_toks[i].kind,
+                        pat_toks[i].abs_start,
+                        pat_toks[i].abs_end,
+                    )
+                )
+            var cdiags = check_case_pattern_enum_name(
+                arena, einfo, mtoks, 0, len(mtoks)
+            )
+            for di in range(len(cdiags)):
+                emit_linear_diag_spec(cdiags[di], self.line_index_ptr[], self.body)
+
     def _build_pattern_space_hint(
         self,
         type_name: String,
@@ -20256,35 +20721,50 @@ struct _BodyChecker(Deinitable, not Movable):
             return (idx, False)
         if base == "Tuple":
             var args = _split_type_args_str(clean)
-            if len(args) > 0 and len(args) <= 8:
-                var child_idxs = List[Int]()
-                var any_indet = False
+            if len(args) > 0:
+                var has_pack = False
                 for ai in range(len(args)):
-                    var sub = self._build_pattern_space_hint(args[ai], nodes, depth + 1)
-                    child_idxs.append(sub[0])
-                    if sub[1]:
-                        any_indet = True
-                if not any_indet:
-                    var node = BodyPatternSpaceHint(BODY_PSPACE_TUPLE, clean, True)
-                    node.children = child_idxs^
-                    var idx = len(nodes)
-                    nodes.append(node^)
-                    return (idx, False)
+                    if _trim(args[ai]).startswith("*"):
+                        has_pack = True
+                        break
+                if not has_pack:
+                    var child_idxs = List[Int]()
+                    var any_indet = False
+                    for ai in range(len(args)):
+                        var sub = self._build_pattern_space_hint(args[ai], nodes, depth + 1)
+                        child_idxs.append(sub[0])
+                        if sub[1]:
+                            any_indet = True
+                    if not any_indet:
+                        var node = BodyPatternSpaceHint(BODY_PSPACE_TUPLE, clean, True)
+                        node.children = child_idxs^
+                        var idx = len(nodes)
+                        nodes.append(node^)
+                        return (idx, False)
             var idx = len(nodes)
             nodes.append(BodyPatternSpaceHint(BODY_PSPACE_OPEN_CTORS, clean, False))
             return (idx, True)
-        var ei_opt: Optional[_EnumOrUnionInfo] = None
-        if len(self._overlay_enum_infos) > 0:
-            if case .some(ref ei_ov) = self._overlay_enum_infos.find(base):
-                ei_opt = Optional(ei_ov.copy())
-        if not ei_opt:
-            if case .some(ref ei_tb) = self.tables_ptr[].enum_infos.find(base):
-                ei_opt = Optional(ei_tb.copy())
+        var ei_opt = self._lookup_enum_or_union_info(base)
         if case .some(ref einfo) = ei_opt:
-            if not einfo.is_exhaustive or len(einfo.variants) == 0:
+            var e_state = self._resolve_enum_exhaustive_state(einfo, clean)
+            if e_state == EXHAUSTIVE_UNKNOWN:
                 var idx = len(nodes)
                 nodes.append(BodyPatternSpaceHint(BODY_PSPACE_OPEN_CTORS, base, False))
+                return (idx, True)
+            if e_state == EXHAUSTIVE_FALSE:
+                var node = BodyPatternSpaceHint(BODY_PSPACE_OPEN_CTORS, base, False)
+                for vi in range(len(einfo.variants)):
+                    node.case_names.append(einfo.variants[vi])
+                    if einfo.is_union:
+                        var ar = einfo.variant_arities[vi] if vi < len(einfo.variant_arities) else 0
+                        node.payload_arities.append(ar)
+                var idx = len(nodes)
+                nodes.append(node^)
                 return (idx, False)
+            if len(einfo.variants) == 0:
+                var idx = len(nodes)
+                nodes.append(BodyPatternSpaceHint(BODY_PSPACE_OPEN_CTORS, base, False))
+                return (idx, True)
             var kind = BODY_PSPACE_UNION if einfo.is_union else BODY_PSPACE_ENUM
             var node = BodyPatternSpaceHint(kind, base, True)
             for vi in range(len(einfo.variants)):
@@ -20295,24 +20775,25 @@ struct _BodyChecker(Deinitable, not Movable):
             var idx = len(nodes)
             nodes.append(node^)
             return (idx, False)
-        var sli_opt: Optional[_StructLifeInfo] = None
-        if len(self._overlay_struct_life_infos) > 0:
-            if case .some(ref sli_ov) = self._overlay_struct_life_infos.find(base):
-                sli_opt = Optional(sli_ov.copy())
-        if not sli_opt:
-            if case .some(ref sli_tb) = self.tables_ptr[].local_struct_life_infos.find(base):
-                sli_opt = Optional(sli_tb.copy())
+        var sli_opt = self._find_sli(base)
         if case .some(ref sli) = sli_opt:
-            if len(sli.fields) > 0 and len(sli.fields) <= 8:
+            if not sli.is_trait and not self._is_enum_like_struct(base) and len(sli.fields) > 0:
                 var fnames = List[String]()
                 var child_idxs = List[Int]()
                 var all_finite = True
+                var any_non_finite_known = False
+                var any_indet = False
                 for fi in range(len(sli.fields)):
                     var ftn = sli.fields[fi][1]
                     var sub = self._build_pattern_space_hint(ftn, nodes, depth + 1)
-                    if sub[1] or nodes[sub[0]].kind == BODY_PSPACE_LITERAL_SET or nodes[sub[0]].kind == BODY_PSPACE_OPEN_CTORS:
+                    if sub[1]:
+                        any_indet = True
                         all_finite = False
                         break
+                    var skind = nodes[sub[0]].kind
+                    if skind == BODY_PSPACE_LITERAL_SET or skind == BODY_PSPACE_OPEN_CTORS:
+                        all_finite = False
+                        any_non_finite_known = True
                     fnames.append(sli.fields[fi][0])
                     child_idxs.append(sub[0])
                 if all_finite:
@@ -20321,6 +20802,10 @@ struct _BodyChecker(Deinitable, not Movable):
                     node.children = child_idxs^
                     var idx = len(nodes)
                     nodes.append(node^)
+                    return (idx, False)
+                if not any_indet and any_non_finite_known:
+                    var idx = len(nodes)
+                    nodes.append(BodyPatternSpaceHint(BODY_PSPACE_LITERAL_SET, base, False))
                     return (idx, False)
         if _is_concrete_scalar_type_name(base) or base == "String" or base == "StaticString":
             var idx = len(nodes)
@@ -20351,6 +20836,33 @@ struct _BodyChecker(Deinitable, not Movable):
             return
         var is_comptime = toks[0].kind == SyntaxKind.KW_COMPTIME
         var kw_idx = 1 if (is_comptime and len(toks) > 1) else 0
+        if toks[kw_idx].kind == SyntaxKind.KW___MATCH:
+            # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:2420-2423
+            _ = self.body.emit_warning(
+                String("W_DEPRECATED"),
+                String("'__match' is deprecated; use 'match'"),
+                toks[kw_idx].abs_start,
+                toks[kw_idx].abs_end,
+                self.line_index_ptr[],
+            )
+        if len(self.fn_stack) == 0:
+            # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:529-532, 980, 1267
+            var stmt_spelling = (
+                String("comptime match")
+                if is_comptime
+                else (
+                    String("__match")
+                    if toks[kw_idx].kind == SyntaxKind.KW___MATCH
+                    else String("match")
+                )
+            )
+            _ = self._emit_error(
+                String("E_MATCH_OUTSIDE_FN"),
+                format_match_outside_fn_error(stmt_spelling),
+                toks[0].abs_start,
+                toks[kw_idx].abs_end,
+            )
+            return
         var colon_i = _find_top_level_tok(toks, kw_idx, len(toks), SyntaxKind.COLON)
         var cond_end = colon_i if colon_i >= 0 else len(toks)
 
@@ -20360,21 +20872,36 @@ struct _BodyChecker(Deinitable, not Movable):
         var subject_type_name = String("")
         var subject_decl_id = DeclId.INVALID
         var subject_indet = True
+        var subject_is_error = False
+        var subj_is_rvalue = False
+        var subj_is_consumed = False
+        var subj_is_scalar_rvalue = False
+        var subj_type_indet = True
         var subj_segs = _split_top_level_commas(toks, kw_idx + 1, cond_end)
         if len(subj_segs) > 1:
             var child_idxs = List[Int]()
             var any_indet = False
+            var all_consumed = True
+            var any_seg = False
             var combined = String("Tuple[")
             for si in range(len(subj_segs)):
                 if subj_segs[si][0] >= subj_segs[si][1]:
                     continue
+                any_seg = True
                 var sv = self._synth_expr_slice(
                     ctx, arena, toks, subj_segs[si][0], subj_segs[si][1], ExprDest.null(ExprContext.MATCH_SUBJECT)
                 )
+                if not (sv.is_transfer or sv.is_rvalue):
+                    all_consumed = False
                 if si > 0:
                     combined += ", "
                 combined += sv.type_name
-                if sv.is_indeterminate or sv.is_error or sv.type_name.byte_length() == 0:
+                if sv.is_error:
+                    subject_is_error = True
+                    any_indet = True
+                elif sv.type_name.byte_length() == 0 or (
+                    sv.is_indeterminate and not self._is_known_outer_match_type(sv.type_name)
+                ):
                     any_indet = True
                 else:
                     var sub = self._build_pattern_space_hint(sv.type_name, space_nodes)
@@ -20383,6 +20910,10 @@ struct _BodyChecker(Deinitable, not Movable):
                         any_indet = True
             combined += "]"
             subject_type_name = combined
+            subj_type_indet = any_indet
+            if any_seg:
+                subj_is_consumed = all_consumed
+                subj_is_rvalue = all_consumed
             if not any_indet and len(child_idxs) > 0:
                 var tnode = BodyPatternSpaceHint(BODY_PSPACE_TUPLE, combined, True)
                 tnode.children = child_idxs^
@@ -20395,10 +20926,23 @@ struct _BodyChecker(Deinitable, not Movable):
             )
             subject_type_name = sv.type_name
             subject_decl_id = sv.decl_id
-            if not sv.is_indeterminate and not sv.is_error and sv.type_name.byte_length() > 0:
-                var sp = self._build_pattern_space_hint(sv.type_name, space_nodes)
-                space_root = sp[0]
-                subject_indet = sp[1]
+            subject_is_error = sv.is_error
+            subj_is_rvalue = sv.is_rvalue
+            subj_is_consumed = sv.is_transfer or sv.is_rvalue
+            var sv_base = _strip_type_params(_strip_outer_parens(sv.type_name))
+            subj_is_scalar_rvalue = (
+                sv.is_rvalue
+                and not sv.is_mut
+                and _is_concrete_scalar_type_name(sv_base)
+            )
+            if not sv.is_error and sv.type_name.byte_length() > 0:
+                if not sv.is_indeterminate or self._is_known_outer_match_type(sv.type_name):
+                    subj_type_indet = False
+                    var sp = self._build_pattern_space_hint(sv.type_name, space_nodes)
+                    space_root = sp[0]
+                    subject_indet = sp[1]
+        if subject_is_error:
+            return
 
         # Collect case nodes either from match's indented BLOCK or sibling `case` nodes.
         var case_nodes = List[GreenHandle]()
@@ -20429,16 +20973,13 @@ struct _BodyChecker(Deinitable, not Movable):
         var subj_clean_base = _strip_type_params(_strip_outer_parens(subject_type_name))
         var has_known_einfo = False
         var known_einfo = _EnumOrUnionInfo(String(""))
-        var found_ei_ov = False
-        if len(self._overlay_enum_infos) > 0:
-            if case .some(ref ei) = self._overlay_enum_infos.find(subj_clean_base):
-                has_known_einfo = True
-                known_einfo = ei.copy()
-                found_ei_ov = True
-        if not found_ei_ov:
-            if case .some(ref ei) = self.tables_ptr[].enum_infos.find(subj_clean_base):
-                has_known_einfo = True
-                known_einfo = ei.copy()
+        if case .some(ref ei) = self._lookup_enum_or_union_info(subj_clean_base):
+            has_known_einfo = True
+            known_einfo = ei.copy()
+            known_einfo.exhaustive_state = self._resolve_enum_exhaustive_state(
+                known_einfo, subject_type_name
+            )
+            known_einfo.is_exhaustive = known_einfo.exhaustive_state == EXHAUSTIVE_TRUE
         for ci in range(len(case_nodes)):
             var cnode_p = case_nodes[ci]
             var cabs_p = case_offsets[ci]
@@ -20664,6 +21205,27 @@ struct _BodyChecker(Deinitable, not Movable):
                 regs,
             )
 
+        var skip_exhaustiveness = False
+        if has_known_einfo and known_einfo.exhaustive_state == EXHAUSTIVE_UNKNOWN:
+            # upstream: Mojo/lib/MojoParser/ExprPatterns.cpp:2325-2330, 2390-2395
+            _ = self._emit_error(
+                String("E_NON_STATIC_ENUM_EXHAUSTIVE"),
+                String(
+                    "'_enum_is_exhaustive' must be statically known when matching an EnumLike type"
+                ),
+                toks[kw_idx].abs_start,
+                toks[kw_idx].abs_end,
+            )
+            skip_exhaustiveness = True
+
+        # Build a minimal stack-local type snapshot for only types touched by this `match`.
+        var match_env = MatchTypeEnv()
+        var match_visited = List[String]()
+        if subject_type_name.byte_length() > 0:
+            self._register_match_type_in_env(ctx, subject_type_name, match_env, match_visited)
+        var is_tuple_subj = _strip_type_params(_strip_outer_parens(subject_type_name)) == "Tuple"
+        var had_case_error = False
+
         var match_lc = self.line_index_ptr[].line_col(toks[kw_idx].abs_start)
         var match_indent = Int(match_lc[1]) - 1 if match_lc[1] > UInt32(0) else 0
         var case_infos = List[BodyMatchCaseInfo](capacity=len(case_nodes))
@@ -20705,102 +21267,78 @@ struct _BodyChecker(Deinitable, not Movable):
                         var b_lc = self.line_index_ptr[].line_col(cbtoks[0].abs_start)
                         if b_lc[1] > UInt32(0):
                             b_indent = Int(b_lc[1]) - 1
-            # Validate union pattern parens and enum/union case name casing (`union_fixits`, `match_case_name_fixit`).
-            if has_known_einfo and 1 < pat_end:
-                var dot_idx = -1
-                if ctoks[1].kind == SyntaxKind.DOT and 2 < pat_end and (
-                    _is_ident_token_kind(ctoks[2].kind)
-                    or ctoks[2].kind == SyntaxKind.CALL_EXPR
-                ):
-                    dot_idx = 2
-                elif (
-                    3 < pat_end
-                    and _is_ident_token_kind(ctoks[1].kind)
-                    and _node_text(arena, ctoks[1].handle) == known_einfo.name
-                    and ctoks[2].kind == SyntaxKind.DOT
-                    and (
-                        _is_ident_token_kind(ctoks[3].kind)
-                        or ctoks[3].kind == SyntaxKind.CALL_EXPR
+            # Validate pattern legality, bindings, or-agreement, struct/tuple/enum/union rules.
+            var add_case_to_covering = True
+            if 1 < pat_end and not skip_exhaustiveness:
+                self._collect_match_call_heads(ctx, arena, ctoks, 1, pat_end, match_env, match_visited)
+                var mtoks = List[MatchTok](capacity=pat_end - 1)
+                for pti in range(1, pat_end):
+                    mtoks.append(
+                        MatchTok(
+                            ctoks[pti].handle,
+                            ctoks[pti].kind,
+                            ctoks[pti].abs_start,
+                            ctoks[pti].abs_end,
+                        )
                     )
-                ):
-                    dot_idx = 3
-                if dot_idx >= 0:
-                    var cv_name = String("")
-                    var cv_start = ctoks[dot_idx].abs_start
-                    var cv_end = ctoks[dot_idx].abs_end
-                    var is_call_wrapped = ctoks[dot_idx].kind == SyntaxKind.CALL_EXPR
-                    if is_call_wrapped:
-                        var ckids = _collect_non_trivia(arena, ctoks[dot_idx].handle, ctoks[dot_idx].abs_start)
-                        if len(ckids) > 0 and _is_ident_token_kind(ckids[0].kind):
-                            cv_name = _strip_backticks(_node_text(arena, ckids[0].handle))
-                            cv_start = ckids[0].abs_start
-                            cv_end = ckids[0].abs_end
-                    else:
-                        cv_name = _strip_backticks(_node_text(arena, ctoks[dot_idx].handle))
-                    var matched_vi = -1
-                    var ci_match = String("")
-                    for vi in range(len(known_einfo.variants)):
-                        var vn = known_einfo.variants[vi]
-                        if vn == cv_name:
-                            matched_vi = vi
-                            break
-                        if vn.lower() == cv_name.lower() and ci_match.byte_length() == 0:
-                            ci_match = vn
-                    if cv_name.byte_length() > 0 and matched_vi < 0 and ci_match.byte_length() > 0:
-                        _ = self._emit_error(
-                            String("E_UNKNOWN_CASE"),
-                            String(
-                                t"'{cv_name}' is not a case of '{known_einfo.name}'; did you mean '{ci_match}'?"
-                            ),
-                            cv_start,
-                            cv_end,
-                        )
-                    elif matched_vi >= 0 and known_einfo.is_union:
-                        var has_parens = is_call_wrapped or (
-                            dot_idx + 1 < pat_end
-                            and (
-                                ctoks[dot_idx + 1].kind == SyntaxKind.ARG_LIST
-                                or ctoks[dot_idx + 1].kind == SyntaxKind.L_PAREN
-                            )
-                        )
-                        var var_arity = (
-                            known_einfo.variant_arities[matched_vi]
-                            if matched_vi < len(known_einfo.variant_arities)
-                            else 0
-                        )
-                        if not has_parens and dot_idx + 1 == pat_end:
-                            var wlist = String("(")
-                            for wi in range(var_arity):
-                                if wi > 0:
-                                    wlist += ", "
-                                wlist += "_"
-                            wlist += ")"
-                            var pmsg = (
-                                String(
-                                    t"pattern for union case '{cv_name}' must have parentheses; add '()' for a case without a payload"
-                                )
-                                if var_arity == 0
-                                else String(
-                                    t"pattern for union case '{cv_name}' must have parentheses; add '{wlist}' to match any payload"
-                                )
-                            )
-                            _ = self._emit_error(
-                                String("E_UNION_CASE_PARENS"),
-                                pmsg,
-                                cv_start,
-                                cv_end,
-                            )
-            case_infos.append(
-                BodyMatchCaseInfo(
-                    pattern_text=pat_txt,
-                    has_guard=has_guard,
-                    abs_start=ctoks[0].abs_start,
-                    abs_end=ctoks[cend - 1].abs_end if cend > 0 else ctoks[0].abs_end,
-                    case_indent=c_indent,
-                    body_indent=b_indent,
-                    is_same_line_body=is_same_line,
+                var pat_res = check_match_pattern(
+                    arena,
+                    match_env,
+                    mtoks,
+                    0,
+                    len(mtoks),
+                    subject_type_name,
+                    subj_type_indet,
+                    is_comptime,
+                    subj_is_rvalue,
+                    subj_is_consumed,
+                    subj_is_scalar_rvalue,
+                    has_guard,
                 )
-            )
+                for di in range(len(pat_res.diags)):
+                    emit_linear_diag_spec(
+                        pat_res.diags[di], self.line_index_ptr[], self.body
+                    )
+                if not is_comptime:
+                    for bi in range(len(pat_res.bindings)):
+                        ref b = pat_res.bindings[bi]
+                        if b.kind == MATCH_BIND_VAR and not b.is_indet:
+                            if needs_var_binding_implicit_copy(
+                                b.is_top_level,
+                                subj_is_consumed,
+                                has_guard,
+                                is_tuple_subj,
+                                pat_res.has_ref_or_bind,
+                            ):
+                                var bty = (
+                                    b.type_name
+                                    if b.type_name.byte_length() > 0
+                                    else subject_type_name
+                                )
+                                if self._is_definitely_not_implicitly_copyable(ctx, bty):
+                                    _ = self._emit_error(
+                                        String("E_IMPLICIT_COPY"),
+                                        format_implicit_copy_error(bty),
+                                        b.abs_start,
+                                        b.abs_end,
+                                    )
+                if pat_res.had_error:
+                    had_case_error = True
+                add_case_to_covering = pat_res.add_to_covering
+                if pat_res.has_empty_struct_warn:
+                    pat_txt = String("_")
+            if add_case_to_covering:
+                case_infos.append(
+                    BodyMatchCaseInfo(
+                        pattern_text=pat_txt,
+                        has_guard=has_guard,
+                        abs_start=ctoks[0].abs_start,
+                        abs_end=ctoks[cend - 1].abs_end if cend > 0 else ctoks[0].abs_end,
+                        case_indent=c_indent,
+                        body_indent=b_indent,
+                        is_same_line_body=is_same_line,
+                    )
+                )
             var prev_imm_pats = self._imm_pattern_names.copy()
             self._push_scope()
             # Bind pattern names BEFORE checking the `if <guard>` expression.
@@ -20833,7 +21371,12 @@ struct _BodyChecker(Deinitable, not Movable):
                 toks[kw_idx].abs_end,
             )
 
-        if self._is_at_body_root():
+        # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:2530-2546
+        if (
+            self._is_at_body_root()
+            and not skip_exhaustiveness
+            and not (len(case_infos) == 0 and had_case_error)
+        ):
             self.body.match_infos.append(
                 BodyMatchInfo(
                     abs_start=toks[kw_idx].abs_start,
@@ -20887,7 +21430,7 @@ struct _BodyChecker(Deinitable, not Movable):
             offs.append(abs_off)
             self._check_try_chain(ctx, arena, nodes, offs)
             return
-        if kw == SyntaxKind.KW_MATCH:
+        if kw == SyntaxKind.KW_MATCH or kw == SyntaxKind.KW___MATCH:
             self._check_match_stmt(
                 ctx, arena, node, abs_off, List[GreenHandle](), List[UInt32]()
             )
@@ -21148,14 +21691,19 @@ struct _BodyChecker(Deinitable, not Movable):
                         toks, cs + 1, ce, SyntaxKind.EQUAL
                     )
                     if case_eq_i > cs + 1:
+                        var elif2_case_sv = _ExprVal()
                         if case_eq_i + 1 < ce:
-                            _ = self._synth_expr_slice(
+                            elif2_case_sv = self._synth_expr_slice(
                                 ctx,
                                 arena,
                                 toks,
                                 case_eq_i + 1,
                                 ce,
                                 ExprDest.null(cond_dest_kind),
+                            )
+                        if not elif2_case_sv.is_error and elif2_case_sv.type_name.byte_length() > 0:
+                            self._check_case_enum_name_slice(
+                                ctx, arena, toks, cs + 1, case_eq_i, elif2_case_sv.type_name
                             )
                         self._bind_pattern_names(
                             ctx,
@@ -21200,14 +21748,19 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
                 if case_eq_i > kw_idx + 2:
                     has_case_pat = True
+                    var guard_sv = _ExprVal()
                     if case_eq_i + 1 < rhs_end:
-                        _ = self._synth_expr_slice(
+                        guard_sv = self._synth_expr_slice(
                             ctx,
                             arena,
                             toks,
                             case_eq_i + 1,
                             rhs_end,
                             ExprDest.null(ExprContext.BOOL_CONDITION),
+                        )
+                    if not guard_sv.is_error and guard_sv.type_name.byte_length() > 0:
+                        self._check_case_enum_name_slice(
+                            ctx, arena, toks, kw_idx + 2, case_eq_i, guard_sv.type_name
                         )
             if not has_case_pat and kw_idx + 1 < rhs_end:
                 _ = self._synth_expr_slice(
@@ -21850,7 +22403,8 @@ struct _BodyChecker(Deinitable, not Movable):
 
         var variants = List[String]()
         var variant_arities = List[Int]()
-        var enum_is_exhaustive = True
+        var enum_exhaustive_state = EXHAUSTIVE_TRUE
+        var enum_exhaustive_rhs = String("")
         var blk_opt = _find_child(arena, decl_handle, SyntaxKind.BLOCK)
         if case .some(bp) = blk_opt:
             var blk = bp[0]
@@ -21903,9 +22457,13 @@ struct _BodyChecker(Deinitable, not Movable):
                                 and anm == "_enum_is_exhaustive"
                                 and eq_i >= 0
                                 and eq_i + 1 < len(ctoks)
-                                and _node_text(arena, ctoks[eq_i + 1].handle) == "False"
                             ):
-                                enum_is_exhaustive = False
+                                enum_exhaustive_rhs = _join_tok_text(
+                                    arena, ctoks, eq_i + 1, len(ctoks)
+                                )
+                                enum_exhaustive_state = parse_enum_exhaustive_state(
+                                    enum_exhaustive_rhs
+                                )
                             var target_base = (
                                 _extract_target_type_base(arena, ctoks, eq_i + 1, len(ctoks))
                                 if eq_i >= 0 and eq_i + 1 < len(ctoks)
@@ -21933,8 +22491,13 @@ struct _BodyChecker(Deinitable, not Movable):
                 elif ck == SyntaxKind.STMT_LINE and is_enum_or_union:
                     var ctoks = _collect_non_trivia(arena, ch, boff)
                     if len(ctoks) >= 3 and _node_text(arena, ctoks[0].handle) == "_enum_is_exhaustive":
-                        if ctoks[1].kind == SyntaxKind.EQUAL and _node_text(arena, ctoks[2].handle) == "False":
-                            enum_is_exhaustive = False
+                        if ctoks[1].kind == SyntaxKind.EQUAL:
+                            enum_exhaustive_rhs = _join_tok_text(
+                                arena, ctoks, 2, len(ctoks)
+                            )
+                            enum_exhaustive_state = parse_enum_exhaustive_state(
+                                enum_exhaustive_rhs
+                            )
                 elif ck == SyntaxKind.COMPOUND_STMT and is_enum_or_union:
                     var chdr = _find_child(arena, ch, SyntaxKind.HEADER)
                     if case .some(chp) = chdr:
@@ -22393,13 +22956,28 @@ struct _BodyChecker(Deinitable, not Movable):
             else:
                 self._overlay_struct_life_infos[tname] = life_info^
             if is_enum_or_union:
+                var exh_param = String("")
+                var ep_names = List[String]()
+                var ep_defs = List[String]()
+                if enum_exhaustive_state == EXHAUSTIVE_UNKNOWN:
+                    exh_param = _extract_enum_exhaustive_param(enum_exhaustive_rhs)
+                    if exh_param.byte_length() > 0:
+                        var epd = _extract_type_param_names_and_defaults(
+                            arena, decl_handle, abs_off
+                        )
+                        ep_names = epd[0].copy()
+                        ep_defs = epd[1].copy()
                 var e_info = _EnumOrUnionInfo(
                     tname,
                     tdecl,
                     variants,
                     kind == SyntaxKind.DECL_UNION,
-                    enum_is_exhaustive,
+                    enum_exhaustive_state == EXHAUSTIVE_TRUE,
                     variant_arities,
+                    enum_exhaustive_state,
+                    exh_param,
+                    ep_names,
+                    ep_defs,
                 )
                 if self._mutate_tables:
                     self.tables_ptr[].enum_infos[tname] = e_info^

@@ -56,6 +56,28 @@ from mo_v4.sema_expr.lint import (
     is_package_opted_into_stability_markers,
     parse_decorators_from_header,
 )
+from mo_v4.sema_expr.match_checks import (
+    EXHAUSTIVE_FALSE,
+    EXHAUSTIVE_TRUE,
+    EXHAUSTIVE_UNKNOWN,
+    MATCH_BIND_BARE,
+    MATCH_BIND_REF,
+    MATCH_BIND_VAR,
+    MatchEnumInfo,
+    MatchPatBinding,
+    MatchPatCheckResult,
+    MatchStructInfo,
+    MatchTok,
+    MatchTypeEnv,
+    build_optional_enum_info,
+    check_case_pattern_enum_name,
+    check_match_pattern,
+    format_implicit_copy_error,
+    format_match_outside_fn_error,
+    is_parametric_enum_existential,
+    needs_var_binding_implicit_copy,
+    parse_enum_exhaustive_state,
+)
 from mo_v4.sema_expr.typed_body import (
     BODY_DESTROY_CONDITIONAL,
     BODY_DESTROY_EXPLICIT,

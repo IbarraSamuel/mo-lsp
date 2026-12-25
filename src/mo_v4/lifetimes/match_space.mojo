@@ -20,6 +20,8 @@ from mo_v4.base import DiagId, Diagnostic, Severity, TextSpan
 
 
 comptime MAX_MATCH_PRODUCT_CELLS: Int = 1024
+# Retained for public API compatibility; product flattening is governed solely
+# by `MAX_MATCH_PRODUCT_CELLS` (upstream `ExprPatterns.cpp:2408-2422`).
 comptime MAX_MATCH_PRODUCT_ARITY: Int = 8
 comptime MAX_SUGGESTED_CASES: Int = 8
 comptime MATCH_CODE_ACTION_TITLE: StaticString = "Add missing cases"
@@ -127,10 +129,11 @@ struct PatternSpace(Copyable, Movable):
         case_names: List[String],
         is_exhaustive: Bool = True,
     ) -> Self:
-        if not is_exhaustive:
-            return Self.open_space(type_name)
+        var kind = (
+            PatternSpaceKind.ENUM if is_exhaustive else PatternSpaceKind.OPEN_CTORS
+        )
         var node = PatternSpaceNode(
-            PatternSpaceKind.ENUM, type_name, is_exhaustive=True
+            kind, type_name, is_exhaustive=is_exhaustive
         )
         for i in range(len(case_names)):
             node.case_names.append(_strip_leading_dot(case_names[i]))
@@ -144,10 +147,11 @@ struct PatternSpace(Copyable, Movable):
         variants: List[UnionVariantSpec],
         is_exhaustive: Bool = True,
     ) -> Self:
-        if not is_exhaustive:
-            return Self.open_space(type_name)
+        var kind = (
+            PatternSpaceKind.UNION if is_exhaustive else PatternSpaceKind.OPEN_CTORS
+        )
         var node = PatternSpaceNode(
-            PatternSpaceKind.UNION, type_name, is_exhaustive=True
+            kind, type_name, is_exhaustive=is_exhaustive
         )
         for i in range(len(variants)):
             node.case_names.append(_strip_leading_dot(variants[i].name))
@@ -398,6 +402,16 @@ struct MatchPattern(Copyable, Movable):
                 elems.append(Self.parse(comma_parts[i]))
             return Self.tuple_pat(elems)
 
+        # Strip trailing top-level `as <name>` binding (e.g. `(0, 1) as p`, `_ as s`).
+        var as_lhs = _strip_trailing_as(trimmed)
+        if as_lhs.byte_length() < trimmed.byte_length():
+            return Self.parse(as_lhs)
+
+        # Strip leading `var` / `ref` / `ref[...]` binding prefixes (incl. nested `var ref x`).
+        var stripped_kw = _strip_leading_bind_kw(trimmed)
+        if stripped_kw.byte_length() < trimmed.byte_length():
+            return Self.parse(stripped_kw)
+
         var b = trimmed.as_bytes()
         var n = len(b)
         if n >= 2 and b[0] == Byte(ord("(")) and b[n - 1] == Byte(ord(")")):
@@ -413,10 +427,51 @@ struct MatchPattern(Copyable, Movable):
                     return Self.tuple_pat(elems)
                 return Self.parse(inner)
 
+        # Explicit equality comparison pattern `== expr`: never treat as ctor or wildcard.
+        if n >= 2 and b[0] == Byte(ord("=")) and b[1] == Byte(ord("=")):
+            return Self.literal(trimmed)
+
+        # Brace initializer-list struct pattern: `{field = pat, ...}`
+        if n >= 2 and b[0] == Byte(ord("{")) and b[n - 1] == Byte(ord("}")):
+            if _matching_close_brace(b, 0) == n - 1:
+                var inner = _trim_ascii(_slice_str(b, 1, n - 1))
+                if inner.byte_length() > 0:
+                    var parts = _split_top_level(inner, Byte(ord(",")))
+                    var args = List[MatchPattern]()
+                    var fnames = List[String]()
+                    var all_named = True
+                    var saw_any = False
+                    for i in range(len(parts)):
+                        var p = _trim_ascii(parts[i])
+                        if p.byte_length() == 0:
+                            continue
+                        var pb = p.as_bytes()
+                        var eq_idx = _find_top_level_char(pb, Byte(ord("=")))
+                        if eq_idx <= 0 or (eq_idx + 1 < len(pb) and pb[eq_idx + 1] == Byte(ord("="))):
+                            all_named = False
+                            break
+                        var lhs = _trim_ascii(_slice_str(pb, 0, eq_idx))
+                        if not _is_plain_ident_ms(lhs):
+                            all_named = False
+                            break
+                        fnames.append(lhs)
+                        args.append(Self.parse(_slice_str(pb, eq_idx + 1, len(pb))))
+                        saw_any = True
+                    if all_named and saw_any:
+                        return Self.ctor(
+                            String(""),
+                            args,
+                            fnames,
+                            has_leading_dot=False,
+                            has_parens=False,
+                        )
+
         # Constructor / union / struct pattern: `Name(...)` or `.name(...)`
         var open_idx = _find_top_level_char(b, Byte(ord("(")))
-        if open_idx >= 0 and b[n - 1] == Byte(ord(")")):
+        if open_idx > 0 and b[n - 1] == Byte(ord(")")) and _matching_close_paren(b, open_idx) == n - 1:
             var head = _trim_ascii(_slice_str(b, 0, open_idx))
+            if not _is_dotted_ident_ms(head):
+                return Self.literal(trimmed)
             var body = _trim_ascii(_slice_str(b, open_idx + 1, n - 1))
             var has_dot = head.byte_length() > 0 and head.as_bytes()[0] == Byte(
                 ord(".")
@@ -481,7 +536,7 @@ struct MatchPattern(Copyable, Movable):
 
         # Qualified enum name like `Color.Red`
         var dot_idx = _last_char(b, Byte(ord(".")))
-        if dot_idx >= 0 and dot_idx + 1 < n:
+        if dot_idx >= 0 and dot_idx + 1 < n and _is_dotted_ident_ms(trimmed):
             return Self.ctor(
                 _slice_str(b, dot_idx + 1, n),
                 List[MatchPattern](),
@@ -502,8 +557,10 @@ def _pat_is_irrefutable(pat: MatchPattern, idx: Int) -> Bool:
     if idx < 0 or idx >= len(pat.nodes):
         return False
     ref n = pat.nodes[idx]
-    if n.kind == MatchPatternKind.WILDCARD:
+    if _is_binding_wildcard_node(n):
         return True
+    if n.kind == MatchPatternKind.CTOR and n.text.byte_length() == 0 and len(n.arg_names) > 0:
+        return _all_subpatterns_irrefutable(pat, n)
     if n.kind == MatchPatternKind.TUPLE:
         for i in range(len(n.children)):
             if not _pat_is_irrefutable(pat, n.children[i]):
@@ -619,6 +676,21 @@ struct _PathFrame(Copyable, Movable):
         self.type_names = List[String]()
 
 
+def _space_contains_too_complex(space: PatternSpace, root_idx: Int) -> Bool:
+    var stack = List[Int]()
+    stack.append(root_idx)
+    while len(stack) > 0:
+        var idx = stack.pop()
+        if idx < 0 or idx >= len(space.nodes):
+            continue
+        ref n = space.nodes[idx]
+        if n.kind == PatternSpaceKind.TOO_COMPLEX:
+            return True
+        for i in range(len(n.children)):
+            stack.append(n.children[i])
+    return False
+
+
 def _flatten_product_dims(
     space: PatternSpace,
     node_idx: Int,
@@ -627,14 +699,13 @@ def _flatten_product_dims(
 ) -> Bool:
     """Flatten nested tuples/structs into leaf finite dimensions.
 
-    Returns `False` if any leaf is non-finite or arity/cell limits are exceeded.
+    # upstream: Mojo/lib/MojoParser/ExprPatterns.cpp:2316-2373
+    Returns `False` if any leaf is non-finite (cell limit is enforced by caller).
     """
     if node_idx < 0 or node_idx >= len(space.nodes):
         return False
     ref n = space.nodes[node_idx]
     if n.kind == PatternSpaceKind.BOOL:
-        if len(dims) >= MAX_MATCH_PRODUCT_ARITY:
-            return False
         var d = MatchDim()
         d.path_indices = path.indices.copy()
         d.path_is_struct_field = path.is_field.copy()
@@ -647,8 +718,6 @@ def _flatten_product_dims(
         return True
     if n.kind == PatternSpaceKind.ENUM or n.kind == PatternSpaceKind.UNION:
         if not n.is_exhaustive or len(n.case_names) == 0:
-            return False
-        if len(dims) >= MAX_MATCH_PRODUCT_ARITY:
             return False
         var d = MatchDim()
         d.path_indices = path.indices.copy()
@@ -664,8 +733,6 @@ def _flatten_product_dims(
     if n.kind == PatternSpaceKind.TUPLE:
         if len(n.children) == 0:
             return True
-        if len(n.children) > MAX_MATCH_PRODUCT_ARITY:
-            return False
         for i in range(len(n.children)):
             var child_path = path.copy()
             child_path.indices.append(i)
@@ -680,8 +747,6 @@ def _flatten_product_dims(
     if n.kind == PatternSpaceKind.STRUCT:
         if len(n.children) == 0:
             return True
-        if len(n.children) > MAX_MATCH_PRODUCT_ARITY:
-            return False
         for i in range(len(n.children)):
             var child_path = path.copy()
             child_path.indices.append(i)
@@ -754,6 +819,11 @@ struct MatchCoveringSpace(Copyable, Movable):
         if r.kind == PatternSpaceKind.ENUM or r.kind == PatternSpaceKind.UNION:
             if not r.is_exhaustive:
                 out.kind = MatchCoveringSpaceKind.OPEN_CTORS
+                out.is_union = r.kind == PatternSpaceKind.UNION
+                out.case_names = r.case_names.copy()
+                out.payload_arities = r.payload_arities.copy()
+                for _ in range(len(out.case_names)):
+                    out.remaining.append(True)
                 return out^
             out.kind = MatchCoveringSpaceKind.FINITE_CTORS
             out.is_union = r.kind == PatternSpaceKind.UNION
@@ -765,7 +835,11 @@ struct MatchCoveringSpace(Copyable, Movable):
         if r.kind == PatternSpaceKind.TUPLE or r.kind == PatternSpaceKind.STRUCT:
             var dims = List[MatchDim]()
             if not _flatten_product_dims(space, space.root, _PathFrame(), dims):
-                out.kind = MatchCoveringSpaceKind.TOO_COMPLEX
+                # upstream: Mojo/lib/MojoParser/ExprPatterns.cpp:2435-2439
+                if _space_contains_too_complex(space, space.root):
+                    out.kind = MatchCoveringSpaceKind.TOO_COMPLEX
+                else:
+                    out.kind = MatchCoveringSpaceKind.LITERAL_SET
                 return out^
             if len(dims) == 0:
                 out.kind = MatchCoveringSpaceKind.CLOSED
@@ -794,6 +868,11 @@ struct MatchCoveringSpace(Copyable, Movable):
             out.kind = MatchCoveringSpaceKind.TOO_COMPLEX
             return out^
         out.kind = MatchCoveringSpaceKind.OPEN_CTORS
+        if len(r.case_names) > 0:
+            out.case_names = r.case_names.copy()
+            out.payload_arities = r.payload_arities.copy()
+            for _ in range(len(out.case_names)):
+                out.remaining.append(True)
         return out^
 
     def is_fully_covered(self) -> Bool:
@@ -854,12 +933,22 @@ struct MatchCoveringSpace(Copyable, Movable):
             return True
 
         if self.kind == MatchCoveringSpaceKind.OPEN_CTORS:
-            if _is_binding_wildcard_node(n):
+            if _pat_is_irrefutable(pattern, node_idx):
                 return self._close_all()
+            if len(self.case_names) > 0:
+                var match_name = _strip_leading_dot(n.text)
+                var idx = _find_str(self.case_names, match_name)
+                if idx >= 0:
+                    if not self.remaining[idx]:
+                        return False
+                    if not _all_subpatterns_irrefutable(pattern, n):
+                        return True
+                    self.remaining[idx] = False
+                    return True
             return True
 
         if self.kind == MatchCoveringSpaceKind.LITERAL_SET:
-            if _is_binding_wildcard_node(n):
+            if _pat_is_irrefutable(pattern, node_idx):
                 return self._close_all()
             if n.kind == MatchPatternKind.LITERAL:
                 var key = n.text
@@ -885,11 +974,7 @@ struct MatchCoveringSpace(Copyable, Movable):
             var idx = _find_str(self.case_names, match_name)
             if idx < 0:
                 # Bare identifier not matching a known constructor binds all values.
-                if (
-                    n.kind == MatchPatternKind.LITERAL
-                    and not _looks_like_literal(n.text)
-                    and not self.is_bool
-                ):
+                if _is_binding_wildcard_node(n):
                     return self._close_all()
                 return False
             if not self.remaining[idx]:
@@ -1029,10 +1114,41 @@ def _is_binding_wildcard_node(n: MatchPatternNode) -> Bool:
         and n.text != "True"
         and n.text != "False"
         and n.text != "None"
-        and not _looks_like_literal(n.text)
+        and _is_plain_ident_ms(n.text)
     ):
         return True
     return False
+
+
+def _init_brace_pat_is_irrefutable(text: String) -> Bool:
+    var trimmed = _trim_ascii(text)
+    var b = trimmed.as_bytes()
+    var n = len(b)
+    if n < 2 or b[0] != Byte(ord("{")) or b[n - 1] != Byte(ord("}")):
+        return False
+    var inner = _trim_ascii(_slice_str(b, 1, n - 1))
+    if inner.byte_length() == 0:
+        return False
+    var parts = _split_top_level(inner, Byte(ord(",")))
+    var saw_any = False
+    for i in range(len(parts)):
+        var p = _trim_ascii(parts[i])
+        if p.byte_length() == 0:
+            continue
+        var pb = p.as_bytes()
+        var eq_i = _find_top_level_char(pb, Byte(ord("=")))
+        if eq_i <= 0:
+            return False
+        if eq_i + 1 < len(pb) and pb[eq_i + 1] == Byte(ord("=")):
+            return False
+        var lhs = _trim_ascii(_slice_str(pb, 0, eq_i))
+        if not _is_plain_ident_ms(lhs):
+            return False
+        var rhs = _trim_ascii(_slice_str(pb, eq_i + 1, len(pb)))
+        if not MatchPattern.parse(rhs).is_irrefutable():
+            return False
+        saw_any = True
+    return saw_any
 
 
 def _subpat_is_irrefutable(pat: MatchPattern, idx: Int) -> Bool:
@@ -1040,6 +1156,10 @@ def _subpat_is_irrefutable(pat: MatchPattern, idx: Int) -> Bool:
         return False
     ref n = pat.nodes[idx]
     if _is_binding_wildcard_node(n):
+        return True
+    if n.kind == MatchPatternKind.CTOR and n.text.byte_length() == 0 and len(n.arg_names) > 0:
+        return _all_subpatterns_irrefutable(pat, n)
+    if n.kind == MatchPatternKind.LITERAL and _init_brace_pat_is_irrefutable(n.text):
         return True
     if n.kind == MatchPatternKind.TUPLE:
         for i in range(len(n.children)):
@@ -1096,12 +1216,7 @@ def _product_pattern_matches_cell(
         if leaf_d >= 0:
             var target = dims[leaf_d].case_names[indices[leaf_d]]
             var pat_name = _strip_leading_dot(n.text)
-            if (
-                n.kind == MatchPatternKind.LITERAL
-                and not _looks_like_literal(n.text)
-                and not dims[leaf_d].is_bool
-                and pat_name != target
-            ):
+            if _is_binding_wildcard_node(n):
                 return 2
             if pat_name != target:
                 return 0
@@ -1618,6 +1733,27 @@ def _matching_close_paren(b: Span[Byte, _], open_idx: Int) -> Int:
     return -1
 
 
+def _matching_close_brace(b: Span[Byte, _], open_idx: Int) -> Int:
+    var depth = 0
+    var in_quote = Byte(0)
+    for i in range(open_idx, len(b)):
+        var c = b[i]
+        if in_quote != Byte(0):
+            if c == in_quote and (i == 0 or b[i - 1] != Byte(ord("\\"))):
+                in_quote = Byte(0)
+            continue
+        if c == Byte(ord('"')) or c == Byte(ord("'")):
+            in_quote = c
+            continue
+        if c == Byte(ord("{")):
+            depth += 1
+        elif c == Byte(ord("}")):
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _find_top_level_char(b: Span[Byte, _], target: Byte) -> Int:
     var depth = 0
     var in_quote = Byte(0)
@@ -1687,3 +1823,132 @@ def _looks_like_literal(text: String) -> Bool:
         if b[1] >= Byte(ord("0")) and b[1] <= Byte(ord("9")):
             return True
     return False
+
+
+def _is_ident_byte_ms(c: Byte) -> Bool:
+    return (
+        (c >= Byte(ord("a")) and c <= Byte(ord("z")))
+        or (c >= Byte(ord("A")) and c <= Byte(ord("Z")))
+        or (c >= Byte(ord("0")) and c <= Byte(ord("9")))
+        or c == Byte(ord("_"))
+    )
+
+
+def _is_ws_byte_ms(c: Byte) -> Bool:
+    return (
+        c == Byte(ord(" "))
+        or c == Byte(ord("\t"))
+        or c == Byte(ord("\n"))
+        or c == Byte(ord("\r"))
+    )
+
+
+def _is_plain_ident_ms(text: String) -> Bool:
+    var b = text.as_bytes()
+    if len(b) == 0:
+        return False
+    if b[0] >= Byte(ord("0")) and b[0] <= Byte(ord("9")):
+        return False
+    for i in range(len(b)):
+        if not _is_ident_byte_ms(b[i]):
+            return False
+    return True
+
+
+def _is_dotted_ident_ms(text: String) -> Bool:
+    var b = text.as_bytes()
+    var n = len(b)
+    if n == 0:
+        return False
+    var seg_start = 0
+    if b[0] == Byte(ord(".")):
+        seg_start = 1
+        if seg_start >= n:
+            return False
+    var i = seg_start
+    while i < n:
+        if b[i] == Byte(ord(".")):
+            if i == seg_start or i + 1 >= n:
+                return False
+            seg_start = i + 1
+        elif not _is_ident_byte_ms(b[i]):
+            return False
+        elif i == seg_start and b[i] >= Byte(ord("0")) and b[i] <= Byte(ord("9")):
+            return False
+        i += 1
+    return True
+
+
+def _strip_leading_bind_kw(text: String) -> String:
+    var cur = text
+    while True:
+        var b = cur.as_bytes()
+        var n = len(b)
+        if n >= 4 and _slice_str(b, 0, 3) == "var" and _is_ws_byte_ms(b[3]):
+            cur = _trim_ascii(_slice_str(b, 3, n))
+            continue
+        if n >= 4 and _slice_str(b, 0, 3) == "ref":
+            if _is_ws_byte_ms(b[3]):
+                cur = _trim_ascii(_slice_str(b, 3, n))
+                continue
+            if b[3] == Byte(ord("[")):
+                var depth = 0
+                var close_i = -1
+                for j in range(3, n):
+                    if b[j] == Byte(ord("[")):
+                        depth += 1
+                    elif b[j] == Byte(ord("]")):
+                        depth -= 1
+                        if depth == 0:
+                            close_i = j
+                            break
+                if close_i > 3 and close_i + 1 < n and _is_ws_byte_ms(b[close_i + 1]):
+                    cur = _trim_ascii(_slice_str(b, close_i + 1, n))
+                    continue
+        break
+    return cur^
+
+
+def _strip_trailing_as(text: String) -> String:
+    var b = text.as_bytes()
+    var n = len(b)
+    var depth = 0
+    var in_quote = Byte(0)
+    var last_as = -1
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if in_quote != Byte(0):
+            if c == in_quote and (i == 0 or b[i - 1] != Byte(ord("\\"))):
+                in_quote = Byte(0)
+            i += 1
+            continue
+        if c == Byte(ord('"')) or c == Byte(ord("'")):
+            in_quote = c
+            i += 1
+            continue
+        if c == Byte(ord("(")) or c == Byte(ord("[")) or c == Byte(ord("{")):
+            depth += 1
+            i += 1
+            continue
+        if c == Byte(ord(")")) or c == Byte(ord("]")) or c == Byte(ord("}")):
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if (
+            depth == 0
+            and i + 3 < n
+            and c == Byte(ord("a"))
+            and b[i + 1] == Byte(ord("s"))
+            and i > 0
+            and (_is_ws_byte_ms(b[i - 1]) or b[i - 1] == Byte(ord(")")))
+            and _is_ws_byte_ms(b[i + 2])
+        ):
+            last_as = i
+        i += 1
+    if last_as > 0:
+        var rhs = _trim_ascii(_slice_str(b, last_as + 2, n))
+        if _is_plain_ident_ms(rhs):
+            return _trim_ascii(_slice_str(b, 0, last_as))
+    return text
