@@ -468,7 +468,14 @@ def _structure_header_tokens(
                 or tk == SyntaxKind.KW_RAISES
             ):
                 stopped_params = True
-            elif tk == SyntaxKind.TOK_IDENT and arena.token_text(th) == "__accesses":
+            elif (
+                param_lists_seen > 0
+                and tk == SyntaxKind.TOK_IDENT
+                and (
+                    arena.token_text(th) == "__accesses"
+                    or arena.token_text(th) == "abi"
+                )
+            ):
                 var pk = i + 1
                 while pk < end_idx and arena.child_kind(tokens[pk]).is_trivia():
                     pk += 1

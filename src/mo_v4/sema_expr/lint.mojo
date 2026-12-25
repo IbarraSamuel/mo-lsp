@@ -1089,6 +1089,7 @@ def _validate_one_import_decorator(
     mut body: TypedBody,
     stmt_kw_off: UInt32 = UInt32(0),
     stmt_kw_len: UInt32 = UInt32(0),
+    has_rename: Bool = False,
 ) -> Bool:
     var emit_syntax = config.enable_lints and config.check_decorator_syntax
     var raw = _node_text(arena, ch)
@@ -1147,7 +1148,36 @@ def _validate_one_import_decorator(
                 )
             return False
         return True
-    if dname != "__doc_inline" and dname.byte_length() > 0:
+    if dname == "__doc_inline":
+        if emit_syntax:
+            var e_s = stmt_kw_off if stmt_kw_len > UInt32(0) else at_off
+            var e_e = (stmt_kw_off + stmt_kw_len) if stmt_kw_len > UInt32(0) else at_end
+            if has_parens or len(args) > 0:
+                _ = body.emit_error(
+                    String("E_DECORATOR"),
+                    String("@__doc_inline does not accept arguments"),
+                    at_off,
+                    at_end,
+                    line_index,
+                )
+            elif is_wildcard:
+                _ = body.emit_error(
+                    String("E_DECORATOR"),
+                    String("@__doc_inline is not supported on wildcard imports"),
+                    e_s,
+                    e_e,
+                    line_index,
+                )
+            elif has_rename:
+                _ = body.emit_error(
+                    String("E_DECORATOR"),
+                    String("@__doc_inline is not supported on renamed imports ('import ... as ...')"),
+                    e_s,
+                    e_e,
+                    line_index,
+                )
+        return False
+    if dname.byte_length() > 0:
         if emit_syntax:
             _ = body.emit_error(
                 String("E_DECORATOR"),
@@ -1168,6 +1198,9 @@ def validate_import_decorators(
     line_index: FileLineIndex,
     config: LintConfig,
     mut body: TypedBody,
+    stmt_kw_off: UInt32 = UInt32(0),
+    stmt_kw_len: UInt32 = UInt32(0),
+    has_rename: Bool = False,
 ) -> Bool:
     """Validate decorators on a `from ... import ...` header. Returns True if `@stable(recursive=True)` is valid."""
     if not hdr_handle.is_node():
@@ -1180,7 +1213,16 @@ def validate_import_decorators(
         var ch_len = arena.child_text_len(ch)
         if arena.child_kind(ch) == SyntaxKind.DECORATOR:
             if _validate_one_import_decorator(
-                arena, ch, off, is_wildcard, line_index, config, body
+                arena,
+                ch,
+                off,
+                is_wildcard,
+                line_index,
+                config,
+                body,
+                stmt_kw_off,
+                stmt_kw_len,
+                has_rename,
             ):
                 has_recursive_stable = True
         off += ch_len
@@ -1197,6 +1239,7 @@ def validate_import_decorator_nodes(
     mut body: TypedBody,
     stmt_kw_off: UInt32 = UInt32(0),
     stmt_kw_len: UInt32 = UInt32(0),
+    has_rename: Bool = False,
 ) -> Bool:
     """Validate sibling `SyntaxKind.DECORATOR` nodes preceding an `IMPORT_STMT`."""
     var has_recursive_stable = False
@@ -1211,6 +1254,7 @@ def validate_import_decorator_nodes(
             body,
             stmt_kw_off,
             stmt_kw_len,
+            has_rename,
         ):
             has_recursive_stable = True
     return has_recursive_stable

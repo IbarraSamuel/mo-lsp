@@ -160,6 +160,9 @@ def match_verify_diagnostics(
         for i, d in enumerate(act_items):
             if used[i]:
                 continue
+            dfile = d.get("file") or ""
+            if target_real and dfile and os.path.realpath(dfile) != target_real:
+                continue
             if d["severity"] != e["severity"]:
                 continue
             if int(d["line"]) != int(e["line"]):

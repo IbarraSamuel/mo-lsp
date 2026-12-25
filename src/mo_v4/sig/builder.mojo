@@ -956,6 +956,25 @@ def _parse_single_entry(
             conv = ArgConvention.VAR
             var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[6:]))
             rest = tmp^
+        elif _starts_with(rest, "out["):
+            conv = ArgConvention.OUT
+            var ob = rest.as_bytes()
+            var odepth = 0
+            var onext = String("")
+            var ofound = False
+            for oi in range(3, len(ob)):
+                if ob[oi] == UInt8(ord("[")):
+                    odepth += 1
+                elif ob[oi] == UInt8(ord("]")):
+                    odepth -= 1
+                    if odepth == 0:
+                        onext = _trim(
+                            StringSpan(unsafe_from_utf8=ob[oi + 1 :])
+                        )
+                        ofound = True
+                        break
+            if ofound:
+                rest = onext^
         elif _starts_with(rest, "out "):
             conv = ArgConvention.OUT
             var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
@@ -1767,6 +1786,23 @@ def _parse_header_effects(
                     rt_end = ri
                     break
                 if (
+                    ri + 4 <= rn
+                    and ri > 0
+                    and not _is_ident_byte(rb[ri - 1])
+                    and StringSpan(unsafe_from_utf8=rb[ri : ri + 4]) == "abi("
+                ):
+                    if seg_is_fn_type:
+                        var end_p = _find_matching_delim_bytes(
+                            rb, ri + 3, UInt8(ord("(")), UInt8(ord(")"))
+                        )
+                        if end_p >= 0 and _has_top_level_arrow_after(
+                            rb, end_p + 1, rn
+                        ):
+                            ri = end_p + 1
+                            continue
+                    rt_end = ri
+                    break
+                if (
                     ri + 6 <= rn
                     and ri > 0
                     and not _is_ident_byte(rb[ri - 1])
@@ -1851,6 +1887,18 @@ def _parse_header_effects(
             continue
         if (
             not prev_ident
+            and ei + 4 <= en
+            and StringSpan(unsafe_from_utf8=eb[ei : ei + 4]) == "abi("
+        ):
+            var end_ap = _find_matching_delim_bytes(
+                eb, ei + 3, UInt8(ord("(")), UInt8(ord(")"))
+            )
+            if end_ap < 0:
+                break
+            ei = end_ap + 1
+            continue
+        if (
+            not prev_ident
             and ei + 6 <= en
             and (ei + 6 == en or not _is_ident_byte(eb[ei + 6]))
             and StringSpan(unsafe_from_utf8=eb[ei : ei + 6]) == "raises"
@@ -1896,6 +1944,13 @@ def _parse_header_effects(
                         and ri + 11 <= en
                         and StringSpan(unsafe_from_utf8=eb[ri : ri + 11])
                         == "__accesses("
+                    ):
+                        break
+                    if (
+                        not prev_r_ident
+                        and ri + 4 <= en
+                        and StringSpan(unsafe_from_utf8=eb[ri : ri + 4])
+                        == "abi("
                     ):
                         break
                     if (
