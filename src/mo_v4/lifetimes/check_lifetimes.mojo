@@ -951,15 +951,27 @@ def check_lifetimes_cfg_with_contracts(
                                     )
 
                 elif op_ref.kind == CoreOpKind.LIT_STORE:
-                    # operands[0] = destination, operands[1] = rhs value (if present)
-                    if len(ops) >= 2 and ops[1].is_valid():
-                        var rhs = ops[1]
-                        var rhs_indet = rhs.raw in value_is_indet
-                        var rhs_path = value_to_path.find(rhs.raw).or_else(
+                    # Two forms:
+                    #  - 2+ operands (or unnamed 1-op): operands[0] = destination, operands[1] = rhs
+                    #  - 1 operand with name_sym set: name_sym = destination, operands[0] = rhs
+                    var is_one_op_named = (
+                        len(ops) == 1 and op_name.byte_length() > 0
+                    )
+                    var rhs_vid = (
+                        ops[1]
+                        if len(ops) >= 2
+                        else (ops[0] if is_one_op_named else ValueId.INVALID)
+                    )
+                    if rhs_vid.is_valid():
+                        var rhs_indet = rhs_vid.raw in value_is_indet
+                        var rhs_path = value_to_path.find(rhs_vid.raw).or_else(
                             String("")
                         )
+                        var rhs_orig = value_to_origin.find(rhs_vid.raw).or_else(
+                            OriginRef.INVALID
+                        )
                         var d_rhs = tracker.check_value_use(
-                            rhs, op_span, rhs_indet
+                            rhs_vid, op_span, rhs_indet
                         )
                         if d_rhs:
                             _append_unique_diag(
@@ -968,26 +980,44 @@ def check_lifetimes_cfg_with_contracts(
                                 next_diag_id,
                                 d_rhs.value().copy(),
                             )
-                        if (
-                            is_final_pass
-                            and fn_contract.has_contract
-                            and rhs_path.byte_length() > 0
-                        ):
-                            var dcr = check_access_contract(
-                                fn_contract,
-                                rhs_path,
-                                AccessKind.READ,
-                                op_span,
-                                rhs_indet,
-                            )
-                            if dcr:
-                                _append_unique_diag(
-                                    diags,
-                                    seen_keys,
-                                    next_diag_id,
-                                    dcr.value().copy(),
+                        if is_final_pass and fn_contract.has_contract:
+                            if rhs_path.byte_length() > 0:
+                                var dcr = check_access_contract(
+                                    fn_contract,
+                                    rhs_path,
+                                    AccessKind.READ,
+                                    op_span,
+                                    rhs_indet,
                                 )
-                    if len(ops) >= 1 and ops[0].is_valid():
+                                if dcr:
+                                    _append_unique_diag(
+                                        diags,
+                                        seen_keys,
+                                        next_diag_id,
+                                        dcr.value().copy(),
+                                    )
+                            if rhs_orig.is_valid():
+                                var dcro = check_access_contract_origin(
+                                    fn_contract,
+                                    table.table,
+                                    rhs_orig,
+                                    rhs_path,
+                                    AccessKind.READ,
+                                    op_span,
+                                    rhs_indet,
+                                )
+                                if dcro:
+                                    _append_unique_diag(
+                                        diags,
+                                        seen_keys,
+                                        next_diag_id,
+                                        dcro.value().copy(),
+                                    )
+                    if (
+                        not is_one_op_named
+                        and len(ops) >= 1
+                        and ops[0].is_valid()
+                    ):
                         var dst = ops[0]
                         var dst_indet = dst.raw in value_is_indet
                         var dst_path = value_to_path.find(dst.raw).or_else(
@@ -1055,14 +1085,62 @@ def check_lifetimes_cfg_with_contracts(
                         ):
                             tracker.redefine_ref(dst_path, dst_indet)
                     elif op_name.byte_length() > 0:
-                        var dst_indet_n = op_name in indet_names
+                        var ra_target = body.get_ref_alias(op_id)
+                        var eff_dst_n = (
+                            ra_target if ra_target.byte_length() > 0 else op_name
+                        )
+                        var dst_indet_n = (
+                            (op_name in indet_names)
+                            or (eff_dst_n in indet_names)
+                        )
+                        if is_final_pass and fn_contract.has_contract:
+                            var dcwn = check_access_contract(
+                                fn_contract,
+                                eff_dst_n,
+                                AccessKind.MUT,
+                                op_span,
+                                dst_indet_n,
+                            )
+                            if dcwn:
+                                _append_unique_diag(
+                                    diags,
+                                    seen_keys,
+                                    next_diag_id,
+                                    dcwn.value().copy(),
+                                )
+                            if op_ref.origin.is_valid():
+                                var dcwno = check_access_contract_origin(
+                                    fn_contract,
+                                    table.table,
+                                    op_ref.origin,
+                                    eff_dst_n,
+                                    AccessKind.MUT,
+                                    op_span,
+                                    dst_indet_n,
+                                )
+                                if dcwno:
+                                    _append_unique_diag(
+                                        diags,
+                                        seen_keys,
+                                        next_diag_id,
+                                        dcwno.value().copy(),
+                                    )
                         tracker.invalidate_on_mutation(
-                            op_name,
+                            eff_dst_n,
                             op_id,
                             op_span,
                             String("reassigned"),
                             dst_indet_n,
                         )
+                        if op_ref.origin.is_valid():
+                            tracker.invalidate_on_origin_mutation(
+                                table.table,
+                                op_ref.origin,
+                                op_id,
+                                op_span,
+                                String("reassigned"),
+                                dst_indet_n,
+                            )
                         if op_name in tracker.name_to_binding:
                             tracker.redefine_ref(op_name, dst_indet_n)
 
@@ -1092,25 +1170,42 @@ def check_lifetimes_cfg_with_contracts(
                             and op_name.byte_length() > 0
                             else op_name
                         )
-                        if (
-                            is_final_pass
-                            and fn_contract.has_contract
-                            and field_path.byte_length() > 0
-                        ):
-                            var dcs = check_access_contract(
-                                fn_contract,
-                                field_path,
-                                AccessKind.MUT,
-                                op_span,
-                                base_indet,
-                            )
-                            if dcs:
-                                _append_unique_diag(
-                                    diags,
-                                    seen_keys,
-                                    next_diag_id,
-                                    dcs.value().copy(),
+                        if is_final_pass and fn_contract.has_contract:
+                            if field_path.byte_length() > 0:
+                                var dcs = check_access_contract(
+                                    fn_contract,
+                                    field_path,
+                                    AccessKind.MUT,
+                                    op_span,
+                                    base_indet,
                                 )
+                                if dcs:
+                                    _append_unique_diag(
+                                        diags,
+                                        seen_keys,
+                                        next_diag_id,
+                                        dcs.value().copy(),
+                                    )
+                            var base_orig = value_to_origin.find(base.raw).or_else(
+                                op_ref.origin
+                            )
+                            if base_orig.is_valid():
+                                var dcso = check_access_contract_origin(
+                                    fn_contract,
+                                    table.table,
+                                    base_orig,
+                                    field_path,
+                                    AccessKind.MUT,
+                                    op_span,
+                                    base_indet,
+                                )
+                                if dcso:
+                                    _append_unique_diag(
+                                        diags,
+                                        seen_keys,
+                                        next_diag_id,
+                                        dcso.value().copy(),
+                                    )
                         if field_path.byte_length() > 0:
                             tracker.invalidate_on_mutation(
                                 field_path,
@@ -1363,6 +1458,34 @@ def check_lifetimes_cfg_with_contracts(
                                             eo_mut = False
                                         elif ovk.is_mutating():
                                             eo_mut = True
+                                # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:3050-3066
+                                if fn_contract.has_contract:
+                                    var eo_req = (
+                                        AccessKind.MUT
+                                        if eo_mut
+                                        else AccessKind.READ
+                                    )
+                                    var eo_lbl = (
+                                        eo.place_label
+                                        if eo.place_label.byte_length() > 0
+                                        else eo.formal_origin_param
+                                    )
+                                    var dceo = check_access_contract_origin(
+                                        fn_contract,
+                                        table.table,
+                                        eo.origin,
+                                        eo_lbl,
+                                        eo_req,
+                                        op_span,
+                                        False,
+                                    )
+                                    if dceo:
+                                        _append_unique_diag(
+                                            diags,
+                                            seen_keys,
+                                            next_diag_id,
+                                            dceo.value().copy(),
+                                        )
                                 _ = excl.check_origin_access_result(
                                     table.table,
                                     eo_arg_idx,

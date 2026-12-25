@@ -673,6 +673,7 @@ struct TypedBody(Copyable, Movable):
     var callee_contracts_text: Dict[String, String]
     var callee_nested_origin_access: Dict[String, UInt8]
     var known_origin_params: Set[String]
+    var param_origin_refs: Dict[String, OriginRef]
     var suppressed_diag_count: Int
     var has_indeterminate: Bool
     var indeterminate_reason: IndeterminateReason
@@ -717,6 +718,7 @@ struct TypedBody(Copyable, Movable):
         self.callee_contracts_text = Dict[String, String]()
         self.callee_nested_origin_access = Dict[String, UInt8]()
         self.known_origin_params = Set[String]()
+        self.param_origin_refs = Dict[String, OriginRef]()
         self.suppressed_diag_count = 0
         self.has_indeterminate = False
         self.indeterminate_reason = IndeterminateReason.NONE

@@ -175,6 +175,15 @@ from mo_v4.sema_expr.lint import (
     check_unavailable_and_error,
     parse_decorators_from_header,
 )
+from mo_v4.sema_expr.origin_checks import (
+    ANY_ORIGIN_CAPTURE_NOTE,
+    canonicalize_type_origin_display,
+    check_same_head_origin_conversion,
+    format_any_origin_capture_warning,
+    parse_capture_list_explicit_names,
+    substitute_generic_call_return,
+    type_contains_any_origin,
+)
 from mo_v4.sema_expr.origin_emit import (
     EmbeddedOriginEntry,
     extract_embedded_origins_from_type,
@@ -336,6 +345,8 @@ struct _ExprVal(Copyable, Movable):
     var receiver_embedded_origins: List[EmbeddedOriginEntry]
     var receiver_is_mut: Bool
     var is_mut_self: Bool
+    var mut_self_arity_mask: UInt32
+    var read_self_arity_mask: UInt32
 
     def __init__(
         out self,
@@ -383,6 +394,8 @@ struct _ExprVal(Copyable, Movable):
         receiver_embedded_origins: List[EmbeddedOriginEntry] = List[EmbeddedOriginEntry](),
         receiver_is_mut: Bool = False,
         is_mut_self: Bool = False,
+        mut_self_arity_mask: UInt32 = UInt32(0),
+        read_self_arity_mask: UInt32 = UInt32(0),
     ):
         self.type_id = type_id
         self.type_name = type_name
@@ -428,6 +441,8 @@ struct _ExprVal(Copyable, Movable):
         self.receiver_embedded_origins = receiver_embedded_origins.copy()
         self.receiver_is_mut = receiver_is_mut
         self.is_mut_self = is_mut_self
+        self.mut_self_arity_mask = mut_self_arity_mask
+        self.read_self_arity_mask = read_self_arity_mask
 
 
     @staticmethod
@@ -526,6 +541,7 @@ struct _FnFrame(Copyable, Movable):
     var try_depth: Int
     var except_depth: Int
     var where_traits: List[Tuple[String, String]]
+    var allow_legacy_any_origin: Bool
 
     def __init__(
         out self,
@@ -541,6 +557,7 @@ struct _FnFrame(Copyable, Movable):
         decl_offset: UInt32 = UInt32(0),
         decl_len: UInt32 = UInt32(0),
         where_traits: List[Tuple[String, String]] = List[Tuple[String, String]](),
+        allow_legacy_any_origin: Bool = False,
     ):
         self.ret_type = ret_type
         self.ret_type_name = ret_type_name
@@ -558,6 +575,7 @@ struct _FnFrame(Copyable, Movable):
         self.try_depth = 0
         self.except_depth = 0
         self.where_traits = where_traits.copy()
+        self.allow_legacy_any_origin = allow_legacy_any_origin
 
 
 
@@ -623,6 +641,12 @@ struct _MemberInfo(Copyable, Movable):
     var alias_target: String
     var decl_id: DeclId
     var is_mut_self: Bool
+    var mut_self_arity_mask: UInt32
+    var read_self_arity_mask: UInt32
+    var self_ref_origin_param: String
+    var method_param_names: List[String]
+    var method_param_is_origin: List[Bool]
+    var method_arg_names: List[String]
 
     def __init__(
         out self,
@@ -637,6 +661,12 @@ struct _MemberInfo(Copyable, Movable):
         alias_target: String = "",
         decl_id: DeclId = DeclId.INVALID,
         is_mut_self: Bool = False,
+        mut_self_arity_mask: UInt32 = UInt32(0),
+        read_self_arity_mask: UInt32 = UInt32(0),
+        self_ref_origin_param: String = "",
+        method_param_names: List[String] = List[String](),
+        method_param_is_origin: List[Bool] = List[Bool](),
+        method_arg_names: List[String] = List[String](),
     ):
         self.type_name = type_name
         self.type_id = type_id
@@ -649,6 +679,12 @@ struct _MemberInfo(Copyable, Movable):
         self.alias_target = alias_target
         self.decl_id = decl_id
         self.is_mut_self = is_mut_self
+        self.mut_self_arity_mask = mut_self_arity_mask
+        self.read_self_arity_mask = read_self_arity_mask
+        self.self_ref_origin_param = self_ref_origin_param
+        self.method_param_names = method_param_names.copy()
+        self.method_param_is_origin = method_param_is_origin.copy()
+        self.method_arg_names = method_arg_names.copy()
 
 
 struct _TypeCtxFrame(Copyable, Movable):
@@ -3507,6 +3543,58 @@ def _extract_header_capture_is_imm(
     return False
 
 
+def _extract_header_capture_list_text(
+    arena: GreenArena, decl_handle: GreenHandle
+) -> Tuple[Bool, String, UInt32, UInt32]:
+    """Extract raw interior text and span of `{...}` capture list on a nested `def` header."""
+    var hdr_opt = _find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_opt:
+        return (False, String(""), UInt32(0), UInt32(0))
+    var toks = List[_FlatTok]()
+    _collect_leaf_non_trivia(arena, hdr_opt.value()[0], hdr_opt.value()[1], toks, True)
+    var n = len(toks)
+    var i = 0
+    while i < n and (
+        toks[i].kind == SyntaxKind.KW_DEF
+        or toks[i].kind == SyntaxKind.KW_FN
+        or toks[i].kind == SyntaxKind.KW_ASYNC
+    ):
+        i += 1
+    if i < n and _is_ident_token_kind(toks[i].kind):
+        i += 1
+    if i < n and toks[i].kind == SyntaxKind.L_BRACKET:
+        var cb = _find_matching_delim(toks, i, n)
+        if cb > i:
+            i = cb + 1
+    if i < n and toks[i].kind == SyntaxKind.L_PAREN:
+        var cp = _find_matching_delim(toks, i, n)
+        if cp > i:
+            i = cp + 1
+    if i < n and toks[i].kind == SyntaxKind.L_BRACE:
+        var cc = _find_matching_delim(toks, i, n)
+        if cc > i:
+            var txt = String("")
+            for j in range(i + 1, cc):
+                if j > i + 1:
+                    txt += " "
+                txt += _node_text(arena, toks[j].handle)
+            return (True, txt^, toks[i].abs_start, toks[cc].abs_end)
+    return (False, String(""), UInt32(0), UInt32(0))
+
+
+def _record_implicit_ao_use(
+    cap_name: String,
+    type_name: String,
+    use_start: UInt32,
+    use_end: UInt32,
+    mut target: List[Tuple[String, String, UInt32, UInt32]],
+):
+    for i in range(len(target)):
+        if target[i][0] == cap_name:
+            return
+    target.append((cap_name, type_name, use_start, use_end))
+
+
 def _build_explicit_param_map(
     params: List[ParamSig], explicit_texts: List[String]
 ) -> Dict[String, String]:
@@ -4624,6 +4712,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var _overlay_init_sigs: Dict[String, List[DeclSignature]]
     var _local_origins: Dict[Int, OriginRef]
     var _local_ref_aliases: Dict[Int, String]
+    var _local_ref_bindings: Set[Int]
     var _local_embedded_origins: Dict[Int, List[EmbeddedOriginEntry]]
     var _local_origin_params: Dict[String, Tuple[OriginRef, Bool]]
     var _local_is_variadic_pack: Set[Int]
@@ -4631,6 +4720,8 @@ struct _BodyChecker(Deinitable, not Movable):
     var _closure_outer_vars: Set[String]
     var _closure_used_outer_vars: List[Tuple[String, OriginRef, List[EmbeddedOriginEntry]]]
     var _closure_derived_interiors: List[Tuple[UInt32, UInt32, String, OriginRef]]
+    var _closure_implicit_ao_uses: List[Tuple[String, String, UInt32, UInt32]]
+    var _closure_explicit_caps: Set[String]
     var _in_nested_closure: Bool
     var _expr_list_elems_pool: List[List[_ExprVal]]
     var _cur_assign_lhs_vid: ValueId
@@ -4749,6 +4840,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._overlay_init_sigs = Dict[String, List[DeclSignature]]()
         self._local_origins = Dict[Int, OriginRef]()
         self._local_ref_aliases = Dict[Int, String]()
+        self._local_ref_bindings = Set[Int]()
         self._local_embedded_origins = Dict[Int, List[EmbeddedOriginEntry]]()
         self._local_origin_params = Dict[String, Tuple[OriginRef, Bool]]()
         self._local_is_variadic_pack = Set[Int]()
@@ -4756,6 +4848,8 @@ struct _BodyChecker(Deinitable, not Movable):
         self._closure_outer_vars = Set[String]()
         self._closure_used_outer_vars = List[Tuple[String, OriginRef, List[EmbeddedOriginEntry]]]()
         self._closure_derived_interiors = List[Tuple[UInt32, UInt32, String, OriginRef]]()
+        self._closure_implicit_ao_uses = List[Tuple[String, String, UInt32, UInt32]]()
+        self._closure_explicit_caps = Set[String]()
         self._in_nested_closure = False
         self._expr_list_elems_pool = List[List[_ExprVal]]()
         self._cur_assign_lhs_vid = ValueId.INVALID
@@ -4882,6 +4976,358 @@ struct _BodyChecker(Deinitable, not Movable):
         if case .some(ref sigs) = self.tables_ptr[].local_init_sigs.find(base_name):
             return sigs.copy()
         return List[DeclSignature]()
+
+    def _emit_any_origin_capture_warning(
+        mut self,
+        cap_name: String,
+        type_name: String,
+        warn_start: UInt32,
+        warn_end: UInt32,
+        note_start: UInt32,
+        note_end: UInt32,
+    ):
+        var ns = note_start
+        var ne = note_end
+        if ne < ns:
+            ne = ns
+        var n_pos = self.line_index_ptr[].line_col(ns)
+        var notes = List[DiagNote]()
+        notes.append(
+            DiagNote(
+                String(ANY_ORIGIN_CAPTURE_NOTE),
+                TextSpan(self.file_path, ns, ne, n_pos[0], n_pos[1]),
+            )
+        )
+        _ = self.body.emit_warning(
+            String("W_ANY_ORIGIN_CAPTURE"),
+            format_any_origin_capture_warning(cap_name, type_name),
+            warn_start,
+            warn_end,
+            self.line_index_ptr[],
+            notes,
+        )
+
+    def _check_any_origin_explicit_caps(
+        mut self,
+        cap_text: String,
+        fn_allow_ao: Bool,
+        diag_start: UInt32,
+        diag_end: UInt32,
+        outer_vars: Set[String],
+        propagate_to_outer: Bool,
+        mut out_explicit: Set[String],
+    ):
+        var names = parse_capture_list_explicit_names(cap_text)
+        var seen = Set[String]()
+        for i in range(len(names)):
+            var nm = names[i]
+            out_explicit.add(nm)
+            if nm in seen:
+                continue
+            seen.add(nm)
+            if len(outer_vars) > 0 and nm not in outer_vars:
+                continue
+            var lidx = self._lookup_local_idx(nm)
+            if lidx < 0 or lidx >= len(self.body.bindings):
+                continue
+            ref lb = self.body.bindings[lidx]
+            if lb.is_comptime or lb.is_type_value:
+                continue
+            var ty_nm = _strip_ref_prefix(lb.type_name)
+            if not type_contains_any_origin(ty_nm):
+                continue
+            if not fn_allow_ao:
+                self._emit_any_origin_capture_warning(
+                    nm, ty_nm, diag_start, diag_end, diag_start, diag_end
+                )
+            if propagate_to_outer:
+                _record_implicit_ao_use(
+                    nm, ty_nm, diag_start, diag_end, self._closure_implicit_ao_uses
+                )
+
+    def _check_lambda_any_origin_caps(
+        mut self,
+        arena: GreenArena,
+        toks: List[_FlatTok],
+        idx: Int,
+        colon_i: Int,
+        lam_start: UInt32,
+        lam_end: UInt32,
+    ):
+        var fn_allow_ao = (
+            self.fn_stack[len(self.fn_stack) - 1].allow_legacy_any_origin
+            if len(self.fn_stack) > 0
+            else False
+        )
+        var cap_txt = String("")
+        var found_cap = False
+        var ti = idx + 1
+        while ti < colon_i:
+            var tk = toks[ti].kind
+            if tk == SyntaxKind.L_BRACE:
+                var cc = _find_matching_delim(toks, ti, colon_i)
+                if cc > ti:
+                    for j in range(ti + 1, cc):
+                        if j > ti + 1:
+                            cap_txt += " "
+                        cap_txt += _node_text(arena, toks[j].handle)
+                    found_cap = True
+                    break
+            elif tk == SyntaxKind.L_PAREN or tk == SyntaxKind.L_BRACKET:
+                var cp = _find_matching_delim(toks, ti, colon_i)
+                if cp > ti:
+                    ti = cp + 1
+                    continue
+            else:
+                var raw_t = _trim(_node_text(arena, toks[ti].handle))
+                if raw_t.byte_length() >= 2 and raw_t.startswith("{") and raw_t.endswith("}"):
+                    var rbs = raw_t.as_bytes()
+                    cap_txt = String(StringSpan(unsafe_from_utf8=rbs[1 : len(rbs) - 1]))
+                    found_cap = True
+                    break
+            ti += 1
+        if not found_cap:
+            return
+        var dummy_exp = Set[String]()
+        var dummy_outer = Set[String]()
+        var prop = self._in_nested_closure
+        if prop:
+            dummy_outer = self._closure_outer_vars.copy()
+        self._check_any_origin_explicit_caps(
+            cap_txt,
+            fn_allow_ao,
+            lam_start,
+            lam_end,
+            dummy_outer,
+            prop,
+            dummy_exp,
+        )
+
+    def _collect_origin_subtype_env(
+        self,
+    ) -> Tuple[Dict[String, String], Set[String], Set[String]]:
+        var ref_aliases = Dict[String, String]()
+        var known_op = Set[String]()
+        var known_rv = Set[String]()
+        for kv in self._local_origin_params.items():
+            known_op.add(kv.key)
+        for bi in range(len(self.body.bindings)):
+            ref b = self.body.bindings[bi]
+            if b.name_str.byte_length() == 0 or b.is_comptime or b.is_type_value:
+                continue
+            if case .some(ro) = self._local_ref_origins.find(bi):
+                var rot = _trim(ro)
+                if rot.byte_length() > 0:
+                    known_rv.add(b.name_str)
+                    ref_aliases[b.name_str] = rot
+                    continue
+            if case .some(ra) = self._local_ref_aliases.find(bi):
+                var rat = _trim(ra)
+                if (
+                    rat.byte_length() > 0
+                    and "." not in rat
+                    and "[" not in rat
+                    and "(" not in rat
+                    and " " not in rat
+                    and "\t" not in rat
+                    and rat != b.name_str
+                ):
+                    known_rv.add(b.name_str)
+                    ref_aliases[b.name_str] = String(t"origin_of({rat})")
+                continue
+            if bi in self._local_ref_bindings:
+                continue
+            known_rv.add(b.name_str)
+        return (ref_aliases^, known_op^, known_rv^)
+
+    def _infer_single_origin_ctor_type(
+        self,
+        type_name: String,
+        operands: List[CallOperand],
+        arg_metas: List[_CallArgMeta],
+    ) -> String:
+        """Infer `Struct[orig]` for single-origin-param structs constructed from `ref[orig]` args."""
+        if "[" in type_name or len(operands) != 1 or len(arg_metas) != 1:
+            return String("")
+        var sparams = self._lookup_struct_params(type_name)
+        if len(sparams) != 1 or not (
+            sparams[0].is_origin or is_origin_type_spec(sparams[0].type_name)
+        ):
+            return String("")
+        var op_nm = arg_metas[0].place_label
+        if op_nm.byte_length() == 0 or "." in op_nm or "[" in op_nm:
+            return String("")
+        var olidx = self._lookup_local_idx(op_nm)
+        if olidx < 0 or olidx >= len(self.body.bindings):
+            return String("")
+        if self.body.bindings[olidx].is_comptime:
+            return String("")
+        var isigs = self._lookup_init_sigs(type_name)
+        var onm = sparams[0].name
+        var matches_ref_origin = False
+        for si in range(len(isigs)):
+            ref isig = isigs[si]
+            var pos_args = List[ArgSig]()
+            for ai in range(len(isig.args)):
+                if isig.args[ai].name == "self" or isig.args[ai].is_synthetic:
+                    continue
+                pos_args.append(isig.args[ai].copy())
+            if len(pos_args) != 1:
+                continue
+            var c = pos_args[0].convention
+            if (
+                c == ArgConvention.REF
+                or c == ArgConvention.IMM_REF
+                or c == ArgConvention.MUT_REF
+                or pos_args[0].type_name.startswith("ref[")
+            ):
+                var tname_a = pos_args[0].type_name
+                if (
+                    onm in tname_a
+                    or String(t"Self.{onm}") in tname_a
+                    or c == ArgConvention.REF
+                ):
+                    matches_ref_origin = True
+                    break
+        if not matches_ref_origin:
+            return String("")
+        var inf_orig = String(t"origin_of({op_nm})")
+        if case .some(ro) = self._local_ref_origins.find(olidx):
+            var rot = _trim(ro)
+            if rot.byte_length() > 0:
+                inf_orig = rot
+        return String(t"{type_name}[{inf_orig}]")
+
+    def _collect_call_arg_types_and_indet(
+        self, operands: List[CallOperand], arg_metas: List[_CallArgMeta]
+    ) -> Tuple[List[String], List[Bool], List[String], Bool]:
+        var tnames = List[String](capacity=len(operands))
+        var indets = List[Bool](capacity=len(operands))
+        var names = List[String](capacity=len(operands))
+        var has_star = False
+        for i in range(len(operands)):
+            if operands[i].is_starred or operands[i].is_double_starred:
+                has_star = True
+            names.append(operands[i].name_str)
+            if i < len(arg_metas) and arg_metas[i].type_name.byte_length() > 0:
+                tnames.append(arg_metas[i].type_name)
+            elif operands[i].type_id.is_valid():
+                tnames.append(
+                    self.body.ir.types.format_type(
+                        operands[i].type_id, self.body.ir.strings
+                    )
+                )
+            else:
+                tnames.append(String(""))
+            indets.append(not operands[i].type_id.is_valid() and (
+                i >= len(arg_metas) or arg_metas[i].type_name.byte_length() == 0
+            ))
+        return (tnames^, indets^, names^, has_star)
+
+    def _lookup_trait_bound_method(
+        mut self,
+        owner_type_name: String,
+        attr_name: String,
+        base: _ExprVal,
+        attr_end: UInt32,
+    ) -> Optional[_ExprVal]:
+        """Resolve method lookup on a trait-bounded generic type param `T: Trait`."""
+        var t_lidx = self._lookup_local_idx(owner_type_name)
+        if t_lidx < 0 or t_lidx >= len(self.body.bindings):
+            return None
+        ref tb = self.body.bindings[t_lidx]
+        if not tb.is_param or not tb.is_comptime or tb.type_name.byte_length() == 0:
+            return None
+        var trait_nm = _strip_type_params(tb.type_name)
+        var minfo_opt: Optional[_MemberInfo] = None
+        var found_ov = False
+        if len(self._overlay_struct_members) > 0:
+            if case .some(ref mems) = self._overlay_struct_members.find(trait_nm):
+                found_ov = True
+                if case .some(ref info) = mems.find(attr_name):
+                    minfo_opt = Optional(info.copy())
+        if not found_ov:
+            if case .some(ref mems) = self.tables_ptr[].local_struct_members.find(trait_nm):
+                if case .some(ref info) = mems.find(attr_name):
+                    minfo_opt = Optional(info.copy())
+        if not minfo_opt:
+            return None
+        var info = minfo_opt.value().copy()
+        if not info.is_method:
+            return None
+        var out_name = info.type_name
+        var recv_ref_orig = String("")
+        if base.place_var_name.byte_length() > 0:
+            var rlidx = self._lookup_local_idx(base.place_var_name)
+            if rlidx >= 0:
+                if case .some(ro) = self._local_ref_origins.find(rlidx):
+                    recv_ref_orig = _trim(ro)
+        if out_name.startswith("Self.") and "[" in out_name:
+            var syn_params = List[ParamSig]()
+            var syn_args = List[ArgSig]()
+            for mpi in range(len(info.method_param_names)):
+                var pnm = info.method_param_names[mpi]
+                var p_is_orig = (
+                    info.method_param_is_origin[mpi]
+                    if mpi < len(info.method_param_is_origin)
+                    else False
+                )
+                syn_params.append(
+                    ParamSig(
+                        pnm,
+                        String("ImmOrigin") if p_is_orig else String(""),
+                        is_origin=p_is_orig,
+                    )
+                )
+            if info.self_ref_origin_param.byte_length() > 0:
+                syn_args.append(
+                    ArgSig(
+                        String("self"),
+                        String("Self"),
+                        convention=ArgConvention.REF,
+                        ref_prefix=String(t"[{info.self_ref_origin_param}] "),
+                    )
+                )
+            for mai in range(len(info.method_arg_names)):
+                var anm = info.method_arg_names[mai]
+                if anm.byte_length() > 0 and anm != "self":
+                    syn_args.append(ArgSig(anm, String("")))
+            var sub = substitute_generic_call_return(
+                out_name,
+                syn_params,
+                syn_args,
+                List[String](),
+                List[Bool](),
+                True,
+                owner_type_name,
+                base.place_var_name,
+                recv_ref_orig,
+            )
+            if sub[0]:
+                out_name = sub[1]
+        var mty = _intern_type_for_name(self.body, out_name, info.decl_id)
+        return Optional(
+            _ExprVal(
+                type_id=mty,
+                type_name=out_name,
+                decl_id=info.decl_id,
+                is_indeterminate=False,
+                abs_start=base.abs_start,
+                abs_end=attr_end,
+                is_callable_fn=True,
+                is_method=True,
+                is_bound_method=not base.is_type_value and not info.is_static_method,
+                receiver_value_id=base.value_id,
+                receiver_name=base.place_var_name,
+                is_deinit_method=info.is_deinit_method,
+                receiver_origin=base.origin,
+                receiver_place_path=base.place_full_path,
+                receiver_is_mut=base.is_mut,
+                is_mut_self=info.is_mut_self,
+                mut_self_arity_mask=info.mut_self_arity_mask,
+                read_self_arity_mask=info.read_self_arity_mask,
+            )
+        )
 
     def _is_init_arg_guaranteed_read(
         self, base_name: String, arg_pos: Int, kw_name: String
@@ -7231,6 +7677,12 @@ struct _BodyChecker(Deinitable, not Movable):
                     attr_end,
                 )
         if base.is_indeterminate:
+            var tb_owner = _strip_type_params(base.type_name)
+            if tb_owner.byte_length() > 0 and not base.is_type_value:
+                if case .some(tb_hit) = self._lookup_trait_bound_method(
+                    tb_owner, attr_name, base, attr_end
+                ):
+                    return tb_hit.copy()
             return _ExprVal.indet_val(
                 base.indeterminate_reason, base.abs_start, attr_end
             )
@@ -7731,6 +8183,8 @@ struct _BodyChecker(Deinitable, not Movable):
                     receiver_embedded_origins=base.embedded_origins,
                     receiver_is_mut=base.is_mut,
                     is_mut_self=info.is_mut_self,
+                    mut_self_arity_mask=info.mut_self_arity_mask,
+                    read_self_arity_mask=info.read_self_arity_mask,
                 )
             if case .some(next_owner) = self._lookup_local_alias(cur_owner):
                 if next_owner == cur_owner:
@@ -7838,6 +8292,8 @@ struct _BodyChecker(Deinitable, not Movable):
                         receiver_embedded_origins=base.embedded_origins,
                         receiver_is_mut=base.is_mut,
                         is_mut_self=info.is_mut_self,
+                        mut_self_arity_mask=info.mut_self_arity_mask,
+                        read_self_arity_mask=info.read_self_arity_mask,
                     )
 
         # Check enclosing `enum` / `union` variants.
@@ -7989,6 +8445,8 @@ struct _BodyChecker(Deinitable, not Movable):
                                 is_method=info.is_method,
                                 is_bound_method=info.is_method and not base.is_type_value,
                                 is_mut_self=info.is_mut_self,
+                                mut_self_arity_mask=info.mut_self_arity_mask,
+                                read_self_arity_mask=info.read_self_arity_mask,
                             )
                     mem_idx = self._lookup_member_cached_idx(ctx, eff_owner_decl, attr_name)
                     if self.tables_ptr[].member_entries[mem_idx].is_indeterminate():
@@ -10985,6 +11443,33 @@ struct _BodyChecker(Deinitable, not Movable):
         if dst_chk != dst_disp:
             dst_ty_chk = _intern_type_for_name(self.body, dst_chk)
 
+        # Same-head origin argument subtyping (e.g. `View[origin_of(x)]` -> `View[ImmUntrackedOrigin]`,
+        # `T.IteratorType[origin_of(iterable)]` -> `T.IteratorType[b]`, widening `a` -> `origin_of(a, b)`).
+        if (
+            "[" in src_chk
+            and "[" in dst_chk
+            and _strip_type_params(src_chk) == _strip_type_params(dst_chk)
+            and _norm_type_ws(src_chk) != _norm_type_ws(dst_chk)
+        ):
+            var oenv = self._collect_origin_subtype_env()
+            var ocmp = check_same_head_origin_conversion(
+                src_chk, dst_chk, oenv[0], oenv[1], oenv[2]
+            )
+            if ocmp == 1:
+                return val.copy()
+            if ocmp == -1:
+                var disp_src = canonicalize_type_origin_display(
+                    src_disp, oenv[0], oenv[1]
+                )
+                var msg_o = format_implicit_convert_error(disp_src, dst_disp)
+                var did_o = self._emit_error(
+                    String("E_IMPLICIT_CONVERT"), msg_o, err_start, err_end
+                )
+                self.body.ir.error_provenance.record_node(
+                    NodeId(self.body.alloc_node_id()), did_o
+                )
+                return _ExprVal.error_val(err_start, err_end)
+
         var caller_bounds = (
             self._collect_caller_param_bounds()
             if dest.expected_decl.is_valid()
@@ -11287,6 +11772,14 @@ struct _BodyChecker(Deinitable, not Movable):
                 )
             var ret_ty = callee.type_id
             var ret_name = callee.type_name
+            var inf_ctor_ty = self._infer_single_origin_ctor_type(
+                callee.type_name, operands, arg_metas
+            )
+            if inf_ctor_ty.byte_length() > 0:
+                ret_name = inf_ctor_ty
+                ret_ty = _intern_type_for_name(
+                    self.body, ret_name, callee.decl_id
+                )
             call_op.type_id = ret_ty
             var res_tys = List[TypeId]()
             if ret_ty.is_valid():
@@ -11705,6 +12198,15 @@ struct _BodyChecker(Deinitable, not Movable):
         var selected_raises_type = String("")
         var selected_sig_idx = -1
 
+        if len(candidates) == 0 and callee.is_bound_method and not callee.is_indeterminate and not any_error_arg and not any_indet_arg and callee.receiver_name.byte_length() > 0 and "[" in callee.type_name and "." in callee.type_name and not callee.type_name.startswith("Self."):
+            var rlidx_tb = self._lookup_local_idx(callee.receiver_name)
+            if rlidx_tb >= 0 and rlidx_tb < len(self.body.bindings):
+                var rty_tb = _strip_type_params(self.body.bindings[rlidx_tb].type_name)
+                if rty_tb.byte_length() > 0 and callee.type_name.startswith(String(t"{rty_tb}.")):
+                    ret_name = _strip_ref_prefix(callee.type_name)
+                    ret_ty = _intern_type_for_name(self.body, ret_name)
+                    ret_indet = False
+
         if len(candidates) > 0 and not any_error_arg and not any_indet_arg:
             var c_pos = self.line_index_ptr[].line_col(callee.abs_start)
             var call_span = TextSpan(
@@ -11862,7 +12364,37 @@ struct _BodyChecker(Deinitable, not Movable):
                                         )
                                     )
                                 ):
-                                    ret_indet = True
+                                    var sub_done_1 = False
+                                    if is_gen_ret or ret_name.startswith("Self."):
+                                        var arg_ti_1 = self._collect_call_arg_types_and_indet(operands, arg_metas)
+                                        var r_ty_1 = String("")
+                                        var r_ro_1 = String("")
+                                        if callee.receiver_name.byte_length() > 0:
+                                            var rl1 = self._lookup_local_idx(callee.receiver_name)
+                                            if rl1 >= 0 and rl1 < len(self.body.bindings):
+                                                r_ty_1 = self.body.bindings[rl1].type_name
+                                                if case .some(ro1) = self._local_ref_origins.find(rl1):
+                                                    r_ro_1 = _trim(ro1)
+                                        var sub_r1 = substitute_generic_call_return(
+                                            ret_name,
+                                            ws.params,
+                                            ws.args,
+                                            arg_ti_1[0],
+                                            arg_ti_1[1],
+                                            callee.is_bound_method,
+                                            r_ty_1,
+                                            callee.receiver_name,
+                                            r_ro_1,
+                                            arg_ti_1[2],
+                                            arg_ti_1[3],
+                                        )
+                                        if sub_r1[0] and not sub_r1[1].startswith("Self."):
+                                            ret_name = sub_r1[1]
+                                            ret_ty = _intern_type_for_name(self.body, ret_name)
+                                            ret_indet = False
+                                            sub_done_1 = True
+                                    if not sub_done_1:
+                                        ret_indet = True
                                 else:
                                     # Never reuse `ws.return_type_id` from a foreign `FrozenBaseImage`
                                     # type store inside `self.body.ir.types`!
@@ -12070,6 +12602,34 @@ struct _BodyChecker(Deinitable, not Movable):
                     _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
                     self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                     return _ExprVal.error_val(callee.abs_start, call_end)
+            elif (
+                ores.kind == OverloadResolutionKind.INDETERMINATE
+                and len(candidates) == 1
+            ):
+                ref ws_i = candidates[0].signature
+                var r_i = _strip_ref_prefix(ws_i.return_type)
+                if r_i.byte_length() > 0:
+                    var arg_ti_i = self._collect_call_arg_types_and_indet(
+                        operands, arg_metas
+                    )
+                    var sub_i = substitute_generic_call_return(
+                        r_i,
+                        ws_i.params,
+                        ws_i.args,
+                        arg_ti_i[0],
+                        arg_ti_i[1],
+                        callee.is_bound_method,
+                        String(""),
+                        callee.receiver_name,
+                        String(""),
+                        arg_ti_i[2],
+                        arg_ti_i[3],
+                    )
+                    if sub_i[0] and not sub_i[1].startswith("Self."):
+                        ret_name = sub_i[1]
+                        ret_ty = _intern_type_for_name(self.body, ret_name)
+                        ret_indet = False
+                        selected_sig_idx = 0
             elif ores.kind == OverloadResolutionKind.AMBIGUOUS:
                 if used_local_sigs and len(ores.diags) > 0:
                     for di in range(len(ores.diags)):
@@ -12253,7 +12813,37 @@ struct _BodyChecker(Deinitable, not Movable):
                         and ("Tuple[(" in ret_name or ", TypeList]" in ret_name)
                     )
                 ):
-                    ret_indet = True
+                    var sub_done_2 = False
+                    if is_gen_ret or ret_name.startswith("Self."):
+                        var arg_ti_2 = self._collect_call_arg_types_and_indet(operands, arg_metas)
+                        var r_ty_2 = String("")
+                        var r_ro_2 = String("")
+                        if callee.receiver_name.byte_length() > 0:
+                            var rl2 = self._lookup_local_idx(callee.receiver_name)
+                            if rl2 >= 0 and rl2 < len(self.body.bindings):
+                                r_ty_2 = self.body.bindings[rl2].type_name
+                                if case .some(ro2) = self._local_ref_origins.find(rl2):
+                                    r_ro_2 = _trim(ro2)
+                        var sub_r2 = substitute_generic_call_return(
+                            ret_name,
+                            ws.params,
+                            ws.args,
+                            arg_ti_2[0],
+                            arg_ti_2[1],
+                            callee.is_bound_method,
+                            r_ty_2,
+                            callee.receiver_name,
+                            r_ro_2,
+                            arg_ti_2[2],
+                            arg_ti_2[3],
+                        )
+                        if sub_r2[0] and not sub_r2[1].startswith("Self."):
+                            ret_name = sub_r2[1]
+                            ret_ty = _intern_type_for_name(self.body, ret_name)
+                            ret_indet = False
+                            sub_done_2 = True
+                    if not sub_done_2:
+                        ret_indet = True
                 else:
                     ret_ty = (
                         ws.return_type_id
@@ -12620,6 +13210,16 @@ struct _BodyChecker(Deinitable, not Movable):
                             all_mut = False
                             break
                 if saw_self and all_mut:
+                    self_is_mut_call = True
+            elif callee.mut_self_arity_mask != UInt32(0) or callee.read_self_arity_mask != UInt32(0):
+                var call_arity = len(operands)
+                if call_arity < 32:
+                    var abit = UInt32(1) << UInt32(call_arity)
+                    if (callee.mut_self_arity_mask & abit) != UInt32(0) and (
+                        callee.read_self_arity_mask & abit
+                    ) == UInt32(0):
+                        self_is_mut_call = True
+                elif callee.is_mut_self:
                     self_is_mut_call = True
             elif callee.is_mut_self:
                 self_is_mut_call = True
@@ -13344,6 +13944,14 @@ struct _BodyChecker(Deinitable, not Movable):
                         lb_emb = self._extract_value_embedded_origins(lb_ty_name)
                     if self._in_nested_closure and name in self._closure_outer_vars:
                         self._closure_used_outer_vars.append((name, lb_orig, lb_emb.copy()))
+                        if name not in self._closure_explicit_caps and type_contains_any_origin(lb_ty_name):
+                            _record_implicit_ao_use(
+                                name,
+                                _strip_ref_prefix(lb_ty_name),
+                                a_s,
+                                a_e,
+                                self._closure_implicit_ao_uses,
+                            )
                 var op = CoreOp.make(
                     ref_op_k,
                     type_id=lb_ty,
@@ -14934,6 +15542,19 @@ struct _BodyChecker(Deinitable, not Movable):
                         )
                     )
                     var lam_end_abs = self._frame_tok(root_toks, tid, e - 1).abs_end
+                    if colon_i >= 0:
+                        var lam_hdr_end = self._frame_tok(root_toks, tid, colon_i).abs_end
+                        if tid < 0:
+                            self._check_lambda_any_origin_caps(
+                                arena, root_toks, idx, colon_i, a_s, lam_hdr_end
+                            )
+                        else:
+                            var hdr_cap_slice = self._copy_frame_slice(
+                                root_toks, tid, idx, colon_i
+                            )
+                            self._check_lambda_any_origin_caps(
+                                arena, hdr_cap_slice, 0, len(hdr_cap_slice), a_s, lam_hdr_end
+                            )
                     self._push_scope()
                     if colon_i >= 0:
                         if tid < 0:
@@ -18179,7 +18800,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                     has_rhs,
                                 )
                             )
-                    if self._is_at_body_root() or dmode == BODY_DESTROY_LINEAR:
+                    if (self._is_at_body_root() or dmode == BODY_DESTROY_LINEAR) and not is_ref:
                         self.body.var_metas.append(
                             BodyVarMeta(
                                 name=bind_name_str,
@@ -18228,6 +18849,8 @@ struct _BodyChecker(Deinitable, not Movable):
             var pending_ref_alias = String("")
             if not is_ct and bind_name_str.byte_length() > 0 and bind_name_str != "_":
                 var b_lidx = self._lookup_local_idx(bind_name_str)
+                if is_ref and b_lidx >= 0:
+                    self._local_ref_bindings.add(b_lidx)
                 if is_ref and has_rhs:
                     if rhs_val.origin.is_valid():
                         alloca_orig = rhs_val.origin
@@ -18431,7 +19054,13 @@ struct _BodyChecker(Deinitable, not Movable):
                             lops,
                         )
                         consumed_xfer = True
-                    elif rhs_val.is_owned_interior and rhs_val.value_id.is_valid():
+                    elif (
+                        (
+                            rhs_val.is_owned_interior
+                            or self.body.access_contract_text.byte_length() > 0
+                        )
+                        and rhs_val.value_id.is_valid()
+                    ):
                         var lops = List[ValueId]()
                         lops.append(rhs_val.value_id)
                         _ = self._emit_body_op(
@@ -21023,7 +21652,7 @@ struct _BodyChecker(Deinitable, not Movable):
             else:
                 self._overlay_ref_param_origins[rkey] = kv.value
         var hdr_acc_txt = _extract_header_accesses(arena, decl_handle)
-        if hdr_acc_txt.byte_length() > 0:
+        if hdr_acc_txt.byte_length() > 0 and add_to_local_fn_sigs:
             if self._mutate_tables:
                 self.tables_ptr[].local_access_contracts[sig.name] = hdr_acc_txt
             else:
@@ -21418,6 +22047,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         var is_deinit_self = False
                         var is_mut_self = False
                         var has_self_arg = False
+                        var self_ref_orig_param = String("")
                         for mai in range(len(ms.args)):
                             if ms.args[mai].name == "self":
                                 has_self_arg = True
@@ -21428,7 +22058,56 @@ struct _BodyChecker(Deinitable, not Movable):
                                     or ms.args[mai].convention == ArgConvention.MUT_REF
                                 ):
                                     is_mut_self = True
+                                elif ms.args[mai].convention == ArgConvention.REF:
+                                    var m_ref_origs = _extract_header_ref_origins(arena, ch)
+                                    if case .some(sro) = m_ref_origs.find(String("self")):
+                                        var sro_key = _trim(sro)
+                                        var sro_ty = sro
+                                        for mpi in range(len(ms.params)):
+                                            if ms.params[mpi].name == sro_key:
+                                                sro_ty = ms.params[mpi].type_name
+                                                if (
+                                                    ms.params[mpi].is_origin
+                                                    or is_origin_type_spec(sro_ty)
+                                                ):
+                                                    self_ref_orig_param = sro_key
+                                                break
+                                        if resolve_ref_param_mutability(
+                                            sro_ty, ms.params, Dict[String, Bool]()
+                                        ) == 1 or _is_mutable_origin_expr(sro_ty):
+                                            is_mut_self = True
                                 break
+                        var method_param_names = List[String]()
+                        var method_param_is_origin = List[Bool]()
+                        var method_arg_names = List[String]()
+                        var _rt_trim = _trim(ms.return_type)
+                        if _rt_trim.startswith("Self.") and "[" in _rt_trim:
+                            for mpi in range(len(ms.params)):
+                                var m_pnm = ms.params[mpi].name
+                                if m_pnm.byte_length() > 0:
+                                    method_param_names.append(m_pnm)
+                                    method_param_is_origin.append(
+                                        ms.params[mpi].is_origin
+                                        or is_origin_type_spec(
+                                            ms.params[mpi].type_name
+                                        )
+                                    )
+                            for gi in range(len(gparams)):
+                                var gp_nm = gparams[gi][0]
+                                if gp_nm.byte_length() == 0:
+                                    continue
+                                var gp_seen = False
+                                for mpi in range(len(method_param_names)):
+                                    if method_param_names[mpi] == gp_nm:
+                                        gp_seen = True
+                                        break
+                                if not gp_seen:
+                                    method_param_names.append(gp_nm)
+                                    method_param_is_origin.append(False)
+                            for mai in range(len(ms.args)):
+                                var m_anm = ms.args[mai].name
+                                if m_anm.byte_length() > 0 and m_anm != "self":
+                                    method_arg_names.append(m_anm)
                         if ms.name == "__init__":
                             init_sigs.append(ms.copy())
                         if ms.name == "__deinit__":
@@ -21461,6 +22140,38 @@ struct _BodyChecker(Deinitable, not Movable):
                                 life_info.deinit_method_hints.append(
                                     DeinitMethodHint(ms.name, has_extra, m_off, m_len)
                                 )
+                        var prev_mut_mask = UInt32(0)
+                        var prev_read_mask = UInt32(0)
+                        if case .some(ref prev_mi) = mem_map.find(ms.name):
+                            prev_mut_mask = prev_mi.mut_self_arity_mask
+                            prev_read_mask = prev_mi.read_self_arity_mask
+                        if has_self_arg:
+                            var ns_arity = 0
+                            for _mai in range(len(ms.args)):
+                                ref _ma = ms.args[_mai]
+                                if (
+                                    _ma.name == "self"
+                                    or _ma.is_self
+                                    or _ma.is_synthetic
+                                    or _ma.passing_kind == PassingKind.IMPLICIT
+                                    or (
+                                        _ma.convention == ArgConvention.OUT
+                                        and _ma.name != "self"
+                                    )
+                                ):
+                                    continue
+                                ns_arity += 1
+                            if ns_arity >= 0 and ns_arity < 32:
+                                var abit = UInt32(1) << UInt32(ns_arity)
+                                if is_mut_self:
+                                    prev_mut_mask |= abit
+                                else:
+                                    prev_read_mask |= abit
+                        var merged_mut_self = (
+                            (prev_mut_mask != UInt32(0) and prev_read_mask == UInt32(0))
+                            if (prev_mut_mask != UInt32(0) or prev_read_mask != UInt32(0))
+                            else is_mut_self
+                        )
                         mem_map[ms.name] = _MemberInfo(
                             type_name=ms.return_type,
                             type_id=TypeId.INVALID,
@@ -21470,7 +22181,13 @@ struct _BodyChecker(Deinitable, not Movable):
                             is_method=True,
                             is_deinit_method=is_deinit_self,
                             is_static_method=not has_self_arg,
-                            is_mut_self=is_mut_self,
+                            is_mut_self=merged_mut_self,
+                            mut_self_arity_mask=prev_mut_mask,
+                            read_self_arity_mask=prev_read_mask,
+                            self_ref_origin_param=self_ref_orig_param,
+                            method_param_names=method_param_names,
+                            method_param_is_origin=method_param_is_origin,
+                            method_arg_names=method_arg_names,
                         )
                 elif (
                     ck == SyntaxKind.DECL_STRUCT
@@ -22043,6 +22760,16 @@ struct _BodyChecker(Deinitable, not Movable):
         var saved_cl_outer = self._closure_outer_vars.copy()
         var saved_cl_used = self._closure_used_outer_vars.copy()
         var saved_cl_derived = self._closure_derived_interiors.copy()
+        var saved_cl_implicit_ao = self._closure_implicit_ao_uses.copy()
+        var saved_cl_explicit_caps = self._closure_explicit_caps.copy()
+        var parent_allow_ao = (
+            self.fn_stack[len(self.fn_stack) - 1].allow_legacy_any_origin
+            if len(self.fn_stack) > 0
+            else False
+        )
+        var fn_allow_ao = parent_allow_ao or _has_decorator_substr(
+            arena, decl_handle, "__allow_legacy_any_origin_fields"
+        )
         var cl_is_imm = False
         if not is_top_body_root:
             self._in_nested_closure = True
@@ -22052,7 +22779,28 @@ struct _BodyChecker(Deinitable, not Movable):
                     self._closure_outer_vars.add(kv.key)
             self._closure_used_outer_vars = List[Tuple[String, OriginRef, List[EmbeddedOriginEntry]]]()
             self._closure_derived_interiors = List[Tuple[UInt32, UInt32, String, OriginRef]]()
+            self._closure_implicit_ao_uses = List[Tuple[String, String, UInt32, UInt32]]()
+            self._closure_explicit_caps = Set[String]()
             cl_is_imm = _extract_header_capture_is_imm(arena, decl_handle)
+            var cap_info = _extract_header_capture_list_text(arena, decl_handle)
+            if cap_info[0]:
+                # Restore temporarily so outer-propagation lands in enclosing closure list.
+                var cur_outer = self._closure_outer_vars.copy()
+                var cur_explicit = Set[String]()
+                var cur_implicit = List[Tuple[String, String, UInt32, UInt32]]()
+                self._closure_implicit_ao_uses = saved_cl_implicit_ao.copy()
+                self._check_any_origin_explicit_caps(
+                    cap_info[1],
+                    fn_allow_ao,
+                    fn_name_start,
+                    fn_name_end,
+                    cur_outer,
+                    saved_in_closure,
+                    cur_explicit,
+                )
+                saved_cl_implicit_ao = self._closure_implicit_ao_uses.copy()
+                self._closure_implicit_ao_uses = cur_implicit^
+                self._closure_explicit_caps = cur_explicit^
         self._has_mlir_op = False
         self._fn_has_comptime_intrinsic = False
         self._push_scope()
@@ -22069,6 +22817,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 decl_offset=abs_off,
                 decl_len=arena.child_text_len(decl_handle),
                 where_traits=_extract_header_where_traits(arena, decl_handle),
+                allow_legacy_any_origin=fn_allow_ao,
             )
         )
 
@@ -22383,6 +23132,9 @@ struct _BodyChecker(Deinitable, not Movable):
             var acc_txt = _extract_header_accesses(arena, decl_handle)
             if acc_txt.byte_length() > 0:
                 self.body.access_contract_text = acc_txt^
+                for kv in self._local_origin_params.items():
+                    if kv.value[0].is_valid():
+                        self.body.param_origin_refs[kv.key] = kv.value[0]
 
         if (
             is_top_body_root
@@ -22499,6 +23251,23 @@ struct _BodyChecker(Deinitable, not Movable):
 
         if not is_top_body_root:
             self._check_closure_interior_conflicts()
+            for aoi in range(len(self._closure_implicit_ao_uses)):
+                var ao_nm = self._closure_implicit_ao_uses[aoi][0]
+                var ao_ty = self._closure_implicit_ao_uses[aoi][1]
+                var ao_s = self._closure_implicit_ao_uses[aoi][2]
+                var ao_e = self._closure_implicit_ao_uses[aoi][3]
+                if not fn_allow_ao:
+                    self._emit_any_origin_capture_warning(
+                        ao_nm, ao_ty, ao_s, ao_e, fn_name_start, fn_name_end
+                    )
+                if (
+                    saved_in_closure
+                    and ao_nm in saved_cl_outer
+                    and ao_nm not in saved_cl_explicit_caps
+                ):
+                    _record_implicit_ao_use(
+                        ao_nm, ao_ty, ao_s, ao_e, saved_cl_implicit_ao
+                    )
             if fn_name.byte_length() > 0 and len(self._closure_used_outer_vars) > 0:
                 var caps = List[CallEmbeddedOrigin]()
                 var seen_caps = Set[String]()
@@ -22548,6 +23317,8 @@ struct _BodyChecker(Deinitable, not Movable):
         self._closure_outer_vars = saved_cl_outer^
         self._closure_used_outer_vars = saved_cl_used^
         self._closure_derived_interiors = saved_cl_derived^
+        self._closure_implicit_ao_uses = saved_cl_implicit_ao^
+        self._closure_explicit_caps = saved_cl_explicit_caps^
         self._has_mlir_op = saved_has_mlir
         self._fn_has_comptime_intrinsic = saved_has_ct_intr
         _ = self.fn_stack.pop()

@@ -252,18 +252,45 @@ def _cmp_diag(a: Diagnostic, b: Diagnostic) -> Int:
     c = _cmp_str(a.code, b.code)
     if c != 0:
         return c
-    return _cmp_str(a.message, b.message)
+    c = _cmp_str(a.message, b.message)
+    if c != 0:
+        return c
+    var a_has_note = 0 if len(a.notes) > 0 else 1
+    var b_has_note = 0 if len(b.notes) > 0 else 1
+    if a_has_note != b_has_note:
+        return -1 if a_has_note < b_has_note else 1
+    if a_has_note == 0:
+        c = _cmp_str(a.notes[0].span.file_path, b.notes[0].span.file_path)
+        if c != 0:
+            return c
+        if a.notes[0].span.line != b.notes[0].span.line:
+            return -1 if a.notes[0].span.line < b.notes[0].span.line else 1
+        if a.notes[0].span.col != b.notes[0].span.col:
+            return -1 if a.notes[0].span.col < b.notes[0].span.col else 1
+    return 0
 
 
 def _same_dedup_key(a: Diagnostic, b: Diagnostic) -> Bool:
-    return (
-        a.span.file_path == b.span.file_path
-        and a.span.line == b.span.line
-        and a.span.col == b.span.col
-        and a.severity == b.severity
-        and a.code == b.code
-        and a.message == b.message
-    )
+    if (
+        a.span.file_path != b.span.file_path
+        or a.span.line != b.span.line
+        or a.span.col != b.span.col
+        or a.severity != b.severity
+        or a.code != b.code
+        or a.message != b.message
+    ):
+        return False
+    if (
+        len(a.notes) > 0
+        and len(b.notes) > 0
+        and (
+            a.notes[0].span.file_path != b.notes[0].span.file_path
+            or a.notes[0].span.line != b.notes[0].span.line
+            or a.notes[0].span.col != b.notes[0].span.col
+        )
+    ):
+        return False
+    return True
 
 
 def _sort_indices(records: List[Diagnostic], mut indices: List[Int]):

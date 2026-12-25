@@ -44,6 +44,7 @@ from mo_v4.lifetimes import (
     check_body_lifetimes,
     check_match_exhaustiveness,
     parse_accesses_contract,
+    resolve_contract_origins,
 )
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
@@ -1150,6 +1151,8 @@ def _run_bodies_and_lifetimes(
                     a_lc[1],
                 ),
             )
+            if len(body.param_origin_refs) > 0:
+                resolve_contract_origins(fn_contract, body.param_origin_refs)
         var callee_contracts = Dict[String, AccessContract]()
         if len(body.callee_contracts_text) > 0 or len(body.callee_nested_origin_access) > 0:
             var cc_lc = line_idx.line_col(body.anchor_offset)

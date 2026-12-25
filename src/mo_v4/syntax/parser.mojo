@@ -460,12 +460,20 @@ def _structure_header_tokens(
     while i < end_idx:
         var th = tokens[i]
         var tk = arena.child_kind(th)
-        if (
-            in_params_phase
-            and not stopped_params
-            and (tk == SyntaxKind.COLON or tk == SyntaxKind.ARROW or tk == SyntaxKind.KW_WHERE or tk == SyntaxKind.KW_RAISES)
-        ):
-            stopped_params = True
+        if in_params_phase and not stopped_params:
+            if (
+                tk == SyntaxKind.COLON
+                or tk == SyntaxKind.ARROW
+                or tk == SyntaxKind.KW_WHERE
+                or tk == SyntaxKind.KW_RAISES
+            ):
+                stopped_params = True
+            elif tk == SyntaxKind.TOK_IDENT and arena.token_text(th) == "__accesses":
+                var pk = i + 1
+                while pk < end_idx and arena.child_kind(tokens[pk]).is_trivia():
+                    pk += 1
+                if pk < end_idx and arena.child_kind(tokens[pk]) == SyntaxKind.L_PAREN:
+                    stopped_params = True
 
         if (
             in_params_phase

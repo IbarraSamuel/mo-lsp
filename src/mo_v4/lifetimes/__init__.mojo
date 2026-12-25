@@ -7,6 +7,7 @@ from mo_v4.lifetimes.access_contract import (
     check_access_contract,
     check_access_contract_origin,
     parse_accesses_contract,
+    resolve_contract_origins,
 )
 from mo_v4.lifetimes.cfg import (
     CfgBlock,

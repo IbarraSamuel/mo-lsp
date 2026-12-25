@@ -6,7 +6,7 @@ field-sensitive body/call enforcement over CoreIR places and two-tier origins.
 # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:1158-1529
 """
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional
 
 from mo_v4.base import DiagId, DiagNote, Diagnostic, Severity, TextSpan
 from mo_v4.core_ir import OriginKind, OriginRef, OriginTable
@@ -193,6 +193,7 @@ struct AccessEntry(Copyable, Movable):
     var kind: AccessKind
     var origin: OriginRef
     var span: TextSpan
+    var is_origin_param: Bool
 
     def __init__(
         out self,
@@ -200,12 +201,14 @@ struct AccessEntry(Copyable, Movable):
         kind: AccessKind,
         origin: OriginRef = OriginRef.INVALID,
         span: TextSpan = TextSpan.unknown(),
+        is_origin_param: Bool = False,
     ):
         self.path = path
         self.segments = _split_dotted_path(path)
         self.kind = kind
         self.origin = origin
         self.span = span.copy()
+        self.is_origin_param = is_origin_param
 
     def root(self) -> String:
         if len(self.segments) > 0:
@@ -258,7 +261,10 @@ struct AccessContract(Copyable, Movable):
 
     def has_root(self, root_name: String) -> Bool:
         for i in range(len(self.entries)):
-            if self.entries[i].root() == root_name:
+            if (
+                not self.entries[i].is_origin_param
+                and self.entries[i].root() == root_name
+            ):
                 return True
         return False
 
@@ -291,7 +297,7 @@ struct AccessContract(Copyable, Movable):
             return True
         for i in range(len(self.entries)):
             ref ent = self.entries[i]
-            if ent.root() != root:
+            if ent.is_origin_param or ent.root() != root:
                 continue
             if _path_covers(ent.segments, segs) and ent.kind.allows(required):
                 return True
@@ -426,6 +432,25 @@ def parse_accesses_contract(
         contract.add_entry(path_str, kind_opt.value(), OriginRef.INVALID, clause_span)
 
     return contract^
+
+
+def resolve_contract_origins(
+    mut contract: AccessContract, named_origins: Dict[String, OriginRef]
+):
+    """Bind parsed single-segment origin-parameter entries to their `OriginRef`s.
+
+    # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:1441-1466
+    Separates named generic origin-parameter entries (`is_origin_param=True`)
+    from argument-storage entries so storage and pointee accesses stay distinct.
+    """
+    if not contract.has_contract or len(named_origins) == 0:
+        return
+    for i in range(len(contract.entries)):
+        if len(contract.entries[i].segments) == 1:
+            if case .some(orig) = named_origins.find(contract.entries[i].path):
+                if orig.is_valid():
+                    contract.entries[i].origin = orig
+                    contract.entries[i].is_origin_param = True
 
 
 # ===-----------------------------------------------------------------------===#
@@ -563,6 +588,7 @@ def check_access_contract_origin(
         # Check if any contract entry applies to `cur` via origin lineage.
         var root_matches = False
         var permitted = False
+        var matched_label = origin_label
         for ei in range(len(contract.entries)):
             ref ent = contract.entries[ei]
             if not ent.origin.is_valid():
@@ -573,6 +599,8 @@ def check_access_contract_origin(
             if not same_root:
                 continue
             root_matches = True
+            if ent.path.byte_length() > 0:
+                matched_label = ent.path
             if (
                 _origin_matches_entry(table, ent.origin, cur)
                 and ent.kind.allows(required)
@@ -582,7 +610,7 @@ def check_access_contract_origin(
         if root_matches and not permitted:
             return Optional(
                 _make_contract_diag(
-                    origin_label, required, span, contract.clause_span, diag_id
+                    matched_label, required, span, contract.clause_span, diag_id
                 )
             )
     return None
