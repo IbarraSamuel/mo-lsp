@@ -8,12 +8,15 @@ can run:
 
     python3 tools/v4_oracles/mojodoc_golden.py compare \\
         --golden .cache/std_golden.json --candidate <out.json>
+
+# upstream: Mojo/lib/MojoParser/SignatureModel.cpp
 """
 
 from std.collections import Dict, List
 
 from mo_v4.base import INVALID_RAW_ID, write_json_escaped
 from mo_v4.core_ir import (
+    ARG_SPEC_IMPLICIT,
     ARG_SPEC_KWONLY,
     ARG_SPEC_POSONLY,
     ArgConvention,
@@ -28,6 +31,7 @@ from mo_v4.core_ir import (
     CoreDeclKind,
     DECL_FLAG_ASYNC,
     DECL_FLAG_COPYABLE,
+    DECL_FLAG_DEFAULTED_TRAIT_FN,
     DECL_FLAG_IMPLICIT,
     DECL_FLAG_RAISES,
     DECL_FLAG_REGISTER_PASSABLE,
@@ -38,6 +42,7 @@ from mo_v4.core_ir import (
     FlatDeclRecord,
     FlatFieldRecord,
     FlatParamRecord,
+    PARAM_SPEC_IMPLICIT,
     PARAM_SPEC_INFERRED,
     PARAM_SPEC_KWONLY,
 )
@@ -282,6 +287,8 @@ def _arg_convention_str(conv: UInt8) -> StaticString:
 
 
 def _arg_passing_kind(flags: UInt8) -> StaticString:
+    if (flags & ARG_SPEC_IMPLICIT) != 0:
+        return "implicit"
     if (flags & ARG_SPEC_KWONLY) != 0:
         return "kw"
     if (flags & ARG_SPEC_POSONLY) != 0:
@@ -290,6 +297,8 @@ def _arg_passing_kind(flags: UInt8) -> StaticString:
 
 
 def _param_passing_kind(flags: UInt32) -> StaticString:
+    if (flags & PARAM_SPEC_IMPLICIT) != 0:
+        return "implicit"
     if (flags & PARAM_SPEC_INFERRED) != 0:
         return "inferred"
     if (flags & PARAM_SPEC_KWONLY) != 0:
@@ -347,6 +356,14 @@ def _format_constraint(
     img: FrozenBaseImage, c: FlatConstraintRecord
 ) -> String:
     if c.kind == CONSTRAINT_CONFORMS:
+        if (
+            c.prop_expr != INVALID_RAW_ID
+            and c.lhs_type == INVALID_RAW_ID
+            and c.rhs_type == INVALID_RAW_ID
+        ):
+            var cond = img.format_param_expr(c.prop_expr, quote_strings=False)
+            if cond.byte_length() > 0:
+                return cond^
         var lhs = img.format_type(c.lhs_type)
         if lhs.byte_length() == 0 and c.subject_decl != INVALID_RAW_ID:
             lhs = _decl_name(img, c.subject_decl)
@@ -357,7 +374,7 @@ def _format_constraint(
             return String(t"{lhs}: {rhs}")
         return rhs if rhs.byte_length() > 0 else lhs
     if c.kind == CONSTRAINT_PROP:
-        return img.format_param_expr(c.prop_expr)
+        return img.format_param_expr(c.prop_expr, quote_strings=False)
     var lhs = img.format_type(c.lhs_type)
     var rhs = img.format_type(c.rhs_type)
     if rhs.byte_length() == 0 and c.prop_expr != INVALID_RAW_ID:
@@ -516,6 +533,9 @@ def _is_synthetic_param(
     """Return True for compiler-synthesized closure/origin/dotted params."""
     if (pflags & _PARAM_SPEC_SYNTHETIC) != 0:
         return True
+    # upstream: Mojo/include/Mojo/KGENDialect/KGENPogUtils.h:50-52
+    if (pflags & PARAM_SPEC_IMPLICIT) != 0:
+        return True
     if "." in pname:
         return True
     if ptype == "origin":
@@ -546,32 +566,35 @@ def _write_params_json(
             out.write(",")
         emitted += 1
         total_params += 1
-        var pdef = img.format_param_expr(p.default_expr)
+        var pdef = _normalize_golden_default(
+            img.format_param_expr(p.default_expr), ptype
+        )
         if pdef.byte_length() > 0:
             params_with_default += 1
-        var raw_traits = List[_TraitRef]()
-        var has_non_anytype = False
-        var pcs = img.param_constraints(p)
-        for j in range(len(pcs)):
-            var c = pcs[j]
-            if c.kind == CONSTRAINT_CONFORMS:
-                var tname = String("")
-                var tpath = String("")
-                if c.trait_decl != INVALID_RAW_ID:
-                    tname = _decl_name(img, c.trait_decl)
-                    if Int(c.trait_decl) < len(decl_fqs):
-                        tpath = _fq_to_doc_path(decl_fqs[Int(c.trait_decl)])
-                if tname.byte_length() == 0:
-                    tname = img.format_type(c.rhs_type)
-                if tname != "AnyType":
-                    has_non_anytype = True
-                raw_traits.append(_TraitRef(tname, tpath))
         var traits = List[_TraitRef]()
-        for j in range(len(raw_traits)):
-            if has_non_anytype and raw_traits[j].type_name == "AnyType":
-                continue
-            traits.append(raw_traits[j].copy())
-        _sort_trait_refs(traits)
+        if " & " in ptype:
+            var raw_traits = List[_TraitRef]()
+            var has_non_anytype = False
+            var pcs = img.param_constraints(p)
+            for j in range(len(pcs)):
+                var c = pcs[j]
+                if c.kind == CONSTRAINT_CONFORMS:
+                    var tname = String("")
+                    var tpath = String("")
+                    if c.trait_decl != INVALID_RAW_ID:
+                        tname = _decl_name(img, c.trait_decl)
+                        if Int(c.trait_decl) < len(decl_fqs):
+                            tpath = _fq_to_doc_path(decl_fqs[Int(c.trait_decl)])
+                    if tname.byte_length() == 0:
+                        tname = img.format_type(c.rhs_type)
+                    if tname != "AnyType":
+                        has_non_anytype = True
+                    raw_traits.append(_TraitRef(tname, tpath))
+            for j in range(len(raw_traits)):
+                if has_non_anytype and raw_traits[j].type_name == "AnyType":
+                    continue
+                traits.append(raw_traits[j].copy())
+            _sort_trait_refs(traits)
         out.write('{"default":')
         _write_json_str(out, pdef)
         out.write(',"name":')
@@ -593,6 +616,84 @@ def _write_params_json(
     out.write("]")
 
 
+def _is_int_type_name(t: String) -> Bool:
+    return (
+        t == "Int"
+        or t == "Int8"
+        or t == "Int16"
+        or t == "Int32"
+        or t == "Int64"
+        or t == "Int128"
+        or t == "Int256"
+        or t == "UInt"
+        or t == "UInt8"
+        or t == "UInt16"
+        or t == "UInt32"
+        or t == "UInt64"
+        or t == "UInt128"
+        or t == "UInt256"
+    )
+
+
+def _is_int_literal_str(s: String) -> Bool:
+    var b = s.as_bytes()
+    var n = len(b)
+    if n == 0:
+        return False
+    var i = 0
+    if b[0] == UInt8(ord("-")):
+        if n == 1:
+            return False
+        i = 1
+    while i < n:
+        var ch = b[i]
+        if ch < UInt8(ord("0")) or ch > UInt8(ord("9")):
+            return False
+        i += 1
+    return True
+
+
+def _is_string_like_type_name(t: String) -> Bool:
+    return (
+        t == "String"
+        or t == "StaticString"
+        or t.startswith("StringLiteral")
+        or t.startswith("StringSpan")
+    )
+
+
+def _normalize_golden_default(def_str: String, type_str: String) -> String:
+    # upstream: Mojo/lib/MojoParser/SignatureModel.cpp:getDefaultValueString
+    if def_str.byte_length() == 0:
+        return def_str
+    if def_str == '"None"' and not _is_string_like_type_name(type_str):
+        return String("None")
+    if def_str == '"NoneType"' and not _is_string_like_type_name(type_str):
+        return String("NoneType")
+    if def_str == "0" and type_str == "CompilationTarget":
+        return String("CompilationTarget()")
+    if (
+        def_str == "StringLiteral"
+        and not type_str.startswith("Unit")
+        and type_str != "Unit"
+    ):
+        return String('""')
+    if (
+        def_str.startswith("StringLiteral[")
+        and def_str.endswith("]")
+        and not type_str.startswith("Unit")
+        and type_str != "Unit"
+    ):
+        var inner = String(def_str[byte = 14 : def_str.byte_length() - 1])
+        var q = String('"')
+        write_json_escaped(q, inner)
+        q.write('"')
+        return q^
+    if _is_int_type_name(type_str) and _is_int_literal_str(def_str):
+        return String(type_str, "(", def_str, ")")
+    return def_str
+
+
 def _write_args_json(
     mut out: String,
     img: FrozenBaseImage,
@@ -608,7 +709,9 @@ def _write_args_json(
         total_args += 1
         var aname = String(img.get_str(a.name_sym))
         var atype = img.format_type(a.type_id)
-        var adef = img.format_param_expr(a.default_expr)
+        var adef = _normalize_golden_default(
+            img.format_param_expr(a.default_expr), atype
+        )
         if adef.byte_length() > 0:
             args_with_default += 1
         out.write('{"convention":')
@@ -646,7 +749,9 @@ def _write_sig_params(
         pbuf.write(pname)
         if pt.byte_length() > 0:
             pbuf.write(": ", pt)
-        var pd = img.format_param_expr(params[i].default_expr)
+        var pd = _normalize_golden_default(
+            img.format_param_expr(params[i].default_expr), pt
+        )
         if pd.byte_length() > 0:
             pbuf.write(" = ", pd)
     if emitted > 0:
@@ -677,7 +782,9 @@ def _format_fn_signature(
         var at = img.format_type(args[i].type_id)
         if at.byte_length() > 0:
             out.write(": ", at)
-        var ad = img.format_param_expr(args[i].default_expr)
+        var ad = _normalize_golden_default(
+            img.format_param_expr(args[i].default_expr), at
+        )
         if ad.byte_length() > 0:
             out.write(" = ", ad)
     out.write(")")
@@ -766,14 +873,14 @@ def _owner_kind_str(
 ) -> StaticString:
     if d.parent_decl != INVALID_RAW_ID:
         if case .some(p) = img.decl_record(d.parent_decl):
-            if p.kind == CoreDeclKind.STRUCT.code:
+            if (
+                p.kind == CoreDeclKind.STRUCT.code
+                or p.kind == CoreDeclKind.ENUM.code
+                or p.kind == CoreDeclKind.UNION.code
+            ):
                 return "struct"
             if p.kind == CoreDeclKind.TRAIT.code:
                 return "trait"
-            if p.kind == CoreDeclKind.ENUM.code:
-                return "enum"
-            if p.kind == CoreDeclKind.UNION.code:
-                return "union"
     return "module"
 
 
@@ -1353,9 +1460,13 @@ def dump_base_image_golden_json(
             )
             ov.write(',"constraints":')
             _write_json_str(ov, cons_str)
+            ov.write(',"deprecated":"","has_default_implementation":')
             ov.write(
-                ',"deprecated":"","has_default_implementation":false,"is_async":'
+                "true"
+                if (d.flags & DECL_FLAG_DEFAULTED_TRAIT_FN) != 0
+                else "false"
             )
+            ov.write(',"is_async":')
             ov.write("true" if is_async else "false")
             ov.write(',"is_implicit_conversion":')
             ov.write("true" if is_implicit else "false")

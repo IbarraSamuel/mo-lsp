@@ -45,6 +45,7 @@ from mo_v4.sema_traits import (
 from mo_v4.sig import (
     DeclSignature,
     ParamSig,
+    PassingKind,
     SynthesizedMethodKind,
     decl_signature,
     struct_layout,
@@ -66,8 +67,10 @@ from mo_v4.sema_overload.fitness import (
     NAME_CONV_VALUE_TO_OPTIONAL,
     NAME_CONV_ZERO_COST_ALIAS,
     classify_builtin_conversion_names,
+    is_concrete_dtype_token,
     is_known_builtin_scalar_name,
     is_optional_type_name,
+    simd_dtype_arg,
     strip_outer_parens,
     strip_type_params,
     trim_type_ws,
@@ -673,45 +676,85 @@ def _substitute_param_bindings_in_type(
     ty_str: String,
     struct_params: List[ParamSig],
     dst_args: List[String],
+    fn_params: List[ParamSig] = List[ParamSig](),
 ) -> String:
     if len(struct_params) == 0 or len(dst_args) == 0:
         return ty_str
-    var out = ty_str
-    var pos = 0
-    for pi in range(len(struct_params)):
-        if pos >= len(dst_args):
-            break
-        var pname = struct_params[pi].name
+    var self_pmap = Dict[String, String]()
+    var bare_pmap = Dict[String, String]()
+    var cnt = min(len(struct_params), len(dst_args))
+    for i in range(cnt):
+        var pname = struct_params[i].name
         if pname.byte_length() == 0:
-            pos += 1
             continue
-        var pval = dst_args[pos]
-        pos += 1
-        var self_p = String("Self.", pname)
-        var sbs = out.as_bytes()
-        var sn = len(sbs)
-        var spb = self_p.as_bytes()
-        var spn = len(spb)
-        var rebuilt = String("")
-        var i = 0
-        var changed = False
-        while i < sn:
-            if (
-                i + spn <= sn
-                and (i == 0 or not _is_ident_byte_conv(sbs[i - 1]))
-                and (i + spn == sn or not _is_ident_byte_conv(sbs[i + spn]))
-                and StringSpan(unsafe_from_utf8=sbs[i : i + spn]) == self_p
-            ):
-                rebuilt += pval
-                i += spn
-                changed = True
-                continue
-            rebuilt += String(out[byte=i : i + 1])
+        var pval = _trim_ws(dst_args[i])
+        self_pmap[pname] = pval
+        var shadowed = False
+        for fi in range(len(fn_params)):
+            if fn_params[fi].name == pname:
+                shadowed = True
+                break
+        if not shadowed:
+            bare_pmap[pname] = pval
+    var b = ty_str.as_bytes()
+    var n = len(b)
+    var out = String("")
+    var i = 0
+    var bracket_depth = 0
+    while i < n:
+        var ch = b[i]
+        if ch == UInt8(ord("[")):
+            bracket_depth += 1
+            out.write("[")
             i += 1
-        if changed:
-            out = rebuilt^
-        if out == pname:
-            out = pval
+            continue
+        if ch == UInt8(ord("]")):
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            out.write("]")
+            i += 1
+            continue
+        if (
+            (ch >= UInt8(ord("a")) and ch <= UInt8(ord("z")))
+            or (ch >= UInt8(ord("A")) and ch <= UInt8(ord("Z")))
+            or ch == UInt8(ord("_"))
+        ):
+            var s = i
+            i += 1
+            while i < n and _is_ident_byte_conv(b[i]):
+                i += 1
+            var ident = String(StringSpan(unsafe_from_utf8=b[s:i]))
+            if ident == "Self" and i < n and b[i] == UInt8(ord(".")):
+                var j = i + 1
+                while j < n and _is_ident_byte_conv(b[j]):
+                    j += 1
+                var member = String(StringSpan(unsafe_from_utf8=b[i + 1 : j]))
+                if member.byte_length() > 0:
+                    if case .some(rep) = self_pmap.find(member):
+                        out.write(rep)
+                        i = j
+                        continue
+            # Lowered `std.mojoc` method signatures omit `Self.` inside `[...]`
+            # (e.g. `SIMD.__init__(value: Scalar[dtype])`). Substitute unshadowed
+            # bare struct params in type-arg position as well as exact matches.
+            var allow_bare = bracket_depth > 0 or (s == 0 and i == n)
+            if allow_bare:
+                var prev_is_dot = s > 0 and b[s - 1] == UInt8(ord("."))
+                var next_is_dot = i < n and b[i] == UInt8(ord("."))
+                var k = i
+                while k < n and (
+                    b[k] == UInt8(ord(" ")) or b[k] == UInt8(ord("\t"))
+                ):
+                    k += 1
+                var next_is_eq = k < n and b[k] == UInt8(ord("="))
+                if not prev_is_dot and not next_is_dot and not next_is_eq:
+                    if case .some(rep) = bare_pmap.find(ident):
+                        out.write(rep)
+                        continue
+            out.write(ident)
+            continue
+        out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+        i += 1
     return out^
 
 
@@ -837,6 +880,52 @@ def _type_satisfies_bound(
     return UInt8(2)
 
 
+def _is_bare_ident_conv(s: String) -> Bool:
+    var bs = s.as_bytes()
+    if len(bs) == 0:
+        return False
+    var b0 = bs[0]
+    if not (
+        (b0 >= UInt8(ord("a")) and b0 <= UInt8(ord("z")))
+        or (b0 >= UInt8(ord("A")) and b0 <= UInt8(ord("Z")))
+        or b0 == UInt8(ord("_"))
+    ):
+        return False
+    for i in range(1, len(bs)):
+        if not _is_ident_byte_conv(bs[i]):
+            return False
+    return True
+
+
+def _is_symbolic_or_unbound_type_arg(
+    arg: String,
+    struct_params: List[ParamSig],
+    dst_args: List[String],
+    fn_params: List[ParamSig],
+) -> Bool:
+    var a = _trim_ws(arg)
+    if a.byte_length() == 0:
+        return True
+    if (
+        "=" in a
+        or "*" in a
+        or "_mlir_origin" in a
+        or "type_of(" in a
+        or "downcast[" in a
+        or "Self." in a
+        or "#" in a
+    ):
+        return True
+    if _is_bare_ident_conv(a):
+        for fi in range(len(fn_params)):
+            if fn_params[fi].name == a:
+                return True
+        for pi in range(len(struct_params)):
+            if struct_params[pi].name == a and pi >= len(dst_args):
+                return True
+    return False
+
+
 def _match_implicit_ctor_type(
     mut ctx: ResolverContext,
     src_name: String,
@@ -845,6 +934,7 @@ def _match_implicit_ctor_type(
     dst_args: List[String],
     caller_param_bounds: Dict[String, String],
     scope: ModuleScope,
+    fn_params: List[ParamSig] = List[ParamSig](),
 ) -> UInt8:
     """Return 1=match, 0=reject, 2=indeterminate for a single `@implicit __init__` arg."""
     var raw_trimmed = _trim_ws(raw_arg_ty)
@@ -948,14 +1038,28 @@ def _match_implicit_ctor_type(
             return UInt8(2) if saw_ind_p else UInt8(1)
 
     var first_arg_ty = _substitute_param_bindings_in_type(
-        raw_trimmed, struct_params, dst_args
+        raw_trimmed, struct_params, dst_args, fn_params
     )
     var arg_base = _strip_params(first_arg_ty)
+    # `Scalar[dtype]` is a zero-cost alias for `SIMD[dtype, 1]` (M5 preserves the alias in BaseImage).
+    # Normalize both sides symmetrically so symbolic `Scalar[dt]` matches `SIMD[dt, 1]` / `Scalar[Self.dt]`.
+    if arg_base == "Scalar":
+        var sc_args = _split_type_args_conv(first_arg_ty)
+        if len(sc_args) == 1:
+            first_arg_ty = String("SIMD[", _trim_ws(sc_args[0]), ", 1]")
+            arg_base = String("SIMD")
+    var eff_src_name = src_name
+    var eff_src_base = src_base
+    if eff_src_base == "Scalar":
+        var src_sc_args = _split_type_args_conv(eff_src_name)
+        if len(src_sc_args) == 1:
+            eff_src_name = String("SIMD[", _trim_ws(src_sc_args[0]), ", 1]")
+            eff_src_base = String("SIMD")
 
     # Fixed-arity Tuple: require exact arity and per-element compatibility.
-    if arg_base == "Tuple" and src_base == "Tuple":
+    if arg_base == "Tuple" and eff_src_base == "Tuple":
         var a_elems = _split_type_args_conv(first_arg_ty)
-        var s_elems = _split_type_args_conv(src_name)
+        var s_elems = _split_type_args_conv(eff_src_name)
         if len(a_elems) != len(s_elems):
             return UInt8(0)
         var saw_ind_f = False
@@ -985,31 +1089,58 @@ def _match_implicit_ctor_type(
         src_base == "NoneType" and arg_base == "None"
     ):
         return UInt8(1)
-    if arg_base == src_base:
-        var raw_was_bare_param = (
-            raw_trimmed != first_arg_ty and not ("[" in raw_trimmed)
-        )
-        if raw_was_bare_param and "[" in first_arg_ty and "[" in src_name:
-            if _trim_ws(first_arg_ty) == _trim_ws(src_name):
+    if arg_base == eff_src_base:
+        if "[" in first_arg_ty and "[" in eff_src_name:
+            if _trim_ws(first_arg_ty) == _trim_ws(eff_src_name):
                 return UInt8(1)
-            var code = classify_builtin_conversion_names(src_name, first_arg_ty)
+            var code = classify_builtin_conversion_names(
+                eff_src_name, first_arg_ty
+            )
             if code == NAME_CONV_EXACT or code == NAME_CONV_ZERO_COST_ALIAS:
                 return UInt8(1)
             if code == NAME_CONV_REJECT:
                 return UInt8(0)
-            # Compare generic/origin arguments element-by-element so mismatches like
-            # `List[Int]` -> `Optional[List[String]]`, `Foo[Int]` -> `Optional[Foo[String]]`,
-            # or `CStringSpan[origin_of(s)]` -> `Optional[CStringSpan[ImmStaticOrigin]]` reject.
+            # Compare generic/origin arguments element-by-element so concrete
+            # mismatches (`SIMD[DType.float32, 2]` -> `Scalar[DType.float32]`,
+            # `Wrap[Int]` -> `Wrap[String]`, `Foo[Int]` -> `Foo[Self.T]`,
+            # `List[Int]` -> `Optional[List[String]]`,
+            # `CStringSpan[origin_of(s)]` -> `Optional[CStringSpan[ImmStaticOrigin]]`)
+            # reject even when `raw_trimmed` already contained `[`.
             var a_targs = _split_type_args_conv(first_arg_ty)
-            var s_targs = _split_type_args_conv(src_name)
+            var s_targs = _split_type_args_conv(eff_src_name)
             if len(a_targs) != len(s_targs):
+                for ti in range(len(a_targs)):
+                    if (
+                        "=" in a_targs[ti]
+                        or "*" in a_targs[ti]
+                        or "_mlir_origin" in a_targs[ti]
+                    ):
+                        return UInt8(2)
+                for ti in range(len(s_targs)):
+                    if (
+                        "=" in s_targs[ti]
+                        or "*" in s_targs[ti]
+                        or "_mlir_origin" in s_targs[ti]
+                    ):
+                        return UInt8(2)
                 return UInt8(0)
             var saw_ind_g = False
             for ti in range(len(a_targs)):
+                var at = _trim_ws(a_targs[ti])
+                var st = _trim_ws(s_targs[ti])
+                if at == st:
+                    continue
+                if _is_symbolic_or_unbound_type_arg(
+                    at, struct_params, dst_args, fn_params
+                ) or _is_symbolic_or_unbound_type_arg(
+                    st, struct_params, List[String](), fn_params
+                ):
+                    saw_ind_g = True
+                    continue
                 var tr = _match_implicit_ctor_type(
                     ctx,
-                    s_targs[ti],
-                    a_targs[ti],
+                    st,
+                    at,
                     List[ParamSig](),
                     List[String](),
                     caller_param_bounds,
@@ -1021,6 +1152,16 @@ def _match_implicit_ctor_type(
                     saw_ind_g = True
             return UInt8(2) if saw_ind_g else UInt8(1)
         return UInt8(1)
+    # Concrete scalar alias (e.g. `Float32`, `Int32`) vs normalized `Scalar[dt]` -> `SIMD[dt, 1]`.
+    # Only accept exact/zero-cost alias equivalence (never 2-step implicit ctor chains).
+    if arg_base == "SIMD" and simd_dtype_arg(src_name).byte_length() > 0:
+        var sc_code = classify_builtin_conversion_names(src_name, first_arg_ty)
+        if sc_code == NAME_CONV_EXACT or sc_code == NAME_CONV_ZERO_COST_ALIAS:
+            return UInt8(1)
+        if sc_code == NAME_CONV_REJECT:
+            return UInt8(0)
+        if sc_code == NAME_CONV_INDETERMINATE:
+            return UInt8(2)
     # Nonmaterializable literal materialization into single `@implicit __init__`
     # (never allows general 2-step `A -> B -> C` for non-literals).
     if _is_nonmat_literal_conversion(src_name, first_arg_ty):
@@ -1150,6 +1291,7 @@ def _match_single_implicit_init_sig(
     caller_param_bounds: Dict[String, String],
     scope: ModuleScope,
     assumptions: List[WhereClause] = List[WhereClause](),
+    dst_name: String = "",
 ) -> Tuple[UInt8, ConversionKind]:
     if not sig.is_implicit_conversion:
         return (UInt8(0), ConversionKind.NONE)
@@ -1160,10 +1302,17 @@ def _match_single_implicit_init_sig(
     var too_many_req = False
     for ai in range(len(sig.args)):
         var a = sig.args[ai].copy()
-        if a.is_self or a.is_synthetic or a.name == "self":
+        if (
+            a.is_self
+            or a.is_synthetic
+            or a.passing_kind == PassingKind.IMPLICIT
+            or a.name == "self"
+        ):
             continue
         if non_self == 0:
             first_arg_ty = _trim_ws(a.type_name)
+            if first_arg_ty == "Self" and dst_name.byte_length() > 0:
+                first_arg_ty = _trim_ws(dst_name)
             first_arg_conv = a.convention
             first_arg_ref_prefix = a.ref_prefix
             non_self += 1
@@ -1187,6 +1336,7 @@ def _match_single_implicit_init_sig(
         dst_args,
         caller_param_bounds,
         scope,
+        sig.params,
     )
     if mr == UInt8(1):
         # Evaluate `@implicit __init__` `where` clauses against caller assumptions
@@ -1266,6 +1416,7 @@ def _check_nominal_implicit_ctor(
             caller_param_bounds,
             scope,
             assumptions,
+            dst_name,
         )
         if m[0] == UInt8(1):
             return ConversionOutcome.yes(m[1])
@@ -1296,6 +1447,7 @@ def _check_nominal_implicit_ctor(
                             caller_param_bounds,
                             scope,
                             assumptions,
+                            dst_name,
                         )
                         if m_syn[0] == UInt8(1):
                             return ConversionOutcome.yes(m_syn[1])
@@ -1390,6 +1542,81 @@ def can_implicitly_convert_names(
     return ConversionOutcome.yes(_conversion_kind_from_name_code(code))
 
 
+def _is_int_lit_token_conv(s: String) -> Bool:
+    var bs = s.as_bytes()
+    if len(bs) == 0:
+        return False
+    var i = 1 if (len(bs) > 1 and bs[0] == UInt8(ord("-"))) else 0
+    if i >= len(bs):
+        return False
+    while i < len(bs):
+        if bs[i] < UInt8(ord("0")) or bs[i] > UInt8(ord("9")):
+            return False
+        i += 1
+    return True
+
+
+def _norm_dtype_token_conv(raw: String) -> String:
+    var s = _trim_ws(raw)
+    var tok: String
+    if _starts_with(s, "DType."):
+        tok = String(s[byte=6:])
+    elif _starts_with(s, "."):
+        tok = String(s[byte=1:])
+    else:
+        return String("")
+    if is_concrete_dtype_token(tok):
+        return tok^
+    return String("")
+
+
+def _has_concrete_type_arg_mismatch(src_name: String, dst_name: String) -> Bool:
+    """True only for provably incompatible concrete builtin or generic type args."""
+    if classify_builtin_conversion_names(src_name, dst_name) == NAME_CONV_REJECT:
+        return True
+    if " where " in src_name or " where " in dst_name:
+        return False
+    if not ("[" in src_name and "[" in dst_name):
+        return False
+    if _strip_params(src_name) != _strip_params(dst_name):
+        return False
+    var s_args = _split_type_args_conv(src_name)
+    var d_args = _split_type_args_conv(dst_name)
+    if len(s_args) == 0 or len(s_args) != len(d_args):
+        return False
+    for i in range(len(s_args)):
+        var st = _trim_ws(s_args[i])
+        var at = _trim_ws(d_args[i])
+        if st == at or st == "_" or at == "_":
+            continue
+        if (
+            "=" in st
+            or "=" in at
+            or "*" in st
+            or "*" in at
+            or "[" in st
+            or "[" in at
+            or "(" in st
+            or "(" in at
+            or "#" in st
+            or "#" in at
+        ):
+            continue
+        if _is_int_lit_token_conv(st) and _is_int_lit_token_conv(at):
+            return True
+        var sdt = _norm_dtype_token_conv(st)
+        var adt = _norm_dtype_token_conv(at)
+        if sdt.byte_length() > 0 and adt.byte_length() > 0:
+            if sdt != adt:
+                return True
+            continue
+        if (st == "True" or st == "False") and (at == "True" or at == "False"):
+            return True
+        if classify_builtin_conversion_names(st, at) == NAME_CONV_REJECT:
+            return True
+    return False
+
+
 # upstream: Mojo/lib/MojoParser/ExprConversions.cpp:2199 (classifyImplicitConversionImpl)
 def can_implicitly_convert(
     mut ctx: ResolverContext,
@@ -1418,7 +1645,37 @@ def can_implicitly_convert(
     if src_type.is_valid() and dst_type.is_valid():
         if src_type == dst_type:
             return ConversionOutcome.yes(ConversionKind.EXACT)
-        if types.types_equivalent_expanded(src_type, dst_type):
+        # Guard `types_equivalent_expanded` because `core_ir/types.mojo` does not
+        # compare `name_sym`, and `_intern_type_for_name` drops generic params on
+        # `STRUCT` records. Reject only provably concrete mismatches so symbolic,
+        # defaulted, and aliased same-`decl_id` structs remain unaffected.
+        var su_eq = types.unwrap_alias(src_type)
+        var du_eq = types.unwrap_alias(dst_type)
+        var sr_eq = types.get(su_eq)
+        var dr_eq = types.get(du_eq)
+        var eq_names_ok = True
+        if (
+            sr_eq.kind == CoreTypeKind.STRUCT
+            or sr_eq.kind == CoreTypeKind.UNION
+            or sr_eq.kind == CoreTypeKind.ENUM
+            or sr_eq.kind == CoreTypeKind.TRAIT
+            or sr_eq.kind == CoreTypeKind.TYPE_PARAM
+            or (
+                sr_eq.kind == CoreTypeKind.SIMD
+                and sr_eq.param_expr == INVALID_RAW_ID
+                and dr_eq.param_expr == INVALID_RAW_ID
+            )
+        ):
+            if sr_eq.name_sym != dr_eq.name_sym or (
+                sr_eq.child_count == 0
+                and sr_eq.param_count == 0
+                and dr_eq.child_count == 0
+                and dr_eq.param_count == 0
+                and _trim_ws(eff_src_name) != _trim_ws(eff_dst_name)
+            ):
+                if _has_concrete_type_arg_mismatch(eff_src_name, eff_dst_name):
+                    eq_names_ok = False
+        if eq_names_ok and types.types_equivalent_expanded(src_type, dst_type):
             return ConversionOutcome.yes(ConversionKind.ZERO_COST_ALIAS)
         var su = types.unwrap_alias(src_type)
         var du = types.unwrap_alias(dst_type)

@@ -202,7 +202,7 @@ def step_mojodoc_golden(
     mismatched = int(totals.get("mismatched", 0))
     golden_n = int(totals.get("golden", 0))
     cand_n = int(totals.get("candidate", 0))
-    exact_pct = float(report.get("exact_pct", 0.0))
+    exact_pct = float(report.get("exact_match_pct", 0.0))
 
     # Gate on valid non-empty comparison with zero missing stdlib entries;
     # sugar/display mismatches remain tracked honestly until S4 printer parity.

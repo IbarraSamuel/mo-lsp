@@ -377,6 +377,18 @@ def _filter_and_unwrap_args(
             continue
         if a.name == "__result__":
             continue
+        # Elide non-self `ByRefResult` (`out result`/`out dest`/`out res`) slots;
+        # keep hoisted `__init__` `out self` (SignatureModel.cpp:735-738).
+        if (
+            a.passing_kind == PassingKind.IMPLICIT
+            and a.convention == ArgConvention.OUT
+            and not (a.is_self or a.name == "self")
+        ):
+            if (
+                eff_ret.byte_length() == 0 or eff_ret == "None"
+            ) and a.type_name.byte_length() > 0:
+                eff_ret = a.type_name.copy()
+            continue
         kept.append(a^)
 
     # Strip MLIR trailing raises ABI pair `(ref Error, ref R) -> Bool`.

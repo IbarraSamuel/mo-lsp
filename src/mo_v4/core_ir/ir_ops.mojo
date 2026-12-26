@@ -442,6 +442,8 @@ comptime PARAM_SPEC_KWONLY: UInt32 = UInt32(1 << 2)
 comptime PARAM_SPEC_TYPE_PARAM: UInt32 = UInt32(1 << 3)
 comptime PARAM_SPEC_HAS_DEFAULT: UInt32 = UInt32(1 << 4)
 comptime PARAM_SPEC_ORIGIN_PARAM: UInt32 = UInt32(1 << 5)
+# Bits 6..7 are used by mojoc_base local synthetic/posonly flags.
+comptime PARAM_SPEC_IMPLICIT: UInt32 = UInt32(1 << 8)
 
 comptime ARG_SPEC_NONE: UInt8 = UInt8(0)
 comptime ARG_SPEC_VARIADIC: UInt8 = UInt8(1 << 0)
@@ -449,6 +451,7 @@ comptime ARG_SPEC_KWONLY: UInt8 = UInt8(1 << 1)
 comptime ARG_SPEC_POSONLY: UInt8 = UInt8(1 << 2)
 comptime ARG_SPEC_HAS_DEFAULT: UInt8 = UInt8(1 << 3)
 comptime ARG_SPEC_SELF: UInt8 = UInt8(1 << 4)
+comptime ARG_SPEC_IMPLICIT: UInt8 = UInt8(1 << 5)
 
 comptime FIELD_SPEC_NONE: UInt32 = UInt32(0)
 comptime FIELD_SPEC_VAR: UInt32 = UInt32(1 << 0)
@@ -484,6 +487,8 @@ comptime DECL_FLAG_COMPTIME: UInt32 = UInt32(1 << 8)
 comptime DECL_FLAG_METHOD: UInt32 = UInt32(1 << 9)
 comptime DECL_FLAG_OVERLOAD: UInt32 = UInt32(1 << 10)
 comptime DECL_FLAG_EXTERNAL: UInt32 = UInt32(1 << 11)
+# Bits 12..16 are used by mojoc_base local stability/synthetic/trivial flags.
+comptime DECL_FLAG_DEFAULTED_TRAIT_FN: UInt32 = UInt32(1 << 17)
 
 comptime VIS_PRIVATE: UInt8 = UInt8(0)
 comptime VIS_PUBLIC: UInt8 = UInt8(1)

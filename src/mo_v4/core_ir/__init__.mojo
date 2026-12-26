@@ -88,6 +88,7 @@ from mo_v4.core_ir.flat_format import (
 )
 from mo_v4.core_ir.ir_ops import (
     ARG_SPEC_HAS_DEFAULT,
+    ARG_SPEC_IMPLICIT,
     ARG_SPEC_KWONLY,
     ARG_SPEC_NONE,
     ARG_SPEC_POSONLY,
@@ -123,6 +124,7 @@ from mo_v4.core_ir.ir_ops import (
     DECL_FLAG_ASYNC,
     DECL_FLAG_COMPTIME,
     DECL_FLAG_COPYABLE,
+    DECL_FLAG_DEFAULTED_TRAIT_FN,
     DECL_FLAG_EXTERNAL,
     DECL_FLAG_IMPLICIT,
     DECL_FLAG_METHOD,
@@ -148,6 +150,7 @@ from mo_v4.core_ir.ir_ops import (
     IMPORT_FLAG_WILDCARD,
     OpId,
     PARAM_SPEC_HAS_DEFAULT,
+    PARAM_SPEC_IMPLICIT,
     PARAM_SPEC_INFERRED,
     PARAM_SPEC_KWONLY,
     PARAM_SPEC_NONE,

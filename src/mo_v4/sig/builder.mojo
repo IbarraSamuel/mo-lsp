@@ -22,6 +22,7 @@ from mo_v4.base import (
     TypeId,
 )
 from mo_v4.core_ir import (
+    ARG_SPEC_IMPLICIT,
     ARG_SPEC_KWONLY,
     ARG_SPEC_POSONLY,
     ARG_SPEC_SELF,
@@ -50,6 +51,7 @@ from mo_v4.core_ir import (
     FIELD_SPEC_VAR,
     FlatConstraintRecord,
     FlatDeclRecord,
+    PARAM_SPEC_IMPLICIT,
     PARAM_SPEC_INFERRED,
     PARAM_SPEC_KWONLY,
     PARAM_SPEC_ORIGIN_PARAM,
@@ -450,6 +452,8 @@ def synthesize_struct_methods(mut layout: StructLayout):
 
 
 def _param_passing_kind_from_flags(flags: UInt32) -> PassingKind:
+    if (flags & PARAM_SPEC_IMPLICIT) != 0:
+        return PassingKind.IMPLICIT
     if (flags & PARAM_SPEC_INFERRED) != 0:
         return PassingKind.INFERRED
     if (flags & PARAM_SPEC_KWONLY) != 0:
@@ -460,6 +464,8 @@ def _param_passing_kind_from_flags(flags: UInt32) -> PassingKind:
 
 
 def _arg_passing_kind_from_flags(flags: UInt8) -> PassingKind:
+    if (flags & ARG_SPEC_IMPLICIT) != 0:
+        return PassingKind.IMPLICIT
     if (flags & ARG_SPEC_KWONLY) != 0:
         return PassingKind.KW_ONLY
     if (flags & ARG_SPEC_POSONLY) != 0:
@@ -496,6 +502,14 @@ def _base_format_constraint(
     img: FrozenBaseImage, c: FlatConstraintRecord
 ) -> WhereClauseSig:
     if c.kind == CONSTRAINT_CONFORMS:
+        if (
+            c.prop_expr != INVALID_RAW_ID
+            and c.lhs_type == INVALID_RAW_ID
+            and c.rhs_type == INVALID_RAW_ID
+        ):
+            var cond = img.format_param_expr(c.prop_expr, quote_strings=False)
+            if cond.byte_length() > 0:
+                return WhereClauseSig(cond)
         var lhs = print_type_name(img, c.lhs_type)
         if lhs.byte_length() == 0 and c.subject_decl != INVALID_RAW_ID:
             lhs = _base_decl_name(img, c.subject_decl)
@@ -514,7 +528,7 @@ def _base_format_constraint(
         return WhereClauseSig(txt)
     if c.kind == CONSTRAINT_PROP:
         return WhereClauseSig(
-            img.format_param_expr(c.prop_expr, quote_strings=True)
+            img.format_param_expr(c.prop_expr, quote_strings=False)
         )
     var lhs = print_type_name(img, c.lhs_type)
     var rhs = print_type_name(img, c.rhs_type)

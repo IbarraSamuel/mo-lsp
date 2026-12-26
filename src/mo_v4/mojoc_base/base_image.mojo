@@ -2027,7 +2027,7 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             for i in range(len(args)):
                 if i > 0:
                     out.write(", ")
-                out.write(self.format_param_expr(args[i], depth + 1))
+                out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
             out.write(")")
             return out^
         if op == ParamOpKind.LIST:
@@ -2035,12 +2035,12 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             for i in range(len(args)):
                 if i > 0:
                     out.write(", ")
-                out.write(self.format_param_expr(args[i], depth + 1))
+                out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
             out.write("]")
             return out^
         if len(args) == 2:
-            var lhs = self.format_param_expr(args[0], depth + 1)
-            var rhs = self.format_param_expr(args[1], depth + 1)
+            var lhs = self.format_param_expr(args[0], depth + 1, quote_strings)
+            var rhs = self.format_param_expr(args[1], depth + 1, quote_strings)
             if op == ParamOpKind.ADD:
                 return String(t"{lhs} + {rhs}")
             if op == ParamOpKind.SUB:

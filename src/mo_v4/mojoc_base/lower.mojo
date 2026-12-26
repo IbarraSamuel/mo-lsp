@@ -4,13 +4,19 @@ All dialect tag numbers, bytecode field sequences, enum values, and ODS op
 property layouts come directly from `mo_v4.mojoc_base.generated.*` (generated
 by `tools/gen_mojoc_decoders.py` from modular `mojo/v1.3.0` TableGen sources).
 Zero `MojocSchemaProfile` version heuristics live in this module.
+
+# upstream: Mojo/lib/MojoParser/DocString.cpp
+# upstream: Mojo/lib/KGENDialect/KGENUtils.cpp
+# upstream: Mojo/lib/MojoParser/SignatureModel.cpp
 """
 
 from std.collections import Dict, ImmSpan, List, Optional, Span
+from std.memory import bitcast
 
 from mo_v4.base import CancelToken, DeclId, INVALID_RAW_ID, ModuleId, SymId, TypeId
 from mo_v4.core_ir import (
     ARG_SPEC_HAS_DEFAULT,
+    ARG_SPEC_IMPLICIT,
     ARG_SPEC_KWONLY,
     ARG_SPEC_NONE,
     ARG_SPEC_POSONLY,
@@ -36,6 +42,7 @@ from mo_v4.core_ir import (
     CoreTypeKind,
     DECL_FLAG_ASYNC,
     DECL_FLAG_COMPTIME,
+    DECL_FLAG_DEFAULTED_TRAIT_FN,
     DECL_FLAG_EXTERNAL,
     DECL_FLAG_IMPLICIT,
     DECL_FLAG_METHOD,
@@ -62,6 +69,7 @@ from mo_v4.core_ir import (
     OriginRecord,
     OriginRef,
     PARAM_SPEC_HAS_DEFAULT,
+    PARAM_SPEC_IMPLICIT,
     PARAM_SPEC_INFERRED,
     PARAM_SPEC_KWONLY,
     PARAM_SPEC_NONE,
@@ -1561,6 +1569,75 @@ struct _MojocLowerer(Movable):
                     out.append(Int(self.u32_pool[st + i]))
         return out^
 
+    def _is_doc_hidden_decorator_attr(
+        mut self, bc: MLIRBytecodeFile, attr_idx: Int
+    ) raises -> Bool:
+        # upstream: Mojo/lib/KGENDialect/KGENUtils.cpp:3091-3120
+        var cur = attr_idx
+        var seen = List[Int]()
+        while cur >= 0:
+            for si in range(len(seen)):
+                if seen[si] == cur:
+                    return False
+            seen.append(cur)
+            self.decode_attr(bc, cur)
+            var rec = self.attrs[cur].copy()
+            if rec.dialect_id != DIALECT_ID_KGEN:
+                return False
+            if rec.tag == KgenAttrTag.WRAPPED_PARAM_OPERATOR_ATTR:
+                var ops_f = self._field_at(rec, 1)
+                if ops_f.list_span.count > 0:
+                    cur = Int(self.u32_pool[Int(ops_f.list_span.start)])
+                    continue
+                return False
+            if rec.tag == KgenAttrTag.SUGAR_ATTR:
+                var exp_f = self._field_at(rec, 3)
+                if exp_f.ref_idx >= 0:
+                    cur = Int(exp_f.ref_idx)
+                    continue
+                var sug_f = self._field_at(rec, 2)
+                if sug_f.ref_idx >= 0:
+                    cur = Int(sug_f.ref_idx)
+                    continue
+                return False
+            if rec.tag == KgenAttrTag.DEFERRED_ATTR:
+                var af = self._field_at(rec, 0)
+                if af.ref_idx >= 0:
+                    cur = Int(af.ref_idx)
+                    continue
+                return False
+            if rec.tag == KgenAttrTag.GENERATOR_ATTR:
+                var bf = self._field_at(rec, 1)
+                if bf.ref_idx >= 0:
+                    cur = Int(bf.ref_idx)
+                    continue
+                return False
+            if rec.tag == KgenAttrTag.FUNC_SYMBOL_ATTR:
+                var sf = self._field_at(rec, 0)
+                var parts = self._get_symbol_ref_parts(bc, Int(sf.ref_idx))
+                return (
+                    len(parts) == 4
+                    and parts[0] == "std"
+                    and parts[1] == "documentation"
+                    and parts[2] == "documentation"
+                    and parts[3].startswith("doc_hidden")
+                )
+            return False
+        return False
+
+    def _has_doc_hidden_decorator(
+        mut self, bc: MLIRBytecodeFile, props: _DecodedProps, op_name: StaticString
+    ) raises -> Bool:
+        # upstream: Mojo/lib/MojoParser/DocString.cpp:39-69
+        var dec_idx = props.get_attr(op_name, "decorators")
+        if dec_idx < 0:
+            return False
+        var elems = self._get_array_attr_elems(bc, dec_idx)
+        for i in range(len(elems)):
+            if self._is_doc_hidden_decorator_attr(bc, elems[i]):
+                return True
+        return False
+
     def _get_type_attr_target(mut self, bc: MLIRBytecodeFile,attr_idx: Int) raises -> Int:
         if attr_idx < 0 or attr_idx >= len(self.attrs):
             return -1
@@ -1976,7 +2053,9 @@ struct _MojocLowerer(Movable):
                 fl |= DECL_FLAG_REGISTER_PASSABLE
             if node.convention == LitTypeConvention.REGISTER_PASSABLE_TRIVIAL:
                 fl |= _DECL_FLAG_TRIVIAL
-            if node.is_synthetic:
+            if node.is_synthetic or self._has_doc_hidden_decorator(
+                bc, props, "lit.struct.decl"
+            ):
                 fl |= _DECL_FLAG_SYNTHETIC
             if props.has_prop("lit.struct.decl", "hasStableDecorator"):
                 fl |= _DECL_FLAG_STABLE | _DECL_FLAG_STABILITY_TRACKED
@@ -2127,10 +2206,16 @@ struct _MojocLowerer(Movable):
                 (owner_kind == CoreDeclKind.ENUM or owner_kind == CoreDeclKind.UNION)
                 and node.visibility == VIS_PUBLIC
                 and not props.has_prop("lit.fn", "noDocRequired")
+                and not props.has_prop("lit.fn", "inheritedFrom")
+                and not props.has_prop("lit.fn", "defaultFnRef")
                 and not node.user_name.startswith("_")
                 and node.user_name != "copy"
             )
-            if (node.is_synthetic and not is_enum_union_ctor) or props.has_prop("lit.fn", "noDocRequired"):
+            if (
+                (node.is_synthetic and not is_enum_union_ctor)
+                or props.has_prop("lit.fn", "noDocRequired")
+                or self._has_doc_hidden_decorator(bc, props, "lit.fn")
+            ):
                 fl |= _DECL_FLAG_SYNTHETIC
             if (
                 owner_kind == CoreDeclKind.STRUCT
@@ -2140,6 +2225,8 @@ struct _MojocLowerer(Movable):
                 or owner_kind == CoreDeclKind.EXTENSION
             ):
                 fl |= DECL_FLAG_METHOD
+            if props.has_prop("lit.fn", "defaultedTraitFn"):
+                fl |= DECL_FLAG_DEFAULTED_TRAIT_FN
             if props.has_prop("lit.fn", "hasStableDecorator"):
                 fl |= _DECL_FLAG_STABLE | _DECL_FLAG_STABILITY_TRACKED
             if props.has_prop("lit.fn", "deprecationInfo"):
@@ -2880,6 +2967,18 @@ struct _MojocLowerer(Movable):
             if rec.tag == PopAttrTag.INT_LITERAL_ATTR:
                 var fv0 = self._field_at(rec, 0)
                 return self.mod.param_exprs.int_const(fv0.int_val)
+            if rec.tag == PopAttrTag.FLOAT_LITERAL_ATTR:
+                var fv0 = self._field_at(rec, 0)
+                if fv0.present and fv0.word_span.count >= 2:
+                    var num_w = self.u64_pool[Int(fv0.word_span.start)]
+                    var den_w = self.u64_pool[Int(fv0.word_span.start) + 1]
+                    if den_w == 1:
+                        return self.mod.param_exprs.int_const(Int64(num_w))
+                    if den_w != 0:
+                        var fval = Float64(Int64(num_w)) / Float64(Int64(den_w))
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(fval))
+                        )
             return self.mod.param_exprs.unknown_symbolic(
                 self.mod.intern_str("pop.const")
             )
@@ -2972,23 +3071,87 @@ struct _MojocLowerer(Movable):
                 var fv0 = self._field_at(rec, 0)
                 if fv0.word_span.count >= 2:
                     var kind = UInt8(self.u64_pool[Int(fv0.word_span.start)] & 0xFF)
-                    var val = Int64(self.u64_pool[Int(fv0.word_span.start) + 1])
+                    var u_word = self.u64_pool[Int(fv0.word_span.start) + 1]
+                    var val = Int64(u_word)
                     if kind == 1:
                         return self.mod.param_exprs.bool_const(val != 0)
                     if _is_int_dtype_code(kind):
                         return self.mod.param_exprs.int_const(val)
+                    if kind == 79:
+                        var f16 = bitcast[DType.float16](UInt16(u_word))
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(Float32(f16)))
+                        )
+                    if kind == 80:
+                        var bf16 = bitcast[DType.bfloat16](UInt16(u_word))
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(Float32(bf16)))
+                        )
+                    if kind == 81:
+                        var f32 = bitcast[DType.float32](UInt32(u_word))
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(f32))
+                        )
+                    if kind == 82:
+                        var f64 = bitcast[DType.float64](u_word)
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(f64))
+                        )
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("SIMD")
                 )
             if rec.tag == KgenAttrTag.TYPE_CONFORMS_TO_TRAIT_ATTR:
+                # upstream: Mojo/include/Mojo/KGENDialect/KGENDialectBytecode.td:447
+                var tv_f = self._field_at(rec, 0)
+                var tr_f = self._field_at(rec, 1)
+                var tv_e = self._lower_param_attr_to_expr(bc, Int(tv_f.ref_idx), depth + 1)
+                var tr_e = self._lower_param_attr_to_expr(bc, Int(tr_f.ref_idx), depth + 1)
+                var tv_s = self._format_param_expr_short(tv_e)
+                var tr_s = self._format_param_expr_short(tr_e)
+                if tv_s.byte_length() > 0 and tr_s.byte_length() > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(String("conforms_to(", tv_s, ", ", tr_s, ")"))
+                    )
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("conforms_to")
                 )
             if rec.tag == KgenAttrTag.PARAM_IDENTICAL_ATTR:
+                # upstream: Mojo/include/Mojo/KGENDialect/KGENDialectBytecode.td:317
+                var ops_f = self._field_at(rec, 0)
+                var st = Int(ops_f.list_span.start)
+                var cnt = Int(ops_f.list_span.count)
+                if cnt > 0:
+                    var out = String("identical(")
+                    for i in range(cnt):
+                        if i > 0:
+                            out.write(", ")
+                        var oe = self._lower_param_attr_to_expr(
+                            bc, Int(self.u32_pool[st + i]), depth + 1
+                        )
+                        out.write(self._format_param_expr_short(oe))
+                    out.write(")")
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(out)
+                    )
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("param_identical")
                 )
             if rec.tag == KgenAttrTag.PARAMETER_EXPR_ARRAY_ATTR:
+                # upstream: Mojo/include/Mojo/KGENDialect/KGENDialectBytecode.td:174
+                var vf = self._field_at(rec, 0)
+                var st = Int(vf.list_span.start)
+                var cnt = Int(vf.list_span.count)
+                var args = List[ParamExprId](capacity=cnt)
+                for i in range(cnt):
+                    var pe = self._lower_param_attr_to_expr(
+                        bc, Int(self.u32_pool[st + i]), depth + 1
+                    )
+                    if pe.is_valid():
+                        args.append(pe)
+                if len(args) == 1:
+                    return args[0]
+                if len(args) > 1:
+                    return self.mod.param_exprs.tuple_expr(args)
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("param_expr")
                 )
@@ -3281,9 +3444,32 @@ struct _MojocLowerer(Movable):
                         dt_ty = self.mod.types.type_param(
                             DeclId.INVALID, self.mod.intern_str(dt_param_s)
                         )
-                        res = self.mod.types.simd_type(
+                        var simd_ty = self.mod.types.simd_type(
                             dt_ty, p_exprs[1], decl_id=d_id
                         )
+                        if w_e.op == ParamOpKind.INT_CONST and w_e.as_int() == 1:
+                            var al_d = DeclId.INVALID
+                            if case .some(ad) = self.alias_fq_to_decl.find(
+                                "std.simd.Scalar"
+                            ):
+                                al_d = ad
+                            elif case .some(ad) = self.alias_leaf_to_decl.find(
+                                "Scalar"
+                            ):
+                                al_d = ad
+                            var empty_ta = List[TypeId]()
+                            var sc_pa = List[ParamExprId]()
+                            sc_pa.append(p_exprs[0])
+                            self.stats.alias_types_preserved += 1
+                            res = self.mod.types.alias_ref(
+                                al_d,
+                                self.mod.intern_str("Scalar"),
+                                simd_ty,
+                                empty_ta,
+                                sc_pa,
+                            )
+                        else:
+                            res = simd_ty
                 else:
                     var canon_p_exprs = self._canonicalize_origin_param_exprs(
                         p_exprs
@@ -3640,6 +3826,8 @@ struct _MojocLowerer(Movable):
                         flags |= PARAM_SPEC_KWONLY
                     elif pk == KgenPassingKind.POS_ONLY:
                         flags |= _PARAM_SPEC_POSONLY
+                    elif pk == KgenPassingKind.IMPLICIT:
+                        flags |= PARAM_SPEC_IMPLICIT
                     if vk != KgenVariadicKind.NONE:
                         flags |= PARAM_SPEC_VARIADIC
                     if dvf.present and dvf.ref_idx >= 0:
@@ -3990,6 +4178,121 @@ struct _MojocLowerer(Movable):
                             self.stats.trait_parents += 1
         return (start, count)
 
+    def _is_self_param_expr_match(
+        self, pa_s: String, pn_s: String
+    ) -> Bool:
+        if pa_s == pn_s:
+            return True
+        if pn_s == "_mlir_origin" and pa_s == "origin._mlir_origin":
+            return True
+        if pn_s == "origin._mlir_origin" and pa_s == "_mlir_origin":
+            return True
+        return False
+
+    def _substitute_self_type(
+        mut self,
+        tid: TypeId,
+        parent_d: DeclId,
+        parent_kind: CoreDeclKind,
+        parent_pnames: List[String],
+        is_arg: Bool = False,
+        depth: Int = 0,
+    ) raises -> TypeId:
+        # upstream: Mojo/lib/MojoParser/SignatureModel.cpp:124-133,596-608,1065-1069
+        if not tid.is_valid() or not parent_d.is_valid():
+            return tid
+        if depth > 64:
+            raise Error("cyclic type encountered during Self substitution")
+        var rec = self.mod.types.get(tid)
+        var rkind = rec.kind
+        var rdecl = rec.decl_id
+        var rname_sym = rec.name_sym
+        var rprim = rec.primary_type
+        var rparam = rec.param_expr
+        if parent_kind == CoreDeclKind.TRAIT:
+            if is_arg and rkind == CoreTypeKind.TYPE_PARAM:
+                var tn = self.mod.resolve_str(SymId(rname_sym))
+                if tn == "_Self":
+                    return self.mod.types.type_param(
+                        DeclId.INVALID, self.mod.intern_str("Self")
+                    )
+            return tid
+        if (
+            rkind == CoreTypeKind.STRUCT
+            or rkind == CoreTypeKind.ENUM
+            or rkind == CoreTypeKind.UNION
+        ) and rdecl == parent_d.raw:
+            var children = self.mod.types.get_children(tid)
+            var p_args = self.mod.types.get_param_args(tid)
+            if len(children) == 0:
+                if len(parent_pnames) == 0 and len(p_args) == 0:
+                    return self.mod.types.type_param(
+                        DeclId.INVALID, self.mod.intern_str("Self")
+                    )
+                if len(p_args) == len(parent_pnames) and len(parent_pnames) > 0:
+                    var all_match = True
+                    for k in range(len(parent_pnames)):
+                        var pa_s = self._format_param_expr_short(p_args[k])
+                        if not self._is_self_param_expr_match(
+                            pa_s, parent_pnames[k]
+                        ):
+                            all_match = False
+                            break
+                    if all_match:
+                        return self.mod.types.type_param(
+                            DeclId.INVALID, self.mod.intern_str("Self")
+                        )
+                elif len(p_args) == 2 and len(parent_pnames) == 1:
+                    var pa0 = self._format_param_expr_short(p_args[0])
+                    var pa1 = self._format_param_expr_short(p_args[1])
+                    if pa0 == "values" and pa1 == parent_pnames[0]:
+                        return self.mod.types.type_param(
+                            DeclId.INVALID, self.mod.intern_str("Self")
+                        )
+        if rkind == CoreTypeKind.SIMD and rdecl == parent_d.raw and len(parent_pnames) == 2:
+            var dt_s = self.mod.types.format_type(TypeId(rprim), self.mod.strings)
+            var w_s = self._format_param_expr_short(ParamExprId(rparam))
+            if dt_s == parent_pnames[0] and w_s == parent_pnames[1]:
+                return self.mod.types.type_param(
+                    DeclId.INVALID, self.mod.intern_str("Self")
+                )
+        if (
+            rkind == CoreTypeKind.STRUCT
+            or rkind == CoreTypeKind.ALIAS_REF
+            or rkind == CoreTypeKind.ENUM
+            or rkind == CoreTypeKind.UNION
+        ):
+            var children = self.mod.types.get_children(tid)
+            if len(children) > 0:
+                var changed = False
+                var new_children = List[TypeId](capacity=len(children))
+                for ci in range(len(children)):
+                    var sub = self._substitute_self_type(
+                        children[ci],
+                        parent_d,
+                        parent_kind,
+                        parent_pnames,
+                        is_arg=is_arg,
+                        depth=depth + 1,
+                    )
+                    if sub != children[ci]:
+                        changed = True
+                    new_children.append(sub)
+                if changed:
+                    var p_args = self.mod.types.get_param_args(tid)
+                    if rkind == CoreTypeKind.ALIAS_REF:
+                        return self.mod.types.alias_ref(
+                            DeclId(rdecl),
+                            SymId(rname_sym),
+                            TypeId(rprim),
+                            new_children,
+                            p_args,
+                        )
+                    return self.mod.types.struct_type(
+                        DeclId(rdecl), SymId(rname_sym), new_children, p_args
+                    )
+        return tid
+
     def _lower_fn_signature(mut self, bc: MLIRBytecodeFile,node_idx: Int) raises:
         var d_id = self.nodes[node_idx].decl_id
         var params_attr = self.nodes[node_idx].props.get_attr("lit.fn", "params")
@@ -3997,8 +4300,10 @@ struct _MojocLowerer(Movable):
         var rfs_attr = self.nodes[node_idx].props.get_attr("lit.fn", "resolvedFullSignature")
         var ft_attr = self.nodes[node_idx].props.get_attr("lit.fn", "functionType")
         var sig_attr = rfs_attr if rfs_attr >= 0 else ftg_attr
+        # upstream: Mojo/lib/MojoParser/SignatureModel.cpp:115,1063
+        var p_sig_attr = ftg_attr if ftg_attr >= 0 else sig_attr
 
-        var p_range = self._append_param_specs(bc, params_attr, sig_attr)
+        var p_range = self._append_param_specs(bc, params_attr, p_sig_attr)
         self.mod.decls[Int(d_id.raw)].param_start = p_range[0]
         self.mod.decls[Int(d_id.raw)].param_count = p_range[1]
 
@@ -4104,10 +4409,10 @@ struct _MojocLowerer(Movable):
                 raises = True
                 raises_type = atid
                 continue
-            if _is_by_ref_result_conv(raw_conv):
+            var is_byref_res = _is_by_ref_result_conv(raw_conv)
+            if is_byref_res:
                 ret_type = atid
                 saw_byref_result = True
-                continue
             var aname = String("")
             var aflags = ARG_SPEC_NONE
             var def_expr = ParamExprId.INVALID
@@ -4125,12 +4430,29 @@ struct _MojocLowerer(Movable):
                         aflags |= ARG_SPEC_POSONLY
                     elif pk == KgenPassingKind.KW_ONLY:
                         aflags |= ARG_SPEC_KWONLY
+                    elif pk == KgenPassingKind.IMPLICIT:
+                        aflags |= ARG_SPEC_IMPLICIT
                     if vk != KgenVariadicKind.NONE:
                         aflags |= ARG_SPEC_VARIADIC
                     if dvf.present and dvf.ref_idx >= 0:
                         aflags |= ARG_SPEC_HAS_DEFAULT
                         def_expr = self._lower_param_attr_to_expr(bc, Int(dvf.ref_idx))
-            if is_method and not is_static and arg_count == 0 and aname == "self":
+            if is_byref_res:
+                if aname == "__result__":
+                    continue
+                aflags |= ARG_SPEC_IMPLICIT
+                if self.nodes[node_idx].user_name == "__init__":
+                    if aname.byte_length() == 0:
+                        aname = String("self")
+                    if aname == "self":
+                        aflags |= ARG_SPEC_SELF
+                elif aname.byte_length() == 0:
+                    var nr_idx = self.nodes[node_idx].props.get_attr("lit.fn", "namedResult")
+                    if nr_idx >= 0:
+                        aname = self._get_string_attr(bc, nr_idx)
+                    if aname.byte_length() == 0:
+                        continue
+            elif is_method and not is_static and arg_count == 0 and aname == "self":
                 aflags |= ARG_SPEC_SELF
             var aspec = ArgSpec(
                 self.mod.intern_str(aname),
@@ -4151,9 +4473,45 @@ struct _MojocLowerer(Movable):
             var rt_fmt = self.mod.types.format_type(ret_type, self.mod.strings)
             if rt_fmt == "Bool" or rt_fmt == "SIMD[DType.bool, 1]":
                 ret_type = self.mod.types.void_type()
+        var parent_d = self.mod.decls[Int(d_id.raw)].parent_decl
+        if parent_d.is_valid():
+            var pdecl_kind = self.mod.decls[Int(parent_d.raw)].kind
+            if (
+                pdecl_kind == CoreDeclKind.STRUCT
+                or pdecl_kind == CoreDeclKind.ENUM
+                or pdecl_kind == CoreDeclKind.UNION
+                or pdecl_kind == CoreDeclKind.TRAIT
+            ):
+                var pp_start = Int(self.mod.decls[Int(parent_d.raw)].param_start)
+                var pp_count = Int(self.mod.decls[Int(parent_d.raw)].param_count)
+                var parent_pnames = List[String](capacity=pp_count)
+                for pi in range(pp_count):
+                    parent_pnames.append(
+                        self.mod.resolve_str(self.mod.params[pp_start + pi].name)
+                    )
+                ret_type = self._substitute_self_type(
+                    ret_type, parent_d, pdecl_kind, parent_pnames, is_arg=False
+                )
+                for ai in range(Int(arg_count)):
+                    var a_idx_mod = Int(arg_start) + ai
+                    self.mod.args[a_idx_mod].type_id = self._substitute_self_type(
+                        self.mod.args[a_idx_mod].type_id,
+                        parent_d,
+                        pdecl_kind,
+                        parent_pnames,
+                        is_arg=True,
+                    )
+                for pi in range(Int(p_range[1])):
+                    var p_idx_mod = Int(p_range[0]) + pi
+                    self.mod.params[p_idx_mod].type_id = self._substitute_self_type(
+                        self.mod.params[p_idx_mod].type_id,
+                        parent_d,
+                        pdecl_kind,
+                        parent_pnames,
+                        is_arg=False,
+                    )
         if self.nodes[node_idx].user_name == "__init__":
             var rt_rec = self.mod.types.get(ret_type)
-            var parent_d = self.mod.decls[Int(d_id.raw)].parent_decl
             if rt_rec.kind == CoreTypeKind.VOID or (
                 parent_d.is_valid()
                 and rt_rec.decl_id == parent_d.raw
@@ -4190,9 +4548,7 @@ struct _MojocLowerer(Movable):
         self.mod.decls[Int(d_id.raw)].raises_type = raises_type
         self.mod.decls[Int(d_id.raw)].arg_start = arg_start
         self.mod.decls[Int(d_id.raw)].arg_count = arg_count
-        var cr = self._append_sig_constraints(bc, sig_attr, d_id)
-        if cr[1] == 0 and sig_attr != ftg_attr and ftg_attr >= 0:
-            cr = self._append_sig_constraints(bc, ftg_attr, d_id)
+        var cr = self._append_sig_constraints(bc, p_sig_attr, d_id)
         self.mod.decls[Int(d_id.raw)].constraint_start = cr[0]
         self.mod.decls[Int(d_id.raw)].constraint_count = cr[1]
         if pushed_fn_scope:

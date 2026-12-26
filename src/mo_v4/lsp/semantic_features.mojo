@@ -42,7 +42,7 @@ from mo_v4.base import (
     StringInterner,
     TextSpan,
 )
-from mo_v4.core_ir import ARG_SPEC_SELF, CoreDeclKind
+from mo_v4.core_ir import ARG_SPEC_IMPLICIT, ARG_SPEC_SELF, CoreDeclKind
 from mo_v4.lifetimes import (
     MATCH_CODE_ACTION_KIND,
     MATCH_CODE_ACTION_TITLE,
@@ -90,6 +90,7 @@ from mo_v4.lsp.protocol import (
 )
 from mo_v4.lsp.syntax_features import make_mojoc_virtual_uri
 from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.sig import PassingKind
 from mo_v4.sig.builder import (
     build_decl_signature_from_base_image,
     build_decl_signature_from_cst,
@@ -444,6 +445,8 @@ def _sig_to_lsp_sig_info(
     var params = List[LspParamInfo]()
     for i in range(len(sig.args)):
         ref a = sig.args[i]
+        if a.is_synthetic or a.passing_kind == PassingKind.IMPLICIT:
+            continue
         if strip_self and (a.is_self or (i == 0 and a.name == "self")):
             continue
         var plabel = a.name.copy()
@@ -833,7 +836,10 @@ def _lookup_callee_param_names(
                     if rec.kind == CoreDeclKind.FN.code:
                         var args = img.decl_args(did)
                         for ai in range(len(args)):
-                            if (args[ai].flags & ARG_SPEC_SELF) != 0:
+                            if (
+                                (args[ai].flags & ARG_SPEC_SELF) != 0
+                                or (args[ai].flags & ARG_SPEC_IMPLICIT) != 0
+                            ):
                                 continue
                             names.append(String(img.get_str(args[ai].name_sym)))
                         return names^

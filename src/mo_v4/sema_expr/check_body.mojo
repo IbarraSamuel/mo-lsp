@@ -21168,12 +21168,13 @@ struct _BodyChecker(Deinitable, not Movable):
                         var s0 = self._expr_segs_pool[segs_id][0][0]
                         var e0 = self._expr_segs_pool[segs_id][0][1]
                         self._expr_segs_used = segs_id
+                        var next_p = outer_close + 1 if outer_close >= 0 else e
                         self._expr_frames.append(
                             _ExprFrame(
                                 kind=_EF_POSTFIX_LOOP,
                                 tok_id=tid,
                                 end=e,
-                                pos=outer_close + 1 if outer_close >= 0 else e,
+                                pos=next_p,
                                 dest=cur_dest,
                             )
                         )
@@ -21183,7 +21184,11 @@ struct _BodyChecker(Deinitable, not Movable):
                                 tok_id=tid,
                                 start=s0,
                                 end=e0,
-                                dest=cur_dest,
+                                dest=(
+                                    ExprDest.null(ExprContext.ATTRIBUTE_REF_BASE)
+                                    if next_p < e
+                                    else cur_dest.copy()
+                                ),
                             )
                         )
                         continue

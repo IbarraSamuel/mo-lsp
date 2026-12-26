@@ -45,6 +45,7 @@ from mo_v4.base import (
     StringInterner,
 )
 from mo_v4.core_ir import (
+    ARG_SPEC_IMPLICIT,
     ARG_SPEC_KWONLY,
     ARG_SPEC_POSONLY,
     ARG_SPEC_SELF,
@@ -1482,7 +1483,10 @@ def _lookup_fn_arg_type(
                     var args = img.decl_args(rec.decl_id)
                     var vis = 0
                     for ai in range(len(args)):
-                        if (args[ai].flags & ARG_SPEC_SELF) != 0:
+                        if (
+                            (args[ai].flags & ARG_SPEC_SELF) != 0
+                            or (args[ai].flags & ARG_SPEC_IMPLICIT) != 0
+                        ):
                             continue
                         if vis == arg_idx:
                             return img.format_type(args[ai].type_id)
@@ -2512,6 +2516,8 @@ def _emit_kwarg_from_base_fn(
         var a = args[i]
         var flags = a.flags
         var name = String(img.get_str(a.name_sym))
+        if (flags & ARG_SPEC_IMPLICIT) != 0:
+            continue
         var is_self = (flags & ARG_SPEC_SELF) != 0 or (i == 0 and name == "self")
         if is_bound_method and is_self:
             continue
