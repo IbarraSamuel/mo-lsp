@@ -100,7 +100,18 @@ from mo_v4.sema_overload import (
 from mo_v4.sema_traits import (
     DeinitabilityInfo,
     DeinitabilityKind,
+    LocalConformanceItem,
+    TraitConformanceRecord,
+    TraitDiagItem,
+    TraitMethodDeclInfo,
+    UnionCasePayloadInfo,
     WhereClause,
+    check_copy_move_synthesis_fields,
+    check_default_trait_conflicts,
+    check_redundant_trait_composition,
+    check_struct_trait_requirements,
+    check_trait_decl_methods,
+    check_union_payload_conformances,
     check_where_clause,
     conforms_by_name,
     format_where_proposition_for_diag,
@@ -108,13 +119,19 @@ from mo_v4.sema_traits import (
     parse_where_clause,
     resolve_deinitability,
     split_conjunctive_assumptions,
+    validate_conformance_list,
 )
 from .where_checks import (
+    build_trait_conformance_record,
+    build_union_case_payloads,
+    check_call_param_trait_bounds,
     check_specialized_where_clauses,
     collect_type_param_names_from_sig,
+    emit_trait_diag_items,
     expand_bool_alias_in_prop,
     is_addr_space_default_under_assumptions,
     is_type_trivially_copyable_under_assumptions,
+    parse_ref_arg_addr_space_for_name,
     parse_ref_param_addr_space_arg,
     validate_conformance_list_where_messages,
     validate_where_header_messages,
@@ -142,6 +159,7 @@ from mo_v4.sig import (
     build_decl_signature_from_cst,
     decl_signature_cached_idx,
     parse_fn_type_sig,
+    parse_where_constraint_text,
     print_fn_type_sig,
     struct_layout_cached_idx,
 )
@@ -5004,6 +5022,12 @@ struct FileSemaTables(Copyable, Movable):
     var local_param_alias_params: Dict[String, List[String]]
     var local_param_alias_rhs: Dict[String, String]
     var local_fn_decl_spans: Dict[String, Tuple[UInt32, UInt32]]
+    var local_fn_type_conf_err_types: Set[String]
+    var deferred_d4b_diags: Dict[UInt32, List[TraitDiagItem]]
+    var local_cond_rp_structs: Set[String]
+    var local_unmovable_structs: Set[String]
+    var local_fieldwise_init_structs: Set[String]
+    var local_nonmaterializable_structs: Set[String]
 
     def __init__(
         out self,
@@ -5048,6 +5072,12 @@ struct FileSemaTables(Copyable, Movable):
         self.local_param_alias_params = Dict[String, List[String]]()
         self.local_param_alias_rhs = Dict[String, String]()
         self.local_fn_decl_spans = Dict[String, Tuple[UInt32, UInt32]]()
+        self.local_fn_type_conf_err_types = Set[String]()
+        self.deferred_d4b_diags = Dict[UInt32, List[TraitDiagItem]]()
+        self.local_cond_rp_structs = Set[String]()
+        self.local_unmovable_structs = Set[String]()
+        self.local_fieldwise_init_structs = Set[String]()
+        self.local_nonmaterializable_structs = Set[String]()
         self.file_scope_symbols = Dict[String, LocalBinding]()
         self.file_comptime_aliases = Dict[String, _FileComptimeAliasInfo]()
         self.unresolved_import_syms = Set[String]()
@@ -7098,6 +7128,8 @@ struct _BodyChecker(Deinitable, not Movable):
         for ti in range(len(all_traits)):
             var rt = all_traits[ti]
             if is_explicit_fn_trait_str(rt):
+                if struct_name in self.tables_ptr[].local_fn_type_conf_err_types:
+                    continue
                 _ = check_explicit_fn_trait_conformance(
                     struct_name,
                     struct_display_name,
@@ -14642,6 +14674,21 @@ struct _BodyChecker(Deinitable, not Movable):
                                 self.line_index_ptr[],
                                 self.body,
                             )
+            # Reject constructing a zero-init `Movable where False` / `not Movable` struct (`MOCO-4303`).
+            if (
+                early_base in self.tables_ptr[].local_unmovable_structs
+                and not (early_base in self.tables_ptr[].local_fieldwise_init_structs)
+                and len(operands) == 0
+                and not (early_base in self.tables_ptr[].local_init_sigs)
+                and not (early_base in self.tables_ptr[].local_struct_field_types)
+            ):
+                _ = self._emit_error(
+                    String("E_NO_MATCHING_CALL"),
+                    String("invalid call to '__init__': no candidates found"),
+                    callee.abs_start,
+                    call_end,
+                )
+                return _ExprVal.error_val(callee.abs_start, call_end)
             self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
             _ = self.body.record_expr(
                 callee.abs_start,
@@ -15053,22 +15100,82 @@ struct _BodyChecker(Deinitable, not Movable):
                         if oi < len(arg_metas)
                         else False
                     )
+                    # Substitute explicit call parameter args into `dst_nm` so `@implicit __init__`
+                    # `where` clauses see e.g. `Constrained[m]` rather than `Constrained[n]`.
+                    var eff_dst_nm = dst_nm
+                    if len(callee.explicit_param_texts) > 0:
+                        var conv_pmap = _build_explicit_param_map(
+                            candidates[ci].signature.params,
+                            callee.explicit_param_texts,
+                        )
+                        if len(conv_pmap) > 0:
+                            eff_dst_nm = _substitute_where_param_map(
+                                dst_nm, conv_pmap
+                            )
                     var iconv = can_implicitly_convert(
                         ctx,
                         self.body.ir.types,
                         op_ty,
                         dst_ty,
                         src_nm,
-                        dst_nm,
+                        eff_dst_nm,
                         dst_decl,
                         type_strings=Optional(self.body.ir.strings.copy()),
                         src_is_mutable=operands[oi].is_mutable,
                         src_mut_known=not arg_mut_unk,
                         caller_param_bounds=caller_bounds_call,
                         scope=self.tables_ptr[].scope,
+                        assumptions=self._active_assumptions,
                     )
                     if iconv.is_convertible():
                         candidates[ci].arg_implicit_from.append((ai_m, op_ty))
+                    elif (
+                        iconv.is_indeterminate()
+                        and len(candidates) == 1
+                        and dst_b in self.tables_ptr[].local_struct_decl_spans
+                        and dst_b in self.tables_ptr[].local_init_sigs
+                    ):
+                        # Reject `@implicit __init__` whose `where` clause cannot be proven in this scope
+                        # (`conformance_parametric_constraint_alias.mojo:102-118`) without poisoning other scopes.
+                        var has_where_implicit = False
+                        var has_plain_implicit = False
+                        if case .some(ref inits_wc) = self.tables_ptr[].local_init_sigs.find(dst_b):
+                            for iw_i in range(len(inits_wc)):
+                                if inits_wc[iw_i].is_implicit_conversion:
+                                    if len(inits_wc[iw_i].where_clauses) > 0:
+                                        has_where_implicit = True
+                                    else:
+                                        has_plain_implicit = True
+                        if has_where_implicit and not has_plain_implicit:
+                            var ic_notes = List[DiagNote]()
+                            if case .some(fsp_ic) = self.tables_ptr[].local_fn_decl_spans.find(
+                                candidates[ci].signature.name
+                            ):
+                                var ilc = self.line_index_ptr[].line_col(fsp_ic[0])
+                                ic_notes.append(
+                                    DiagNote(
+                                        String("function declared here"),
+                                        TextSpan(self.file_path, fsp_ic[0], fsp_ic[1], ilc[0], ilc[1]),
+                                    )
+                                )
+                            _ = self._emit_error(
+                                String("E_TYPE_MISMATCH"),
+                                String(
+                                    "invalid call to '",
+                                    candidates[ci].signature.name,
+                                    "': value passed to '",
+                                    candidates[ci].signature.args[ai_m].name,
+                                    "' cannot be converted from '",
+                                    src_nm,
+                                    "' to '",
+                                    eff_dst_nm,
+                                    "'",
+                                ),
+                                callee.abs_start,
+                                call_end,
+                                ic_notes,
+                            )
+                            return _ExprVal.error_val(callee.abs_start, call_end)
 
         # Avoid spurious overload diagnostics when an argument already errored
         # or is indeterminate (e.g. generic `T` or unimplemented comptime op).
@@ -15127,7 +15234,7 @@ struct _BodyChecker(Deinitable, not Movable):
             # Address-space copy-out ranking (`ParamInf.cpp:1769-1774`, `var_address_space_diags.mojo:206-221`):
             # When receiver lives in a non-default AS, penalize non-`ref` overloads by +2
             # (`copiesOutOfAddressSpace`) instead of hard-filtering them out.
-            if _recv_addr_space.byte_length() > 0 and len(candidates) > 1:
+            if _recv_addr_space.byte_length() > 0:
                 var _recv_as_expr = _recv_addr_space
                 if _recv_addr_space == "0":
                     _recv_as_expr = String("AddressSpace.generic")
@@ -15179,7 +15286,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                 )
                                 _wcs_as.text = _sub_as
                                 _wcs_as.orig_text = _sub_as
-                    elif not candidates[_ci_as].is_static:
+                    elif not candidates[_ci_as].is_static and len(candidates) > 1:
                         candidates[_ci_as].extra_convention_penalty += 2
             for _ci_w in range(len(candidates)):
                 if len(candidates[_ci_w].signature.where_clauses) > 0:
@@ -15621,10 +15728,18 @@ struct _BodyChecker(Deinitable, not Movable):
             ):
                 # Emit `E_OVERLOAD_INDETERMINATE` strictly when an explicit local `where` constraint
                 # lacked evidence (never on unrelated stdlib / symbolic inference gaps).
+                var _any_inc_unprov = False
+                for _oci_u in range(len(ores.candidates)):
+                    if len(ores.candidates[_oci_u].unprovable_clauses) > 0:
+                        _any_inc_unprov = True
+                        break
                 if (
                     (used_local_sigs or _recv_addr_space.byte_length() > 0)
-                    and len(ores.candidates) == 1
-                    and len(ores.candidates[0].unprovable_clauses) > 0
+                    and (
+                        len(ores.candidates) == 1
+                        or (_recv_addr_space.byte_length() > 0 and len(ores.candidates) > 1)
+                    )
+                    and _any_inc_unprov
                     and len(ores.diags) > 0
                     and (
                         len(callee.explicit_param_texts) > 0
@@ -15640,45 +15755,49 @@ struct _BodyChecker(Deinitable, not Movable):
                         if _trim(callee.explicit_param_texts[_ep_s]).startswith("*"):
                             _is_auto_param_hole_prop = True
                             break
-                    for _ui_h in range(len(ores.candidates[0].unprovable_clauses)):
+                    for _oci_h in range(len(ores.candidates)):
                         if _is_auto_param_hole_prop:
                             break
-                        var _u_raw = ores.candidates[0].unprovable_clauses[_ui_h].raw_text
-                        if "type_of(" in _u_raw:
-                            _is_auto_param_hole_prop = True
-                            break
-                        var _dot_p = _u_raw.find(".")
-                        if _dot_p and _dot_p.value() > 0:
-                            var _dhead = _trim(String(_u_raw[byte=0 : _dot_p.value()]))
-                            if _dhead.startswith("("):
-                                _dhead = _trim(String(_dhead[byte=1:]))
-                            var _dlidx = self._lookup_local_idx(_dhead)
-                            if _dlidx >= 0 and _dlidx < len(self.body.bindings):
-                                if self.body.bindings[_dlidx].is_param:
-                                    _is_auto_param_hole_prop = True
-                                    break
+                        for _ui_h in range(len(ores.candidates[_oci_h].unprovable_clauses)):
+                            if _is_auto_param_hole_prop:
+                                break
+                            var _u_raw = ores.candidates[_oci_h].unprovable_clauses[_ui_h].raw_text
+                            if "type_of(" in _u_raw:
+                                _is_auto_param_hole_prop = True
+                                break
+                            var _dot_p = _u_raw.find(".")
+                            if _dot_p and _dot_p.value() > 0:
+                                var _dhead = _trim(String(_u_raw[byte=0 : _dot_p.value()]))
+                                if _dhead.startswith("("):
+                                    _dhead = _trim(String(_dhead[byte=1:]))
+                                var _dlidx = self._lookup_local_idx(_dhead)
+                                if _dlidx >= 0 and _dlidx < len(self.body.bindings):
+                                    if self.body.bindings[_dlidx].is_param:
+                                        _is_auto_param_hole_prop = True
+                                        break
                     if not _is_auto_param_hole_prop:
                         var inc_notes = ores.diags[0].notes.copy()
-                        for _ui_n in range(len(ores.candidates[0].unprovable_clauses)):
-                            var _up_txt = ores.candidates[0].unprovable_clauses[_ui_n].raw_text
-                            var _lp_n = _up_txt.find("(")
-                            if _lp_n and _lp_n.value() > 0:
-                                var _cnm = _trim(String(_up_txt[byte=0 : _lp_n.value()]))
-                                if (
-                                    _cnm != "conforms_to"
-                                    and _cnm != "cond"
-                                    and _cnm != "identical"
-                                    and _cnm != "Bool"
-                                ):
-                                    if case .some(ref _fsp) = self.tables_ptr[].local_fn_decl_spans.find(_cnm):
-                                        var _flc = self.line_index_ptr[].line_col(_fsp[0])
-                                        inc_notes.insert(
-                                            0,
-                                            DiagNote(
-                                                String("cannot evaluate call to non-builtin function declared here"),
-                                                TextSpan(self.file_path, _fsp[0], _fsp[1], _flc[0], _flc[1]),
-                                            ),
-                                        )
+                        for _oci_n in range(len(ores.candidates)):
+                            for _ui_n in range(len(ores.candidates[_oci_n].unprovable_clauses)):
+                                var _up_txt = ores.candidates[_oci_n].unprovable_clauses[_ui_n].raw_text
+                                var _lp_n = _up_txt.find("(")
+                                if _lp_n and _lp_n.value() > 0:
+                                    var _cnm = _trim(String(_up_txt[byte=0 : _lp_n.value()]))
+                                    if (
+                                        _cnm != "conforms_to"
+                                        and _cnm != "cond"
+                                        and _cnm != "identical"
+                                        and _cnm != "Bool"
+                                    ):
+                                        if case .some(ref _fsp) = self.tables_ptr[].local_fn_decl_spans.find(_cnm):
+                                            var _flc = self.line_index_ptr[].line_col(_fsp[0])
+                                            inc_notes.insert(
+                                                0,
+                                                DiagNote(
+                                                    String("cannot evaluate call to non-builtin function declared here"),
+                                                    TextSpan(self.file_path, _fsp[0], _fsp[1], _flc[0], _flc[1]),
+                                                ),
+                                            )
                         _ = self._emit_error(
                             ores.diags[0].code,
                             ores.diags[0].message,
@@ -16475,6 +16594,38 @@ struct _BodyChecker(Deinitable, not Movable):
                                             )
                                             break
                             break
+        # D4b always-on local call param trait-bound check (`where_message_conformance`, `trait_composition_diags`).
+        if (
+            used_local_sigs
+            and not callee.is_method
+            and not any_error_arg
+            and len(candidates) >= 1
+        ):
+            var tb_idx = selected_sig_idx if (selected_sig_idx >= 0 and selected_sig_idx < len(candidates)) else 0
+            ref tb_sig = candidates[tb_idx].signature
+            var tb_arg_ti = self._collect_call_arg_types_and_indet(operands, arg_metas)
+            var tb_fn_s = callee.abs_start
+            var tb_fn_e = call_end
+            if case .some(fsp_tb) = self.tables_ptr[].local_fn_decl_spans.find(tb_sig.name):
+                tb_fn_s = fsp_tb[0]
+                tb_fn_e = fsp_tb[1]
+            _ = check_call_param_trait_bounds(
+                tb_sig,
+                tb_fn_s,
+                tb_fn_e,
+                tb_arg_ti[0],
+                tb_arg_ti[1],
+                callee.abs_start,
+                call_end,
+                self._active_assumptions,
+                self.tables_ptr[].local_struct_decl_spans,
+                ctx,
+                self.tables_ptr[].scope,
+                self.line_index_ptr[],
+                self.body,
+                self.tables_ptr[].local_nonmaterializable_structs,
+                self.tables_ptr[].local_trait_names,
+            )
         # D3 always-on closure-trait, `def(...)`, `__accesses`, `abi("C")`, marker & pack checks.
         if has_matched_sig and selected_sig_idx < len(candidates):
             ref d3_msig = candidates[selected_sig_idx].signature
@@ -28523,42 +28674,37 @@ struct _BodyChecker(Deinitable, not Movable):
                         ):
                             if case .some(_hdr_as_p) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
                                 var _htxt_as = _node_text(arena, _hdr_as_p[0])
-                                var _needle_as = String(" ", a.name)
-                                var _an_pos = _htxt_as.find(_needle_as)
-                                if _an_pos:
-                                    var _lo_as = max(0, _an_pos.value() - 32)
-                                    var _slice_as = String(_htxt_as[byte=_lo_as : _an_pos.value()])
-                                    var _as_pnm = parse_ref_param_addr_space_arg(_slice_as)
-                                    if _as_pnm.byte_length() > 0:
-                                        # Exclude the default address space (`AddressSpace.GENERIC` / `.generic` / `AddressSpace(0)`).
-                                        var _is_default_as = (
-                                            _as_pnm == "AddressSpace.GENERIC"
-                                            or _as_pnm == "AddressSpace.generic"
-                                            or _as_pnm == ".GENERIC"
-                                            or _as_pnm == ".generic"
-                                            or _as_pnm == "AddressSpace(0)"
-                                        )
-                                        # Only track true `AddressSpace` params (never `Origin` params like `ref[O]`).
-                                        var _is_as_param = (
-                                            not _is_default_as
-                                            and (
-                                                _as_pnm.startswith("AddressSpace.")
-                                                or _as_pnm.startswith("AddressSpace(")
-                                                or (
-                                                    _as_pnm.startswith(".")
-                                                    and _as_pnm.byte_length() > 1
-                                                )
+                                var _as_pnm = parse_ref_arg_addr_space_for_name(_htxt_as, a.name)
+                                if _as_pnm.byte_length() > 0:
+                                    # Exclude the default address space (`AddressSpace.GENERIC` / `.generic` / `AddressSpace(0)`).
+                                    var _is_default_as = (
+                                        _as_pnm == "AddressSpace.GENERIC"
+                                        or _as_pnm == "AddressSpace.generic"
+                                        or _as_pnm == ".GENERIC"
+                                        or _as_pnm == ".generic"
+                                        or _as_pnm == "AddressSpace(0)"
+                                    )
+                                    # Only track true `AddressSpace` params (never `Origin` params like `ref[O]`).
+                                    var _is_as_param = (
+                                        not _is_default_as
+                                        and (
+                                            _as_pnm.startswith("AddressSpace.")
+                                            or _as_pnm.startswith("AddressSpace(")
+                                            or (
+                                                _as_pnm.startswith(".")
+                                                and _as_pnm.byte_length() > 1
                                             )
                                         )
-                                        if not _is_as_param and not _is_default_as:
-                                            for _as_pi in range(len(sig.params)):
-                                                if sig.params[_as_pi].name == _as_pnm:
-                                                    var _pt_as = sig.params[_as_pi].type_name
-                                                    if _pt_as == "AddressSpace" or _pt_as.startswith("AddressSpace"):
-                                                        _is_as_param = True
-                                                    break
-                                        if _is_as_param:
-                                            self._local_ref_arg_addr_space_params[ro_lidx] = _as_pnm
+                                    )
+                                    if not _is_as_param and not _is_default_as:
+                                        for _as_pi in range(len(sig.params)):
+                                            if sig.params[_as_pi].name == _as_pnm:
+                                                var _pt_as = sig.params[_as_pi].type_name
+                                                if _pt_as == "AddressSpace" or _pt_as.startswith("AddressSpace"):
+                                                    _is_as_param = True
+                                                break
+                                    if _is_as_param:
+                                        self._local_ref_arg_addr_space_params[ro_lidx] = _as_pnm
                         if a.is_variadic:
                             self._local_is_variadic_pack.add(ro_lidx)
                             if a.name.byte_length() > 0:
@@ -28772,14 +28918,25 @@ struct _BodyChecker(Deinitable, not Movable):
         if (
             is_top_body_root
             and has_exp_ret
-            and "origin_of(" in ret_name
-            and "ImmOrigin(" not in ret_name
-            and "_get_owned_interior" not in ret_name
+            and (
+                (
+                    "origin_of(" in ret_name
+                    and "ImmOrigin(" not in ret_name
+                    and "_get_owned_interior" not in ret_name
+                )
+                or (
+                    ret_name.startswith("ref[")
+                    and "ImmOrigin(" not in ret_name
+                )
+            )
         ):
-            var rp_pos = ret_name.find("origin_of(")
+            var is_oo = "origin_of(" in ret_name
+            var origin_prefix = String("origin_of(") if is_oo else String("ref[")
+            var origin_close = String(")") if is_oo else String("]")
+            var rp_pos = ret_name.find(origin_prefix)
             if case .some(opi) = rp_pos:
-                var inner_s = opi + 10
-                var inner_e = ret_name.find(")", inner_s)
+                var inner_s = opi + origin_prefix.byte_length()
+                var inner_e = ret_name.find(origin_close, inner_s)
                 if case .some(ce_i) = inner_e:
                     var arg_nm = _trim(String(ret_name[byte=inner_s:ce_i]))
                     if arg_nm.byte_length() > 0 and "," not in arg_nm and "." not in arg_nm:
@@ -28789,24 +28946,34 @@ struct _BodyChecker(Deinitable, not Movable):
                                 if a_rp.name == arg_nm and a_rp.convention == ArgConvention.READ:
                                     var at_rp = _strip_outer_parens(a_rp.type_name)
                                     var is_gen_t = False
-                                    for pi in range(len(sig_rp.params)):
-                                        if sig_rp.params[pi].name == at_rp:
-                                            var pt_c = sig_rp.params[pi].type_name
-                                            if (
-                                                "RegisterPassable" not in pt_c
-                                                and "NonRegisterPassable" not in pt_c
-                                                and "AnyType" not in pt_c
-                                                and (pt_c == "Movable" or pt_c == "Copyable" or pt_c == "Deinitable")
-                                            ):
-                                                is_gen_t = True
-                                            break
+                                    if is_oo:
+                                        for pi in range(len(sig_rp.params)):
+                                            if sig_rp.params[pi].name == at_rp:
+                                                var pt_c = sig_rp.params[pi].type_name
+                                                if (
+                                                    "RegisterPassable" not in pt_c
+                                                    and "NonRegisterPassable" not in pt_c
+                                                    and "AnyType" not in pt_c
+                                                    and (pt_c == "Movable" or pt_c == "Copyable" or pt_c == "Deinitable")
+                                                ):
+                                                    is_gen_t = True
+                                                break
+                                    if not is_gen_t:
+                                        var at_head_rp = _strip_type_params(at_rp)
+                                        if at_head_rp in self.tables_ptr[].local_cond_rp_structs:
+                                            is_gen_t = True
                                     if is_gen_t:
                                         var rp_start = abs_off
                                         if case .some(hp_rp) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
                                             var rptoks = List[_FlatTok]()
                                             _collect_leaf_non_trivia(arena, hp_rp[0], abs_off + hp_rp[1], rptoks, True)
+                                            var saw_arrow = False
+                                            var needle_tok = String("origin_of") if is_oo else String("ref")
                                             for rti in range(len(rptoks)):
-                                                if _node_text(arena, rptoks[rti].handle) == "origin_of":
+                                                var ttxt = _node_text(arena, rptoks[rti].handle)
+                                                if ttxt == "->":
+                                                    saw_arrow = True
+                                                elif (is_oo or saw_arrow) and ttxt == needle_tok:
                                                     rp_start = rptoks[rti].abs_start
                                                     break
                                         _ = self._emit_error(
@@ -29313,6 +29480,12 @@ struct _BodyChecker(Deinitable, not Movable):
                 for ddi in range(len(cached_ti.deferred_diags)):
                     emit_linear_diag_spec(
                         cached_ti.deferred_diags[ddi],
+                        self.line_index_ptr[],
+                        self.body,
+                    )
+                if case .some(ref d4b_list) = self.tables_ptr[].deferred_d4b_diags.find(abs_off):
+                    emit_trait_diag_items(
+                        d4b_list,
                         self.line_index_ptr[],
                         self.body,
                     )
@@ -30618,6 +30791,182 @@ def prepare_file_sema_tables(
                 p1_pending_decs.clear()
         checker._preregister_top_level_decl(ctx, tree.arena[], ch, off)
         off += tlen
+
+    # D4b post-Pass-1 validation (runs once all file decls, traits, unions, & extensions exist).
+    var d4b_param_types = Set[String]()
+    for pk_e in tables.local_struct_params.items():
+        if len(pk_e.value) > 0:
+            d4b_param_types.add(pk_e.key)
+    var d4b_trait_recs = Dict[String, TraitConformanceRecord]()
+    var d4b_struct_recs = List[Tuple[UInt32, TraitConformanceRecord]]()
+    var d4b_ext_methods = Dict[String, List[TraitMethodDeclInfo]]()
+    var d4b_union_list = List[Tuple[UInt32, String, List[LocalConformanceItem], List[UnionCasePayloadInfo]]]()
+    var d4b_off = UInt32(0)
+    for d4b_i in range(child_count):
+        var dch = tree.arena[].node_child_at(root, d4b_i)
+        var dtlen = tree.arena[].child_text_len(dch)
+        var dk = tree.arena[].child_kind(dch)
+        if (
+            dk == SyntaxKind.DECL_STRUCT
+            or dk == SyntaxKind.DECL_TRAIT
+            or dk == SyntaxKind.DECL_ENUM
+            or dk == SyntaxKind.DECL_UNION
+            or dk == SyntaxKind.DECL_EXTENSION
+        ):
+            var dk_str = String("struct")
+            if dk == SyntaxKind.DECL_TRAIT:
+                dk_str = String("trait")
+            elif dk == SyntaxKind.DECL_ENUM:
+                dk_str = String("enum")
+            elif dk == SyntaxKind.DECL_UNION:
+                dk_str = String("union")
+            elif dk == SyntaxKind.DECL_EXTENSION:
+                dk_str = String("extension")
+            var d_nm = _extract_type_decl_name_and_params(tree.arena[], dch, d4b_off)[0]
+            var d_has_fwi = _has_decorator_substr(tree.arena[], dch, "fieldwise_init")
+            var d_has_nm = _has_decorator_substr(tree.arena[], dch, "__nonmaterializable")
+            if dk == SyntaxKind.DECL_STRUCT:
+                if d_has_fwi:
+                    tables.local_fieldwise_init_structs.add(d_nm)
+                if d_has_nm:
+                    tables.local_nonmaterializable_structs.add(d_nm)
+            var d_hdr_wheres = List[String]()
+            if dk == SyntaxKind.DECL_STRUCT:
+                if case .some(d_hp) = _find_child(tree.arena[], dch, SyntaxKind.HEADER):
+                    var d_htoks = _collect_non_trivia(tree.arena[], d_hp[0], d4b_off + d_hp[1])
+                    var d_wti = _find_top_level_tok(d_htoks, 0, len(d_htoks), SyntaxKind.KW_WHERE)
+                    if d_wti >= 0 and d_wti + 1 < len(d_htoks):
+                        var d_wend = len(d_htoks)
+                        if d_htoks[d_wend - 1].kind == SyntaxKind.COLON:
+                            d_wend -= 1
+                        var d_wraw = _join_tok_text(tree.arena[], d_htoks, d_wti + 1, d_wend)
+                        var d_pw = parse_where_constraint_text(_trim(d_wraw))
+                        if _trim(d_pw.cond_text).byte_length() > 0:
+                            d_hdr_wheres.append(_trim(d_pw.cond_text))
+            var vres = validate_conformance_list(
+                ctx,
+                tables.scope,
+                tree.arena[],
+                dch,
+                d4b_off,
+                dk_str,
+                d_nm,
+                tables.local_struct_traits,
+                d4b_param_types,
+                d_hdr_wheres,
+            )
+            var d_diags = vres[0].copy()
+            var d_items = vres[1].copy()
+            var d_has_fn_err = vres[2]
+            if d_has_fn_err:
+                tables.local_fn_type_conf_err_types.add(d_nm)
+            var red_diags = check_redundant_trait_composition(
+                ctx, tables.scope, tree.arena[], dch, d4b_off
+            )
+            for rdi in range(len(red_diags)):
+                d_diags.append(red_diags[rdi].copy())
+            if dk == SyntaxKind.DECL_STRUCT:
+                for cei in range(len(d_items)):
+                    if d_items[cei].trait_leaf == "RegisterPassable" and d_items[cei].condition.byte_length() > 0:
+                        tables.local_cond_rp_structs.add(d_nm)
+                    if d_items[cei].trait_leaf == "Movable" and (
+                        d_items[cei].is_negated or _trim(d_items[cei].condition) == "False"
+                    ):
+                        tables.local_unmovable_structs.add(d_nm)
+                var srec = build_trait_conformance_record(
+                    tree.arena[], dch, d4b_off, d_nm, False, d_items, d_has_fn_err, d_has_fwi
+                )
+                d4b_struct_recs.append((d4b_off, srec^))
+            elif dk == SyntaxKind.DECL_TRAIT:
+                var trec = build_trait_conformance_record(
+                    tree.arena[], dch, d4b_off, d_nm, True, d_items, d_has_fn_err
+                )
+                var tmdiags = check_trait_decl_methods(trec)
+                for tmi in range(len(tmdiags)):
+                    d_diags.append(tmdiags[tmi].copy())
+                d4b_trait_recs[d_nm] = trec^
+            elif dk == SyntaxKind.DECL_EXTENSION:
+                var erec = build_trait_conformance_record(
+                    tree.arena[], dch, d4b_off, d_nm, False, d_items, d_has_fn_err
+                )
+                if case .some(ref ex_em) = d4b_ext_methods.find(d_nm):
+                    var merged_em = ex_em.copy()
+                    for emi in range(len(erec.methods)):
+                        merged_em.append(erec.methods[emi].copy())
+                    d4b_ext_methods[d_nm] = merged_em^
+                else:
+                    d4b_ext_methods[d_nm] = erec.methods.copy()
+            elif dk == SyntaxKind.DECL_UNION:
+                var ucases = build_union_case_payloads(tree.arena[], dch, d4b_off)
+                d4b_union_list.append((d4b_off, d_nm, d_items^, ucases^))
+            if len(d_diags) > 0:
+                tables.deferred_d4b_diags[d4b_off] = d_diags^
+        d4b_off += dtlen
+
+    # Check struct default trait conflicts, copy-synth/Deinitable fields, and witness requirements.
+    for sri in range(len(d4b_struct_recs)):
+        var s_off = d4b_struct_recs[sri][0]
+        ref srec = d4b_struct_recs[sri][1]
+        var extra = check_default_trait_conflicts(srec, d4b_trait_recs)
+        var cf_diags = check_copy_move_synthesis_fields(ctx, tables.scope, srec)
+        for ci in range(len(cf_diags)):
+            extra.append(cf_diags[ci].copy())
+        var req_diags = check_struct_trait_requirements(
+            ctx,
+            tables.scope,
+            srec,
+            d4b_trait_recs,
+            d4b_ext_methods,
+            tables.local_param_alias_params,
+            tables.local_param_alias_rhs,
+        )
+        for ri in range(len(req_diags)):
+            extra.append(req_diags[ri].copy())
+        if len(extra) > 0:
+            if case .some(ref ex_d) = tables.deferred_d4b_diags.find(s_off):
+                var merged_d = ex_d.copy()
+                for ei in range(len(extra)):
+                    merged_d.append(extra[ei].copy())
+                tables.deferred_d4b_diags[s_off] = merged_d^
+            else:
+                tables.deferred_d4b_diags[s_off] = extra^
+
+    # Check union payload conformances post-table (preserves mutual/self recursion).
+    for ui in range(len(d4b_union_list)):
+        var u_off = d4b_union_list[ui][0]
+        var u_nm = d4b_union_list[ui][1]
+        ref u_items = d4b_union_list[ui][2]
+        ref u_cases = d4b_union_list[ui][3]
+        var req_traits = List[String]()
+        var opted_out_deinit = False
+        var cond_deinit = False
+        for uci in range(len(u_items)):
+            if u_items[uci].trait_leaf == "Deinitable" and u_items[uci].is_negated:
+                opted_out_deinit = True
+            elif u_items[uci].trait_leaf == "Deinitable" and u_items[uci].condition.byte_length() > 0:
+                cond_deinit = True
+            elif not u_items[uci].is_negated and u_items[uci].condition.byte_length() == 0:
+                if (
+                    u_items[uci].trait_leaf == "ImplicitlyCopyable"
+                    or u_items[uci].trait_leaf == "Copyable"
+                    or u_items[uci].trait_leaf == "Movable"
+                    or u_items[uci].trait_leaf == "RegisterPassable"
+                    or u_items[uci].trait_leaf == "TrivialRegisterPassable"
+                ):
+                    req_traits.append(u_items[uci].trait_leaf)
+        if not opted_out_deinit and not cond_deinit:
+            req_traits.insert(0, String("Deinitable"))
+        var u_diags = check_union_payload_conformances(
+            ctx, tables.scope, u_nm, req_traits, u_cases
+        )
+        if len(u_diags) > 0:
+            if case .some(ref ex_u) = tables.deferred_d4b_diags.find(u_off):
+                var merged_u = ex_u.copy()
+                for ei in range(len(u_diags)):
+                    merged_u.append(u_diags[ei].copy())
+                tables.deferred_d4b_diags[u_off] = merged_u^
+            else:
+                tables.deferred_d4b_diags[u_off] = u_diags^
 
     _pin_alive(tables)
     _pin_alive(sig_cache)

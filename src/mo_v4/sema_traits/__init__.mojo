@@ -1,6 +1,7 @@
 """Public surface of `mo_v4.sema_traits` — trait conformance & `where` constraint solving."""
 
 from mo_v4.sema_traits.conformance import (
+    ConformanceNote,
     ConformanceResult,
     ConformanceStatus,
     DeinitabilityInfo,
@@ -21,6 +22,24 @@ from mo_v4.sema_traits.conformance import (
     reduce_trait_composition,
     resolve_associated_type,
     resolve_deinitability,
+    resolve_source_trait_alias_info,
+)
+from mo_v4.sema_traits.constraint_checks import (
+    LocalConformanceItem,
+    TraitAliasDeclInfo,
+    TraitConformanceRecord,
+    TraitDiagItem,
+    TraitDiagNote,
+    TraitMethodDeclInfo,
+    UnionCasePayloadInfo,
+    check_copy_move_synthesis_fields,
+    check_default_trait_conflicts,
+    check_redundant_trait_composition,
+    check_struct_trait_requirements,
+    check_trait_decl_methods,
+    check_union_payload_conformances,
+    diff_method_types_for_diag,
+    validate_conformance_list,
 )
 from mo_v4.sema_traits.constraints import (
     TraitBound,

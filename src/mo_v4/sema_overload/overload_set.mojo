@@ -736,6 +736,10 @@ def _evaluate_candidate_impl(
     var num_implicit_conversions = 0
     var passes_var_arg = False
     var num_mismatched_conventions = candidate.extra_convention_penalty
+    if candidate.extra_convention_penalty > 0:
+        trial_state = trial_state.with_mismatched_convention(
+            UInt32(candidate.extra_convention_penalty)
+        )
     var is_inconclusive = False
     var inc_reason = IndeterminateReason.NONE
     var inc_desc = String("")

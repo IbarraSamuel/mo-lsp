@@ -133,6 +133,55 @@ struct ConformanceStatus(
         writer.write(self.as_str())
 
 
+# upstream: Mojo/lib/MojoParser/Constraints.cpp:attachConstraintNotes
+struct ConformanceNote(Copyable, Movable):
+    """Source-located conformance failure or unproven constraint note."""
+
+    var message: String
+    var file_id: FileId
+    var start_byte: UInt32
+    var end_byte: UInt32
+    var prop_key: String
+    var is_unproven: Bool
+
+    def __init__(
+        out self,
+        message: String,
+        file_id: FileId = FileId.INVALID,
+        start_byte: UInt32 = UInt32(0),
+        end_byte: UInt32 = UInt32(0),
+        prop_key: String = "",
+        is_unproven: Bool = False,
+    ):
+        self.message = message
+        self.file_id = file_id
+        self.start_byte = start_byte
+        self.end_byte = end_byte
+        self.prop_key = prop_key
+        self.is_unproven = is_unproven
+
+    def __init__(out self, *, copy: Self):
+        self.message = copy.message
+        self.file_id = copy.file_id
+        self.start_byte = copy.start_byte
+        self.end_byte = copy.end_byte
+        self.prop_key = copy.prop_key
+        self.is_unproven = copy.is_unproven
+
+
+def _append_unique_conf_note(
+    mut notes: List[ConformanceNote], note: ConformanceNote
+):
+    for i in range(len(notes)):
+        if (
+            notes[i].start_byte == note.start_byte
+            and notes[i].prop_key == note.prop_key
+            and notes[i].message == note.message
+        ):
+            return
+    notes.append(note.copy())
+
+
 # upstream: Mojo/lib/MojoParser/Traits.cpp:doesNominalTypeConformToWithDetails
 struct ConformanceResult(Copyable, Movable, Writable):
     """Result of a trait conformance or `where` constraint check."""
@@ -141,6 +190,7 @@ struct ConformanceResult(Copyable, Movable, Writable):
     var reason: String
     var indeterminate_reason: IndeterminateReason
     var notes: List[String]
+    var located_notes: List[ConformanceNote]
 
     def __init__(
         out self,
@@ -152,12 +202,14 @@ struct ConformanceResult(Copyable, Movable, Writable):
         self.reason = reason
         self.indeterminate_reason = indeterminate_reason
         self.notes = List[String]()
+        self.located_notes = List[ConformanceNote]()
 
     def __init__(out self, *, copy: Self):
         self.status = copy.status
         self.reason = copy.reason
         self.indeterminate_reason = copy.indeterminate_reason
         self.notes = copy.notes.copy()
+        self.located_notes = copy.located_notes.copy()
 
     @staticmethod
     def conforms() -> Self:
@@ -246,6 +298,11 @@ struct ConformanceResult(Copyable, Movable, Writable):
                     merged.reason = other.reason
                 for i in range(len(other.notes)):
                     _append_unique(merged.notes, other.notes[i])
+                for i in range(len(other.located_notes)):
+                    if not other.located_notes[i].is_unproven:
+                        _append_unique_conf_note(
+                            merged.located_notes, other.located_notes[i]
+                        )
                 return merged^
             return self.copy()
         if other.is_does_not_conform():
@@ -255,6 +312,10 @@ struct ConformanceResult(Copyable, Movable, Writable):
                 var merged = self.copy()
                 for i in range(len(other.notes)):
                     _append_unique(merged.notes, other.notes[i])
+                for i in range(len(other.located_notes)):
+                    _append_unique_conf_note(
+                        merged.located_notes, other.located_notes[i]
+                    )
                 return merged^
             return self.copy()
         return other.copy()
@@ -287,6 +348,8 @@ struct ParsedConformanceEntry(Copyable, Movable):
     var condition: String
     var else_message: String
     var has_else_message: Bool
+    var clause_start: UInt32
+    var clause_end: UInt32
 
     def __init__(
         out self,
@@ -298,6 +361,8 @@ struct ParsedConformanceEntry(Copyable, Movable):
         condition: String = "",
         else_message: String = "",
         has_else_message: Bool = False,
+        clause_start: UInt32 = UInt32(0),
+        clause_end: UInt32 = UInt32(0),
     ):
         self.trait_name = trait_name
         self.trait_decl = trait_decl
@@ -307,6 +372,8 @@ struct ParsedConformanceEntry(Copyable, Movable):
         self.condition = condition
         self.else_message = else_message
         self.has_else_message = has_else_message or else_message.byte_length() > 0
+        self.clause_start = clause_start
+        self.clause_end = clause_end
 
     def __init__(out self, *, copy: Self):
         self.trait_name = copy.trait_name
@@ -317,6 +384,8 @@ struct ParsedConformanceEntry(Copyable, Movable):
         self.condition = copy.condition
         self.else_message = copy.else_message
         self.has_else_message = copy.has_else_message
+        self.clause_start = copy.clause_start
+        self.clause_end = copy.clause_end
 
 
 struct ParsedNominalInfo(Copyable, Movable):
@@ -915,8 +984,167 @@ def _find_child(
     return GreenHandle.INVALID
 
 
+def _strip_leading_comments_with_offset(raw: String) -> Tuple[String, Int]:
+    """Skip leading whitespace and `# ...` comment lines, returning `(rest, byte_offset)`."""
+    var b = raw.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        if _is_ws(b[i]):
+            i += 1
+            continue
+        if b[i] == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        break
+    var hi = n
+    while hi > i and _is_ws(b[hi - 1]):
+        hi -= 1
+    if i >= hi:
+        return (String(""), i)
+    return (String(StringSpan(unsafe_from_utf8=b[i:hi])), i)
+
+
+def _split_top_level_commas_with_spans(
+    raw: String,
+) -> List[Tuple[String, Int, Int]]:
+    """Split `raw` on top-level commas, preserving trimmed byte ranges (skipping `#` comments)."""
+    var out = List[Tuple[String, Int, Int]]()
+    var b = raw.as_bytes()
+    var n = len(b)
+    var depth_paren = 0
+    var depth_brack = 0
+    var depth_brace = 0
+    var in_q: UInt8 = 0
+    var escaped = False
+    var start = 0
+    var i = 0
+    while i < n:
+        var ch = b[i]
+        if in_q != 0:
+            if escaped:
+                escaped = False
+            elif ch == UInt8(ord("\\")):
+                escaped = True
+            elif ch == in_q:
+                in_q = 0
+            i += 1
+            continue
+        if ch == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+            in_q = ch
+        elif ch == UInt8(ord("(")):
+            depth_paren += 1
+        elif ch == UInt8(ord(")")) and depth_paren > 0:
+            depth_paren -= 1
+        elif ch == UInt8(ord("[")):
+            depth_brack += 1
+        elif ch == UInt8(ord("]")) and depth_brack > 0:
+            depth_brack -= 1
+        elif ch == UInt8(ord("{")):
+            depth_brace += 1
+        elif ch == UInt8(ord("}")) and depth_brace > 0:
+            depth_brace -= 1
+        elif (
+            ch == UInt8(ord(","))
+            and depth_paren == 0
+            and depth_brack == 0
+            and depth_brace == 0
+        ):
+            var seg = String(StringSpan(unsafe_from_utf8=b[start:i]))
+            var stripped = _strip_leading_comments_with_offset(seg)
+            if stripped[0].byte_length() > 0:
+                var lo = start + stripped[1]
+                var hi = lo + stripped[0].byte_length()
+                out.append((stripped[0], lo, hi))
+            start = i + 1
+        i += 1
+    var tail_seg = String(StringSpan(unsafe_from_utf8=b[start:n]))
+    var stripped_tail = _strip_leading_comments_with_offset(tail_seg)
+    if stripped_tail[0].byte_length() > 0:
+        var lo = start + stripped_tail[1]
+        var hi = lo + stripped_tail[0].byte_length()
+        out.append((stripped_tail[0], lo, hi))
+    return out^
+
+
+def _find_child_rel_offset(
+    arena: GreenArena, parent: GreenHandle, target: GreenHandle
+) -> Int:
+    if not parent.is_node():
+        return -1
+    var off = 0
+    var n = arena.node_child_count(parent)
+    for i in range(n):
+        var ch = arena.node_child_at(parent, i)
+        if ch.raw == target.raw:
+            return off
+        off += Int(arena.child_text_len(ch))
+    return -1
+
+
+def _find_item_abs_offset(
+    arena: GreenArena, root: GreenHandle, target: GreenHandle
+) -> UInt32:
+    if not root.is_node():
+        return UInt32(0)
+    var off = UInt32(0)
+    var n = arena.node_child_count(root)
+    for i in range(n):
+        var ch = arena.node_child_at(root, i)
+        if ch.raw == target.raw:
+            return off
+        off += arena.child_text_len(ch)
+    return UInt32(0)
+
+
+def _strip_outer_parens_with_offset(raw: String) -> Tuple[String, Int]:
+    var b = raw.as_bytes()
+    var lo = 0
+    var hi = len(b)
+    while lo < hi and _is_ws(b[lo]):
+        lo += 1
+    while hi > lo and _is_ws(b[hi - 1]):
+        hi -= 1
+    if hi - lo >= 2 and b[lo] == UInt8(ord("(")) and b[hi - 1] == UInt8(ord(")")):
+        # Verify the leading `(` matches the trailing `)`.
+        var depth = 0
+        var matches_end = True
+        var in_q: UInt8 = 0
+        var esc = False
+        for k in range(lo, hi):
+            var c = b[k]
+            if in_q != 0:
+                if esc:
+                    esc = False
+                elif c == UInt8(ord("\\")):
+                    esc = True
+                elif c == in_q:
+                    in_q = 0
+                continue
+            if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+                in_q = c
+            elif c == UInt8(ord("(")):
+                depth += 1
+            elif c == UInt8(ord(")")):
+                depth -= 1
+                if depth == 0 and k < hi - 1:
+                    matches_end = False
+                    break
+        if matches_end:
+            return (String(StringSpan(unsafe_from_utf8=b[lo + 1 : hi - 1])), lo + 1)
+    return (String(StringSpan(unsafe_from_utf8=b[lo:hi])), lo)
+
+
 def _parse_single_conformance_entry(
-    raw_entry: String, is_extension: Bool = False
+    raw_entry: String,
+    is_extension: Bool = False,
+    clause_start: UInt32 = UInt32(0),
+    clause_end: UInt32 = UInt32(0),
 ) -> List[ParsedConformanceEntry]:
     """Parse one conformance list entry, handling `not`, `where`, `else`, and `&`."""
     var out = List[ParsedConformanceEntry]()
@@ -972,20 +1200,31 @@ def _parse_single_conformance_entry(
                 condition=cond,
                 else_message=else_msg,
                 has_else_message=has_else_msg,
+                clause_start=clause_start,
+                clause_end=clause_end,
             )
         )
     return out^
 
 
 def _apply_conformance_list_text(
-    raw_list: String, mut info: ParsedNominalInfo, is_extension: Bool = False
+    raw_list: String,
+    mut info: ParsedNominalInfo,
+    is_extension: Bool = False,
+    list_base_offset: UInt32 = UInt32(0),
 ):
-    var s = _strip_outer_parens(raw_list)
+    var inner_pair = _strip_outer_parens_with_offset(raw_list)
+    var s = inner_pair[0]
+    var base_off = list_base_offset + UInt32(inner_pair[1])
     if s.byte_length() == 0:
         return
-    var entries = _split_top_level_char(s, UInt8(ord(",")))
+    var entries = _split_top_level_commas_with_spans(s)
     for i in range(len(entries)):
-        var parsed = _parse_single_conformance_entry(entries[i], is_extension)
+        var c_s = base_off + UInt32(entries[i][1])
+        var c_e = base_off + UInt32(entries[i][2])
+        var parsed = _parse_single_conformance_entry(
+            entries[i][0], is_extension, c_s, c_e
+        )
         for j in range(len(parsed)):
             var ent = parsed[j].copy()
             if ent.is_negated:
@@ -1227,6 +1466,7 @@ def parse_nominal_info_from_cst(
     name: String,
     decl_id: DeclId = DeclId.INVALID,
     file_id: FileId = FileId.INVALID,
+    decl_abs_off: UInt32 = UInt32(0),
 ) -> ParsedNominalInfo:
     """Extract conformances, negated traits, decorators, and associated aliases from CST."""
     var kind = CoreDeclKind.STRUCT
@@ -1242,27 +1482,35 @@ def parse_nominal_info_from_cst(
     var info = ParsedNominalInfo(name, kind, decl_id, file_id)
     var hdr = _find_child(arena, item.node_handle, SyntaxKind.HEADER)
     var hdr_text = _trim(_node_text(arena, hdr)) if hdr.is_valid() else String("")
+    var hdr_rel = _find_child_rel_offset(arena, item.node_handle, hdr)
+    var hdr_abs = decl_abs_off + UInt32(hdr_rel if hdr_rel >= 0 else 0)
 
     if case .some(sv) = StructDef.cast(arena, item.node_handle):
         _apply_decorators(arena, sv.decorators(arena), info)
         var pls = sv.param_lists(arena)
         for i in range(len(pls)):
-            var raw = _trim(_node_text(arena, pls[i].handle))
+            var raw = _node_text(arena, pls[i].handle)
+            var trim_raw = _trim(raw)
             if pls[i].is_type_params(arena):
-                _apply_param_names_from_bracket_list(raw, info)
-            elif _starts_with(raw, "("):
-                _apply_conformance_list_text(raw, info)
+                _apply_param_names_from_bracket_list(trim_raw, info)
+            elif _starts_with(trim_raw, "("):
+                var pl_rel = _find_child_rel_offset(arena, hdr, pls[i].handle)
+                var pl_abs = hdr_abs + UInt32(pl_rel if pl_rel >= 0 else 0)
+                _apply_conformance_list_text(raw, info, list_base_offset=pl_abs)
         _extract_header_where(hdr_text, info)
         _extract_body_members(arena, item.node_handle, info)
     elif case .some(tv) = TraitDef.cast(arena, item.node_handle):
         _apply_decorators(arena, tv.decorators(arena), info)
         var pls = tv.param_lists(arena)
         for i in range(len(pls)):
-            var raw = _trim(_node_text(arena, pls[i].handle))
+            var raw = _node_text(arena, pls[i].handle)
+            var trim_raw = _trim(raw)
             if pls[i].is_type_params(arena):
-                _apply_param_names_from_bracket_list(raw, info)
-            elif _starts_with(raw, "("):
-                _apply_conformance_list_text(raw, info)
+                _apply_param_names_from_bracket_list(trim_raw, info)
+            elif _starts_with(trim_raw, "("):
+                var pl_rel = _find_child_rel_offset(arena, hdr, pls[i].handle)
+                var pl_abs = hdr_abs + UInt32(pl_rel if pl_rel >= 0 else 0)
+                _apply_conformance_list_text(raw, info, list_base_offset=pl_abs)
         _extract_header_where(hdr_text, info)
         _extract_body_members(arena, item.node_handle, info)
     elif case .some(ev) = EnumDef.cast(arena, item.node_handle):
@@ -1810,9 +2058,17 @@ def _collect_source_info_for_decl(
     if not gt_opt or idx < 0 or idx >= len(it.items):
         return None
     var nm = ctx.state.sym_interner.resolve(it.items[idx].name)
+    var abs_off = _find_item_abs_offset(
+        gt_opt.value().arena[], gt_opt.value().root, it.items[idx].node_handle
+    )
     return Optional(
         parse_nominal_info_from_cst(
-            gt_opt.value().arena[], it.items[idx], nm, decl_id, bind.file_id
+            gt_opt.value().arena[],
+            it.items[idx],
+            nm,
+            decl_id,
+            bind.file_id,
+            decl_abs_off=abs_off,
         )
     )
 
@@ -2447,11 +2703,51 @@ def _source_info_implies_trait(
         if cres.is_conforms():
             return ConformanceResult.conforms()
         if cres.is_indeterminate():
-            saw_indet = True
-            indet_res = cres^
+            var un_msg = String("unproven constraint")
+            if cf.has_else_message and cf.else_message.byte_length() > 0:
+                un_msg.write(": ", cf.else_message)
+            _append_unique_conf_note(
+                cres.located_notes,
+                ConformanceNote(
+                    un_msg,
+                    info.file_id,
+                    cf.clause_start,
+                    cf.clause_end,
+                    rewritten,
+                    is_unproven=True,
+                ),
+            )
+            if not saw_indet:
+                saw_indet = True
+                indet_res = cres^
+            else:
+                indet_res = indet_res.conjoin(cres)
         else:
-            saw_cond_fail = True
-            cond_fail_res = cres^
+            var fl_msg = String("failed constraint")
+            if cf.has_else_message and cf.else_message.byte_length() > 0:
+                fl_msg.write(": ", cf.else_message)
+            elif (
+                target_leaf == "Deinitable"
+                and info.has_explicit_destroy_reason
+                and info.explicit_destroy_reason.byte_length() > 0
+            ):
+                fl_msg.write(": ", info.explicit_destroy_reason)
+            _append_unique_conf_note(
+                cres.located_notes,
+                ConformanceNote(
+                    fl_msg,
+                    info.file_id,
+                    cf.clause_start,
+                    cf.clause_end,
+                    rewritten,
+                    is_unproven=False,
+                ),
+            )
+            if not saw_cond_fail:
+                saw_cond_fail = True
+                cond_fail_res = cres^
+            else:
+                cond_fail_res = cond_fail_res.conjoin(cres)
 
     if saw_cond_fail:
         return cond_fail_res^
@@ -2533,6 +2829,20 @@ def _conforms_by_name_impl(
     if _is_existential_some(tr_str):
         tr_str = _unwrap_existential_some(tr_str)
 
+    # Unwrap source-level trait alias RHS (e.g. `comptime Traits12 = Trait1 & Trait2`).
+    # upstream: Mojo/lib/MojoParser/Traits.cpp:doesNominalTypeConformToUncached
+    if len(_split_trait_composition(tr_str)) == 1:
+        var alias_rhs_opt = _resolve_source_trait_alias_rhs(ctx, scope, tr_str)
+        if case .some(alias_rhs) = alias_rhs_opt:
+            var avkey = String("tralias::", t_str, "::", tr_str, "->", alias_rhs)
+            if not _has_visited(visited, avkey):
+                visited.append(avkey)
+                var ares = _conforms_by_name_impl(
+                    ctx, scope, t_str, alias_rhs, state, assumptions, visited
+                )
+                _ = visited.pop()
+                return ares^
+
     # Trait composition on target side: `T` conforms to `A & B` iff `T: A` and `T: B`.
     var tr_parts = _split_trait_composition(tr_str)
     if len(tr_parts) > 1:
@@ -2542,8 +2852,6 @@ def _conforms_by_name_impl(
                 ctx, scope, t_str, tr_parts[i], state, assumptions, visited
             )
             acc = acc.conjoin(part_res)
-            if acc.is_does_not_conform():
-                return acc^
         return acc^
 
     # `AnyType` root accepts every type.
@@ -2799,6 +3107,16 @@ def _is_subtrait_by_name_impl(
         return False
     visited.append(vkey)
 
+    # Unwrap source-level trait aliases on either side.
+    if case .some(sub_rhs) = _resolve_source_trait_alias_rhs(ctx, scope, sub_s):
+        var ok_sub = _is_subtrait_by_name_impl(ctx, scope, sub_rhs, sup_s, visited)
+        _ = visited.pop()
+        return ok_sub
+    if case .some(sup_rhs) = _resolve_source_trait_alias_rhs(ctx, scope, sup_s):
+        var ok_sup = _is_subtrait_by_name_impl(ctx, scope, sub_s, sup_rhs, visited)
+        _ = visited.pop()
+        return ok_sup
+
     var s_found = _find_decl_info_by_name_in_scope(ctx, scope, sub_leaf)
     var t_found = _find_decl_info_by_name_in_scope(ctx, scope, sup_leaf)
 
@@ -2832,6 +3150,100 @@ def _is_subtrait_by_name_impl(
 
     _ = visited.pop()
     return False
+
+
+def _extract_source_alias_rhs_and_params(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    raw_name: String,
+) -> Tuple[Bool, String, String]:
+    """Resolve a source `comptime` / `alias` declaration to `(found, params_raw, rhs_raw)`."""
+    var parts = _split_generic_head_args(raw_name)
+    var head = _trim(parts[0])
+    if head.byte_length() == 0:
+        return (False, String(""), String(""))
+    var res = resolve_path(ctx, scope, head)
+    if not res.is_known():
+        return (False, String(""), String(""))
+    var syms = res.value.value().copy()
+    if len(syms) == 0:
+        return (False, String(""), String(""))
+    var sym = syms[0].copy()
+    var bind_opt = ctx.state._decl_bindings.find(sym.decl_id)
+    if not bind_opt:
+        return (False, String(""), String(""))
+    var bind = bind_opt.value().copy()
+    if bind.source_kind != SYMBOL_ORIGIN_SOURCE or not bind.file_id.is_valid():
+        return (False, String(""), String(""))
+    var it_res = load_module_item_tree(ctx, bind.file_id)
+    if not it_res.is_known():
+        return (False, String(""), String(""))
+    var it = it_res.value.value().copy()
+    var idx = Int(bind.item_idx)
+    if idx < 0 or idx >= len(it.items):
+        return (False, String(""), String(""))
+    var ik = it.items[idx].kind
+    if ik != ItemKind.ALIAS and ik != ItemKind.COMPTIME:
+        return (False, String(""), String(""))
+    var gt_opt = ctx.state._green_trees.find(bind.file_id)
+    if not gt_opt:
+        return (False, String(""), String(""))
+    var hdr = _find_child(gt_opt.value().arena[], it.items[idx].node_handle, SyntaxKind.HEADER)
+    if not hdr.is_valid():
+        return (False, String(""), String(""))
+    var htxt = _trim(_node_text(gt_opt.value().arena[], hdr))
+    if _ends_with(htxt, ":"):
+        var _ht = _trim(StringSpan(unsafe_from_utf8=htxt.as_bytes()[: len(htxt.as_bytes()) - 1]))
+        htxt = _ht^
+    var eq_pos = _find_top_level_char(htxt, UInt8(ord("=")))
+    if eq_pos < 0:
+        return (False, String(""), String(""))
+    var lhs = _trim(StringSpan(unsafe_from_utf8=htxt.as_bytes()[:eq_pos]))
+    var rhs = _trim(StringSpan(unsafe_from_utf8=htxt.as_bytes()[eq_pos + 1 :]))
+    var params_raw = String("")
+    var lb = _find_top_level_char(lhs, UInt8(ord("[")))
+    if lb >= 0:
+        var rb = _find_top_level_char(lhs, UInt8(ord("]")))
+        if rb > lb:
+            params_raw = _trim(StringSpan(unsafe_from_utf8=lhs.as_bytes()[lb + 1 : rb]))
+    return (True, params_raw^, rhs^)
+
+
+def _resolve_source_trait_alias_rhs(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    raw_name: String,
+) -> Optional[String]:
+    """Unwrap a source trait alias (including `A & B` compositions and parametric aliases)."""
+    var parts = _split_generic_head_args(raw_name)
+    var head = _trim(parts[0])
+    var args = parts[1].copy()
+    var ex = _extract_source_alias_rhs_and_params(ctx, scope, head)
+    if not ex[0] or ex[2].byte_length() == 0:
+        return None
+    var params_raw = ex[1]
+    var rhs = ex[2]
+    # Unbound parametric alias without `[...]` is NOT a concrete trait expression.
+    if params_raw.byte_length() > 0 and len(args) == 0:
+        return None
+    if params_raw.byte_length() > 0 and len(args) > 0:
+        var pnames_info = ParsedNominalInfo(head)
+        _apply_param_names_from_bracket_list(String("[", params_raw, "]"), pnames_info)
+        var pmap = Dict[String, String]()
+        var n = min(len(pnames_info.param_names), len(args))
+        for i in range(n):
+            pmap[pnames_info.param_names[i]] = args[i]
+        rhs = _rewrite_condition_with_map(rhs, pmap)
+    return Optional(rhs^)
+
+
+def resolve_source_trait_alias_info(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    raw_name: String,
+) -> Tuple[Bool, String, String]:
+    """Public helper returning `(is_source_alias, params_raw, rhs_raw)` for diagnostics/`aka` notes."""
+    return _extract_source_alias_rhs_and_params(ctx, scope, raw_name)
 
 
 # ===-----------------------------------------------------------------------===#

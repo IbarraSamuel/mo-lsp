@@ -35,7 +35,13 @@ from mo_v4.resolve import (
     resolve_path,
 )
 from mo_v4.sema_infer import InferenceState
-from mo_v4.sema_traits import conforms_by_name, is_subtrait_by_name
+from mo_v4.sema_traits import (
+    WhereClause,
+    check_where_clause,
+    conforms_by_name,
+    is_subtrait_by_name,
+    parse_where_clause,
+)
 from mo_v4.sig import (
     DeclSignature,
     ParamSig,
@@ -1076,6 +1082,63 @@ def _match_implicit_ctor_type(
     return UInt8(0)
 
 
+def _substitute_conv_where_params(
+    raw: String,
+    struct_params: List[ParamSig],
+    dst_args: List[String],
+) -> String:
+    if len(struct_params) == 0 or len(dst_args) == 0:
+        return raw
+    var pmap = Dict[String, String]()
+    var cnt = min(len(struct_params), len(dst_args))
+    for i in range(cnt):
+        if struct_params[i].name.byte_length() > 0:
+            pmap[struct_params[i].name] = _trim_ws(dst_args[i])
+    var b = raw.as_bytes()
+    var n = len(b)
+    var out = String("")
+    var i = 0
+    while i < n:
+        var ch = b[i]
+        if (
+            (ch >= UInt8(ord("a")) and ch <= UInt8(ord("z")))
+            or (ch >= UInt8(ord("A")) and ch <= UInt8(ord("Z")))
+            or ch == UInt8(ord("_"))
+        ):
+            var s = i
+            i += 1
+            while i < n and (
+                (b[i] >= UInt8(ord("a")) and b[i] <= UInt8(ord("z")))
+                or (b[i] >= UInt8(ord("A")) and b[i] <= UInt8(ord("Z")))
+                or (b[i] >= UInt8(ord("0")) and b[i] <= UInt8(ord("9")))
+                or b[i] == UInt8(ord("_"))
+            ):
+                i += 1
+            var ident = String(StringSpan(unsafe_from_utf8=b[s:i]))
+            if ident == "Self" and i < n and b[i] == UInt8(ord(".")):
+                var j = i + 1
+                while j < n and (
+                    (b[j] >= UInt8(ord("a")) and b[j] <= UInt8(ord("z")))
+                    or (b[j] >= UInt8(ord("A")) and b[j] <= UInt8(ord("Z")))
+                    or (b[j] >= UInt8(ord("0")) and b[j] <= UInt8(ord("9")))
+                    or b[j] == UInt8(ord("_"))
+                ):
+                    j += 1
+                var member = String(StringSpan(unsafe_from_utf8=b[i + 1 : j]))
+                if case .some(rep) = pmap.find(member):
+                    out.write(rep)
+                    i = j
+                    continue
+            if case .some(rep) = pmap.find(ident):
+                out.write(rep)
+            else:
+                out.write(ident)
+            continue
+        out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+        i += 1
+    return out^
+
+
 def _match_single_implicit_init_sig(
     mut ctx: ResolverContext,
     sig: DeclSignature,
@@ -1086,6 +1149,7 @@ def _match_single_implicit_init_sig(
     src_mut_known: Bool,
     caller_param_bounds: Dict[String, String],
     scope: ModuleScope,
+    assumptions: List[WhereClause] = List[WhereClause](),
 ) -> Tuple[UInt8, ConversionKind]:
     if not sig.is_implicit_conversion:
         return (UInt8(0), ConversionKind.NONE)
@@ -1125,6 +1189,22 @@ def _match_single_implicit_init_sig(
         scope,
     )
     if mr == UInt8(1):
+        # Evaluate `@implicit __init__` `where` clauses against caller assumptions
+        # (`conformance_parametric_constraint_alias.mojo:102-118`).
+        if len(sig.where_clauses) > 0:
+            var wst = InferenceState(fuel_limit=UInt32(256))
+            for wi in range(len(sig.where_clauses)):
+                var wtxt = _substitute_conv_where_params(
+                    sig.where_clauses[wi].text, struct_params, dst_args
+                )
+                var wc = parse_where_clause(wtxt, sig.where_clauses[wi].message)
+                var wres = check_where_clause(
+                    ctx, wst, wc, scope=scope, assumptions=assumptions
+                )
+                if wres.is_does_not_conform():
+                    return (UInt8(0), ConversionKind.NONE)
+                if wres.is_indeterminate():
+                    return (UInt8(2), ConversionKind.NONE)
         var sb = _strip_params(src_name)
         var ab = _strip_params(first_arg_ty)
         if (sb == "None" and ab == "NoneType") or (sb == "NoneType" and ab == "None"):
@@ -1142,6 +1222,7 @@ def _check_nominal_implicit_ctor(
     src_mut_known: Bool = False,
     caller_param_bounds: Dict[String, String] = Dict[String, String](),
     scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
+    assumptions: List[WhereClause] = List[WhereClause](),
 ) -> ConversionOutcome:
     """Check whether `dst_decl` declares an `@implicit def __init__` (or `@fieldwise_init("implicit")`) accepting `src_name`."""
     if not dst_decl.is_valid():
@@ -1184,6 +1265,7 @@ def _check_nominal_implicit_ctor(
             src_mut_known,
             caller_param_bounds,
             scope,
+            assumptions,
         )
         if m[0] == UInt8(1):
             return ConversionOutcome.yes(m[1])
@@ -1213,6 +1295,7 @@ def _check_nominal_implicit_ctor(
                             src_mut_known,
                             caller_param_bounds,
                             scope,
+                            assumptions,
                         )
                         if m_syn[0] == UInt8(1):
                             return ConversionOutcome.yes(m_syn[1])
@@ -1321,6 +1404,7 @@ def can_implicitly_convert(
     src_mut_known: Bool = False,
     caller_param_bounds: Dict[String, String] = Dict[String, String](),
     scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
+    assumptions: List[WhereClause] = List[WhereClause](),
 ) -> ConversionOutcome:
     """Full implicit-conversion check combining fast rules, alias unwrap, and `@implicit` ctors."""
     var src_err = src_type == ERROR_TYPE_ID or types.is_error(src_type)
@@ -1472,6 +1556,7 @@ def can_implicitly_convert(
             src_mut_known=src_mut_known,
             caller_param_bounds=caller_param_bounds,
             scope=scope,
+            assumptions=assumptions,
         )
         if not ctor_res.is_indeterminate():
             return ctor_res^

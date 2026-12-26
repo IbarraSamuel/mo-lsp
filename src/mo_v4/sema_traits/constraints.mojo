@@ -686,11 +686,15 @@ def format_where_proposition_for_diag(
         var rhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[and_pos + 3 :]))
         var fl = format_where_proposition_for_diag(lhs, type_param_names)
         var fr = format_where_proposition_for_diag(rhs, type_param_names)
-        var lhs_is_cmp = _find_top_level_cmp_op(lhs)[0] >= 0 or _starts_with(
-            fl, "Bool(identical("
+        var lhs_is_cmp = (
+            _find_top_level_cmp_op(lhs)[0] >= 0
+            or _starts_with(fl, "Bool(identical(")
+            or _starts_with(fl, "conforms_to(")
         )
-        var rhs_is_cmp = _find_top_level_cmp_op(rhs)[0] >= 0 or _starts_with(
-            fr, "Bool(identical("
+        var rhs_is_cmp = (
+            _find_top_level_cmp_op(rhs)[0] >= 0
+            or _starts_with(fr, "Bool(identical(")
+            or _starts_with(fr, "conforms_to(")
         )
         if lhs_is_cmp or rhs_is_cmp:
             return String(fr, " if ", fl, " else ", fl)

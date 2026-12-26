@@ -16,7 +16,7 @@ Modular C++:
 # upstream: Mojo/lib/MojoParser/ASTType.cpp:830-837
 """
 
-from std.collections import Dict, List, Optional
+from std.collections import Dict, List, Optional, Set
 
 from mo_v4.base import (
     DiagId,
@@ -26,22 +26,37 @@ from mo_v4.base import (
     Severity,
     TextSpan,
 )
+from mo_v4.core_ir import ArgConvention
 from mo_v4.resolve import ModuleScope, ResolverContext, ScopeKind
 from mo_v4.sema_infer import InferenceState
 from mo_v4.sema_traits import (
+    ConformanceNote,
+    LocalConformanceItem,
+    TraitAliasDeclInfo,
+    TraitConformanceRecord,
+    TraitDiagItem,
+    TraitDiagNote,
+    TraitMethodDeclInfo,
+    UnionCasePayloadInfo,
     WhereClause,
+    canonicalize_trait_composition,
     check_where_clause,
+    conforms_by_name,
     format_where_proposition_for_diag,
     is_constraint_concrete,
     parse_where_clause,
+    resolve_source_trait_alias_info,
     split_conjunctive_assumptions,
 )
 from mo_v4.sig import (
+    ArgSig,
     DeclSignature,
     ParamSig,
+    PassingKind,
     WhereClauseSig,
     parse_where_constraint_text,
 )
+from mo_v4.syntax import GreenArena, GreenHandle, SyntaxKind
 
 from .typed_body import TypedBody
 
@@ -874,17 +889,41 @@ def is_type_trivially_copyable_under_assumptions(
             if len(ftypes) == 0:
                 return False
             var pmap = Dict[String, String]()
+            var unmapped = List[String]()
             if case .some(ref sparams) = struct_params.find(head):
                 var cnt = min(len(sparams), len(args))
                 for pi in range(cnt):
                     if sparams[pi].name.byte_length() > 0:
                         pmap[sparams[pi].name] = args[pi]
+                for pi in range(cnt, len(sparams)):
+                    if sparams[pi].name.byte_length() > 0:
+                        unmapped.append(sparams[pi].name)
             else:
                 return False
             var next_visited = visited.copy()
             next_visited.append(head)
             for fi in range(len(ftypes)):
-                var sub_fty = _wc_substitute_struct_field(ftypes[fi], pmap)
+                # Conservatively reject bare unmapped defaulted params (`U` in
+                # `Defaulted[T, U = String]`) so caller `U` assumptions cannot shadow them.
+                var raw_f = ftypes[fi]
+                for ui in range(len(unmapped)):
+                    var up = unmapped[ui]
+                    var rb = raw_f.as_bytes()
+                    var ulen = len(up.as_bytes())
+                    var k = 0
+                    while k + ulen <= len(rb):
+                        var prev_ok = k == 0 or (
+                            not _wc_is_ident_byte(rb[k - 1]) and rb[k - 1] != UInt8(ord("."))
+                        )
+                        var next_ok = k + ulen == len(rb) or not _wc_is_ident_byte(rb[k + ulen])
+                        if (
+                            prev_ok
+                            and next_ok
+                            and StringSpan(unsafe_from_utf8=rb[k : k + ulen]) == up
+                        ):
+                            return False
+                        k += 1
+                var sub_fty = _wc_substitute_struct_field(raw_f, pmap)
                 if not is_type_trivially_copyable_under_assumptions(
                     sub_fty,
                     assumptions,
@@ -893,5 +932,1003 @@ def is_type_trivially_copyable_under_assumptions(
                     next_visited,
                 ):
                     return False
+            return True
+    return False
+
+
+# ===-----------------------------------------------------------------------===#
+# D4b W2-2 helper: exact ident-boundary `ref[...]` param AS scanner
+# ===-----------------------------------------------------------------------===#
+
+
+def parse_ref_arg_addr_space_for_name(hdr_text: String, arg_name: String) -> String:
+    """Locate `arg_name` at an identifier boundary and return its `ref[...]` AS param."""
+    if arg_name.byte_length() == 0:
+        return String("")
+    var hb = hdr_text.as_bytes()
+    var ab = arg_name.as_bytes()
+    var hn = len(hb)
+    var an = len(ab)
+    var pos = 0
+    while pos + an <= hn:
+        var prev_ok = pos == 0 or not _wc_is_ident_byte(hb[pos - 1])
+        var next_ok = pos + an == hn or not _wc_is_ident_byte(hb[pos + an])
+        if (
+            prev_ok
+            and next_ok
+            and StringSpan(unsafe_from_utf8=hb[pos : pos + an]) == arg_name
+        ):
+            # Walk back past whitespace to confirm a preceding `ref[...]` convention slice.
+            var j = pos
+            while j > 0 and _wc_is_ws_byte(hb[j - 1]):
+                j -= 1
+            if j > 0 and hb[j - 1] == UInt8(ord("]")):
+                var depth = 0
+                var lb = -1
+                var k = j - 1
+                while k >= 0:
+                    if hb[k] == UInt8(ord("]")):
+                        depth += 1
+                    elif hb[k] == UInt8(ord("[")):
+                        depth -= 1
+                        if depth == 0:
+                            lb = k
+                            break
+                    k -= 1
+                if lb >= 3 and StringSpan(unsafe_from_utf8=hb[lb - 3 : lb]) == "ref":
+                    var before_ref_ok = lb - 3 == 0 or not _wc_is_ident_byte(hb[lb - 4])
+                    if before_ref_ok:
+                        var slice_txt = String(StringSpan(unsafe_from_utf8=hb[lb - 3 : j]))
+                        return parse_ref_param_addr_space_arg(slice_txt)
+        pos += 1
+    return String("")
+
+
+# ===-----------------------------------------------------------------------===#
+# D4b bridge helpers for `mo_v4.sema_traits.constraint_checks`
+# ===-----------------------------------------------------------------------===#
+
+
+def emit_trait_diag_items(
+    items: List[TraitDiagItem],
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+):
+    """Emit a batch of `TraitDiagItem`s onto `body` with exact byte-offset notes."""
+    for i in range(len(items)):
+        ref it = items[i]
+        var notes = List[DiagNote]()
+        for ni in range(len(it.notes)):
+            ref n = it.notes[ni]
+            var nlc = line_index.line_col(n.start_byte)
+            notes.append(
+                DiagNote(
+                    n.message,
+                    TextSpan(
+                        body.file_path,
+                        n.start_byte,
+                        n.end_byte if n.end_byte >= n.start_byte else n.start_byte,
+                        nlc[0],
+                        nlc[1],
+                    ),
+                )
+            )
+        if it.severity == Severity.WARNING:
+            _ = body.emit_warning(
+                it.code,
+                it.message,
+                it.start_byte,
+                it.end_byte if it.end_byte >= it.start_byte else it.start_byte,
+                line_index,
+                notes,
+            )
+        else:
+            _ = body.emit_error(
+                it.code,
+                it.message,
+                it.start_byte,
+                it.end_byte if it.end_byte >= it.start_byte else it.start_byte,
+                line_index,
+                notes,
+            )
+
+
+def _wc_render_handle(arena: GreenArena, h: GreenHandle, mut out: String):
+    if h.is_token():
+        var k = arena.child_kind(h)
+        if k == SyntaxKind.TOK_SKIPPED_BODY or k == SyntaxKind.TOK_EOF:
+            return
+        out.write(arena.token_text(h))
+        return
+    var n = arena.node_child_count(h)
+    for i in range(n):
+        _wc_render_handle(arena, arena.node_child_at(h, i), out)
+
+
+def _wc_node_text(arena: GreenArena, h: GreenHandle) -> String:
+    var out = String("")
+    if h.is_valid():
+        _wc_render_handle(arena, h, out)
+    return out^
+
+
+def _wc_find_child(
+    arena: GreenArena, parent: GreenHandle, target: SyntaxKind
+) -> Tuple[GreenHandle, UInt32]:
+    if not parent.is_node():
+        return (GreenHandle.INVALID, UInt32(0))
+    var off = UInt32(0)
+    var n = arena.node_child_count(parent)
+    for i in range(n):
+        var ch = arena.node_child_at(parent, i)
+        if arena.child_kind(ch) == target:
+            return (ch, off)
+        off += arena.child_text_len(ch)
+    return (GreenHandle.INVALID, UInt32(0))
+
+
+def _wc_find_top_level_char_pos(raw: String, target: UInt8) -> Int:
+    var b = raw.as_bytes()
+    var n = len(b)
+    var dp = 0
+    var db = 0
+    var dc = 0
+    var in_q: UInt8 = 0
+    var esc = False
+    for i in range(n):
+        var c = b[i]
+        if in_q != 0:
+            if esc:
+                esc = False
+            elif c == UInt8(ord("\\")):
+                esc = True
+            elif c == in_q:
+                in_q = 0
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_q = c
+        elif c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif c == UInt8(ord("{")):
+            dc += 1
+        elif c == UInt8(ord("}")) and dc > 0:
+            dc -= 1
+        elif c == target and dp == 0 and db == 0 and dc == 0:
+            return i
+    return -1
+
+
+def _wc_find_top_level_kw(raw: String, kw: StaticString) -> Int:
+    var b = raw.as_bytes()
+    var kb = kw.as_bytes()
+    var n = len(b)
+    var kn = len(kb)
+    var dp = 0
+    var db = 0
+    var dc = 0
+    var in_q: UInt8 = 0
+    var esc = False
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if in_q != 0:
+            if esc:
+                esc = False
+            elif c == UInt8(ord("\\")):
+                esc = True
+            elif c == in_q:
+                in_q = 0
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_q = c
+        elif c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif c == UInt8(ord("{")):
+            dc += 1
+        elif c == UInt8(ord("}")) and dc > 0:
+            dc -= 1
+        elif dp == 0 and db == 0 and dc == 0 and i + kn <= n:
+            var prev_ok = i == 0 or not _wc_is_ident_byte(b[i - 1])
+            var next_ok = i + kn == n or not _wc_is_ident_byte(b[i + kn])
+            if prev_ok and next_ok and StringSpan(unsafe_from_utf8=b[i : i + kn]) == kw:
+                return i
+        i += 1
+    return -1
+
+
+def _wc_find_first_non_trivia_span(
+    arena: GreenArena, node: GreenHandle, abs_off: UInt32
+) -> Tuple[UInt32, UInt32]:
+    if not node.is_node():
+        return (abs_off, abs_off + arena.child_text_len(node))
+    var off = abs_off
+    var n = arena.node_child_count(node)
+    for i in range(n):
+        var ch = arena.node_child_at(node, i)
+        var k = arena.child_kind(ch)
+        var clen = arena.child_text_len(ch)
+        if not k.is_trivia() and k != SyntaxKind.TRIVIA_GROUP and k != SyntaxKind.DECORATOR:
+            return (off, off + clen)
+        off += clen
+    return (abs_off, abs_off + arena.child_text_len(node))
+
+
+def _wc_strip_comments_and_decorators(raw: String, strip_decs: Bool = False) -> String:
+    """Skip leading whitespace, `# ...` comments, and optionally `@decorator` lines."""
+    var b = raw.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        if _wc_is_ws_byte(b[i]):
+            i += 1
+            continue
+        if b[i] == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if strip_decs and b[i] == UInt8(ord("@")):
+            var dp = 0
+            while i < n:
+                if b[i] == UInt8(ord("(")):
+                    dp += 1
+                elif b[i] == UInt8(ord(")")) and dp > 0:
+                    dp -= 1
+                elif b[i] == UInt8(ord("\n")) and dp == 0:
+                    i += 1
+                    break
+                i += 1
+            continue
+        break
+    return _wc_trim(String(StringSpan(unsafe_from_utf8=b[i:n])))
+
+
+def _wc_strip_inline_comments(raw: String) -> String:
+    """Remove `# ...` line comments outside quotes while preserving newlines as spaces."""
+    var b = raw.as_bytes()
+    var n = len(b)
+    var out = String("")
+    var i = 0
+    var in_q: UInt8 = 0
+    var esc = False
+    while i < n:
+        var c = b[i]
+        if in_q != 0:
+            out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+            if esc:
+                esc = False
+            elif c == UInt8(ord("\\")):
+                esc = True
+            elif c == in_q:
+                in_q = 0
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_q = c
+        out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+        i += 1
+    return out^
+
+
+def build_union_case_payloads(
+    arena: GreenArena, decl_handle: GreenHandle, abs_off: UInt32
+) -> List[UnionCasePayloadInfo]:
+    """Extract `case name(T1, T2)` payload types and source byte spans from a `DECL_UNION`."""
+    var out = List[UnionCasePayloadInfo]()
+    var blk_pair = _wc_find_child(arena, decl_handle, SyntaxKind.BLOCK)
+    if not blk_pair[0].is_valid():
+        return out^
+    var blk = blk_pair[0]
+    var boff = abs_off + blk_pair[1]
+    var n = arena.node_child_count(blk)
+    var running = UInt32(0)
+    for i in range(n):
+        var ch = arena.node_child_at(blk, i)
+        var clen = arena.child_text_len(ch)
+        var ck = arena.child_kind(ch)
+        if (
+            not ck.is_trivia()
+            and ck != SyntaxKind.TRIVIA_GROUP
+            and ck != SyntaxKind.DECORATOR
+            and ck != SyntaxKind.DECL_FUNC
+            and ck != SyntaxKind.DECL_VAR
+            and ck != SyntaxKind.DECL_ALIAS
+            and ck != SyntaxKind.DECL_COMPTIME
+        ):
+            var hdr_pair = _wc_find_child(arena, ch, SyntaxKind.HEADER)
+            var target_h = hdr_pair[0] if hdr_pair[0].is_valid() else ch
+            var target_off = boff + running + (hdr_pair[1] if hdr_pair[0].is_valid() else UInt32(0))
+            var raw = _wc_strip_comments_and_decorators(_wc_node_text(arena, target_h))
+            if raw.startswith("case ") or raw.startswith("case\t"):
+                var body_txt = _wc_trim(String(raw[byte=4:]))
+                var lp = _wc_find_top_level_char_pos(body_txt, UInt8(ord("(")))
+                var cname: String
+                var ptypes = List[String]()
+                if lp > 0:
+                    cname = _wc_trim(String(body_txt[byte=0:lp]))
+                    var rb = body_txt.as_bytes()
+                    var depth = 0
+                    var rp = -1
+                    for k in range(lp, len(rb)):
+                        if rb[k] == UInt8(ord("(")):
+                            depth += 1
+                        elif rb[k] == UInt8(ord(")")):
+                            depth -= 1
+                            if depth == 0:
+                                rp = k
+                                break
+                    if rp > lp + 1:
+                        var inner = String(StringSpan(unsafe_from_utf8=rb[lp + 1 : rp]))
+                        var args = _wc_split_arg_list(inner)
+                        for ai in range(len(args)):
+                            var a = _wc_trim(args[ai])
+                            if a.byte_length() > 0:
+                                ptypes.append(a^)
+                else:
+                    cname = _wc_trim(body_txt)
+                var cspan = _wc_find_first_non_trivia_span(arena, target_h, target_off)
+                if cname.byte_length() > 0 and len(ptypes) > 0:
+                    out.append(UnionCasePayloadInfo(cname, ptypes, cspan[0], cspan[1]))
+        running += clen
+    return out^
+
+
+def _wc_classify_block_body(
+    arena: GreenArena,
+    decl_handle: GreenHandle,
+    abs_off: UInt32,
+) -> Tuple[Bool, Bool, Bool, UInt32, UInt32]:
+    """Return `(has_body, is_ellipsis_only, is_pass_only, body_start, body_end)` for a `DECL_FUNC`."""
+    var blk_pair = _wc_find_child(arena, decl_handle, SyntaxKind.BLOCK)
+    if not blk_pair[0].is_valid():
+        # Single-line inline body after `:` inside HEADER.
+        var hdr_pair = _wc_find_child(arena, decl_handle, SyntaxKind.HEADER)
+        if hdr_pair[0].is_valid():
+            var htxt = _wc_trim(_wc_node_text(arena, hdr_pair[0]))
+            var cp = _wc_find_top_level_char_pos(htxt, UInt8(ord(":")))
+            if cp >= 0:
+                var tail = _wc_trim(String(htxt[byte=cp + 1 :]))
+                var bs = abs_off + hdr_pair[1] + UInt32(cp + 1)
+                var be = abs_off + hdr_pair[1] + arena.child_text_len(hdr_pair[0])
+                if tail == "...":
+                    return (True, True, False, bs, be)
+                if tail == "pass":
+                    return (True, False, True, bs, be)
+                if tail.byte_length() > 0:
+                    return (True, False, False, bs, be)
+        return (False, False, False, abs_off, abs_off)
+    var blk = blk_pair[0]
+    var boff = abs_off + blk_pair[1]
+    var stmts = List[Tuple[String, UInt32, UInt32]]()
+    var running = UInt32(0)
+    var n = arena.node_child_count(blk)
+    for i in range(n):
+        var ch = arena.node_child_at(blk, i)
+        var k = arena.child_kind(ch)
+        var clen = arena.child_text_len(ch)
+        if not k.is_trivia() and k != SyntaxKind.TRIVIA_GROUP:
+            var t = _wc_trim(_wc_node_text(arena, ch))
+            if t.byte_length() > 0:
+                # Skip leading docstrings when classifying `...` / `pass`.
+                var is_doc = (
+                    (t.startswith('"""') or t.startswith("'''"))
+                    and (t.endswith('"""') or t.endswith("'''"))
+                )
+                if not is_doc:
+                    var sp = _wc_find_first_non_trivia_span(arena, ch, boff + running)
+                    stmts.append((t, sp[0], sp[1]))
+        running += clen
+    if len(stmts) == 0:
+        return (False, False, False, boff, boff)
+    if len(stmts) == 1:
+        if stmts[0][0] == "...":
+            return (True, True, False, stmts[0][1], stmts[0][2])
+        if stmts[0][0] == "pass":
+            return (True, False, True, stmts[0][1], stmts[0][2])
+    return (True, False, False, stmts[0][1], stmts[0][2])
+
+
+def _wc_parse_method_decl_info(
+    arena: GreenArena,
+    fn_handle: GreenHandle,
+    fn_abs_off: UInt32,
+) -> Optional[TraitMethodDeclInfo]:
+    """Parse a `DECL_FUNC` CST node inside a struct/trait/extension into `TraitMethodDeclInfo`."""
+    var hdr_pair = _wc_find_child(arena, fn_handle, SyntaxKind.HEADER)
+    if not hdr_pair[0].is_valid():
+        return None
+    var hdr = hdr_pair[0]
+    var hdr_abs = fn_abs_off + hdr_pair[1]
+    var hdr_len = arena.child_text_len(hdr)
+    var htxt = _wc_node_text(arena, hdr)
+    var htrim = _wc_strip_comments_and_decorators(htxt, strip_decs=True)
+    var hclean = _wc_strip_inline_comments(htrim)
+    var hspan = _wc_find_first_non_trivia_span(arena, hdr, hdr_abs)
+
+    var is_async = False
+    var s = hclean
+    if s.startswith("__async "):
+        is_async = True
+        s = _wc_trim(String(s[byte=8:]))
+    elif s.startswith("async "):
+        is_async = True
+        s = _wc_trim(String(s[byte=6:]))
+    if s.startswith("def "):
+        s = _wc_trim(String(s[byte=4:]))
+    elif s.startswith("fn "):
+        s = _wc_trim(String(s[byte=3:]))
+
+    var sb = s.as_bytes()
+    var ne = 0
+    while ne < len(sb) and _wc_is_ident_byte(sb[ne]):
+        ne += 1
+    if ne == 0:
+        return None
+    var mname = String(StringSpan(unsafe_from_utf8=sb[:ne]))
+    var rest = _wc_trim(String(StringSpan(unsafe_from_utf8=sb[ne:])))
+    if rest.endswith(":"):
+        rest = _wc_trim(String(rest[byte=0 : rest.byte_length() - 1]))
+
+    var sig = DeclSignature(mname)
+    var param_names = List[String]()
+    # Parse optional `[...]` parameter list.
+    if rest.startswith("["):
+        var rb = rest.as_bytes()
+        var d = 0
+        var close_b = -1
+        for k in range(len(rb)):
+            if rb[k] == UInt8(ord("[")):
+                d += 1
+            elif rb[k] == UInt8(ord("]")):
+                d -= 1
+                if d == 0:
+                    close_b = k
+                    break
+        if close_b > 0:
+            var p_inner = String(StringSpan(unsafe_from_utf8=rb[1:close_b]))
+            var p_segs = _wc_split_arg_list(p_inner)
+            for pi in range(len(p_segs)):
+                var p = _wc_trim(p_segs[pi])
+                if p.byte_length() == 0 or p == "/" or p == "//" or p == "*":
+                    continue
+                var cpos = _wc_find_top_level_char_pos(p, UInt8(ord(":")))
+                var pname = p
+                var ptype = String("")
+                var pdefault = String("")
+                if cpos >= 0:
+                    pname = _wc_trim(String(p[byte=0:cpos]))
+                    var prhs = _wc_trim(String(p[byte=cpos + 1 :]))
+                    var eqp = _wc_find_top_level_char_pos(prhs, UInt8(ord("=")))
+                    if eqp >= 0:
+                        pdefault = _wc_trim(String(prhs[byte=eqp + 1 :]))
+                        ptype = _wc_trim(String(prhs[byte=0:eqp]))
+                    else:
+                        ptype = prhs
+                else:
+                    var eqp = _wc_find_top_level_char_pos(pname, UInt8(ord("=")))
+                    if eqp >= 0:
+                        pdefault = _wc_trim(String(pname[byte=eqp + 1 :]))
+                        pname = _wc_trim(String(pname[byte=0:eqp]))
+                if pname.startswith("*"):
+                    pname = _wc_trim(String(pname[byte=1:]))
+                if pname.byte_length() > 0:
+                    param_names.append(pname)
+                    sig.params.append(ParamSig(pname, ptype, default_expr=pdefault))
+            rest = _wc_trim(String(StringSpan(unsafe_from_utf8=rb[close_b + 1 :])))
+
+    # Parse `(...)` argument list.
+    var raw_self_type = String("")
+    if rest.startswith("("):
+        var rb = rest.as_bytes()
+        var d = 0
+        var close_p = -1
+        for k in range(len(rb)):
+            if rb[k] == UInt8(ord("(")):
+                d += 1
+            elif rb[k] == UInt8(ord(")")):
+                d -= 1
+                if d == 0:
+                    close_p = k
+                    break
+        if close_p > 0:
+            var a_inner = String(StringSpan(unsafe_from_utf8=rb[1:close_p]))
+            var a_segs = _wc_split_arg_list(a_inner)
+            var in_kw_only = False
+            for ai in range(len(a_segs)):
+                var a = _wc_trim(a_segs[ai])
+                if a.byte_length() == 0 or a == "/":
+                    continue
+                if a == "*":
+                    in_kw_only = True
+                    continue
+                var conv = ArgConvention.READ
+                if a.startswith("out "):
+                    conv = ArgConvention.OUT
+                    a = _wc_trim(String(a[byte=4:]))
+                elif a.startswith("mut "):
+                    conv = ArgConvention.MUT
+                    a = _wc_trim(String(a[byte=4:]))
+                elif a.startswith("var "):
+                    conv = ArgConvention.OWNED
+                    a = _wc_trim(String(a[byte=4:]))
+                elif a.startswith("deinit "):
+                    conv = ArgConvention.DEINIT
+                    a = _wc_trim(String(a[byte=7:]))
+                elif a.startswith("ref["):
+                    conv = ArgConvention.REF
+                    var rclose = a.find("]")
+                    if rclose:
+                        a = _wc_trim(String(a[byte=rclose.value() + 1 :]))
+                elif a.startswith("ref "):
+                    conv = ArgConvention.REF
+                    a = _wc_trim(String(a[byte=4:]))
+                var cpos = _wc_find_top_level_char_pos(a, UInt8(ord(":")))
+                var aname = a
+                var atype = String("")
+                var adef = String("")
+                if cpos >= 0:
+                    aname = _wc_trim(String(a[byte=0:cpos]))
+                    var rhs = _wc_trim(String(a[byte=cpos + 1 :]))
+                    var eqp = _wc_find_top_level_char_pos(rhs, UInt8(ord("=")))
+                    if eqp >= 0:
+                        adef = _wc_trim(String(rhs[byte=eqp + 1 :]))
+                        atype = _wc_trim(String(rhs[byte=0:eqp]))
+                    else:
+                        atype = rhs
+                var is_self = aname == "self"
+                if is_self and atype.byte_length() > 0:
+                    raw_self_type = atype
+                sig.args.append(
+                    ArgSig(
+                        name=aname,
+                        type_name=atype,
+                        convention=conv,
+                        passing_kind=(
+                            PassingKind.KW_ONLY
+                            if in_kw_only
+                            else PassingKind.POS_OR_KW
+                        ),
+                        is_self=is_self,
+                        default_expr=adef,
+                    )
+                )
+            rest = _wc_trim(String(StringSpan(unsafe_from_utf8=rb[close_p + 1 :])))
+
+    # Parse trailing `where` and `-> RetType`.
+    var wpos = _wc_find_top_level_kw(rest, "where")
+    var w_start = UInt32(0)
+    var w_end = UInt32(0)
+    if wpos >= 0:
+        var wraw = _wc_trim(String(rest[byte=wpos + 5 :]))
+        var acc_pos = _wc_find_top_level_kw(wraw, "__accesses")
+        if acc_pos >= 0:
+            wraw = _wc_trim(String(wraw[byte=0:acc_pos]))
+        var pw = parse_where_constraint_text(wraw)
+        var wtxt = _wc_trim(pw.cond_text)
+        var hw_off = htxt.find("where")
+        if hw_off:
+            w_start = hdr_abs + UInt32(hw_off.value())
+            w_end = hdr_abs + hdr_len
+        if wtxt.byte_length() > 0:
+            sig.where_clauses.append(
+                WhereClauseSig(
+                    wtxt,
+                    message=pw.message,
+                    orig_text=wtxt,
+                    span_start=w_start,
+                    span_end=w_end,
+                    has_message=pw.has_message,
+                )
+            )
+        rest = _wc_trim(String(rest[byte=0:wpos]))
+
+    var arrow_pos = rest.find("->")
+    if arrow_pos:
+        sig.return_type = _wc_trim(String(rest[byte=arrow_pos.value() + 2 :]))
+
+    var binfo = _wc_classify_block_body(arena, fn_handle, fn_abs_off)
+    return Optional(
+        TraitMethodDeclInfo(
+            mname,
+            sig,
+            has_default_body=binfo[0],
+            is_ellipsis_only=binfo[1],
+            is_pass_only=binfo[2],
+            is_async=is_async,
+            start_byte=hspan[0],
+            end_byte=hspan[1],
+            body_start_byte=binfo[3],
+            body_end_byte=binfo[4],
+            where_start_byte=w_start,
+            where_end_byte=w_end,
+            param_names=param_names,
+            raw_self_type=raw_self_type,
+        )
+    )
+
+
+def _wc_is_type_param_spec(type_name: String) -> Bool:
+    var t = _wc_trim(type_name)
+    if t.byte_length() == 0:
+        return False
+    if (
+        t == "Int"
+        or t == "Bool"
+        or t == "DType"
+        or t == "String"
+        or t == "StringLiteral"
+        or t == "AddressSpace"
+        or t.startswith("SIMD")
+        or t.startswith("Origin")
+    ):
+        return False
+    return True
+
+
+def build_trait_conformance_record(
+    arena: GreenArena,
+    decl_handle: GreenHandle,
+    abs_off: UInt32,
+    name: String,
+    is_trait: Bool,
+    conf_items: List[LocalConformanceItem],
+    has_fn_type_err: Bool = False,
+    has_fieldwise_init: Bool = False,
+) -> TraitConformanceRecord:
+    """Build a `TraitConformanceRecord` for a local struct/trait/extension declaration."""
+    var hdr_pair = _wc_find_child(arena, decl_handle, SyntaxKind.HEADER)
+    var hspan = (
+        _wc_find_first_non_trivia_span(arena, hdr_pair[0], abs_off + hdr_pair[1])
+        if hdr_pair[0].is_valid()
+        else (abs_off, abs_off + arena.child_text_len(decl_handle))
+    )
+    var rec = TraitConformanceRecord(name, name, is_trait, hspan[0], hspan[1])
+    rec.conformances = conf_items.copy()
+    rec.has_fieldwise_init = has_fieldwise_init
+    rec.has_fn_type_conformance_err = has_fn_type_err
+
+    if hdr_pair[0].is_valid():
+        var hdr = hdr_pair[0]
+        var hn = arena.node_child_count(hdr)
+        for i in range(hn):
+            var ch = arena.node_child_at(hdr, i)
+            if arena.child_kind(ch) == SyntaxKind.PARAM_LIST:
+                var raw = _wc_trim(_wc_node_text(arena, ch))
+                if raw.startswith("[") and raw.endswith("]"):
+                    var inner = String(raw[byte=1 : raw.byte_length() - 1])
+                    var p_segs = _wc_split_arg_list(inner)
+                    for pi in range(len(p_segs)):
+                        var p = _wc_trim(p_segs[pi])
+                        if p.byte_length() == 0 or p == "/" or p == "//" or p == "*":
+                            continue
+                        var pspec = p
+                        var eqp0 = _wc_find_top_level_char_pos(pspec, UInt8(ord("=")))
+                        if eqp0 >= 0:
+                            pspec = _wc_trim(String(pspec[byte=0:eqp0]))
+                        var cpos = _wc_find_top_level_char_pos(pspec, UInt8(ord(":")))
+                        var pname = pspec
+                        var ptype = String("")
+                        if cpos >= 0:
+                            pname = _wc_trim(String(pspec[byte=0:cpos]))
+                            ptype = _wc_trim(String(pspec[byte=cpos + 1 :]))
+                        if pname.startswith("*"):
+                            pname = _wc_trim(String(pname[byte=1:]))
+                        if pname.byte_length() > 0:
+                            rec.param_names.append(pname)
+                            rec.param_specs.append(pspec)
+                            if _wc_is_type_param_spec(ptype):
+                                rec.type_param_names.append(pname)
+        if len(rec.param_names) > 0:
+            var disp = String(name, "[")
+            for pi in range(len(rec.param_names)):
+                if pi > 0:
+                    disp.write(", ")
+                disp.write(rec.param_names[pi])
+            disp.write("]")
+            rec.display_name = disp^
+        var htxt = _wc_trim(_wc_node_text(arena, hdr))
+        if htxt.endswith(":"):
+            htxt = _wc_trim(String(htxt[byte=0 : htxt.byte_length() - 1]))
+        var wpos = _wc_find_top_level_kw(htxt, "where")
+        if wpos >= 0:
+            var pw = parse_where_constraint_text(_wc_trim(String(htxt[byte=wpos + 5 :])))
+            if _wc_trim(pw.cond_text).byte_length() > 0:
+                rec.header_where_clauses.append(_wc_trim(pw.cond_text))
+
+    var blk_pair = _wc_find_child(arena, decl_handle, SyntaxKind.BLOCK)
+    if blk_pair[0].is_valid():
+        var blk = blk_pair[0]
+        var boff = abs_off + blk_pair[1]
+        var running = UInt32(0)
+        var bn = arena.node_child_count(blk)
+        for i in range(bn):
+            var ch = arena.node_child_at(blk, i)
+            var k = arena.child_kind(ch)
+            var clen = arena.child_text_len(ch)
+            if k == SyntaxKind.DECL_FUNC:
+                var m_opt = _wc_parse_method_decl_info(arena, ch, boff + running)
+                if case .some(ref mi) = m_opt:
+                    if mi.name == "__init__":
+                        for ai in range(len(mi.signature.args)):
+                            if mi.signature.args[ai].name == "copy":
+                                rec.has_explicit_copy_init = True
+                            elif mi.signature.args[ai].name == "take" or mi.signature.args[ai].name == "move":
+                                rec.has_explicit_move_init = True
+                    rec.methods.append(mi.copy())
+            elif k == SyntaxKind.DECL_VAR:
+                var vh_pair = _wc_find_child(arena, ch, SyntaxKind.HEADER)
+                if vh_pair[0].is_valid():
+                    var vtxt = _wc_trim(_wc_node_text(arena, vh_pair[0]))
+                    if vtxt.startswith("var "):
+                        vtxt = _wc_trim(String(vtxt[byte=4:]))
+                        var cpos = _wc_find_top_level_char_pos(vtxt, UInt8(ord(":")))
+                        if cpos > 0:
+                            var fnm = _wc_trim(String(vtxt[byte=0:cpos]))
+                            var rhs = _wc_trim(String(vtxt[byte=cpos + 1 :]))
+                            var eqp = _wc_find_top_level_char_pos(rhs, UInt8(ord("=")))
+                            if eqp >= 0:
+                                rhs = _wc_trim(String(rhs[byte=0:eqp]))
+                            var fsp = _wc_find_first_non_trivia_span(arena, vh_pair[0], boff + running + vh_pair[1])
+                            rec.fields.append((fnm, rhs, fsp[0], fsp[1]))
+            elif k == SyntaxKind.DECL_ALIAS or k == SyntaxKind.DECL_COMPTIME:
+                var ah_pair = _wc_find_child(arena, ch, SyntaxKind.HEADER)
+                if ah_pair[0].is_valid():
+                    var atxt = _wc_trim(_wc_node_text(arena, ah_pair[0]))
+                    if atxt.startswith("comptime "):
+                        atxt = _wc_trim(String(atxt[byte=9:]))
+                    elif atxt.startswith("alias "):
+                        atxt = _wc_trim(String(atxt[byte=6:]))
+                    var eqp = _wc_find_top_level_char_pos(atxt, UInt8(ord("=")))
+                    var has_def = eqp >= 0
+                    var lhs = _wc_trim(String(atxt[byte=0:eqp])) if has_def else atxt
+                    var rhs = _wc_trim(String(atxt[byte=eqp + 1 :])) if has_def else String("")
+                    var cpos = _wc_find_top_level_char_pos(lhs, UInt8(ord(":")))
+                    var anm = _wc_trim(String(lhs[byte=0:cpos])) if cpos >= 0 else lhs
+                    var lb = _wc_find_top_level_char_pos(anm, UInt8(ord("[")))
+                    if lb >= 0:
+                        anm = _wc_trim(String(anm[byte=0:lb]))
+                    var req_ty = _wc_trim(String(lhs[byte=cpos + 1 :])) if cpos >= 0 else String("")
+                    var wcond = String("")
+                    var wpos = _wc_find_top_level_kw(req_ty, "where")
+                    if wpos >= 0:
+                        wcond = _wc_trim(String(req_ty[byte=wpos + 5 :]))
+                        req_ty = _wc_trim(String(req_ty[byte=0:wpos]))
+                    var asp = _wc_find_first_non_trivia_span(arena, ah_pair[0], boff + running + ah_pair[1])
+                    if anm.byte_length() > 0:
+                        rec.aliases.append(
+                            TraitAliasDeclInfo(anm, req_ty, wcond, rhs, has_def, asp[0], asp[1])
+                        )
+            running += clen
+    return rec^
+
+
+def _wc_split_trait_comp_parts(raw: String) -> List[String]:
+    var out = List[String]()
+    var b = raw.as_bytes()
+    var n = len(b)
+    var dp = 0
+    var db = 0
+    var s = 0
+    for i in range(n):
+        var c = b[i]
+        if c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif c == UInt8(ord("&")) and dp == 0 and db == 0:
+            var part = _wc_trim(String(StringSpan(unsafe_from_utf8=b[s:i])))
+            if part.byte_length() > 0:
+                out.append(part^)
+            s = i + 1
+    var tail = _wc_trim(String(StringSpan(unsafe_from_utf8=b[s:])))
+    if tail.byte_length() > 0:
+        out.append(tail^)
+    return out^
+
+
+def _wc_is_builtin_std_trait(name: String) -> Bool:
+    var t = _wc_trim(name)
+    return (
+        t == "AnyType"
+        or t == "Copyable"
+        or t == "Deinitable"
+        or t == "ImplicitlyCopyable"
+        or t == "Movable"
+        or t == "RegisterPassable"
+        or t == "TrivialRegisterPassable"
+    )
+
+
+def _wc_canonical_trait_display(raw: String) -> String:
+    var parts = _wc_split_trait_comp_parts(raw)
+    if len(parts) <= 1:
+        return _wc_trim(raw)
+    var canon = canonicalize_trait_composition(parts)
+    # Match upstream `std.*` traits ordered before user-module traits (`Deinitable & Base`).
+    var std_parts = List[String]()
+    var usr_parts = List[String]()
+    for i in range(len(canon)):
+        if _wc_is_builtin_std_trait(canon[i]):
+            std_parts.append(canon[i])
+        else:
+            usr_parts.append(canon[i])
+    var out = String("")
+    for i in range(len(std_parts)):
+        if out.byte_length() > 0:
+            out.write(" & ")
+        out.write(std_parts[i])
+    for i in range(len(usr_parts)):
+        if out.byte_length() > 0:
+            out.write(" & ")
+        out.write(usr_parts[i])
+    return out^
+
+
+# upstream: Mojo/lib/MojoParser/Constraints.cpp:43-59
+# upstream: Mojo/lib/MojoParser/ASTType.cpp:444-462
+def check_call_param_trait_bounds(
+    fn_sig: DeclSignature,
+    fn_decl_start: UInt32,
+    fn_decl_end: UInt32,
+    arg_types: List[String],
+    arg_indets: List[Bool],
+    call_start: UInt32,
+    call_end: UInt32,
+    assumptions: List[WhereClause],
+    local_type_names: Dict[String, Tuple[UInt32, UInt32]],
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+    nonmaterializable_types: Set[String] = Set[String](),
+    local_trait_names: Set[String] = Set[String](),
+) -> Bool:
+    """Check call argument types against local generic trait bounds & surface `ConformanceNote`s."""
+    if len(fn_sig.params) == 0 or len(arg_types) == 0:
+        return False
+    # Map each param name to its declared trait bound (if any non-trivial bound).
+    var param_bounds = Dict[String, String]()
+    for pi in range(len(fn_sig.params)):
+        ref p = fn_sig.params[pi]
+        var pt = _wc_trim(p.type_name)
+        if (
+            p.name.byte_length() == 0
+            or pt.byte_length() == 0
+            or pt == "AnyType"
+            or pt == "Int"
+            or pt == "Bool"
+            or pt == "DType"
+            or pt == "String"
+            or pt.startswith("type_of(")
+            or pt.startswith("Origin")
+            or pt.startswith("AddressSpace")
+            or "def(" in pt
+            or "def[" in pt
+            or "fn(" in pt
+            or "fn[" in pt
+        ):
+            continue
+        param_bounds[p.name] = pt
+
+    if len(param_bounds) == 0:
+        return False
+
+    var st = InferenceState(fuel_limit=UInt32(256))
+    var assumption_texts = List[String]()
+    for ai in range(len(assumptions)):
+        assumption_texts.append(assumptions[ai].raw_text)
+
+    for ai in range(len(arg_types)):
+        if ai >= len(fn_sig.args):
+            break
+        if ai < len(arg_indets) and arg_indets[ai]:
+            continue
+        ref fa = fn_sig.args[ai]
+        var arg_ty = _wc_trim(arg_types[ai])
+        if arg_ty.byte_length() == 0 or arg_ty.startswith("ref ") or arg_ty.startswith("ref["):
+            continue
+        var at_head = arg_ty
+        var lb_a = at_head.find("[")
+        if lb_a:
+            at_head = _wc_trim(String(at_head[byte=0 : lb_a.value()]))
+        if (
+            at_head not in local_type_names
+            or at_head in nonmaterializable_types
+            or at_head in local_trait_names
+        ):
+            continue
+
+        var expected_p = _wc_trim(fa.type_name)
+        if expected_p.startswith("*"):
+            expected_p = _wc_trim(String(expected_p[byte=1:]))
+        if case .some(bound_str) = param_bounds.find(expected_p):
+            var cr = conforms_by_name(ctx, scope, arg_ty, bound_str, st, assumption_texts)
+            var should_emit = cr.is_does_not_conform() or (
+                cr.is_indeterminate() and len(cr.located_notes) > 0
+            )
+            if not should_emit:
+                continue
+            var disp_bound = _wc_canonical_trait_display(bound_str)
+            var notes = List[DiagNote]()
+            # Emit `located_notes` anchored at the conformance entry `where` clause!
+            for ni in range(len(cr.located_notes)):
+                ref ln = cr.located_notes[ni]
+                var nlc = line_index.line_col(ln.start_byte)
+                notes.append(
+                    DiagNote(
+                        ln.message,
+                        TextSpan(
+                            body.file_path,
+                            ln.start_byte,
+                            ln.end_byte if ln.end_byte >= ln.start_byte else ln.start_byte,
+                            nlc[0],
+                            nlc[1],
+                        ),
+                    )
+                )
+            var flc = line_index.line_col(fn_decl_start)
+            notes.append(
+                DiagNote(
+                    String("function declared here"),
+                    TextSpan(body.file_path, fn_decl_start, fn_decl_end, flc[0], flc[1]),
+                )
+            )
+            # Attach `'Alias' is aka 'Trait1 & Trait2'` note for trait aliases (`ASTType.cpp:444-462`).
+            var al_info = resolve_source_trait_alias_info(ctx, scope, bound_str)
+            if al_info[0] and al_info[1].byte_length() == 0 and al_info[2].byte_length() > 0:
+                var clc = line_index.line_col(call_start)
+                notes.append(
+                    DiagNote(
+                        String("'", bound_str, "' is aka '", al_info[2], "'"),
+                        TextSpan(body.file_path, call_start, call_end, clc[0], clc[1]),
+                    )
+                )
+            var msg = String(
+                "invalid call to '",
+                fn_sig.name,
+                "': value passed to '",
+                fa.name,
+                "' cannot be converted from '",
+                arg_ty,
+                "' to '",
+                expected_p,
+                "', argument type '",
+                arg_ty,
+                "' does not conform to trait '",
+                disp_bound,
+                "'",
+            )
+            _ = body.emit_error(
+                String("E_TRAIT_CONFORMANCE"),
+                msg,
+                call_start,
+                call_end,
+                line_index,
+                notes,
+            )
             return True
     return False
