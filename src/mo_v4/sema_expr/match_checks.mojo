@@ -90,6 +90,8 @@ struct MatchTypeEnv(Copyable, Movable):
     var scalar_types: List[String]
     var non_enum_parametric_types: List[String]
     var errored_case_names_types: List[String]
+    var non_sized_types: List[String]
+    var non_subscriptable_types: List[String]
 
     def __init__(out self):
         self.enums = Dict[String, MatchEnumInfo]()
@@ -99,6 +101,8 @@ struct MatchTypeEnv(Copyable, Movable):
         self.scalar_types = List[String]()
         self.non_enum_parametric_types = List[String]()
         self.errored_case_names_types = List[String]()
+        self.non_sized_types = List[String]()
+        self.non_subscriptable_types = List[String]()
 
     def has_known_type(self, name: String) -> Bool:
         for i in range(len(self.known_types)):
@@ -119,6 +123,26 @@ struct MatchTypeEnv(Copyable, Movable):
     def add_errored_case_names(mut self, base: String):
         if base.byte_length() > 0 and not self.has_errored_case_names(base):
             self.errored_case_names_types.append(base)
+
+    def has_non_sized(self, base: String) -> Bool:
+        for i in range(len(self.non_sized_types)):
+            if self.non_sized_types[i] == base:
+                return True
+        return False
+
+    def add_non_sized(mut self, base: String):
+        if base.byte_length() > 0 and not self.has_non_sized(base):
+            self.non_sized_types.append(base)
+
+    def has_non_subscriptable(self, base: String) -> Bool:
+        for i in range(len(self.non_subscriptable_types)):
+            if self.non_subscriptable_types[i] == base:
+                return True
+        return False
+
+    def add_non_subscriptable(mut self, base: String):
+        if base.byte_length() > 0 and not self.has_non_subscriptable(base):
+            self.non_subscriptable_types.append(base)
 
 
 struct MatchPatBinding(Copyable, Movable):
@@ -901,6 +925,43 @@ def _validate_enum_or_union_case(
             )
             return
 
+    var payload_raw = (
+        einfo.variant_payloads[matched_vi]
+        if matched_vi < len(einfo.variant_payloads)
+        else String("")
+    )
+    if (
+        not einfo.is_union
+        and subj_base != "Optional"
+        and subj_base != "OptionalReg"
+        and len(asegs) > 0
+        and payload_raw.byte_length() > 0
+    ):
+        var p_trim = _mc_strip_outer_parens(payload_raw)
+        if not p_trim.startswith("Tuple[") and p_trim != "Tuple[]":
+            res.push_err(
+                String("E_ENUM_PAYLOAD_TYPE"),
+                String(
+                    t"payload type for case '{case_name}' must be a 'Tuple', found '{p_trim}'"
+                ),
+                cv_start,
+                paren_end,
+            )
+            return
+        if p_trim.startswith("Tuple[") and "*" in p_trim:
+            var p_targs = _mc_split_type_args(p_trim)
+            for pti in range(len(p_targs)):
+                if _mc_strip_outer_parens(p_targs[pti]).startswith("*"):
+                    res.push_err(
+                        String("E_ENUM_PAYLOAD_VARIADIC"),
+                        String(
+                            t"cannot match the payload of case '{case_name}': its element count is a compile-time parameter"
+                        ),
+                        cv_start,
+                        paren_end,
+                    )
+                    return
+
     if arity >= 0 and len(asegs) != arity:
         res.push_err(
             String("E_CASE_PAT_ARITY"),
@@ -913,14 +974,17 @@ def _validate_enum_or_union_case(
         return
 
     # Recurse into payload subpatterns.
-    var payload_raw = (
-        einfo.variant_payloads[matched_vi]
-        if matched_vi < len(einfo.variant_payloads)
-        else String("")
-    )
     var payload_elems = List[String]()
     if payload_raw.byte_length() > 0:
-        if arity == 1:
+        var p_trim = _mc_strip_outer_parens(payload_raw)
+        if (
+            not einfo.is_union
+            and subj_base != "Optional"
+            and subj_base != "OptionalReg"
+            and p_trim.startswith("Tuple[")
+        ):
+            payload_elems = _mc_split_type_args(p_trim)
+        elif arity == 1:
             payload_elems.append(payload_raw)
         elif arity > 1:
             # Split top-level comma-separated payload element types.
@@ -1257,35 +1321,92 @@ def _check_pattern_node(
                     )
             return
 
-    # 8. List pattern `[a, b]` (structural sequence pattern — recurse on elements).
+    # 8. List pattern `[a, b]` (structural sequence pattern — validate Sized / subscriptable & recurse).
     if k0 == SyntaxKind.SUBSCRIPT_LIST and start + 1 == end:
         var skids = _mc_collect_children(arena, toks[start].handle, toks[start].abs_start)
         var slo = 1 if (len(skids) > 0 and skids[0].kind == SyntaxKind.L_BRACKET) else 0
         var shi = len(skids) - 1 if (len(skids) > 0 and skids[len(skids) - 1].kind == SyntaxKind.R_BRACKET) else len(skids)
-        if slo < shi:
-            var lsegs = _mc_split_top_level(skids, slo, shi, SyntaxKind.COMMA)
-            for li in range(len(lsegs)):
-                var ls = lsegs[li][0]
-                var le = lsegs[li][1]
-                if ls < le and skids[ls].kind == SyntaxKind.STAR:
-                    ls += 1
-                _check_pattern_node(
-                    arena,
-                    env,
-                    skids,
-                    ls,
-                    le,
-                    String(""),
-                    True,
-                    is_comptime,
-                    MATCH_BIND_BARE,
-                    False,
-                    check_dups,
-                    res,
+        var lsegs = _mc_split_top_level(skids, slo, shi, SyntaxKind.COMMA) if slo < shi else List[Tuple[Int, Int]]()
+        if subj_type.byte_length() > 0 and not subj_indet:
+            var s_clean = _mc_strip_outer_parens(subj_type)
+            var s_base = _mc_strip_type_params(s_clean)
+            if env.has_non_sized(s_base):
+                res.push_err(
+                    String("E_NOT_SIZED"),
+                    String(t"value of type '{s_clean}' does not conform to 'Sized'"),
+                    toks[start].abs_start,
+                    toks[start].abs_end,
                 )
+                return
+            if env.has_non_subscriptable(s_base):
+                var inspects_elem = False
+                for li in range(len(lsegs)):
+                    var ls = lsegs[li][0]
+                    var le = lsegs[li][1]
+                    if ls < le and skids[ls].kind == SyntaxKind.STAR:
+                        ls += 1
+                    if ls < le and not (ls + 1 == le and _mc_text(arena, skids[ls].handle) == "_"):
+                        inspects_elem = True
+                        break
+                if inspects_elem:
+                    res.push_err(
+                        String("E_NOT_SUBSCRIPTABLE"),
+                        String(t"'{s_clean}' is not subscriptable"),
+                        toks[start].abs_start,
+                        toks[start].abs_end,
+                    )
+                    return
+        for li in range(len(lsegs)):
+            var ls = lsegs[li][0]
+            var le = lsegs[li][1]
+            if ls < le and skids[ls].kind == SyntaxKind.STAR:
+                ls += 1
+            _check_pattern_node(
+                arena,
+                env,
+                skids,
+                ls,
+                le,
+                String(""),
+                True,
+                is_comptime,
+                MATCH_BIND_BARE,
+                False,
+                check_dups,
+                res,
+            )
         return
     if k0 == SyntaxKind.L_BRACKET and _mc_find_matching(toks, start, end) == end - 1:
         var lsegs = _mc_split_top_level(toks, start + 1, end - 1, SyntaxKind.COMMA)
+        if subj_type.byte_length() > 0 and not subj_indet:
+            var s_clean = _mc_strip_outer_parens(subj_type)
+            var s_base = _mc_strip_type_params(s_clean)
+            if env.has_non_sized(s_base):
+                res.push_err(
+                    String("E_NOT_SIZED"),
+                    String(t"value of type '{s_clean}' does not conform to 'Sized'"),
+                    toks[start].abs_start,
+                    toks[end - 1].abs_end,
+                )
+                return
+            if env.has_non_subscriptable(s_base):
+                var inspects_elem = False
+                for li in range(len(lsegs)):
+                    var ls = lsegs[li][0]
+                    var le = lsegs[li][1]
+                    if ls < le and toks[ls].kind == SyntaxKind.STAR:
+                        ls += 1
+                    if ls < le and not (ls + 1 == le and _mc_text(arena, toks[ls].handle) == "_"):
+                        inspects_elem = True
+                        break
+                if inspects_elem:
+                    res.push_err(
+                        String("E_NOT_SUBSCRIPTABLE"),
+                        String(t"'{s_clean}' is not subscriptable"),
+                        toks[start].abs_start,
+                        toks[end - 1].abs_end,
+                    )
+                    return
         for li in range(len(lsegs)):
             var ls = lsegs[li][0]
             var le = lsegs[li][1]

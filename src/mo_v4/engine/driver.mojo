@@ -187,6 +187,7 @@ struct CheckerConfig(Copyable, Movable):
     var ignore_incompatible_precompiled_file_errors: Bool
     var expected_mlir_checksum: Optional[String]
     var disable_prebuilt_packages: Bool
+    var disable_builtins: Bool
     var loop_unrolling_warn_threshold: UInt64
     var max_expr_nesting_depth: Int
     var allow_comptime_ffi: Bool
@@ -218,6 +219,7 @@ struct CheckerConfig(Copyable, Movable):
         self.ignore_incompatible_precompiled_file_errors = False
         self.expected_mlir_checksum = None
         self.disable_prebuilt_packages = False
+        self.disable_builtins = False
         self.loop_unrolling_warn_threshold = DEFAULT_LOOP_UNROLL_WARN_THRESHOLD
         self.max_expr_nesting_depth = DEFAULT_MAX_EXPR_NESTING_DEPTH
         self.allow_comptime_ffi = False
@@ -1075,25 +1077,9 @@ def _check_imports_with_context(
                 break
             elif scope_res.reason == IndeterminateReason.UNRESOLVED_IMPORT:
                 var lc = line_idx.line_col(imp.byte_offset)
-                var missing_seg = mod_name
-                var mb = mod_name.as_bytes()
-                var s0 = 0
-                var p_ok = False
-                for mi in range(len(mb) + 1):
-                    if mi == len(mb) or mb[mi] == UInt8(ord(".")):
-                        var pfx = String(mod_name[byte=:mi])
-                        var seg = String(mod_name[byte=s0:mi])
-                        var ps = ctx.state._resolve_module_spec_cached(pfx)
-                        var pb = (
-                            not ctx.state.disable_prebuilt
-                            and ctx.state._has_base_module(pfx)
-                        )
-                        if not ps and not pb:
-                            if p_ok:
-                                missing_seg = seg
-                            break
-                        p_ok = True
-                        s0 = mi + 1
+                var missing_seg = ctx.state.first_missing_module_segment(
+                    mod_name
+                )
                 _ = out.diags.emit_error(
                     String("unresolved-import"),
                     String("unable to locate module '", missing_seg, "'"),
@@ -1546,6 +1532,7 @@ def _check_batch_file_with_worker(
             resolved_roots.copy(),
             working_dir=fdir,
             disable_prebuilt=config.disable_prebuilt_packages,
+            disable_builtins=config.disable_builtins,
             cancel_token=cancel,
         )
         var iso_sig_cache = SigMemoCache()
@@ -1629,6 +1616,7 @@ def _run_batch_bucket(
             resolved_roots.copy(),
             working_dir="",
             disable_prebuilt=config.disable_prebuilt_packages,
+            disable_builtins=config.disable_builtins,
             cancel_token=cancel,
         )
         while pos < blen:
@@ -1695,6 +1683,7 @@ def _run_batch_work_stealing(
             resolved_roots.copy(),
             working_dir="",
             disable_prebuilt=config.disable_prebuilt_packages,
+            disable_builtins=config.disable_builtins,
             cancel_token=cancel,
         )
         var reset_ctx = False
@@ -2025,6 +2014,7 @@ struct CheckerEngine(Deinitable, not Movable):
         var roots = _resolve_include_roots(os_vfs, config.include_roots)
         var roots_copy = roots.copy()
         var disable_pre = config.disable_prebuilt_packages
+        var disable_builts = config.disable_builtins
         var img = info.image
         var interp_cfg = config.to_interp_config()
         self.config = config^
@@ -2036,6 +2026,7 @@ struct CheckerEngine(Deinitable, not Movable):
             roots^,
             working_dir="",
             disable_prebuilt=disable_pre,
+            disable_builtins=disable_builts,
         )
         self.sig_cache = SigMemoCache()
         self.diags = DiagnosticEngine()
@@ -2052,6 +2043,7 @@ struct CheckerEngine(Deinitable, not Movable):
         var roots = _resolve_include_roots(vfs, config.include_roots)
         var roots_copy = roots.copy()
         var disable_pre = config.disable_prebuilt_packages
+        var disable_builts = config.disable_builtins
         var interp_cfg = config.to_interp_config()
         self.config = config^
         self.interp_config = interp_cfg^
@@ -2062,6 +2054,7 @@ struct CheckerEngine(Deinitable, not Movable):
             roots^,
             working_dir="",
             disable_prebuilt=disable_pre,
+            disable_builtins=disable_builts,
         )
         self.sig_cache = SigMemoCache()
         self.diags = DiagnosticEngine()
@@ -2309,6 +2302,7 @@ struct CheckerEngine(Deinitable, not Movable):
             fresh_roots^,
             working_dir="",
             disable_prebuilt=self.config.disable_prebuilt_packages,
+            disable_builtins=self.config.disable_builtins,
             cancel_token=cancel,
         )
         var fresh_sig_cache = SigMemoCache()
@@ -2353,6 +2347,7 @@ struct CheckerEngine(Deinitable, not Movable):
             fresh_roots^,
             working_dir="",
             disable_prebuilt=self.config.disable_prebuilt_packages,
+            disable_builtins=self.config.disable_builtins,
             cancel_token=cancel,
         )
         var fresh_sig_cache = SigMemoCache()
@@ -2421,6 +2416,7 @@ struct CheckerEngine(Deinitable, not Movable):
                     self._resolved_roots.copy(),
                     working_dir=fdir,
                     disable_prebuilt=self.config.disable_prebuilt_packages,
+                    disable_builtins=self.config.disable_builtins,
                     cancel_token=cancel,
                 )
                 var iso_sig_cache = SigMemoCache()

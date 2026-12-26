@@ -3574,6 +3574,8 @@ def is_subtrait_by_name(
 
 
 def _is_non_trait_literal_text(s: String) -> Bool:
+    if s == "True" or s == "False" or s == "None":
+        return True
     var bs = s.as_bytes()
     if len(bs) == 0:
         return False
@@ -3615,18 +3617,55 @@ def _is_trait_name_in_scope_impl(
         if all_non_trait:
             return 2
         return 0
+    var head_parts = _split_generic_head_args(s)
+    var head = _strip_outer_parens(head_parts[0])
+    var scope_key = (
+        scope.name
+        if scope.name.byte_length() > 0
+        else String("fid:", String(scope.file_id.raw))
+    )
+    var rp_opt: Optional[List[ResolvedSymbol]] = None
+    if "." in head:
+        var full_rp = resolve_path(ctx, scope, head)
+        if full_rp.is_known():
+            var full_syms = full_rp.value.value().copy()
+            if len(full_syms) > 0:
+                rp_opt = Optional(full_syms^)
+        if not rp_opt:
+            var hb = head.as_bytes()
+            var last_dot = -1
+            for i in range(len(hb)):
+                if hb[i] == UInt8(ord(".")):
+                    last_dot = i
+            if last_dot > 0:
+                var qualifier = String(StringSpan(unsafe_from_utf8=hb[0:last_dot]))
+                var q_rp = resolve_path(ctx, scope, qualifier)
+                if q_rp.is_known():
+                    var q_syms = q_rp.value.value().copy()
+                    if len(q_syms) > 0:
+                        var qdk = q_syms[0].decl_kind
+                        if (
+                            qdk == CoreDeclKind.STRUCT.code
+                            or qdk == CoreDeclKind.ENUM.code
+                            or qdk == CoreDeclKind.UNION.code
+                        ):
+                            return 2
     var leaf = _base_trait_leaf(s)
     if leaf.byte_length() == 0:
         return 0
     if _is_non_trait_literal_text(leaf):
         return 2
-    var vkey = String(scope.name, ":", leaf)
+    var vkey = String(scope_key, ":", head if rp_opt else leaf)
     if vkey in visited:
         return 0
-    var rp = resolve_path(ctx, scope, leaf)
-    if not rp.is_known():
-        return 0
-    var syms = rp.value.value().copy()
+    var syms: List[ResolvedSymbol]
+    if rp_opt:
+        syms = rp_opt.value().copy()
+    else:
+        var rp = resolve_path(ctx, scope, leaf)
+        if not rp.is_known():
+            return 0
+        syms = rp.value.value().copy()
     if len(syms) == 0:
         return 0
     var sym = syms[0].copy()

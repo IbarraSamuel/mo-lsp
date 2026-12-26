@@ -2287,13 +2287,6 @@ def validate_pending_stmt_decorators_d2(
             first_d.name_end,
             line_index,
         )
-        _ = body.emit_error(
-            String("E_INDENT"),
-            String("statement indentation must match the rest of the block; adjust to align"),
-            stmt_off,
-            stmt_end,
-            line_index,
-        )
         return
     if target_kind == SyntaxKind.DECL_COMPTIME or target_kind == SyntaxKind.DECL_ALIAS:
         if in_fn:

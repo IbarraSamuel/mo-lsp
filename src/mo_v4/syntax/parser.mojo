@@ -1849,6 +1849,36 @@ def _parse_block_contents(
                         var body_end = find_body_end(
                             bytes, pos, end, body_indent
                         )
+                        while body_end < end:
+                            var _pk = peek_next_code_indent(bytes, body_end, end)
+                            if not _pk[0] or _pk[1] <= hdr_indent or _pk[1] >= body_indent:
+                                break
+                            var _scan_p = body_end
+                            var _bad_s = -1
+                            var _bad_e = -1
+                            while _scan_p < end:
+                                var _ln = scan_logical_line(bytes, _scan_p, end)
+                                if _ln.kind == LINE_BLANK or _ln.kind == LINE_COMMENT:
+                                    _scan_p = _ln.end
+                                    continue
+                                _bad_s = _line_first_code_pos(bytes, _ln.start, _ln.end)
+                                _bad_e = _ln.end
+                                _scan_p = _ln.end
+                                break
+                            if _bad_s < 0:
+                                break
+                            diags.append(
+                                SyntaxDiagnostic(
+                                    "E-PARSE-INDENT",
+                                    "statement indentation must match the rest of the block; adjust to align",
+                                    UInt32(_bad_s),
+                                    UInt32(min(_bad_e, _bad_s + 1)),
+                                    0,
+                                    0,
+                                )
+                            )
+                            var _next_end = find_body_end(bytes, _scan_p, end, _pk[1])
+                            body_end = _next_end if _next_end > body_end else _scan_p
                         if body_end > pos:
                             var blk = _parse_block_contents(
                                 arena,
@@ -1903,6 +1933,29 @@ def _parse_block_contents(
                     ):
                         continue
                 break
+        if block_indent == 0 and eff_hdr_kind == HDR_NONE:
+            var _fp_p = _line_first_code_pos(bytes, cur.start, cur.end)
+            if _fp_p < cur.end and bytes[_fp_p] == UInt8(ord("%")):
+                var _ap_p = _fp_p + 1
+                while _ap_p < cur.end and (
+                    bytes[_ap_p] == UInt8(ord(" "))
+                    or bytes[_ap_p] == UInt8(ord("\t"))
+                    or bytes[_ap_p] == UInt8(ord("\r"))
+                    or bytes[_ap_p] == UInt8(ord("\n"))
+                ):
+                    _ap_p += 1
+                if _ap_p >= cur.end or bytes[_ap_p] == UInt8(ord("#")):
+                    diags.append(
+                        SyntaxDiagnostic(
+                            "E-PARSE-UNEXPECTED-TOKEN",
+                            "unexpected token in expression",
+                            UInt32(_fp_p),
+                            UInt32(_fp_p + 1),
+                            0,
+                            0,
+                        )
+                    )
+                    break
         children.append(
             _build_stmt_node(
                 arena,

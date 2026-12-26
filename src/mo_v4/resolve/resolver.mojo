@@ -392,6 +392,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     var include_roots: List[String]
     var working_dir: String
     var disable_prebuilt: Bool
+    var disable_builtins: Bool
 
     # Tracked source files for automatic VFS -> QueryDb input synchronization.
     var _tracked_files: List[FileId]
@@ -435,7 +436,6 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
 
     # Dual-mount realpath tracking (`ModuleLoader.cpp:370-454`).
     var _origins_by_canonical_path: Dict[String, _ModuleOrigin]
-    var _mount_alias_of: Dict[String, String]
     var _warned_alias_sites: Set[String]
 
     # Unified declaration table keyed by `DeclId`.
@@ -450,6 +450,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         var include_roots: List[String],
         working_dir: String,
         disable_prebuilt: Bool,
+        disable_builtins: Bool = False,
     ):
         self.vfs = vfs^
         self.base_image = base_image
@@ -458,6 +459,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self.include_roots = include_roots^
         self.working_dir = working_dir
         self.disable_prebuilt = disable_prebuilt
+        self.disable_builtins = disable_builtins
         self._tracked_files = List[FileId]()
         self._synced_versions = Dict[FileId, UInt64]()
         self._synced_durabilities = Dict[FileId, UInt8]()
@@ -487,7 +489,6 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._spec_cache_epoch = UInt64(0xFFFF_FFFF_FFFF_FFFF)
         self._spec_cache_wd = String("")
         self._origins_by_canonical_path = Dict[String, _ModuleOrigin]()
-        self._mount_alias_of = Dict[String, String]()
         self._warned_alias_sites = Set[String]()
         self._decl_bindings = Dict[DeclId, _DeclBinding]()
         self._base_decl_to_id = Dict[UInt32, DeclId]()
@@ -495,8 +496,31 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
 
     def _clear_mount_tracking(mut self):
         self._origins_by_canonical_path.clear()
-        self._mount_alias_of.clear()
         self._warned_alias_sites.clear()
+
+    # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:723-734
+    def first_missing_module_segment(mut self, mod_name: String) -> String:
+        """Walk dotted prefixes of `mod_name` and return the first missing segment."""
+        var missing_seg = mod_name
+        var m_bytes = mod_name.as_bytes()
+        var seg_start = 0
+        var parent_ok = False
+        for si in range(len(m_bytes) + 1):
+            if si == len(m_bytes) or m_bytes[si] == UInt8(ord(".")):
+                var prefix = String(mod_name[byte=:si])
+                var seg_nm = String(mod_name[byte=seg_start:si])
+                var p_spec = self._resolve_module_spec_cached(prefix)
+                var p_base = (
+                    not self.disable_prebuilt
+                    and self._has_base_module(prefix)
+                )
+                if not p_spec and not p_base:
+                    if parent_ok:
+                        missing_seg = seg_nm
+                    break
+                parent_ok = True
+                seg_start = si + 1
+        return missing_seg
 
     def _emit_diag(
         mut self,
@@ -1140,12 +1164,13 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         return IndeterminateReason.NONE
 
     # upstream: Mojo/lib/MojoParser/SharedState.cpp:1184 (importBuiltinModules)
+    # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:3372
     # Tier 1 query: strictly acyclic direct public decls + raw SEC_IMPORTS.
     def _eval_prelude_decls(
         mut self, mut db: QueryDb
     ) -> AnalysisResult[QueryPayload]:
         var mod_name_id = self._intern_mod_name(String(PRELUDE_MODULE_NAME))
-        if not self.base_image:
+        if not self.base_image or self.disable_builtins:
             var empty_scope = ModuleScope(
                 ScopeKind.PRELUDE,
                 String(PRELUDE_MODULE_NAME),
@@ -2153,27 +2178,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         return AnalysisResult[QueryPayload].indeterminate(
                             t_res.reason
                         )
-                    # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:723-734
-                    # Walk dotted prefixes to report the first missing segment.
-                    var missing_seg = target_mod
-                    var t_bytes = target_mod.as_bytes()
-                    var seg_start = 0
-                    var parent_ok = False
-                    for si in range(len(t_bytes) + 1):
-                        if si == len(t_bytes) or t_bytes[si] == UInt8(ord(".")):
-                            var prefix = String(target_mod[byte=:si])
-                            var seg_nm = String(target_mod[byte=seg_start:si])
-                            var p_spec = self._resolve_module_spec_cached(prefix)
-                            var p_base = (
-                                not self.disable_prebuilt
-                                and self._has_base_module(prefix)
-                            )
-                            if not p_spec and not p_base:
-                                if parent_ok:
-                                    missing_seg = seg_nm
-                                break
-                            parent_ok = True
-                            seg_start = si + 1
+                    var missing_seg = self.first_missing_module_segment(
+                        target_mod
+                    )
                     _ = self._emit_diag(
                         db,
                         Severity.ERROR,
@@ -2634,10 +2641,16 @@ struct ResolverContext(Deinitable, not Movable):
         var include_roots: List[String] = List[String](),
         working_dir: String = "",
         disable_prebuilt: Bool = False,
+        disable_builtins: Bool = False,
         cancel_token: CancelToken = CancelToken.none(),
     ):
         self.state = _ResolverState(
-            vfs^, base_image, include_roots^, working_dir, disable_prebuilt
+            vfs^,
+            base_image,
+            include_roots^,
+            working_dir,
+            disable_prebuilt,
+            disable_builtins,
         )
         self.db = QueryDb(cancel_token=cancel_token)
 
@@ -2688,7 +2701,6 @@ struct ResolverContext(Deinitable, not Movable):
                 continue
             if case .some(ref origin) = self.state._origins_by_canonical_path.find(canon):
                 if origin.canonical_mount != prefix:
-                    self.state._mount_alias_of[prefix] = origin.canonical_mount
                     var site_key = String(file_path, ":", String(byte_offset), ":", prefix)
                     if site_key not in self.state._warned_alias_sites:
                         self.state._warned_alias_sites.add(site_key^)

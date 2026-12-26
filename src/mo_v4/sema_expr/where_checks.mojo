@@ -2309,6 +2309,245 @@ def check_explicit_type_param_bounds(
     return False
 
 
+def _wc_ascii_digits_gt(digits: String, limit: StaticString) -> Bool:
+    """Return True if equal-length ASCII digit string `digits` > `limit`."""
+    var db = digits.as_bytes()
+    var lb = limit.as_bytes()
+    if len(db) != len(lb):
+        return len(db) > len(lb)
+    for i in range(len(db)):
+        if db[i] != lb[i]:
+            return db[i] > lb[i]
+    return False
+
+
+def _wc_is_hex_byte(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or (b >= UInt8(ord("a")) and b <= UInt8(ord("f")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("F")))
+    )
+
+
+def _wc_hex_lower(b: UInt8) -> UInt8:
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
+        return b + UInt8(32)
+    return b
+
+
+def _wc_is_unary_minus_before(cb: Span[UInt8, _], cond_s: Int, lit_start: Int) -> Bool:
+    """Return True if integer literal at `lit_start` is immediately negated by unary `-`."""
+    var k = lit_start - 1
+    while k >= cond_s and _wc_is_ws_byte(cb[k]):
+        k -= 1
+    if k < cond_s or cb[k] != UInt8(ord("-")):
+        return False
+    var p = k - 1
+    while p >= cond_s and _wc_is_ws_byte(cb[p]):
+        p -= 1
+    if p < cond_s:
+        return True
+    var pc = cb[p]
+    if (
+        pc == UInt8(ord("("))
+        or pc == UInt8(ord("["))
+        or pc == UInt8(ord("{"))
+        or pc == UInt8(ord(","))
+        or pc == UInt8(ord(":"))
+        or pc == UInt8(ord("<"))
+        or pc == UInt8(ord(">"))
+        or pc == UInt8(ord("="))
+        or pc == UInt8(ord("!"))
+        or pc == UInt8(ord("&"))
+        or pc == UInt8(ord("|"))
+        or pc == UInt8(ord("^"))
+        or pc == UInt8(ord("~"))
+        or pc == UInt8(ord("+"))
+        or pc == UInt8(ord("-"))
+        or pc == UInt8(ord("*"))
+        or pc == UInt8(ord("/"))
+        or pc == UInt8(ord("%"))
+    ):
+        return True
+    if _wc_is_ident_byte(pc):
+        var we = p + 1
+        var ws = p
+        while ws > cond_s and _wc_is_ident_byte(cb[ws - 1]):
+            ws -= 1
+        var kw = StringSpan(unsafe_from_utf8=cb[ws:we])
+        if (
+            kw == "and"
+            or kw == "or"
+            or kw == "not"
+            or kw == "if"
+            or kw == "else"
+            or kw == "in"
+            or kw == "is"
+        ):
+            return True
+    return False
+
+
+def _wc_has_overflow_int_literal(cond_type_str: String) -> Bool:
+    """Return True if the top-level condition of `A if <cond> else B` has an integer literal overflowing Int64."""
+    var cb = cond_type_str.as_bytes()
+    var n = len(cb)
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var if_pos = -1
+    var if_depth = 0
+    var else_pos = -1
+    var i = 0
+    while i < n:
+        var c = cb[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q = c
+            i += 1
+            while i < n:
+                if cb[i] == UInt8(ord("\\")) and i + 1 < n:
+                    i += 2
+                    continue
+                if cb[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif pd == 0 and bd == 0 and cd == 0 and _wc_is_ident_byte(c):
+            var ks = i
+            while i < n and _wc_is_ident_byte(cb[i]):
+                i += 1
+            var prev_dot = ks > 0 and cb[ks - 1] == UInt8(ord("."))
+            if not prev_dot:
+                var kw = StringSpan(unsafe_from_utf8=cb[ks:i])
+                if kw == "if":
+                    if if_pos < 0:
+                        if_pos = ks
+                    else:
+                        if_depth += 1
+                elif kw == "else" and if_pos >= 0:
+                    if if_depth == 0:
+                        else_pos = ks
+                        break
+                    else:
+                        if_depth -= 1
+            continue
+        i += 1
+    if if_pos <= 0 or else_pos <= if_pos + 2:
+        return False
+    var cond_s = if_pos + 2
+    var cond_e = else_pos
+    i = cond_s
+    while i < cond_e:
+        var ch = cb[i]
+        if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+            var q = ch
+            i += 1
+            while i < cond_e:
+                if cb[i] == UInt8(ord("\\")) and i + 1 < cond_e:
+                    i += 2
+                    continue
+                if cb[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Skip identifier tokens so trailing digits (e.g. `x00000000000000000000`) are ignored.
+        if (
+            (ch >= UInt8(ord("a")) and ch <= UInt8(ord("z")))
+            or (ch >= UInt8(ord("A")) and ch <= UInt8(ord("Z")))
+            or ch == UInt8(ord("_"))
+        ):
+            while i < cond_e and _wc_is_ident_byte(cb[i]):
+                i += 1
+            continue
+        if ch >= UInt8(ord("0")) and ch <= UInt8(ord("9")):
+            var lit_start = i
+            var neg = _wc_is_unary_minus_before(cb, cond_s, lit_start)
+            if ch == UInt8(ord("0")) and i + 1 < cond_e:
+                var pfx = cb[i + 1]
+                if pfx == UInt8(ord("x")) or pfx == UInt8(ord("X")):
+                    i += 2
+                    var hex_digits = String("")
+                    var saw_nz = False
+                    while i < cond_e and (_wc_is_hex_byte(cb[i]) or cb[i] == UInt8(ord("_"))):
+                        if cb[i] != UInt8(ord("_")):
+                            var lh = _wc_hex_lower(cb[i])
+                            if saw_nz or lh != UInt8(ord("0")):
+                                saw_nz = True
+                                hex_digits += String(StringSpan(unsafe_from_utf8=cb[i : i + 1]))
+                        i += 1
+                    var hlen = hex_digits.byte_length()
+                    if hlen > 16:
+                        return True
+                    if hlen == 16:
+                        var h0 = _wc_hex_lower(hex_digits.as_bytes()[0])
+                        if not neg and h0 >= UInt8(ord("8")):
+                            return True
+                        if neg:
+                            if h0 > UInt8(ord("8")):
+                                return True
+                            if h0 == UInt8(ord("8")):
+                                var hbs = hex_digits.as_bytes()
+                                for hi in range(1, 16):
+                                    if hbs[hi] != UInt8(ord("0")):
+                                        return True
+                    continue
+                if (
+                    pfx == UInt8(ord("b"))
+                    or pfx == UInt8(ord("B"))
+                    or pfx == UInt8(ord("o"))
+                    or pfx == UInt8(ord("O"))
+                ):
+                    i += 2
+                    while i < cond_e and _wc_is_ident_byte(cb[i]):
+                        i += 1
+                    continue
+            var dec_digits = String("")
+            var saw_nz_dec = False
+            while i < cond_e and (
+                (cb[i] >= UInt8(ord("0")) and cb[i] <= UInt8(ord("9")))
+                or cb[i] == UInt8(ord("_"))
+            ):
+                if cb[i] != UInt8(ord("_")):
+                    if saw_nz_dec or cb[i] != UInt8(ord("0")):
+                        saw_nz_dec = True
+                        dec_digits += String(StringSpan(unsafe_from_utf8=cb[i : i + 1]))
+                i += 1
+            # Ignore float literals (e.g. `1.00000000000000000001` or `1e30`).
+            if i < cond_e and (
+                cb[i] == UInt8(ord("."))
+                or cb[i] == UInt8(ord("e"))
+                or cb[i] == UInt8(ord("E"))
+            ):
+                continue
+            var dlen = dec_digits.byte_length()
+            if dlen > 19:
+                return True
+            if dlen == 19:
+                if neg:
+                    if _wc_ascii_digits_gt(dec_digits, "9223372036854775808"):
+                        return True
+                else:
+                    if _wc_ascii_digits_gt(dec_digits, "9223372036854775807"):
+                        return True
+            continue
+        i += 1
+    return False
+
+
 # upstream: Mojo/lib/MojoParser/ExprConversions.cpp:1275-1285
 def check_cond_type_call_args(
     fn_sig: DeclSignature,
@@ -2361,6 +2600,8 @@ def check_cond_type_call_args(
             continue
         var sub_dst = _wc_substitute_idents(raw_dst, pmap) if len(pmap) > 0 else raw_dst
         var sel = select_cond_type_arm(sub_dst, assumptions)
+        if not sel[1] and _wc_has_overflow_int_literal(sub_dst):
+            continue
         var ok = sel[1] and sel[0] == arg_ty
         if not ok:
             var notes = List[DiagNote]()
@@ -3525,10 +3766,11 @@ def check_decl_signature_deferral(
         var ret_t = _wc_trim(sig.return_type)
         if sig.has_explicit_return and ret_t.byte_length() > 0:
             if "[" in ret_t:
+                var ret_sp = _wc_find_tok_slice_span(arena, hdr, hdr_abs, ret_t)
                 _wc_collect_deferred_for_type_ref(
                     ret_t,
-                    hdr_s,
-                    hdr_e,
+                    ret_sp[0],
+                    ret_sp[1],
                     sig.params,
                     owner_params,
                     local_struct_sigs,

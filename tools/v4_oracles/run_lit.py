@@ -16,15 +16,29 @@ import os
 from pathlib import Path
 import re
 import resource
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_ORACLES_DIR = str(Path(__file__).resolve().parent)
+if _ORACLES_DIR not in sys.path:
+    sys.path.insert(0, _ORACLES_DIR)
+import lit_importer  # noqa: E402
+
 DEFAULT_MODULAR_DIR = os.environ.get("MO_V4_MODULAR_DIR", "/home/antigravity/deps/modular")
 DEFAULT_MANIFEST = str(REPO_ROOT / "tests" / "v4" / "conformance" / "lit_manifest.json")
 DEFAULT_CHECKER_BIN = str(REPO_ROOT / "bin" / "mo-check")
+
+# Split mode also parses `@expected-*` without mutating `lit_importer.py` or `lit_manifest.json`.
+SPLIT_EXPECTED_HEADER_RE = re.compile(
+    r"(?:#|//)\s*@?expected-(error|warning|note|remark)(-re)?\b([^\{]*)\{\{"
+)
+_SAFE_MULTI_FILE_SUBDIR_PREFIX = "mo_lit_mf_"
 
 
 def normalize_message(msg: str) -> str:
@@ -405,6 +419,8 @@ def _extract_raw_run_flags(raw_run: str, fallback_flags: list[str]) -> list[str]
             out.append("--diagnose-missing-doc-strings")
         elif tok in ("--disable-warnings", "-disable-warnings"):
             out.append("--disable-warnings")
+        elif tok in ("--disable-builtins", "-disable-builtins"):
+            out.append("--disable-builtins")
         elif tok.startswith(("--ignore-deprecated=", "-ignore-deprecated=")):
             out.append("--ignore-deprecated=" + tok.split("=", 1)[1])
         elif tok in ("--ignore-deprecated", "-ignore-deprecated") and i + 1 < len(tokens):
@@ -668,6 +684,959 @@ def run_one_test(
     }
 
 
+# ===-----------------------------------------------------------------------===#
+# Opt-in separate harnesses: `--split-input-file` and `--multi-file-temp-dir`
+# ===-----------------------------------------------------------------------===#
+
+
+def _resolve_run_include_dirs(
+    raw_incs: list[str],
+    test_dir: Path,
+    subs: dict[str, str] | None = None,
+) -> list[str]:
+    """Resolve `include_dirs_raw` in exact left-to-right order."""
+    out: list[str] = []
+    for raw in raw_incs:
+        val = raw
+        if subs:
+            for k, v in subs.items():
+                val = val.replace(k, v)
+        val = val.replace("%S", str(test_dir))
+        if Path(val).is_dir():
+            out.append(val)
+    return out
+
+
+def _split_segments(lines: list[str]) -> list[tuple[int, list[str]]]:
+    """Split file lines on `lit_importer.SPLIT_SEP_RE`, returning `(start_line_1based, seg_lines)`."""
+    segs: list[tuple[int, list[str]]] = []
+    cur: list[str] = []
+    cur_start = 1
+    for idx0, line in enumerate(lines):
+        if lit_importer.SPLIT_SEP_RE.match(line):
+            segs.append((cur_start, cur))
+            cur = []
+            cur_start = idx0 + 2
+        else:
+            cur.append(line)
+    if cur or not segs:
+        segs.append((cur_start, cur))
+    return segs
+
+
+def _extract_expected_diagnostics_split(lines: list[str]) -> list[dict[str, Any]]:
+    """Extract `expected-*` and `@expected-*` directives for a split segment."""
+    out: list[dict[str, Any]] = []
+    for idx0, line in enumerate(lines):
+        pos = 0
+        while True:
+            m = SPLIT_EXPECTED_HEADER_RE.search(line, pos)
+            if not m:
+                break
+            severity = m.group(1)
+            is_regex = bool(m.group(2))
+            mods = m.group(3) or ""
+            open_pos = m.end() - 2
+            extracted = lit_importer.extract_balanced_double_braces(line, open_pos)
+            if extracted is None:
+                break
+            raw_msg, end_pos = extracted
+            pos = end_pos
+
+            count = 1
+            times_m = re.search(r"@times\((\d+)\)", mods)
+            if times_m:
+                count = int(times_m.group(1))
+            else:
+                num_m = re.search(r"\b(\d+)\b", re.sub(r"@[+-]\d+", "", mods))
+                if num_m:
+                    count = int(num_m.group(1))
+
+            loc_spec = "same"
+            target_line = idx0 + 1
+            off_m = re.search(r"@([+-])(\d+)", mods)
+            if off_m:
+                sign = 1 if off_m.group(1) == "+" else -1
+                delta = int(off_m.group(2))
+                target_line = idx0 + 1 + sign * delta
+                loc_spec = f"@{off_m.group(1)}{delta}"
+            elif "@below" in mods:
+                target_line = lit_importer.resolve_below_line(lines, idx0)
+                loc_spec = "@below"
+            elif "@above" in mods:
+                target_line = lit_importer.resolve_above_line(lines, idx0)
+                loc_spec = "@above"
+            elif "@line" in mods:
+                loc_spec = "@line"
+
+            pattern = (
+                lit_importer.filecheck_pattern_to_regex(raw_msg) if is_regex else raw_msg
+            )
+            out.append(
+                {
+                    "severity": severity,
+                    "line": target_line,
+                    "col": None,
+                    "count": count,
+                    "is_regex": is_regex,
+                    "pattern": pattern,
+                    "raw_message": raw_msg,
+                    "source_line": idx0 + 1,
+                    "loc_spec": loc_spec,
+                }
+            )
+    return out
+
+
+def _build_direct_cmd(
+    args: argparse.Namespace,
+    include_dirs: list[str],
+    defines: list[str],
+    target: str | None,
+    run_flags: list[str],
+    target_path: Path,
+) -> list[str]:
+    cmd = [args.bin, "--output-format", "json"]
+    for inc in include_dirs:
+        cmd.extend(["-I", inc])
+    for d in defines:
+        cmd.extend(["-D", d])
+    if target:
+        cmd.extend(["--target", target])
+    cmd.extend(run_flags)
+    cmd.extend(args.checker_flag)
+    cmd.append(str(target_path))
+    return cmd
+
+
+def _is_runnable_split_run(r: dict[str, Any]) -> bool:
+    if r.get("tool") != "parse-mojo-isolated":
+        return False
+    if r.get("is_chained_setup"):
+        return False
+    if r.get("uses_kgen_opt"):
+        return False
+    raw_incs = r.get("include_dirs_raw") or []
+    if any("%t" in inc for inc in raw_incs):
+        return False
+    return True
+
+
+def run_one_split_test(
+    entry: dict[str, Any],
+    args: argparse.Namespace,
+    suite_root: Path,
+) -> dict[str, Any]:
+    test_id = entry["id"]
+    test_path = resolve_test_path(entry, suite_root)
+    if not test_path.is_file():
+        return {
+            "id": test_id,
+            "mode": "skip_non_parser_tool",
+            "status": "fail",
+            "category": "missing_file",
+            "segments_total": 0,
+            "segments_pass": 0,
+            "segments_fail": 0,
+            "runs_executed": 0,
+            "skipped_runs": 0,
+            "segment_results": [],
+        }
+
+    lines = test_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    segments = _split_segments(lines)
+    all_runs = entry.get("runs") or []
+    runnable_runs = [r for r in all_runs if _is_runnable_split_run(r)]
+    skipped_runs = len(all_runs) - len(runnable_runs)
+
+    if not runnable_runs:
+        return {
+            "id": test_id,
+            "mode": "skip_non_parser_tool",
+            "status": "skip",
+            "category": "skip_non_parser_tool",
+            "segments_total": len(segments),
+            "segments_pass": 0,
+            "segments_fail": 0,
+            "runs_executed": 0,
+            "skipped_runs": skipped_runs,
+            "segment_results": [],
+        }
+
+    has_verify = any(r.get("verify_diagnostics") for r in runnable_runs)
+    has_diag_check = False
+    for r in runnable_runs:
+        if r.get("uses_filecheck") and not r.get("verify_diagnostics"):
+            prefixes = set(r.get("filecheck_prefixes") or ["CHECK"])
+            for _, seg_lines in segments:
+                chks, _ = lit_importer.extract_check_assertions(seg_lines, prefixes)
+                if chks:
+                    has_diag_check = True
+                    break
+        if has_diag_check:
+            break
+    file_mode = (
+        "verify_diagnostics"
+        if has_verify
+        else ("check_diagnostics" if has_diag_check else "parse_ok_only")
+    )
+
+    seg_passed_flags = [True] * len(segments)
+    seg_results: list[dict[str, Any]] = []
+    file_cat = "ok"
+    runs_exec = 0
+
+    for seg_idx, (start_line, seg_lines) in enumerate(segments):
+        seg_text = "\n".join(seg_lines) + ("\n" if seg_lines else "")
+        seg_results.append(
+            {
+                "segment": seg_idx,
+                "start_line": start_line,
+                "status": "pass",
+                "category": "ok",
+                "details": {},
+            }
+        )
+        with tempfile.TemporaryDirectory(prefix="mo_lit_split_") as tmp_s:
+            seg_path = Path(tmp_s) / test_path.name
+            seg_path.write_text(seg_text, encoding="utf-8")
+            # Store per-run diagnostics for concatenated FileCheck runs below.
+            seg_run_diags: dict[int, tuple[int, list[dict[str, Any]]]] = {}
+            for ri, r in enumerate(runnable_runs):
+                if r.get("verify_diagnostics"):
+                    inc_dirs = _resolve_run_include_dirs(
+                        r.get("include_dirs_raw") or [], test_path.parent
+                    )
+                    r_flags = _extract_raw_run_flags(
+                        r.get("raw") or "", r.get("compiler_flags") or []
+                    )
+                    cmd = _build_direct_cmd(
+                        args,
+                        inc_dirs,
+                        r.get("defines") or [],
+                        r.get("target"),
+                        r_flags,
+                        seg_path,
+                    )
+                    rc, diags, err_res = _run_checker_once(
+                        cmd, test_id, file_mode, seg_path, args.timeout
+                    )
+                    if err_res is not None:
+                        seg_passed_flags[seg_idx] = False
+                        seg_results[seg_idx]["status"] = "fail"
+                        seg_results[seg_idx]["category"] = err_res["category"]
+                        seg_results[seg_idx]["details"] = err_res.get("details", {})
+                        if file_cat == "ok":
+                            file_cat = err_res["category"]
+                        continue
+                    exp = _extract_expected_diagnostics_split(seg_lines)
+                    ok, cat, details = match_verify_diagnostics(
+                        exp,
+                        diags,
+                        include_notes=not args.ignore_notes,
+                        target_file=str(seg_path),
+                    )
+                    if not ok:
+                        seg_passed_flags[seg_idx] = False
+                        seg_results[seg_idx]["status"] = "fail"
+                        seg_results[seg_idx]["category"] = cat
+                        seg_results[seg_idx]["details"] = details
+                        if file_cat == "ok":
+                            file_cat = cat
+                else:
+                    inc_dirs = _resolve_run_include_dirs(
+                        r.get("include_dirs_raw") or [], test_path.parent
+                    )
+                    r_flags = _extract_raw_run_flags(
+                        r.get("raw") or "", r.get("compiler_flags") or []
+                    )
+                    cmd = _build_direct_cmd(
+                        args,
+                        inc_dirs,
+                        r.get("defines") or [],
+                        r.get("target"),
+                        r_flags,
+                        seg_path,
+                    )
+                    rc, diags, err_res = _run_checker_once(
+                        cmd, test_id, file_mode, seg_path, args.timeout
+                    )
+                    if err_res is not None:
+                        seg_passed_flags[seg_idx] = False
+                        seg_results[seg_idx]["status"] = "fail"
+                        seg_results[seg_idx]["category"] = err_res["category"]
+                        seg_results[seg_idx]["details"] = err_res.get("details", {})
+                        if file_cat == "ok":
+                            file_cat = err_res["category"]
+                        continue
+                    seg_run_diags[ri] = (rc, diags)
+                    # For parse_ok_only runs, verify exit code 0 and zero errors per segment.
+                    prefixes = set(r.get("filecheck_prefixes") or ["CHECK"])
+                    has_run_diag_chks = False
+                    if r.get("uses_filecheck"):
+                        for _, sl in segments:
+                            chks_r, _ = lit_importer.extract_check_assertions(
+                                sl, prefixes
+                            )
+                            if chks_r:
+                                has_run_diag_chks = True
+                                break
+                    if not has_run_diag_chks:
+                        errors = [d for d in diags if d["severity"] == "error"]
+                        if rc != 0 or errors:
+                            seg_passed_flags[seg_idx] = False
+                            seg_results[seg_idx]["status"] = "fail"
+                            seg_results[seg_idx]["category"] = "parse_ok_rejected"
+                            seg_results[seg_idx]["details"] = {
+                                "exit_code": rc,
+                                "errors": len(errors),
+                                "sample": [
+                                    f"@{d['line']}:{d['col']}: {d['message'][:100]}"
+                                    for d in errors[:3]
+                                ],
+                            }
+                            if file_cat == "ok":
+                                file_cat = "parse_ok_rejected"
+            #Stash non-verify results on seg_results temporarily via dict
+            seg_results[seg_idx]["_run_diags"] = seg_run_diags  # type: ignore[assignment]
+
+    # Run concatenated FileCheck diagnostic assertions per non-verify diagnostic RUN
+    # so CHECK-NOT / NONOTE-NOT applies across all segments.
+    for ri, r in enumerate(runnable_runs):
+        runs_exec += 1
+        if r.get("verify_diagnostics") or not r.get("uses_filecheck"):
+            continue
+        prefixes = set(r.get("filecheck_prefixes") or ["CHECK"])
+        concat_checks: list[dict[str, Any]] = []
+        concat_diags: list[dict[str, Any]] = []
+        any_rc = 0
+        source_offset = 0
+        for seg_idx, (_, seg_lines) in enumerate(segments):
+            chks_s, _ = lit_importer.extract_check_assertions(seg_lines, prefixes)
+            for c in chks_s:
+                c_copy = dict(c)
+                if c_copy.get("source_line") is not None:
+                    c_copy["source_line"] = int(c_copy["source_line"]) + source_offset
+                concat_checks.append(c_copy)
+            source_offset += len(seg_lines) + 1
+            rd = seg_results[seg_idx].get("_run_diags", {}).get(ri)  # type: ignore[union-attr]
+            if rd is not None:
+                rc_s, diags_s = rd
+                if rc_s != 0:
+                    any_rc = rc_s
+                concat_diags.extend(diags_s)
+        if not concat_checks:
+            continue
+        ok, cat, details = match_check_diagnostics(
+            concat_checks,
+            concat_diags,
+            uses_not=bool(r.get("uses_not")),
+            exit_code=any_rc,
+        )
+        if not ok:
+            if file_cat == "ok":
+                file_cat = cat
+            for seg_idx in range(len(segments)):
+                if seg_passed_flags[seg_idx]:
+                    seg_passed_flags[seg_idx] = False
+                    seg_results[seg_idx]["status"] = "fail"
+                    seg_results[seg_idx]["category"] = cat
+                    seg_results[seg_idx]["details"] = details
+                    break
+
+    for sr in seg_results:
+        sr.pop("_run_diags", None)
+
+    segs_pass = sum(1 for ok in seg_passed_flags if ok)
+    segs_fail = len(segments) - segs_pass
+    file_ok = segs_fail == 0 and file_cat == "ok"
+    return {
+        "id": test_id,
+        "mode": file_mode,
+        "status": "pass" if file_ok else "fail",
+        "category": "ok" if file_ok else file_cat,
+        "segments_total": len(segments),
+        "segments_pass": segs_pass,
+        "segments_fail": segs_fail,
+        "runs_executed": runs_exec,
+        "skipped_runs": skipped_runs,
+        "segment_results": seg_results,
+    }
+
+
+def _split_chained_commands(raw: str) -> list[str]:
+    """Split a shell setup command on `&&` or `;` outside quotes."""
+    parts: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if quote:
+            cur.append(ch)
+            if ch == quote and (i == 0 or raw[i - 1] != "\\"):
+                quote = None
+            i += 1
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                cur.append(ch)
+                i += 1
+            elif ch == "&" and i + 1 < n and raw[i + 1] == "&":
+                seg = "".join(cur).strip()
+                if seg:
+                    parts.append(seg)
+                cur = []
+                i += 2
+            elif ch == ";":
+                seg = "".join(cur).strip()
+                if seg:
+                    parts.append(seg)
+                cur = []
+                i += 1
+            else:
+                cur.append(ch)
+                i += 1
+    seg = "".join(cur).strip()
+    if seg:
+        parts.append(seg)
+    return parts
+
+
+def _parse_redirection(cmd: str) -> tuple[str, str | None, str | None]:
+    """Split trailing `>` or `>>` redirection outside quotes."""
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote:
+            if ch == quote and (i == 0 or cmd[i - 1] != "\\"):
+                quote = None
+            i += 1
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+            elif ch == ">":
+                if i + 1 < n and cmd[i + 1] == ">":
+                    return (cmd[:i].strip(), ">>", cmd[i + 2 :].strip())
+                return (cmd[:i].strip(), ">", cmd[i + 1 :].strip())
+            else:
+                i += 1
+    return (cmd.strip(), None, None)
+
+
+def _assert_in_tmpdir(p: Path, tmpdir_real: Path, *, follow_leaf: bool = False) -> Path:
+    """Enforce strict `tmpdir` confinement without lexical `..` bypasses or symlink escapes.
+
+    - `follow_leaf=True` (write/create targets: `echo >`/`>>`, `cp` dst, `touch`, `mkdir`):
+      rejects `..` leaf, rejects leaf symlinks (no symlink write-through), and resolves the
+      full path via `os.path.realpath` to guard parent symlinks and `..` components.
+    - `follow_leaf=False` (link-operating targets: `rm`, `ln -s` link path):
+      rejects empty/`.`/`..` leaf names, resolves `p.parent` via `os.path.realpath`, and
+      requires `parent_real / p.name` to stay strictly inside `tmpdir_real` (never equal to it).
+    """
+    if follow_leaf:
+        if p.name in (".", ".."):
+            raise ValueError(f"path uses disallowed traversal component: {p}")
+        if p.is_symlink():
+            raise ValueError(f"symlink write target rejected: {p}")
+        resolved = Path(os.path.realpath(p))
+        if resolved != tmpdir_real and not resolved.is_relative_to(tmpdir_real):
+            raise ValueError(f"path escapes tmpdir: {p} -> {resolved}")
+        return resolved
+    if p.name in ("", ".", ".."):
+        raise ValueError(f"path uses disallowed leaf component: {p}")
+    parent_real = Path(os.path.realpath(p.parent))
+    if parent_real != tmpdir_real and not parent_real.is_relative_to(tmpdir_real):
+        raise ValueError(f"path escapes tmpdir: {p} -> {parent_real / p.name}")
+    resolved = parent_real / p.name
+    if resolved == tmpdir_real or not resolved.is_relative_to(tmpdir_real):
+        raise ValueError(f"path escapes or targets tmpdir root: {p} -> {resolved}")
+    return resolved
+
+
+def _subst_tokens(tokens: list[str], subs: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    for tok in tokens:
+        v = tok
+        for k, r in subs.items():
+            v = v.replace(k, r)
+        out.append(v)
+    return out
+
+
+def _assert_copytree_dst_no_symlink_overlap(src_p: Path, dst_p: Path, tmpdir_real: Path) -> None:
+    """Reject copying over any existing symlink inside `dst_p`."""
+    if not dst_p.exists():
+        return
+    for root, dirs, files in os.walk(src_p, followlinks=False):
+        rel = Path(root).relative_to(src_p)
+        for name in dirs + files:
+            target = dst_p / rel / name
+            if target.is_symlink():
+                raise ValueError(f"cp -r destination contains symlink: {target}")
+            if target.exists():
+                real_t = Path(os.path.realpath(target))
+                if real_t != tmpdir_real and not real_t.is_relative_to(tmpdir_real):
+                    raise ValueError(f"cp -r destination escapes tmpdir: {target} -> {real_t}")
+
+
+def _exec_safe_setup_commands(
+    setup_raw_lines: list[str],
+    tmpdir: Path,
+    test_path: Path,
+    subs: dict[str, str],
+) -> tuple[bool, str, str]:
+    """Pure-Python allowlisted emulator for multi-file lit setup (NO `shell=True`)."""
+    tmpdir_real = Path(os.path.realpath(tmpdir))
+    test_dir_real = Path(os.path.realpath(test_path.parent))
+    for raw_line in setup_raw_lines:
+        # Stop if a setup line chains into `parse-mojo-isolated`.
+        for subcmd in _split_chained_commands(raw_line):
+            if "%parse-mojo-isolated" in subcmd:
+                continue
+            cmd_part, redir_op, redir_target_raw = _parse_redirection(subcmd)
+            if not cmd_part:
+                continue
+            try:
+                toks = _subst_tokens(shlex.split(cmd_part), subs)
+            except ValueError as exc:
+                return (False, "setup_failed", f"shlex error: {exc}")
+            if not toks:
+                continue
+            verb = toks[0]
+            args = toks[1:]
+            redir_path: Path | None = None
+            if redir_op is not None:
+                if not redir_target_raw:
+                    return (False, "setup_failed", f"empty redirection target in: {subcmd}")
+                try:
+                    rtoks = _subst_tokens(shlex.split(redir_target_raw), subs)
+                except ValueError as exc:
+                    return (False, "setup_failed", f"shlex error: {exc}")
+                if len(rtoks) != 1:
+                    return (False, "setup_failed", f"invalid redirection target: {redir_target_raw}")
+                try:
+                    redir_path = _assert_in_tmpdir(Path(rtoks[0]), tmpdir_real, follow_leaf=True)
+                except ValueError as exc:
+                    return (False, "setup_failed", str(exc))
+            try:
+                if verb == "rm":
+                    recursive = False
+                    force = False
+                    targets: list[str] = []
+                    for a in args:
+                        if a.startswith("-") and a != "-":
+                            for ch in a[1:]:
+                                if ch == "r" or ch == "R":
+                                    recursive = True
+                                elif ch == "f":
+                                    force = True
+                                else:
+                                    return (False, "unsupported_setup_cmd", f"rm flag -{ch}")
+                        else:
+                            targets.append(a)
+                    for t in targets:
+                        tp = _assert_in_tmpdir(Path(t), tmpdir_real, follow_leaf=False)
+                        if tp.is_symlink() or tp.is_file():
+                            tp.unlink()
+                        elif tp.is_dir():
+                            if not recursive:
+                                return (False, "setup_failed", f"rm dir without -r: {tp}")
+                            shutil.rmtree(tp)
+                        elif not force:
+                            return (False, "setup_failed", f"rm missing: {tp}")
+                elif verb == "mkdir":
+                    parents = False
+                    targets = []
+                    for a in args:
+                        if a == "-p":
+                            parents = True
+                        elif a.startswith("-"):
+                            return (False, "unsupported_setup_cmd", f"mkdir flag {a}")
+                        else:
+                            targets.append(a)
+                    for t in targets:
+                        tp = _assert_in_tmpdir(Path(t), tmpdir_real, follow_leaf=True)
+                        tp.mkdir(parents=parents, exist_ok=parents)
+                elif verb == "echo":
+                    if redir_op not in (">", ">>") or redir_path is None:
+                        return (False, "unsupported_setup_cmd", f"echo without redirect: {subcmd}")
+                    mode = "w" if redir_op == ">" else "a"
+                    with open(redir_path, mode, encoding="utf-8") as fh:
+                        fh.write(" ".join(args) + "\n")
+                elif verb == "cp":
+                    recursive = False
+                    paths: list[str] = []
+                    for a in args:
+                        if a in ("-r", "-R"):
+                            recursive = True
+                        elif a.startswith("-"):
+                            return (False, "unsupported_setup_cmd", f"cp flag {a}")
+                        else:
+                            paths.append(a)
+                    if len(paths) != 2:
+                        return (False, "setup_failed", f"cp expected 2 paths: {subcmd}")
+                    src_p = Path(os.path.realpath(paths[0]))
+                    if not (
+                        src_p.is_relative_to(tmpdir_real)
+                        or src_p.is_relative_to(test_dir_real)
+                    ):
+                        return (False, "setup_failed", f"cp source outside tmpdir/testdir: {src_p}")
+                    dst_p = _assert_in_tmpdir(Path(paths[1]), tmpdir_real, follow_leaf=True)
+                    if src_p.is_dir():
+                        if not recursive:
+                            return (False, "setup_failed", f"cp dir without -r: {src_p}")
+                        _assert_copytree_dst_no_symlink_overlap(src_p, dst_p, tmpdir_real)
+                        shutil.copytree(src_p, dst_p, dirs_exist_ok=True, symlinks=True)
+                    else:
+                        dst_target = dst_p
+                        if dst_p.is_dir():
+                            dst_target = _assert_in_tmpdir(
+                                dst_p / src_p.name, tmpdir_real, follow_leaf=True
+                            )
+                        shutil.copy2(src_p, dst_target)
+                elif verb == "touch":
+                    if not args:
+                        return (False, "setup_failed", "touch missing operand")
+                    for a in args:
+                        if a.startswith("-"):
+                            return (False, "unsupported_setup_cmd", f"touch flag {a}")
+                        tp = _assert_in_tmpdir(Path(a), tmpdir_real, follow_leaf=True)
+                        tp.touch(exist_ok=True)
+                elif verb == "ln":
+                    if len(args) != 3 or args[0] != "-s":
+                        return (False, "unsupported_setup_cmd", f"ln form unsupported: {subcmd}")
+                    link_target = args[1]
+                    link_path = _assert_in_tmpdir(Path(args[2]), tmpdir_real, follow_leaf=False)
+                    if link_path.exists() or link_path.is_symlink():
+                        link_path.unlink()
+                    os.symlink(link_target, link_path)
+                else:
+                    return (False, "unsupported_setup_cmd", f"command not allowlisted: {verb}")
+            except (OSError, ValueError) as exc:
+                return (False, "setup_failed", f"{verb}: {exc}")
+    return (True, "ok", "")
+
+
+def run_one_multi_file_test(
+    entry: dict[str, Any],
+    args: argparse.Namespace,
+    suite_root: Path,
+) -> dict[str, Any]:
+    test_id = entry["id"]
+    test_path = resolve_test_path(entry, suite_root)
+    if not test_path.is_file():
+        return {
+            "id": test_id,
+            "status": "fail",
+            "category": "missing_file",
+            "runs_executed": 0,
+            "runs_pass": 0,
+            "runs_fail": 0,
+            "run_results": [],
+        }
+
+    all_runs = entry.get("runs") or []
+    setup_lines = [
+        r.get("raw") or ""
+        for r in all_runs
+        if r.get("tool") != "parse-mojo-isolated" or r.get("is_chained_setup")
+    ]
+    checker_runs = [
+        r
+        for r in all_runs
+        if r.get("tool") == "parse-mojo-isolated" and not r.get("is_chained_setup")
+    ]
+
+    tmpdir = Path(tempfile.mkdtemp(prefix=_SAFE_MULTI_FILE_SUBDIR_PREFIX))
+    try:
+        subs = {
+            "%t.dir": str(tmpdir / "t.dir"),
+            "%t": str(tmpdir / "t"),
+            "%S": str(test_path.parent),
+            "%s": str(test_path),
+        }
+        ok_setup, setup_cat, setup_err = _exec_safe_setup_commands(
+            setup_lines, tmpdir, test_path, subs
+        )
+        if not ok_setup:
+            return {
+                "id": test_id,
+                "status": "fail",
+                "category": setup_cat,
+                "runs_executed": 0,
+                "runs_pass": 0,
+                "runs_fail": len(checker_runs) or 1,
+                "run_results": [
+                    {
+                        "run_index": 0,
+                        "include_dirs": [],
+                        "status": "fail",
+                        "category": setup_cat,
+                        "details": {"error": setup_err},
+                    }
+                ],
+            }
+
+        run_results: list[dict[str, Any]] = []
+        runs_pass = 0
+        runs_fail = 0
+        file_cat = "ok"
+        for ri, r in enumerate(checker_runs):
+            inc_dirs = _resolve_run_include_dirs(
+                r.get("include_dirs_raw") or [], test_path.parent, subs=subs
+            )
+            r_flags = _extract_raw_run_flags(
+                r.get("raw") or "", r.get("compiler_flags") or []
+            )
+            cmd = _build_direct_cmd(
+                args,
+                inc_dirs,
+                r.get("defines") or [],
+                r.get("target"),
+                r_flags,
+                test_path,
+            )
+            rc, diags, err_res = _run_checker_once(
+                cmd, test_id, "multi_file_temp_dir", test_path, args.timeout
+            )
+            if err_res is not None:
+                runs_fail += 1
+                cat = err_res["category"]
+                if file_cat == "ok":
+                    file_cat = cat
+                run_results.append(
+                    {
+                        "run_index": ri,
+                        "include_dirs": inc_dirs,
+                        "status": "fail",
+                        "category": cat,
+                        "details": err_res.get("details", {}),
+                    }
+                )
+                continue
+            if r.get("verify_diagnostics"):
+                ok, cat, details = match_verify_diagnostics(
+                    entry.get("expected_diagnostics", []),
+                    diags,
+                    include_notes=not args.ignore_notes,
+                    target_file=str(test_path),
+                )
+            else:
+                errors = [d for d in diags if d["severity"] == "error"]
+                ok = rc == 0 and not errors
+                cat = "ok" if ok else "parse_ok_rejected"
+                details = (
+                    {}
+                    if ok
+                    else {
+                        "exit_code": rc,
+                        "errors": len(errors),
+                        "sample": [
+                            f"@{d['line']}:{d['col']}: {d['message'][:100]}"
+                            for d in errors[:3]
+                        ],
+                    }
+                )
+            if ok:
+                runs_pass += 1
+            else:
+                runs_fail += 1
+                if file_cat == "ok":
+                    file_cat = cat
+            run_results.append(
+                {
+                    "run_index": ri,
+                    "include_dirs": inc_dirs,
+                    "status": "pass" if ok else "fail",
+                    "category": cat,
+                    "details": details,
+                }
+            )
+        file_ok = runs_fail == 0 and len(checker_runs) > 0
+        return {
+            "id": test_id,
+            "status": "pass" if file_ok else "fail",
+            "category": "ok" if file_ok else (file_cat if file_cat != "ok" else "no_runnable_runs"),
+            "runs_executed": len(checker_runs),
+            "runs_pass": runs_pass,
+            "runs_fail": runs_fail,
+            "run_results": run_results,
+        }
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _run_split_suite(
+    args: argparse.Namespace,
+    manifest_path: Path,
+    all_tests: list[dict[str, Any]],
+    suite_root: Path,
+    flt: re.Pattern[str] | None,
+) -> int:
+    to_run = [
+        t
+        for t in all_tests
+        if t.get("skip_reason") == "split_input_file" and (not flt or flt.search(t["id"]))
+    ]
+    if args.limit > 0:
+        to_run = to_run[: args.limit]
+    t0 = time.monotonic()
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futs = [pool.submit(run_one_split_test, t, args, suite_root) for t in to_run]
+        for fut in as_completed(futs):
+            results.append(fut.result())
+    results.sort(key=lambda r: r["id"])
+    wall_time_s = round(time.monotonic() - t0, 3)
+    divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+    peak_rss_mib = round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / divisor, 2)
+
+    files_pass = sum(1 for r in results if r["status"] == "pass")
+    files_fail = sum(1 for r in results if r["status"] == "fail")
+    files_skip = sum(1 for r in results if r["status"] == "skip")
+    files_exec = files_pass + files_fail
+    segs_total = sum(r["segments_total"] for r in results)
+    segs_pass = sum(r["segments_pass"] for r in results)
+    segs_fail = sum(r["segments_fail"] for r in results)
+    segs_skip = sum(r["segments_total"] for r in results if r["status"] == "skip")
+    segs_exec = segs_pass + segs_fail
+
+    by_mode: dict[str, dict[str, int]] = {}
+    for r in results:
+        slot = by_mode.setdefault(
+            r["mode"], {"files_pass": 0, "files_fail": 0, "segs_pass": 0, "segs_fail": 0}
+        )
+        if r["status"] == "pass":
+            slot["files_pass"] += 1
+        elif r["status"] == "fail":
+            slot["files_fail"] += 1
+        slot["segs_pass"] += r["segments_pass"]
+        slot["segs_fail"] += r["segments_fail"]
+
+    fail_cats = Counter(r["category"] for r in results if r["status"] == "fail")
+    skip_reasons = Counter(r["category"] for r in results if r["status"] == "skip")
+    summary = {
+        "schema_version": 1,
+        "mode": "split_input_file",
+        "manifest": str(manifest_path),
+        "checker_bin": args.bin,
+        "total_split_files": len(results),
+        "files_executed": files_exec,
+        "files_pass": files_pass,
+        "files_fail": files_fail,
+        "files_skip": files_skip,
+        "file_pass_rate": round(files_pass / files_exec, 6) if files_exec else 0.0,
+        "segments_total": segs_total,
+        "segments_executed": segs_exec,
+        "segments_pass": segs_pass,
+        "segments_fail": segs_fail,
+        "segments_skip": segs_skip,
+        "segment_pass_rate": round(segs_pass / segs_exec, 6) if segs_exec else 0.0,
+        "by_mode": dict(sorted(by_mode.items())),
+        "failure_categories": dict(fail_cats.most_common()),
+        "skip_reasons": dict(skip_reasons.most_common()),
+        "wall_time_s": wall_time_s,
+        "peak_rss_mib": peak_rss_mib,
+    }
+    print(
+        f"mode=split_input_file total_split_files={len(results)} files_executed={files_exec} "
+        f"files_pass={files_pass} files_fail={files_fail} files_skip={files_skip} "
+        f"file_pass_rate={summary['file_pass_rate']:.4f} "
+        f"segments_total={segs_total} segments_executed={segs_exec} "
+        f"segments_pass={segs_pass} segments_fail={segs_fail} segments_skip={segs_skip} "
+        f"segment_pass_rate={summary['segment_pass_rate']:.4f} "
+        f"wall={wall_time_s}s peak_rss={peak_rss_mib}MiB\n"
+        f"by_mode={summary['by_mode']}\n"
+        f"failure_categories={summary['failure_categories']}\n"
+        f"skip_reasons={summary['skip_reasons']}"
+    )
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({"summary": summary, "results": results}, indent=2),
+            encoding="utf-8",
+        )
+    return 0
+
+
+def _run_multi_file_suite(
+    args: argparse.Namespace,
+    manifest_path: Path,
+    all_tests: list[dict[str, Any]],
+    suite_root: Path,
+    flt: re.Pattern[str] | None,
+) -> int:
+    to_run = [
+        t
+        for t in all_tests
+        if t.get("skip_reason") == "multi_file_temp_dir" and (not flt or flt.search(t["id"]))
+    ]
+    if args.limit > 0:
+        to_run = to_run[: args.limit]
+    t0 = time.monotonic()
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futs = [pool.submit(run_one_multi_file_test, t, args, suite_root) for t in to_run]
+        for fut in as_completed(futs):
+            results.append(fut.result())
+    results.sort(key=lambda r: r["id"])
+    wall_time_s = round(time.monotonic() - t0, 3)
+    divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+    peak_rss_mib = round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / divisor, 2)
+
+    files_pass = sum(1 for r in results if r["status"] == "pass")
+    files_fail = sum(1 for r in results if r["status"] == "fail")
+    files_skip = sum(1 for r in results if r["status"] == "skip")
+    files_exec = files_pass + files_fail
+    runs_exec = sum(r["runs_executed"] for r in results)
+    runs_pass = sum(r["runs_pass"] for r in results)
+    runs_fail = sum(r["runs_fail"] for r in results)
+    fail_cats = Counter(r["category"] for r in results if r["status"] == "fail")
+    skip_reasons = Counter(r["category"] for r in results if r["status"] == "skip")
+    summary = {
+        "schema_version": 1,
+        "mode": "multi_file_temp_dir",
+        "manifest": str(manifest_path),
+        "checker_bin": args.bin,
+        "total_multi_file_tests": len(results),
+        "files_executed": files_exec,
+        "files_pass": files_pass,
+        "files_fail": files_fail,
+        "files_skip": files_skip,
+        "file_pass_rate": round(files_pass / files_exec, 6) if files_exec else 0.0,
+        "runs_executed": runs_exec,
+        "runs_pass": runs_pass,
+        "runs_fail": runs_fail,
+        "failure_categories": dict(fail_cats.most_common()),
+        "skip_reasons": dict(skip_reasons.most_common()),
+        "wall_time_s": wall_time_s,
+        "peak_rss_mib": peak_rss_mib,
+    }
+    print(
+        f"mode=multi_file_temp_dir total_multi_file_tests={len(results)} "
+        f"files_executed={files_exec} files_pass={files_pass} files_fail={files_fail} "
+        f"files_skip={files_skip} file_pass_rate={summary['file_pass_rate']:.4f} "
+        f"runs_executed={runs_exec} runs_pass={runs_pass} runs_fail={runs_fail} "
+        f"wall={wall_time_s}s peak_rss={peak_rss_mib}MiB\n"
+        f"failure_categories={summary['failure_categories']}\n"
+        f"skip_reasons={summary['skip_reasons']}"
+    )
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({"summary": summary, "results": results}, indent=2),
+            encoding="utf-8",
+        )
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run lit_manifest.json against mo-check.")
     parser.add_argument("--manifest", default=DEFAULT_MANIFEST, help="Path to lit_manifest.json")
@@ -680,6 +1649,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--category", action="append", default=[], help="Only run classification(s)")
     parser.add_argument("--filter", default="", help="Regex/substring filter on test id")
     parser.add_argument("--include-kgen-opt", action="store_true", help="Also run kgen-opt verify tests")
+    parser.add_argument(
+        "--split-input-file",
+        action="store_true",
+        help="Run skipped split_input_file tests in a separate report",
+    )
+    parser.add_argument(
+        "--multi-file-temp-dir",
+        action="store_true",
+        help="Run skipped multi_file_temp_dir tests in a separate report",
+    )
     parser.add_argument("--ignore-notes", action="store_true", help="Ignore note diagnostics in verify mode")
     parser.add_argument("--checker-flag", action="append", default=[], help="Extra flag for checker")
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-test timeout (seconds)")
@@ -697,6 +1676,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.split_input_file and args.multi_file_temp_dir:
+        print(
+            "error: --split-input-file and --multi-file-temp-dir are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
     manifest_path = Path(args.manifest)
     if not manifest_path.is_file():
         print(f"error: manifest not found: {manifest_path}", file=sys.stderr)
@@ -715,6 +1700,10 @@ def main(argv: list[str] | None = None) -> int:
 
     all_tests: list[dict[str, Any]] = manifest.get("tests", [])
     flt = re.compile(args.filter) if args.filter else None
+    if args.split_input_file:
+        return _run_split_suite(args, manifest_path, all_tests, suite_root, flt)
+    if args.multi_file_temp_dir:
+        return _run_multi_file_suite(args, manifest_path, all_tests, suite_root, flt)
     allowed_cats = set(args.category)
 
     to_run: list[dict[str, Any]] = []

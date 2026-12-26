@@ -501,6 +501,7 @@ struct _ExprVal(Copyable, Movable):
     var explicit_param_texts: List[String]
     var is_mut_unknown: Bool
     var known_non_raising_fn: Bool
+    var fn_type_decl_name: String
     var is_rvalue: Bool
     var is_call_result: Bool
     var origin: OriginRef
@@ -552,6 +553,7 @@ struct _ExprVal(Copyable, Movable):
         explicit_param_texts: List[String] = List[String](),
         is_mut_unknown: Bool = False,
         known_non_raising_fn: Bool = False,
+        fn_type_decl_name: String = "",
         is_rvalue: Bool = False,
         is_call_result: Bool = False,
         origin: OriginRef = OriginRef.INVALID,
@@ -601,6 +603,7 @@ struct _ExprVal(Copyable, Movable):
         self.explicit_param_texts = explicit_param_texts.copy()
         self.is_mut_unknown = is_mut_unknown
         self.known_non_raising_fn = known_non_raising_fn
+        self.fn_type_decl_name = fn_type_decl_name
         self.is_rvalue = is_rvalue
         self.is_call_result = is_call_result
         self.origin = origin
@@ -801,6 +804,111 @@ struct _FnFrame(Copyable, Movable):
 
 
 
+# upstream: Mojo/lib/MojoParser/ASTType.cpp
+def _is_tuple_literal_type_text(raw: String) -> Bool:
+    var s = _trim(raw)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    if n < 2 or bs[0] != UInt8(ord("(")) or bs[n - 1] != UInt8(ord(")")):
+        return False
+    if n == 2:
+        return True
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var has_comma = False
+    for i in range(n):
+        var c = bs[i]
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")):
+            pd -= 1
+            if pd == 0 and i < n - 1:
+                return False
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif c == UInt8(ord(",")) and pd == 1 and bd == 0 and cd == 0:
+            has_comma = True
+    return pd == 0 and has_comma
+
+
+def _extract_of_bracket_args(rhs: String) -> List[String]:
+    var out = List[String]()
+    var pos = -1
+    var of_p = rhs.find(".of[")
+    if of_p:
+        pos = of_p.value()
+    var cap_of_p = rhs.find(".Of[")
+    if cap_of_p:
+        if pos < 0 or cap_of_p.value() < pos:
+            pos = cap_of_p.value()
+    if pos < 0:
+        return out^
+    var start = pos + 4
+    var bs = rhs.as_bytes()
+    var n = len(bs)
+    var bd = 1
+    var pd = 0
+    var cd = 0
+    var seg_s = start
+    for i in range(start, n):
+        var c = bs[i]
+        if c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")):
+            bd -= 1
+            if bd == 0:
+                var item = _trim(StringSpan(unsafe_from_utf8=bs[seg_s:i]))
+                if item.byte_length() > 0:
+                    out.append(item)
+                break
+        elif c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif c == UInt8(ord(",")) and bd == 1 and pd == 0 and cd == 0:
+            var item = _trim(StringSpan(unsafe_from_utf8=bs[seg_s:i]))
+            if item.byte_length() > 0:
+                out.append(item)
+            seg_s = i + 1
+    return out^
+
+
+def _extract_enumlike_case_names(rhs: String) -> List[String]:
+    var raw_items = _extract_of_bracket_args(rhs)
+    var out = List[String]()
+    for i in range(len(raw_items)):
+        var s = _trim(raw_items[i])
+        if s.endswith(".value"):
+            s = _trim(String(s[byte=:s.byte_length() - 6]))
+        var sb = s.as_bytes()
+        if (
+            len(sb) >= 2
+            and (
+                (sb[0] == UInt8(ord('"')) and sb[len(sb) - 1] == UInt8(ord('"')))
+                or (sb[0] == UInt8(ord("'")) and sb[len(sb) - 1] == UInt8(ord("'")))
+            )
+        ):
+            out.append(String(StringSpan(unsafe_from_utf8=sb[1 : len(sb) - 1])))
+        elif s.byte_length() > 0:
+            return List[String]()
+    return out^
+
+
+def _extract_enumlike_case_types(rhs: String) -> List[String]:
+    return _extract_of_bracket_args(rhs)
+
+
 struct _EnumOrUnionInfo(Copyable, Movable):
     var name: String
     var decl_id: DeclId
@@ -809,6 +917,7 @@ struct _EnumOrUnionInfo(Copyable, Movable):
     var is_exhaustive: Bool
     var exhaustive_state: UInt8
     var variant_arities: List[Int]
+    var variant_payloads: List[String]
     var exhaustive_param: String
     var param_names: List[String]
     var param_defaults: List[String]
@@ -825,6 +934,7 @@ struct _EnumOrUnionInfo(Copyable, Movable):
         exhaustive_param: String = "",
         param_names: List[String] = List[String](),
         param_defaults: List[String] = List[String](),
+        variant_payloads: List[String] = List[String](),
     ):
         self.name = name
         self.decl_id = decl_id
@@ -836,6 +946,7 @@ struct _EnumOrUnionInfo(Copyable, Movable):
             self.exhaustive_state = exhaustive_state
         self.is_exhaustive = self.exhaustive_state == EXHAUSTIVE_TRUE
         self.variant_arities = variant_arities.copy()
+        self.variant_payloads = variant_payloads.copy()
         self.exhaustive_param = exhaustive_param
         self.param_names = param_names.copy()
         self.param_defaults = param_defaults.copy()
@@ -7140,6 +7251,94 @@ struct _BodyChecker(Deinitable, not Movable):
                         queue.append(prts[pi])
         return out^
 
+    # upstream: Mojo/lib/MojoParser/DeclResolution.cpp
+    def _check_parametric_call_sugar_shadowed(
+        mut self,
+        struct_name: String,
+    ):
+        if case .some(ref sms) = self.tables_ptr[].local_struct_method_sigs.find(struct_name):
+            var pcall_spans = List[Tuple[UInt32, UInt32]]()
+            var shadow_notes = List[DiagNote]()
+            for i in range(len(sms)):
+                ref msig = sms[i][0]
+                var ms = sms[i][1]
+                var me = sms[i][2]
+                if msig.name == "__call__" and len(msig.params) > 0:
+                    var has_non_inferred = False
+                    for pi in range(len(msig.params)):
+                        if (
+                            not msig.params[pi].is_inferred
+                            and msig.params[pi].passing_kind != PassingKind.INFERRED
+                        ):
+                            has_non_inferred = True
+                            break
+                    if has_non_inferred:
+                        pcall_spans.append((ms, me))
+                elif (
+                    msig.name == "__getitem__"
+                    or msig.name == "__setitem__"
+                    or msig.name == "__getattr__"
+                ):
+                    var nlc = self.line_index_ptr[].line_col(ms)
+                    shadow_notes.append(
+                        DiagNote(
+                            String(msig.name, " defined here"),
+                            TextSpan(self.file_path, ms, me, nlc[0], nlc[1]),
+                        )
+                    )
+            if len(pcall_spans) > 0 and len(shadow_notes) > 0:
+                for pi in range(len(pcall_spans)):
+                    var sp = pcall_spans[pi]
+                    _ = self.body.emit_warning(
+                        String("W_PARAMETRIC_CALL_SHADOWED"),
+                        String(
+                            "parametric '__call__' method cannot be called directly because '",
+                            struct_name,
+                            "' defines '__getitem__', '__setitem__', or '__getattr__'; consider using a different name for this method",
+                        ),
+                        sp[0],
+                        sp[1],
+                        self.line_index_ptr[],
+                        shadow_notes,
+                    )
+
+    # upstream: Mojo/lib/MojoParser/ExprPatterns.cpp
+    def _check_enum_like_missing_case_names(
+        mut self,
+        struct_name: String,
+        decl_start: UInt32,
+        decl_end: UInt32,
+    ):
+        var is_enum_like = False
+        if case .some(ref rts) = self.tables_ptr[].local_struct_traits.find(struct_name):
+            for ti in range(len(rts)):
+                if _strip_type_params(rts[ti]) == "EnumLike":
+                    is_enum_like = True
+                    break
+        if not is_enum_like:
+            return
+        var has_case_names = False
+        if case .some(ref mems) = self.tables_ptr[].local_struct_members.find(struct_name):
+            if "_enum_case_names" in mems:
+                has_case_names = True
+        if not has_case_names:
+            _ = self._emit_error(
+                String("E_NO_ATTRIBUTE"),
+                String("'", struct_name, "' value has no attribute '_enum_case_names'"),
+                decl_start,
+                decl_end,
+            )
+            _ = self._emit_error(
+                String("E_TRAIT_CONFORMANCE"),
+                String(
+                    "'",
+                    struct_name,
+                    "' does not implement all requirements for 'EnumLike'",
+                ),
+                decl_start,
+                decl_end,
+            )
+
     def _d3_check_explicit_fn_traits_and_trait_methods(
         mut self,
         struct_name: String,
@@ -9263,6 +9462,16 @@ struct _BodyChecker(Deinitable, not Movable):
             return (TypeId.INVALID, String(""), DeclId.INVALID, True)
 
         var raw_name = _join_tok_text_spaced(arena, toks, s, end)
+        if _is_tuple_literal_type_text(raw_name):
+            _ = self._emit_error(
+                String("E_TUPLE_TYPE_LITERAL"),
+                String(
+                    "expected a type, found a tuple value; use 'Tuple[...]' to write a tuple type"
+                ),
+                toks[s].abs_start,
+                toks[end - 1].abs_end,
+            )
+            return (ERROR_TYPE_ID, raw_name, DeclId.INVALID, False)
         if "__mlir_deferred_type[" in raw_name:
             self._check_trivial_deferred_mlir_in_text(raw_name, toks[s].abs_start, toks[end - 1].abs_end)
         if toks[s].kind == SyntaxKind.KW_DEF or toks[s].kind == SyntaxKind.KW_FN:
@@ -10612,8 +10821,8 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Unwrap existential `Some[Trait]` (e.g. `mut writer: Some[Writer]`) to `Trait`
         # so `writer.write(...)` resolves against the trait's members.
-        if owner_name == "Some" and base.type_name.byte_length() > 6:
-            var bt_bs = base.type_name.as_bytes()
+        if owner_name == "Some" and eff_base.type_name.byte_length() > 6:
+            var bt_bs = eff_base.type_name.as_bytes()
             if bt_bs[4] == UInt8(ord("[")) and bt_bs[len(bt_bs) - 1] == UInt8(ord("]")):
                 var inner = _trim(StringSpan(unsafe_from_utf8=bt_bs[5 : len(bt_bs) - 1]))
                 var inner_base = _strip_type_params(inner)
@@ -10628,8 +10837,8 @@ struct _BodyChecker(Deinitable, not Movable):
                     owner_decl = DeclId.INVALID
 
         # Unwrap metatype `type[Foo[...]]` -> `Foo` (e.g. `type[ParameterList[T, values]].values`).
-        if owner_name == "type" and base.type_name.byte_length() > 6:
-            var bt_bs = base.type_name.as_bytes()
+        if owner_name == "type" and eff_base.type_name.byte_length() > 6:
+            var bt_bs = eff_base.type_name.as_bytes()
             if bt_bs[4] == UInt8(ord("[")) and bt_bs[len(bt_bs) - 1] == UInt8(ord("]")):
                 var inner = _trim(StringSpan(unsafe_from_utf8=bt_bs[5 : len(bt_bs) - 1]))
                 var inner_base = _strip_type_params(inner)
@@ -10639,7 +10848,7 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Unwrap `downcast[Value, Trait]` to its target `Trait` bound for member lookup.
         if owner_name == "downcast":
-            var dargs = _split_type_args_str(base.type_name)
+            var dargs = _split_type_args_str(eff_base.type_name)
             if len(dargs) >= 2:
                 var target_trait = _strip_type_params(dargs[1])
                 if target_trait.byte_length() > 0:
@@ -10648,7 +10857,7 @@ struct _BodyChecker(Deinitable, not Movable):
 
         # Unwrap indexed `TypeList[Trait=T, ...][i]` (e.g. `Self.FullShapes[i]`,
         # `Self._shape_types[i]`, `Self._stride_types[i]`) to element trait bound `T`.
-        var raw_bt = _trim(base.type_name)
+        var raw_bt = _trim(eff_base.type_name)
         if raw_bt.byte_length() > 3 and raw_bt.as_bytes()[raw_bt.byte_length() - 1] == UInt8(ord("]")):
             var rbs = raw_bt.as_bytes()
             var lb_i = -1
@@ -14749,6 +14958,26 @@ struct _BodyChecker(Deinitable, not Movable):
             _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
             return _ExprVal.error_val(callee.abs_start, call_end)
 
+        # Calling a non-callable concrete scalar rvalue (e.g. `pcgi[1](2)` -> `Int`).
+        # Skip aliases (`c_int(-1)` / `c_size_t(0)` have valid decl_id and `is_rvalue=False`).
+        if (
+            not callee.is_type_value
+            and not callee.is_callable_fn
+            and not callee.is_method
+            and not callee.is_indeterminate
+            and callee.is_rvalue
+            and not callee.decl_id.is_valid()
+            and callee.type_name != "None"
+            and _is_concrete_scalar_type_name(callee.type_name)
+        ):
+            _ = self._emit_error(
+                String("E_NO_CALL_METHOD"),
+                String("'", callee.type_name, "' does not implement the '__call__' method"),
+                callee.abs_start,
+                call_end,
+            )
+            return _ExprVal.error_val(callee.abs_start, call_end)
+
         # Check trailing `where` on indirect calls to returned `thin` fn types
         # (`violated_through_returned_value[0]()()` — `fn_type_where_diags.mojo:37`).
         if not callee.is_callable_fn and not callee.is_method and (
@@ -14773,11 +15002,17 @@ struct _BodyChecker(Deinitable, not Movable):
                     var _in_msg = String("constraint declared here evaluated to False, expected '", _ind_fmt, "'")
                     if _ind_ws[_iwi].message.byte_length() > 0:
                         _in_msg.write(": ", _ind_ws[_iwi].message)
-                    var _ilc = self.line_index_ptr[].line_col(callee.abs_start)
+                    var _n_s = callee.abs_start
+                    var _n_e = callee.abs_end
+                    if callee.fn_type_decl_name.byte_length() > 0:
+                        if case .some(ref _fsp_ind) = self.tables_ptr[].local_fn_decl_spans.find(callee.fn_type_decl_name):
+                            _n_s = _fsp_ind[0]
+                            _n_e = _fsp_ind[1]
+                    var _ilc = self.line_index_ptr[].line_col(_n_s)
                     _ind_notes.append(
                         DiagNote(
                             _in_msg,
-                            TextSpan(self.file_path, callee.abs_start, callee.abs_end, _ilc[0], _ilc[1]),
+                            TextSpan(self.file_path, _n_s, _n_e, _ilc[0], _ilc[1]),
                         )
                     )
                     _ = self._emit_error(
@@ -15462,6 +15697,41 @@ struct _BodyChecker(Deinitable, not Movable):
                             break
                     if dst_is_cand_p:
                         continue
+                    if (
+                        len(candidates) == 1
+                        and src_nm.startswith("__mlir_type.")
+                        and dst_nm.startswith("__mlir_type.")
+                        and src_nm != dst_nm
+                    ):
+                        var mt_notes = List[DiagNote]()
+                        if case .some(fsp_mt) = self.tables_ptr[].local_fn_decl_spans.find(
+                            candidates[ci].signature.name
+                        ):
+                            var mlc = self.line_index_ptr[].line_col(fsp_mt[0])
+                            mt_notes.append(
+                                DiagNote(
+                                    String("function declared here"),
+                                    TextSpan(self.file_path, fsp_mt[0], fsp_mt[1], mlc[0], mlc[1]),
+                                )
+                            )
+                        _ = self._emit_error(
+                            String("E_TYPE_MISMATCH"),
+                            String(
+                                "invalid call to '",
+                                candidates[ci].signature.name,
+                                "': value passed to '",
+                                candidates[ci].signature.args[ai_m].name,
+                                "' cannot be converted from '",
+                                src_nm,
+                                "' to '",
+                                dst_nm,
+                                "'",
+                            ),
+                            callee.abs_start,
+                            call_end,
+                            mt_notes,
+                        )
+                        return _ExprVal.error_val(callee.abs_start, call_end)
                     var dst_decl = DeclId.INVALID
                     var d_tidx = Int(dst_ty.raw)
                     if d_tidx >= 0 and d_tidx < len(self.body.ir.types.records):
@@ -16342,6 +16612,22 @@ struct _BodyChecker(Deinitable, not Movable):
                 selected_sig_idx = 0
             if ws.return_type.byte_length() > 0:
                 ret_name = _strip_ref_prefix(ws.return_type)
+                if (
+                    (ret_name.startswith("def(") or ret_name.startswith("fn("))
+                    and " where " in ret_name
+                    and len(callee.explicit_param_texts) > 0
+                ):
+                    var _ret_pm2 = _build_explicit_param_map(
+                        ws.params, callee.explicit_param_texts
+                    )
+                    if len(_ret_pm2) > 0:
+                        var _rwp2 = ret_name.find(" where ")
+                        if _rwp2:
+                            var _r_head2 = String(ret_name[byte=0 : _rwp2.value() + 7])
+                            var _r_tail2 = _substitute_where_param_map(
+                                String(ret_name[byte=_rwp2.value() + 7 :]), _ret_pm2
+                            )
+                            ret_name = String(_r_head2, _r_tail2)
                 var rbase = _strip_type_params(ret_name)
                 var is_gen_ret = False
                 for pi in range(len(ws.params)):
@@ -17598,6 +17884,16 @@ struct _BodyChecker(Deinitable, not Movable):
             embedded_origins=call_ret_emb,
             is_owned_interior=call_ret_is_owned_interior,
             is_mut=is_ref_ret and callee.receiver_is_mut,
+            fn_type_decl_name=(
+                candidates[selected_sig_idx].signature.name
+                if (
+                    selected_sig_idx >= 0
+                    and selected_sig_idx < len(candidates)
+                    and " where " in ret_name
+                    and (ret_name.startswith("def(") or ret_name.startswith("fn("))
+                )
+                else String("")
+            ),
         )
 
     def _synth_fn_type_atom(
@@ -18987,8 +19283,8 @@ struct _BodyChecker(Deinitable, not Movable):
                             _ = check_specialized_where_clauses(
                                 String("fn_type"),
                                 cur.place_var_name,
-                                self.body.bindings[_fp_lidx].decl_offset,
-                                self.body.bindings[_fp_lidx].decl_offset + max(UInt32(1), self.body.bindings[_fp_lidx].decl_len),
+                                self.body.anchor_offset + self.body.bindings[_fp_lidx].decl_offset,
+                                self.body.anchor_offset + self.body.bindings[_fp_lidx].decl_offset + max(UInt32(1), self.body.bindings[_fp_lidx].decl_len),
                                 _fp_sig.params,
                                 _fp_ws,
                                 _fp_args,
@@ -19263,6 +19559,31 @@ struct _BodyChecker(Deinitable, not Movable):
                 place_full_path=sinfo.place_full_path,
                 is_owned_interior=sinfo.is_owned_interior,
             )
+
+        # Non-`ref` user `__getitem__` returning a concrete scalar (e.g. `pcgi[1]` -> `Int`).
+        if case .some(ref gmi_nr) = self._lookup_member_info_for_type(
+            cur.type_name, String("__getitem__")
+        ):
+            var _gnr_ret = _strip_ref_prefix(gmi_nr.type_name)
+            if (
+                gmi_nr.is_method
+                and _gnr_ret.byte_length() > 0
+                and _is_concrete_scalar_type_name(_gnr_ret)
+            ):
+                var _has_setitem_nr = False
+                if case .some(ref _ms_si) = self.tables_ptr[].local_struct_members.find(cur_base):
+                    if "__setitem__" in _ms_si:
+                        _has_setitem_nr = True
+                if not _has_setitem_nr:
+                    var _gnr_ty = _intern_type_for_name(self.body, _gnr_ret)
+                    return _ExprVal(
+                        type_id=_gnr_ty,
+                        type_name=_gnr_ret,
+                        is_indeterminate=False,
+                        abs_start=cur.abs_start,
+                        abs_end=sub_end,
+                        is_rvalue=True,
+                    )
 
         # Concrete scalar types without `__getitem__` (excluding `SIMD` / `Int` and parametric aliases).
         if (
@@ -21000,16 +21321,56 @@ struct _BodyChecker(Deinitable, not Movable):
                                     )
                                     cur = _ExprVal.error_val(cur.abs_start, last_end)
                                     continue
-                                if _at_trim.endswith(": index") and not _at_trim.startswith("[") and not _at_trim.startswith("#"):
-                                    var _idx_ty = _intern_type_for_name(self.body, String("__mlir_type.index"))
-                                    cur = _ExprVal(
-                                        type_id=_idx_ty,
-                                        type_name=String("__mlir_type.index"),
-                                        is_indeterminate=False,
-                                        abs_start=cur.abs_start,
-                                        abs_end=last_end,
-                                    )
-                                    continue
+                                if not _at_trim.startswith("[") and not _at_trim.startswith("#"):
+                                    var _col_p = _at_trim.find(":")
+                                    if _col_p:
+                                        var _mty = _trim(String(_at_trim[byte=_col_p.value() + 1:]))
+                                        var _mty_ok = _mty.byte_length() > 0
+                                        var _mb = _mty.as_bytes()
+                                        for _mci in range(len(_mb)):
+                                            var _mc = _mb[_mci]
+                                            var _is_ok_ch = (
+                                                (_mc >= UInt8(ord("a")) and _mc <= UInt8(ord("z")))
+                                                or (_mc >= UInt8(ord("A")) and _mc <= UInt8(ord("Z")))
+                                                or (_mc >= UInt8(ord("0")) and _mc <= UInt8(ord("9")))
+                                                or _mc == UInt8(ord("_"))
+                                            )
+                                            if not _is_ok_ch:
+                                                _mty_ok = False
+                                                break
+                                        if _mty_ok and (
+                                            _mty == "index"
+                                            or _mty == "i1"
+                                            or _mty == "i8"
+                                            or _mty == "i16"
+                                            or _mty == "i32"
+                                            or _mty == "i64"
+                                            or _mty == "i128"
+                                            or _mty == "si8"
+                                            or _mty == "si16"
+                                            or _mty == "si32"
+                                            or _mty == "si64"
+                                            or _mty == "si128"
+                                            or _mty == "ui8"
+                                            or _mty == "ui16"
+                                            or _mty == "ui32"
+                                            or _mty == "ui64"
+                                            or _mty == "ui128"
+                                            or _mty == "f16"
+                                            or _mty == "f32"
+                                            or _mty == "f64"
+                                            or _mty == "bf16"
+                                        ):
+                                            var _full_mty = String("__mlir_type.", _mty)
+                                            var _idx_ty = _intern_type_for_name(self.body, _full_mty)
+                                            cur = _ExprVal(
+                                                type_id=_idx_ty,
+                                                type_name=_full_mty,
+                                                is_indeterminate=False,
+                                                abs_start=cur.abs_start,
+                                                abs_end=last_end,
+                                            )
+                                            continue
                             # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:323-328,3612-3637
                             elif cur.type_name == "__mlir_deferred_attr" and _mlir_raw.byte_length() > 0:
                                 var _is_dot_interp = (
@@ -25677,6 +26038,23 @@ struct _BodyChecker(Deinitable, not Movable):
         """Lower an `if`/`elif`/`else` chain into ONE `HLCF_RUNTIME_IF` / `HLCF_COMPTIME_IF` op with contiguous child regions."""
         if len(arm_nodes) == 0:
             return
+        # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:529-532, 980, 1267, 1687
+        if len(self.fn_stack) == 0:
+            var stmt_kw = String("comptime if") if is_comptime else String("if")
+            var err_s = arm_offsets[0]
+            var err_e = arm_offsets[0] + UInt32(stmt_kw.byte_length())
+            if case .some(ehp) = _find_child(arena, arm_nodes[0], SyntaxKind.HEADER):
+                var etoks = _collect_non_trivia(arena, ehp[0], arm_offsets[0] + ehp[1])
+                if len(etoks) > 0:
+                    err_s = etoks[0].abs_start
+                    err_e = etoks[1].abs_end if (is_comptime and len(etoks) > 1) else etoks[0].abs_end
+            _ = self._emit_error(
+                String("E_STMT_OUTSIDE_FN"),
+                String("'", stmt_kw, "' must be contained in a function"),
+                err_s,
+                err_e,
+            )
+            return
         var op_k = CoreOpKind.HLCF_COMPTIME_IF if is_comptime else CoreOpKind.HLCF_RUNTIME_IF
         var chain_start = arm_offsets[0]
         var last_idx = len(arm_nodes) - 1
@@ -26005,6 +26383,32 @@ struct _BodyChecker(Deinitable, not Movable):
         """Lower `try`/`except`/`else`/`finally` into ONE `HLCF_TRY` op with contiguous child regions."""
         if len(arm_nodes) == 0:
             return
+        # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:1687
+        if len(self.fn_stack) == 0:
+            var try_s = arm_offsets[0]
+            var try_e = arm_offsets[0] + UInt32(3)
+            if case .some(thp) = _find_child(arena, arm_nodes[0], SyntaxKind.HEADER):
+                var ttoks = _collect_non_trivia(arena, thp[0], arm_offsets[0] + thp[1])
+                if len(ttoks) > 0:
+                    try_s = ttoks[0].abs_start
+                    try_e = ttoks[0].abs_end
+            _ = self._emit_error(
+                String("E_STMT_OUTSIDE_FN"),
+                String("'try' must be contained in a function"),
+                try_s,
+                try_e,
+            )
+            for ai in range(1, len(arm_nodes)):
+                if case .some(ahp) = _find_child(arena, arm_nodes[ai], SyntaxKind.HEADER):
+                    var atoks = _collect_non_trivia(arena, ahp[0], arm_offsets[ai] + ahp[1])
+                    if len(atoks) > 0 and atoks[0].kind == SyntaxKind.KW_EXCEPT:
+                        _ = self._emit_error(
+                            String("E_PARSE_UNEXPECTED_TOKEN"),
+                            String("unexpected token in expression"),
+                            atoks[0].abs_start,
+                            atoks[0].abs_end,
+                        )
+            return
         var chain_start = arm_offsets[0]
         var last_idx = len(arm_nodes) - 1
         var chain_end = arm_offsets[last_idx] + arena.child_text_len(arm_nodes[last_idx])
@@ -26143,6 +26547,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 variant_arities=einfo.variant_arities,
                 is_union=einfo.is_union,
                 exhaustive_state=self._resolve_enum_exhaustive_state(einfo, clean),
+                variant_payloads=einfo.variant_payloads,
             )
         return None
 
@@ -26284,6 +26689,8 @@ struct _BodyChecker(Deinitable, not Movable):
             env.add_known_type(base)
             if _is_concrete_scalar_type_name(base):
                 env.scalar_types.append(base)
+                env.add_non_sized(base)
+                env.add_non_subscriptable(base)
             var targs = _split_type_args_str(clean)
             for ai in range(len(targs)):
                 var arg = _trim(targs[ai])
@@ -26298,6 +26705,21 @@ struct _BodyChecker(Deinitable, not Movable):
             if not sli.is_trait:
                 env.add_known_type(base)
                 env.structs[base] = MatchStructInfo(name=clean, fields=sli.fields)
+                var has_sized = False
+                var has_getitem = False
+                if case .some(ref ltraits) = self.tables_ptr[].local_struct_traits.find(base):
+                    for ti in range(len(ltraits)):
+                        if _strip_type_params(ltraits[ti]) == "Sized":
+                            has_sized = True
+                if case .some(ref lmems) = self.tables_ptr[].local_struct_members.find(base):
+                    if "__len__" in lmems:
+                        has_sized = True
+                    if "__getitem__" in lmems:
+                        has_getitem = True
+                if not has_sized:
+                    env.add_non_sized(base)
+                if not has_getitem:
+                    env.add_non_subscriptable(base)
                 for fi in range(len(sli.fields)):
                     self._register_match_type_in_env(ctx, sli.fields[fi][1], env, visited)
                 return
@@ -27147,6 +27569,34 @@ struct _BodyChecker(Deinitable, not Movable):
         if kw == SyntaxKind.KW_MATCH or kw == SyntaxKind.KW___MATCH:
             self._check_match_stmt(
                 ctx, arena, node, abs_off, List[GreenHandle](), List[UInt32]()
+            )
+            return
+
+        # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:529-532, 980, 1267, 1687
+        if len(self.fn_stack) == 0 and kw == SyntaxKind.KW_EXCEPT:
+            _ = self._emit_error(
+                String("E_PARSE_UNEXPECTED_TOKEN"),
+                String("unexpected token in expression"),
+                toks[0].abs_start,
+                toks[0].abs_end,
+            )
+            return
+        if len(self.fn_stack) == 0 and (
+            kw == SyntaxKind.KW_WITH
+            or kw == SyntaxKind.KW_FOR
+            or kw == SyntaxKind.KW_WHILE
+        ):
+            var stmt_kw = String("with")
+            if kw == SyntaxKind.KW_FOR:
+                stmt_kw = String("comptime for") if is_comptime else String("for")
+            elif kw == SyntaxKind.KW_WHILE:
+                stmt_kw = String("comptime while") if is_comptime else String("while")
+            var kw_end = toks[kw_idx].abs_end
+            _ = self._emit_error(
+                String("E_STMT_OUTSIDE_FN"),
+                String("'", stmt_kw, "' must be contained in a function"),
+                toks[0].abs_start,
+                kw_end,
             )
             return
 
@@ -28209,6 +28659,9 @@ struct _BodyChecker(Deinitable, not Movable):
 
         var variants = List[String]()
         var variant_arities = List[Int]()
+        var variant_payloads = List[String]()
+        var enum_case_names_rhs = String("")
+        var enum_case_types_rhs = String("")
         var enum_exhaustive_state = EXHAUSTIVE_TRUE
         var enum_exhaustive_rhs = String("")
         var blk_opt = _find_child(arena, decl_handle, SyntaxKind.BLOCK)
@@ -28300,6 +28753,10 @@ struct _BodyChecker(Deinitable, not Movable):
                                 is_method=False,
                                 alias_target=target_base,
                             )
+                            if anm == "_enum_case_names" and eq_i >= 0 and eq_i + 1 < len(ctoks):
+                                enum_case_names_rhs = _join_tok_text(arena, ctoks, eq_i + 1, len(ctoks))
+                            elif anm == "_enum_case_types" and eq_i >= 0 and eq_i + 1 < len(ctoks):
+                                enum_case_types_rhs = _join_tok_text(arena, ctoks, eq_i + 1, len(ctoks))
                             if self.options.enable_lints:
                                 var adec = parse_decorators_from_header(arena, ch, anm)
                                 var akw = _find_header_kw_off(arena, ch, boff)
@@ -28865,6 +29322,35 @@ struct _BodyChecker(Deinitable, not Movable):
                 self.tables_ptr[].local_struct_life_infos[tname] = life_info^
             else:
                 self._overlay_struct_life_infos[tname] = life_info^
+            if (
+                not is_enum_or_union
+                and kind == SyntaxKind.DECL_STRUCT
+                and enum_case_names_rhs.byte_length() > 0
+                and enum_case_types_rhs.byte_length() > 0
+            ):
+                var parsed_cnames = _extract_enumlike_case_names(enum_case_names_rhs)
+                var parsed_ctypes = _extract_enumlike_case_types(enum_case_types_rhs)
+                if len(parsed_cnames) > 0 and len(parsed_cnames) == len(parsed_ctypes):
+                    is_enum_or_union = True
+                    for eci in range(len(parsed_cnames)):
+                        variants.append(parsed_cnames[eci])
+                        variant_payloads.append(parsed_ctypes[eci])
+                        var cty_t = _strip_outer_parens(_trim(parsed_ctypes[eci]))
+                        if cty_t == "Tuple[]":
+                            variant_arities.append(0)
+                        elif cty_t.startswith("Tuple["):
+                            var targs = _split_type_args_str(cty_t)
+                            var has_variadic = False
+                            for tai in range(len(targs)):
+                                if _strip_outer_parens(_trim(targs[tai])).startswith("*"):
+                                    has_variadic = True
+                                    break
+                            if has_variadic:
+                                variant_arities.append(-1)
+                            else:
+                                variant_arities.append(len(targs))
+                        else:
+                            variant_arities.append(1)
             if is_enum_or_union:
                 var exh_param = String("")
                 var ep_names = List[String]()
@@ -28888,6 +29374,7 @@ struct _BodyChecker(Deinitable, not Movable):
                     exh_param,
                     ep_names,
                     ep_defs,
+                    variant_payloads,
                 )
                 if self._mutate_tables:
                     self.tables_ptr[].enum_infos[tname] = e_info^
@@ -29603,6 +30090,43 @@ struct _BodyChecker(Deinitable, not Movable):
                         fn_name_start,
                         fn_name_end,
                     )
+            if sig_opt:
+                if has_exp_ret and _is_tuple_literal_type_text(ret_name):
+                    var r_err_s = fn_name_start
+                    var r_err_e = fn_name_end
+                    if case .some(hp_tt) = hdr_span_opt:
+                        var ht_tt = _node_text(arena, hp_tt[0])
+                        var rp_tt = ht_tt.find(ret_name)
+                        if rp_tt:
+                            r_err_s = abs_off + hp_tt[1] + UInt32(rp_tt.value())
+                            r_err_e = r_err_s + UInt32(ret_name.byte_length())
+                    _ = self._emit_error(
+                        String("E_TUPLE_TYPE_LITERAL"),
+                        String(
+                            "expected a type, found a tuple value; use 'Tuple[...]' to write a tuple type"
+                        ),
+                        r_err_s,
+                        r_err_e,
+                    )
+                for _tai in range(len(sig_opt.value().args)):
+                    var _ta_ty = sig_opt.value().args[_tai].type_name
+                    if _is_tuple_literal_type_text(_ta_ty):
+                        var a_err_s = fn_name_start
+                        var a_err_e = fn_name_end
+                        if case .some(hp_tt2) = hdr_span_opt:
+                            var ht_tt2 = _node_text(arena, hp_tt2[0])
+                            var ap_tt = ht_tt2.find(_ta_ty)
+                            if ap_tt:
+                                a_err_s = abs_off + hp_tt2[1] + UInt32(ap_tt.value())
+                                a_err_e = a_err_s + UInt32(_ta_ty.byte_length())
+                        _ = self._emit_error(
+                            String("E_TUPLE_TYPE_LITERAL"),
+                            String(
+                                "expected a type, found a tuple value; use 'Tuple[...]' to write a tuple type"
+                            ),
+                            a_err_s,
+                            a_err_e,
+                        )
             if is_method and len(self.type_stack) > 0 and sig_opt:
                 var d3_owner_nm = _strip_type_params(self.type_stack[len(self.type_stack) - 1].type_name)
                 var d3_entry = (sig_opt.value().copy(), fn_name_start, fn_name_end)
@@ -29801,6 +30325,15 @@ struct _BodyChecker(Deinitable, not Movable):
             for pi in range(len(sig.params)):
                 var p = sig.params[pi].copy()
                 var pty = _intern_type_for_name(self.body, p.type_name)
+                var p_decl_off = abs_off
+                var p_decl_len = UInt32(0)
+                if case .some(hp_p) = hdr_span_opt:
+                    var ht_p = _node_text(arena, hp_p[0])
+                    var p_pat = String(p.name, ":")
+                    var p_pos = ht_p.find(p_pat)
+                    if p_pos:
+                        p_decl_off = abs_off + hp_p[1] + UInt32(p_pos.value())
+                        p_decl_len = UInt32(p.name.byte_length())
                 self._bind_local(
                     ctx,
                     p.name,
@@ -29808,8 +30341,8 @@ struct _BodyChecker(Deinitable, not Movable):
                     p.type_name,
                     is_param=True,
                     is_comptime=True,
-                    abs_offset=abs_off,
-                    length=UInt32(0),
+                    abs_offset=p_decl_off,
+                    length=p_decl_len,
                     is_indeterminate=True,
                     is_type_value=(p.type_name == "AnyType" or p.type_name == "TrivialRegisterPassable" or p.type_name == "Copyable" or p.type_name == "Movable"),
                 )
@@ -31236,6 +31769,8 @@ struct _BodyChecker(Deinitable, not Movable):
             self._d3_check_explicit_fn_traits_and_trait_methods(
                 tname, d3_disp_nm, d3_sp[0], d3_sp[1]
             )
+            self._check_parametric_call_sugar_shadowed(tname)
+            self._check_enum_like_missing_case_names(tname, d3_sp[0], d3_sp[1])
         if self.options.enable_lints and not self._collect_deferred_type_diags:
             var tk_str = String("struct")
             if kind == SyntaxKind.DECL_TRAIT:

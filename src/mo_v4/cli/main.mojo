@@ -31,6 +31,7 @@ struct CliConfig(Copyable, Movable):
     var ignore_incompatible_precompiled_file_errors: Bool
     var expected_mlir_checksum: Optional[String]
     var disable_prebuilt_packages: Bool
+    var disable_builtins: Bool
     var loop_unrolling_warn_threshold: UInt64
     var max_expr_nesting_depth: Int
     var allow_comptime_ffi: Bool
@@ -60,6 +61,7 @@ struct CliConfig(Copyable, Movable):
         self.ignore_incompatible_precompiled_file_errors = False
         self.expected_mlir_checksum = None
         self.disable_prebuilt_packages = False
+        self.disable_builtins = False
         self.loop_unrolling_warn_threshold = DEFAULT_LOOP_UNROLL_WARN_THRESHOLD
         self.max_expr_nesting_depth = DEFAULT_MAX_EXPR_NESTING_DEPTH
         self.allow_comptime_ffi = False
@@ -92,6 +94,7 @@ struct CliConfig(Copyable, Movable):
         )
         cfg.expected_mlir_checksum = self.expected_mlir_checksum.copy()
         cfg.disable_prebuilt_packages = self.disable_prebuilt_packages
+        cfg.disable_builtins = self.disable_builtins
         cfg.loop_unrolling_warn_threshold = self.loop_unrolling_warn_threshold
         cfg.max_expr_nesting_depth = self.max_expr_nesting_depth
         cfg.allow_comptime_ffi = self.allow_comptime_ffi
@@ -150,6 +153,8 @@ def usage_text() -> String:
         " checksum for precompiled files\n"
         "  --disable-prebuilt-packages                    Disable precompiled"
         " .mojoc/.mojopkg package lookup\n"
+        "  --disable-builtins                             Disable implicit"
+        " prelude/builtin imports\n"
         "  --loop-unrolling-warn-threshold <N>            Comptime loop"
         " unrolling warning threshold (default: 65536)\n"
         "  --max-expr-nesting-depth <N>                   Maximum expression"
@@ -320,6 +325,11 @@ def parse_cli_args(args: List[String]) -> CliParseResult:
 
         if arg == "--disable-prebuilt-packages":
             config.disable_prebuilt_packages = True
+            i += 1
+            continue
+
+        if arg == "--disable-builtins" or arg == "-disable-builtins":
+            config.disable_builtins = True
             i += 1
             continue
 

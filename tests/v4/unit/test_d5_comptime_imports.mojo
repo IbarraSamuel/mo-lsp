@@ -234,11 +234,61 @@ def take_n[k: Int](var x: BoxN[k] if k > 0 else AltDrop) -> Int:
         return x.v
     return 0
 
+def take_eq[k: Int](var x: BoxN[k] if k == 2 else AltDrop) -> Int:
+    comptime if k == 2:
+        return x.v
+    return 0
+
+def take_ne[k: Int](var x: BoxN[k] if k != 0 else AltDrop) -> Int:
+    comptime if k != 0:
+        return x.v
+    return 0
+
+def take_le[k: Int](var x: BoxN[k] if k <= 1 else AltDrop) -> Int:
+    comptime if k <= 1:
+        return x.v
+    return 0
+
+def take_ge[k: Int](var x: BoxN[k] if k >= 3 else AltDrop) -> Int:
+    comptime if k >= 3:
+        return x.v
+    return 0
+
 def call_cmp() -> Int:
-    return take_n[1](BoxN[1](7)) + take_n[0](AltDrop(3))
+    return (
+        take_n[1](BoxN[1](7))
+        + take_n[0](AltDrop(3))
+        + take_eq[2](BoxN[2](1))
+        + take_eq[1](AltDrop(2))
+        + take_ne[5](BoxN[5](3))
+        + take_ne[0](AltDrop(4))
+        + take_le[1](BoxN[1](5))
+        + take_le[2](AltDrop(6))
+        + take_ge[3](BoxN[3](7))
+        + take_ge[2](AltDrop(8))
+    )
 """
     var r_cmp = _check_src(String("d5_cmp.mojo"), src_cond_cmp)
     assert_true(not _has_diag(r_cmp, Severity.ERROR, String("cannot be converted")), "const int cmp cond type call arg")
+
+    # Overflowing constant comparison must not emit a bogus E_IMPLICIT_CONVERT.
+    var src_cond_ovf = """
+@fieldwise_init
+struct BigA(Movable):
+    var v: Int
+
+@fieldwise_init
+struct BigB(Movable):
+    var v: Int
+
+def take_ovf[k: Int](var x: BigA if 99999999999999999999999999 > 0 else BigB) -> Int:
+    return 0
+
+def call_ovf() -> Int:
+    return take_ovf[1](BigA(1))
+"""
+    var r_ovf = _check_src(String("d5_ovf.mojo"), src_cond_ovf)
+    assert_true(not _has_diag(r_ovf, Severity.ERROR, String("cannot be converted")), "overflow cond cmp skips bogus E_IMPLICIT_CONVERT")
 
     # 2. '**' exponentiation in signatures vs bare '**kwargs'.
     var src_pow = """

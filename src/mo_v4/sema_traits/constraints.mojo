@@ -447,6 +447,7 @@ def _parse_const_int64(raw: String) -> Optional[Int64]:
     var acc: Int64 = 0
     var max_div10: Int64 = Int64.max // 10
     var saw_digit = False
+    var is_min = False
     while i < len(b):
         var ch = b[i]
         if ch == UInt8(ord("_")):
@@ -454,14 +455,23 @@ def _parse_const_int64(raw: String) -> Optional[Int64]:
             continue
         if ch < UInt8(ord("0")) or ch > UInt8(ord("9")):
             return None
+        if is_min:
+            return None
         var d = Int64(ch - UInt8(ord("0")))
         if acc > max_div10 or (acc == max_div10 and d > Int64(7)):
+            if neg and acc == max_div10 and d == Int64(8):
+                is_min = True
+                saw_digit = True
+                i += 1
+                continue
             return None
         acc = acc * 10 + d
         saw_digit = True
         i += 1
     if not saw_digit:
         return None
+    if is_min:
+        return Optional(Int64.min)
     return Optional(-acc if neg else acc)
 
 

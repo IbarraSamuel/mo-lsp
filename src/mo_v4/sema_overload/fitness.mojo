@@ -625,12 +625,94 @@ def is_pointer_type_name(base: String) -> Bool:
     return base == "Pointer" or base == "ImmPointer" or base == "MutPointer"
 
 
+def _is_fit_ident_byte(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or b == UInt8(ord("_"))
+    )
+
+
+def _is_cond_type_expr(s: String) -> Bool:
+    """Return True for a top-level conditional type `A if <cond> else B`."""
+    if "if" not in s or "else" not in s:
+        return False
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var if_pos = -1
+    var if_depth = 0
+    var else_pos = -1
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q = c
+            i += 1
+            while i < n:
+                if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                    i += 2
+                    continue
+                if bs[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif pd == 0 and bd == 0 and cd == 0 and _is_fit_ident_byte(c):
+            var ks = i
+            while i < n and _is_fit_ident_byte(bs[i]):
+                i += 1
+            var prev_dot = ks > 0 and bs[ks - 1] == UInt8(ord("."))
+            if not prev_dot:
+                var kw = StringSpan(unsafe_from_utf8=bs[ks:i])
+                if kw == "if":
+                    if if_pos < 0:
+                        if_pos = ks
+                    else:
+                        if_depth += 1
+                elif kw == "else" and if_pos >= 0:
+                    if if_depth == 0:
+                        else_pos = ks
+                        break
+                    else:
+                        if_depth -= 1
+            continue
+        i += 1
+    if if_pos <= 0 or else_pos <= if_pos + 2:
+        return False
+    var then_s = trim_type_ws(String(s[byte=0:if_pos]))
+    var cond_s = trim_type_ws(String(s[byte = if_pos + 2 : else_pos]))
+    var else_s = trim_type_ws(String(s[byte = else_pos + 4 :]))
+    return (
+        then_s.byte_length() > 0
+        and cond_s.byte_length() > 0
+        and else_s.byte_length() > 0
+    )
+
+
 def is_symbolic_type_expr(name: String) -> Bool:
-    """Return True for dependent type expressions (`type_of(...)`, `downcast[...]`)."""
+    """Return True for dependent type expressions (`type_of(...)`, `downcast[...]`, `A if c else B`)."""
     var cleaned = strip_outer_parens(name)
     if cleaned == "type_of" or _starts_with_bytes(cleaned, "type_of("):
         return True
     if _starts_with_bytes(cleaned, "downcast["):
+        return True
+    if _is_cond_type_expr(cleaned):
         return True
     return False
 
