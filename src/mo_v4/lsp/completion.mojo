@@ -870,7 +870,15 @@ def _match_multiline_fn_header_closing_line(
         if ohdr[0] == 2:
             return (-1, String(""))
         if _line_indent_cols(bs, ols, ole) == 0:
-            return (-1, String(""))
+            var tpos = ols
+            while tpos < ole and (
+                bs[tpos] == UInt8(ord(" ")) or bs[tpos] == UInt8(ord("\t"))
+            ):
+                tpos += 1
+            if tpos >= ole or (
+                bs[tpos] != UInt8(ord(")")) and bs[tpos] != UInt8(ord("]"))
+            ):
+                return (-1, String(""))
     return (-1, String(""))
 
 
@@ -907,6 +915,7 @@ def extract_enclosing_block_slice(
     var min_indent = cur_indent
     var found_fn = False
     var found_type = False
+    var saw_col0_close_cont = False
 
     # Inspect the cursor line itself first so `def foo(x: Int):` and nested
     # `def inner(x: Int):` own their own header and body scope.
@@ -935,6 +944,18 @@ def extract_enclosing_block_slice(
                 found_fn = True
                 min_indent = _line_indent_cols(bs, cur_ml[0], ole)
                 cur_ls = cur_ml[0]
+            elif (
+                cur_indent == 0
+                and cur_ls < cur_le
+                and (
+                    bs[cur_ls] == UInt8(ord(")"))
+                    or bs[cur_ls] == UInt8(ord("]"))
+                )
+            ):
+                # Cursor is on a col-0 `](` or `) -> ...[` continuation line
+                # of a multi-line `def` header; scan upward to its `def` line.
+                saw_col0_close_cont = True
+                min_indent = 9999
 
     var scan_end = cur_ls
     while scan_end > 0 and not found_type:
@@ -950,6 +971,13 @@ def extract_enclosing_block_slice(
             continue
         var hdr = _classify_header_line(src, bs, ls, le)
         if hdr[0] == 1:
+            if (
+                saw_col0_close_cont
+                and not found_fn
+                and _find_fn_header_colon_line_end(bs, ls, n) < cur_le
+            ):
+                block_start = cur_ls
+                break
             if not found_fn:
                 fn_name = hdr[1].copy()
                 block_start = ls
@@ -979,6 +1007,16 @@ def extract_enclosing_block_slice(
                 if min_indent == 0:
                     break
             elif ind == 0:
+                if (
+                    not found_fn
+                    and ls < le
+                    and (
+                        bs[ls] == UInt8(ord(")"))
+                        or bs[ls] == UInt8(ord("]"))
+                    )
+                ):
+                    saw_col0_close_cont = True
+                    continue
                 if not found_fn:
                     block_start = ls
                 break

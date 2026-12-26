@@ -1925,6 +1925,215 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     assert_equal(len(tv_edits), 1, "top-level def value() must NOT rename struct S.value")
     assert_equal(tv_edits[0].range.start.line, UInt32(3))
 
+    # W3-B1: multi-line `) -> Tuple[\n...\n]:` return type must not terminate upward
+    # header scan at col-0 `) -> Tuple[` or leak local `var toks` to another file.
+    var ml_tup_src = String(
+        "def ml_tup(\n"
+        "    p_ml: Int,\n"
+        ") -> Tuple[\n"
+        "    Int,\n"
+        "    Int,\n"
+        "]:\n"
+        "    var toks = p_ml + 1\n"
+        "    return (toks, p_ml)\n"
+    )
+    var ml_tup_other = String(
+        "def other_toks() -> Int:\n"
+        "    var toks = 7\n"
+        "    return toks\n"
+    )
+    var ml_tup_uri = String("file:///ml_tup.mojo")
+    var ml_tup_other_uri = String("file:///ml_tup_other.mojo")
+    var ml_tup_files = List[WorkspaceFileDoc]()
+    ml_tup_files.append(
+        WorkspaceFileDoc(ml_tup_uri, String("/ml_tup.mojo"), ml_tup_src, True)
+    )
+    ml_tup_files.append(
+        WorkspaceFileDoc(
+            ml_tup_other_uri, String("/ml_tup_other.mojo"), ml_tup_other, True
+        )
+    )
+    var ml_tup_li = FileLineIndex(ml_tup_src)
+
+    var ren_tup_toks = compute_rename(
+        ml_tup_uri,
+        ml_tup_src,
+        ml_tup_li,
+        LspPosition(UInt32(6), UInt32(8)),
+        String("toks_local"),
+        ml_tup_files,
+        bimg,
+    )
+    assert_true(Bool(ren_tup_toks[0]), ren_tup_toks[1])
+    assert_equal(
+        len(ren_tup_toks[0].value().uris),
+        1,
+        "ml_tup local toks must not leak into ml_tup_other.mojo",
+    )
+    assert_equal(ren_tup_toks[0].value().uris[0], ml_tup_uri)
+    var tup_toks_edits = ren_tup_toks[0].value().edits[0].copy()
+    assert_equal(len(tup_toks_edits), 2, "ml_tup local toks must hit lines 6 & 7 only")
+    var saw_t6 = False
+    var saw_t7 = False
+    for ei in range(len(tup_toks_edits)):
+        var ln = tup_toks_edits[ei].range.start.line
+        if ln == UInt32(6):
+            saw_t6 = True
+        elif ln == UInt32(7):
+            saw_t7 = True
+        else:
+            assert_true(False, "ml_tup toks wrong lines")
+    assert_true(saw_t6 and saw_t7, "ml_tup toks must cover distinct lines 6 and 7")
+
+    var ren_tup_p = compute_rename(
+        ml_tup_uri,
+        ml_tup_src,
+        ml_tup_li,
+        LspPosition(UInt32(7), UInt32(18)),
+        String("p_renamed"),
+        ml_tup_files,
+        bimg,
+    )
+    assert_true(Bool(ren_tup_p[0]), ren_tup_p[1])
+    assert_equal(len(ren_tup_p[0].value().uris), 1)
+    var tup_p_edits = ren_tup_p[0].value().edits[0].copy()
+    assert_equal(len(tup_p_edits), 3, "ml_tup param p_ml must hit lines 1, 6 & 7")
+    var saw_p1 = False
+    var saw_p6 = False
+    var saw_p7 = False
+    for ei in range(len(tup_p_edits)):
+        var ln = tup_p_edits[ei].range.start.line
+        if ln == UInt32(1):
+            saw_p1 = True
+        elif ln == UInt32(6):
+            saw_p6 = True
+        elif ln == UInt32(7):
+            saw_p7 = True
+        else:
+            assert_true(False, "ml_tup p_ml wrong lines")
+    assert_true(
+        saw_p1 and saw_p6 and saw_p7,
+        "ml_tup p_ml must cover distinct lines 1, 6, and 7",
+    )
+
+    # F2: col-0 `](` closing a multi-line generic parameter list before `) -> Tuple[...]:`
+    # must stay scoped to `f_param` and must not leak local `var toks` to another file.
+    var f_param_src = String(
+        "def f_param[\n"
+        "    T: Copyable,\n"
+        "](\n"
+        "    x: Int,\n"
+        ") -> Tuple[\n"
+        "    Int,\n"
+        "    Int,\n"
+        "]:\n"
+        "    var toks = x + 1\n"
+        "    return (toks, x)\n"
+    )
+    var f_param_uri = String("file:///f_param.mojo")
+    var f_param_files = List[WorkspaceFileDoc]()
+    f_param_files.append(
+        WorkspaceFileDoc(f_param_uri, String("/f_param.mojo"), f_param_src, True)
+    )
+    f_param_files.append(
+        WorkspaceFileDoc(
+            ml_tup_other_uri, String("/ml_tup_other.mojo"), ml_tup_other, True
+        )
+    )
+    var f_param_li = FileLineIndex(f_param_src)
+    var ren_fp_toks = compute_rename(
+        f_param_uri,
+        f_param_src,
+        f_param_li,
+        LspPosition(UInt32(8), UInt32(8)),
+        String("fp_toks"),
+        f_param_files,
+        bimg,
+    )
+    assert_true(Bool(ren_fp_toks[0]), ren_fp_toks[1])
+    assert_equal(
+        len(ren_fp_toks[0].value().uris),
+        1,
+        "f_param local toks must not leak into ml_tup_other.mojo",
+    )
+    assert_equal(ren_fp_toks[0].value().uris[0], f_param_uri)
+    var fp_toks_edits = ren_fp_toks[0].value().edits[0].copy()
+    assert_equal(len(fp_toks_edits), 2, "f_param local toks must hit lines 8 & 9 only")
+    var saw_fp8 = False
+    var saw_fp9 = False
+    for ei in range(len(fp_toks_edits)):
+        var ln = fp_toks_edits[ei].range.start.line
+        if ln == UInt32(8):
+            saw_fp8 = True
+        elif ln == UInt32(9):
+            saw_fp9 = True
+        else:
+            assert_true(False, "f_param toks wrong lines")
+    assert_true(saw_fp8 and saw_fp9, "f_param toks must cover distinct lines 8 and 9")
+
+    var ren_fp_x = compute_rename(
+        f_param_uri,
+        f_param_src,
+        f_param_li,
+        LspPosition(UInt32(9), UInt32(18)),
+        String("x_renamed"),
+        f_param_files,
+        bimg,
+    )
+    assert_true(Bool(ren_fp_x[0]), ren_fp_x[1])
+    assert_equal(len(ren_fp_x[0].value().uris), 1)
+    assert_equal(ren_fp_x[0].value().uris[0], f_param_uri)
+    var fp_x_edits = ren_fp_x[0].value().edits[0].copy()
+    assert_equal(len(fp_x_edits), 3, "f_param param x must hit lines 3, 8 & 9")
+    var saw_x3 = False
+    var saw_x8 = False
+    var saw_x9 = False
+    for ei in range(len(fp_x_edits)):
+        var ln = fp_x_edits[ei].range.start.line
+        if ln == UInt32(3):
+            saw_x3 = True
+        elif ln == UInt32(8):
+            saw_x8 = True
+        elif ln == UInt32(9):
+            saw_x9 = True
+        else:
+            assert_true(False, "f_param x wrong lines")
+    assert_true(
+        saw_x3 and saw_x8 and saw_x9,
+        "f_param x must cover distinct lines 3, 8, and 9",
+    )
+
+    var ren_fp_x_hdr = compute_rename(
+        f_param_uri,
+        f_param_src,
+        f_param_li,
+        LspPosition(UInt32(3), UInt32(4)),
+        String("x_hdr_renamed"),
+        f_param_files,
+        bimg,
+    )
+    assert_true(Bool(ren_fp_x_hdr[0]), ren_fp_x_hdr[1])
+    assert_equal(len(ren_fp_x_hdr[0].value().uris), 1)
+    assert_equal(ren_fp_x_hdr[0].value().uris[0], f_param_uri)
+    var fp_xh_edits = ren_fp_x_hdr[0].value().edits[0].copy()
+    assert_equal(len(fp_xh_edits), 3, "f_param header param x must hit lines 3, 8 & 9")
+    var saw_xh3 = False
+    var saw_xh8 = False
+    var saw_xh9 = False
+    for ei in range(len(fp_xh_edits)):
+        var ln = fp_xh_edits[ei].range.start.line
+        if ln == UInt32(3):
+            saw_xh3 = True
+        elif ln == UInt32(8):
+            saw_xh8 = True
+        elif ln == UInt32(9):
+            saw_xh9 = True
+        else:
+            assert_true(False, "f_param header x wrong lines")
+    assert_true(
+        saw_xh3 and saw_xh8 and saw_xh9,
+        "f_param header x must cover distinct lines 3, 8, and 9",
+    )
 
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")

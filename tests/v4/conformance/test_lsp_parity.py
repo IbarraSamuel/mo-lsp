@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -485,8 +487,340 @@ def test_live_burst_latency() -> None:
         client.shutdown()
 
 
+def test_did_change_trivia_shift_parity() -> None:
+    """Verify push + pull diagnostics match batch after trivia-only didChange shifts (F3)."""
+    checker_bin = REPO_ROOT / "bin" / "mo-check-v4"
+    _assert(checker_bin.is_file(), f"missing checker binary: {checker_bin}")
+
+    def _batch_norm(path: Path) -> list[tuple[int, int, str, str]]:
+        proc = subprocess.run(
+            [str(checker_bin), "--output-format", "json", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        raw = json.loads(proc.stdout)
+        diags = raw.get("diagnostics", raw) if isinstance(raw, dict) else raw
+        out = []
+        for d in diags:
+            sev = str(d.get("severity", "")).lower()
+            sp = d.get("span") or {}
+            out.append((int(sp.get("line", 0)), int(sp.get("col", 0)), sev, str(d.get("message", ""))))
+        return sorted(out)
+
+    def _lsp_norm(items: list[dict]) -> list[tuple[int, int, str, str]]:
+        sev_map = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+        out = []
+        for d in items:
+            st = (d.get("range") or {}).get("start") or {}
+            sev = sev_map.get(int(d.get("severity", 0)), str(d.get("severity", "")).lower())
+            out.append((int(st.get("line", 0)) + 1, int(st.get("character", 0)) + 1, sev, str(d.get("message", ""))))
+        return sorted(out)
+
+    def _check_case(
+        client: LspClient,
+        td_path: Path,
+        name: str,
+        versions: list[tuple[str, list[dict] | None]],
+    ) -> None:
+        fp = td_path / f"{name}.mojo"
+        uri = fp.as_uri()
+        prev_rid = None
+        for idx, (text, ranged_changes) in enumerate(versions, start=1):
+            fp.write_text(text, encoding="utf-8", newline="")
+            client.diagnostics.pop(uri, None)
+            if idx == 1:
+                client.notify(
+                    "textDocument/didOpen",
+                    {"textDocument": {"uri": uri, "languageId": "mojo", "version": idx, "text": text}},
+                )
+            else:
+                changes = ranged_changes if ranged_changes is not None else [{"text": text}]
+                client.notify(
+                    "textDocument/didChange",
+                    {"textDocument": {"uri": uri, "version": idx}, "contentChanges": changes},
+                )
+            sync = client.request("$/sync", {}, timeout=15.0)
+            _assert("error" not in sync, f"{name} v{idx} $/sync failed: {sync}")
+            push_items = client.diagnostics.get(uri, [])
+            pull_params: dict = {"textDocument": {"uri": uri}}
+            if prev_rid is not None:
+                pull_params["previousResultId"] = prev_rid
+            pull = client.request("textDocument/diagnostic", pull_params, timeout=15.0)
+            pull_res = pull.get("result") or {}
+            _assert(pull_res.get("kind") == "full", f"{name} v{idx} expected full pull diag, got {pull_res}")
+            prev_rid = pull_res.get("resultId")
+            pull_items = list(pull_res.get("items") or [])
+            bat = _batch_norm(fp)
+            push_n = _lsp_norm(push_items)
+            pull_n = _lsp_norm(pull_items)
+            _assert(push_n == bat, f"{name} v{idx} push != batch:\n  push={push_n}\n  batch={bat}")
+            _assert(pull_n == bat, f"{name} v{idx} pull != batch:\n  pull={pull_n}\n  batch={bat}")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        client = LspClient("mo-lsp-v4", [str(DEFAULT_V4_BIN)], os.environ.copy(), td_path)
+        try:
+            init = client.initialize(td_path.as_uri(), timeout=25.0)
+            _assert("error" not in init and "_error" not in init, f"init failed: {init}")
+
+            bt_v1 = "def f():\n    pass\n    var x = `bad2\n"
+            bt_v2 = "# c1\n" + bt_v1
+            bt_v3 = ("# café\r\n" + bt_v1).replace("\n", "\r\n").replace("\r\r\n", "\r\n")
+            bt_v4 = "# a\n# b\n# c\n" + bt_v1
+            _check_case(client, td_path, "backtick_shift", [(bt_v1, None), (bt_v2, None), (bt_v3, None), (bt_v4, None), (bt_v1, None)])
+
+            ranged_v1 = "def f():\n    var x = `oops\n"
+            ranged_v2 = ("\n" * 5) + ranged_v1
+            _check_case(
+                client,
+                td_path,
+                "backtick_ranged",
+                [
+                    (ranged_v1, None),
+                    (ranged_v2, [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": "\n" * 5}]),
+                    (ranged_v1, [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 5, "character": 0}}, "text": ""}]),
+                ],
+            )
+
+            imp_v1 = "from no_such_x import y\n"
+            imp_v2 = ("\n" * 5) + imp_v1
+            imp_v3 = "# c1\n# c2\n" + imp_v1
+            _check_case(client, td_path, "import_shift", [(imp_v1, None), (imp_v2, None), (imp_v3, None), (imp_v1, None)])
+
+            sem_v1 = "def f():\n    return unknown_var_xyz\n"
+            sem_v2 = "# top\n" + sem_v1
+            _check_case(client, td_path, "sem_shift", [(sem_v1, None), (sem_v2, None), (sem_v1, None)])
+
+            str_v1 = 'def f():\n    var s = "unterm\n'
+            str_v2 = "# top\n" + str_v1
+            _check_case(client, td_path, "str_shift", [(str_v1, None), (str_v2, None), (str_v1, None)])
+
+            two_v1 = "def f():\n    return unknown_a\n\ndef g():\n    return unknown_b\n"
+            two_v2 = "def f():\n    return unknown_a\n# between\n\ndef g():\n    return unknown_b\n"
+            two_v3 = "# c1\n# c2\n" + two_v2
+            _check_case(client, td_path, "between_errors", [(two_v1, None), (two_v2, None), (two_v3, None), (two_v1, None)])
+
+            inbody_v1 = "def f():\n    # top\n    return unknown_in\n    # bot\n"
+            inbody_v2 = "def f():\n    # top\n    # extra\n    return unknown_in\n"
+            inbody_v3 = "def f():\n    # top\n    # extra\n    # extra2\n    return unknown_in\n"
+            _check_case(client, td_path, "in_body_trivia", [(inbody_v1, None), (inbody_v2, None), (inbody_v3, None), (inbody_v1, None)])
+        finally:
+            client.shutdown()
+    print("[PASS] test_did_change_trivia_shift_parity (F3 push+pull vs batch)")
+
+
+def test_did_change_horizontal_ws_parity() -> None:
+    """Verify push + pull start/end UTF-16 ranges match batch after mid-line whitespace edits (F3-H)."""
+    checker_bin = REPO_ROOT / "bin" / "mo-check-v4"
+    _assert(checker_bin.is_file(), f"missing checker binary: {checker_bin}")
+
+    def _byte_to_utf16_pos(raw: bytes, byte_off: int) -> tuple[int, int]:
+        clamped = max(0, min(byte_off, len(raw)))
+        line = 0
+        line_start = 0
+        i = 0
+        while i < clamped:
+            b = raw[i]
+            if b == 13:  # '\r'
+                if i + 1 < clamped and raw[i + 1] == 10:
+                    i += 1
+                line += 1
+                line_start = i + 1
+            elif b == 10:  # '\n'
+                line += 1
+                line_start = i + 1
+            i += 1
+        prefix_u16 = len(raw[line_start:clamped].decode("utf-8").encode("utf-16-le")) // 2
+        return (line, prefix_u16)
+
+    def _batch_norm_range(path: Path, text: str) -> list[tuple[int, int, int, int, str, str]]:
+        raw_bytes = text.encode("utf-8")
+        proc = subprocess.run(
+            [str(checker_bin), "--output-format", "json", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        raw = json.loads(proc.stdout)
+        diags = raw.get("diagnostics", raw) if isinstance(raw, dict) else raw
+        out = []
+        for d in diags:
+            sev = str(d.get("severity", "")).lower()
+            sp = d.get("span") or {}
+            sb = int(sp.get("start_byte", 0))
+            eb = int(sp.get("end_byte", sb))
+            if eb > sb:
+                sl, sc = _byte_to_utf16_pos(raw_bytes, sb)
+                el, ec = _byte_to_utf16_pos(raw_bytes, eb)
+            else:
+                sl = max(0, int(sp.get("line", 1)) - 1)
+                sc = max(0, int(sp.get("col", 1)) - 1)
+                el, ec = sl, sc
+            out.append((sl, sc, el, ec, sev, str(d.get("message", ""))))
+        return sorted(out)
+
+    def _lsp_norm_range(items: list[dict]) -> list[tuple[int, int, int, int, str, str]]:
+        sev_map = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+        out = []
+        for d in items:
+            rng = d.get("range") or {}
+            st = rng.get("start") or {}
+            en = rng.get("end") or {}
+            sev = sev_map.get(int(d.get("severity", 0)), str(d.get("severity", "")).lower())
+            out.append(
+                (
+                    int(st.get("line", 0)),
+                    int(st.get("character", 0)),
+                    int(en.get("line", 0)),
+                    int(en.get("character", 0)),
+                    sev,
+                    str(d.get("message", "")),
+                )
+            )
+        return sorted(out)
+
+    def _check_case(
+        client: LspClient,
+        td_path: Path,
+        name: str,
+        versions: list[tuple[str, list[dict] | None]],
+    ) -> None:
+        fp = td_path / f"{name}.mojo"
+        uri = fp.as_uri()
+        prev_rid = None
+        for idx, (text, ranged_changes) in enumerate(versions, start=1):
+            fp.write_text(text, encoding="utf-8", newline="")
+            client.diagnostics.pop(uri, None)
+            if idx == 1:
+                client.notify(
+                    "textDocument/didOpen",
+                    {"textDocument": {"uri": uri, "languageId": "mojo", "version": idx, "text": text}},
+                )
+            else:
+                changes = ranged_changes if ranged_changes is not None else [{"text": text}]
+                client.notify(
+                    "textDocument/didChange",
+                    {"textDocument": {"uri": uri, "version": idx}, "contentChanges": changes},
+                )
+            sync = client.request("$/sync", {}, timeout=15.0)
+            _assert("error" not in sync, f"{name} v{idx} $/sync failed: {sync}")
+            push_items = client.diagnostics.get(uri, [])
+            pull_params: dict = {"textDocument": {"uri": uri}}
+            if prev_rid is not None:
+                pull_params["previousResultId"] = prev_rid
+            pull = client.request("textDocument/diagnostic", pull_params, timeout=15.0)
+            pull_res = pull.get("result") or {}
+            _assert(pull_res.get("kind") == "full", f"{name} v{idx} expected full pull diag, got {pull_res}")
+            prev_rid = pull_res.get("resultId")
+            pull_items = list(pull_res.get("items") or [])
+            bat = _batch_norm_range(fp, text)
+            push_n = _lsp_norm_range(push_items)
+            pull_n = _lsp_norm_range(pull_items)
+            _assert(push_n == bat, f"{name} v{idx} push range != batch:\n  push={push_n}\n  batch={bat}")
+            _assert(pull_n == bat, f"{name} v{idx} pull range != batch:\n  pull={pull_n}\n  batch={bat}")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        client = LspClient("mo-lsp-v4", [str(DEFAULT_V4_BIN)], os.environ.copy(), td_path)
+        try:
+            init = client.initialize(td_path.as_uri(), timeout=25.0)
+            _assert("error" not in init and "_error" not in init, f"init failed: {init}")
+
+            _check_case(
+                client,
+                td_path,
+                "ws_return_roundtrip",
+                [
+                    ("def f() -> Int:\n    return unknown_var_xyz\n", None),
+                    ("def f() -> Int:\n    return    unknown_var_xyz\n", None),
+                    ("def f() -> Int:\n    return unknown_var_xyz\n", None),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_double_tab",
+                [
+                    ("def f() -> Int:\n    return unknown_tab\n", None),
+                    ("def f() -> Int:\n    return\t\tunknown_tab\n", None),
+                    ("def f() -> Int:\n    return unknown_tab\n", None),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_utf8_shift",
+                [
+                    ('def f() -> String:\n    return "café" +   unknown_utf8\n', None),
+                    ('def f() -> String:\n    return "café" +       unknown_utf8\n', None),
+                    ('def f() -> String:\n    return "café" +   unknown_utf8\n', None),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_two_errs",
+                [
+                    ("def f() -> Int:\n    var a = unknown_1 + unknown_2\n    return a\n", None),
+                    ("def f() -> Int:\n    var a =    unknown_1 + unknown_2\n    return a\n", None),
+                    ("def f() -> Int:\n    var a = unknown_1 + unknown_2\n    return a\n", None),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_struct_method",
+                [
+                    ("struct S:\n    def m1(self) -> Int:\n        return unknown_s\n", None),
+                    ("struct S:\n    def m1(self) -> Int:\n        return     unknown_s\n", None),
+                    ("struct S:\n    def m1(self) -> Int:\n        return unknown_s\n", None),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_ranged_insert",
+                [
+                    ("def f() -> Int:\n    var x = unknown_one\n    return x\n", None),
+                    (
+                        "def f() -> Int:\n    var x =     unknown_one\n    return x\n",
+                        [{"range": {"start": {"line": 1, "character": 12}, "end": {"line": 1, "character": 12}}, "text": "    "}],
+                    ),
+                    (
+                        "def f() -> Int:\n    var x = unknown_one\n    return x\n",
+                        [{"range": {"start": {"line": 1, "character": 12}, "end": {"line": 1, "character": 16}}, "text": ""}],
+                    ),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_semicolon",
+                [
+                    ("def f() -> Int:\n    var a = 1; var b = unknown_semi\n    return a + b\n", None),
+                    ("def f() -> Int:\n    var a = 1;     var b = unknown_semi\n    return a + b\n", None),
+                ],
+            )
+            _check_case(
+                client,
+                td_path,
+                "ws_trailing_comment",
+                [
+                    ("def f() -> Int:\n    return unknown_x\n", None),
+                    ("def f() -> Int:\n    return   unknown_x  # trailing\n", None),
+                    ("def f() -> Int:\n    return   unknown_x  # trailing 2\n", None),
+                ],
+            )
+        finally:
+            client.shutdown()
+    print("[PASS] test_did_change_horizontal_ws_parity (F3-H push+pull start/end ranges vs batch)")
+
+
 def main() -> int:
     test_workspace_parity()
+    test_did_change_trivia_shift_parity()
+    test_did_change_horizontal_ws_parity()
     test_diff_harness()
     test_live_burst_latency()
     return 0

@@ -627,6 +627,7 @@ struct _StubSlot(Copyable, Movable):
 struct _StubSnapshot(Copyable, Movable):
     var slots: List[_StubSlot]
     var root_handles: List[GreenHandle]
+    var root_line_ranges: List[Tuple[UInt32, UInt32]]
     var container_offsets: Dict[Int, UInt32]
     var container_ranges: Dict[Int, Tuple[UInt32, UInt32]]
     var skeleton_hash: UInt64
@@ -636,6 +637,7 @@ struct _StubSnapshot(Copyable, Movable):
     def __init__(out self):
         self.slots = List[_StubSlot]()
         self.root_handles = List[GreenHandle]()
+        self.root_line_ranges = List[Tuple[UInt32, UInt32]]()
         self.container_offsets = Dict[Int, UInt32]()
         self.container_ranges = Dict[Int, Tuple[UInt32, UInt32]]()
         self.skeleton_hash = FNV1A_64_OFFSET_BASIS
@@ -645,6 +647,7 @@ struct _StubSnapshot(Copyable, Movable):
     def __init__(out self, *, copy: Self):
         self.slots = copy.slots.copy()
         self.root_handles = copy.root_handles.copy()
+        self.root_line_ranges = copy.root_line_ranges.copy()
         self.container_offsets = copy.container_offsets.copy()
         self.container_ranges = copy.container_ranges.copy()
         self.skeleton_hash = copy.skeleton_hash
@@ -863,6 +866,10 @@ def _collect_stub_snapshot(
                 off = end_off
                 continue
             snap.root_handles.append(ch)
+            var r_sline = line_index.line_col_0based(off)[0]
+            var r_ebyte = end_off - UInt32(1) if end_off > off else off
+            var r_eline = line_index.line_col_0based(r_ebyte)[0]
+            snap.root_line_ranges.append((r_sline, r_eline))
             _hash_u32_mix(skel, UInt32(ck.value))
             if ck == SyntaxKind.DECL_FUNC:
                 _inspect_fn_node(
@@ -932,6 +939,10 @@ def _collect_stub_snapshot(
             logical_idx += 1
         elif not _is_blank_span(bs, Int(off), Int(end_off)):
             snap.root_handles.append(ch)
+            var r_sline = line_index.line_col_0based(off)[0]
+            var r_ebyte = end_off - UInt32(1) if end_off > off else off
+            var r_eline = line_index.line_col_0based(r_ebyte)[0]
+            snap.root_line_ranges.append((r_sline, r_eline))
             skel = fnv1a_64_extend(skel, bs[Int(off) : Int(end_off)])
             logical_idx += 1
         off = end_off
@@ -990,6 +1001,10 @@ def _collect_stub_snapshot_same_lineage(
                 return (False, snap^, changed^)
             var old_ch = prev.root_handles[logical_idx]
             snap.root_handles.append(ch)
+            var r_sline = line_index.line_col_0based(off)[0]
+            var r_ebyte = end_off - UInt32(1) if end_off > off else off
+            var r_eline = line_index.line_col_0based(r_ebyte)[0]
+            snap.root_line_ranges.append((r_sline, r_eline))
             if ch == old_ch:
                 # Identical immutable subtree handle: copy slot metadata with shifted offsets/lines.
                 if ck == SyntaxKind.DECL_FUNC:
@@ -1190,6 +1205,10 @@ def _collect_stub_snapshot_same_lineage(
             if ch != prev.root_handles[logical_idx]:
                 return (False, snap^, changed^)
             snap.root_handles.append(ch)
+            var r_sline = line_index.line_col_0based(off)[0]
+            var r_ebyte = end_off - UInt32(1) if end_off > off else off
+            var r_eline = line_index.line_col_0based(r_ebyte)[0]
+            snap.root_line_ranges.append((r_sline, r_eline))
             logical_idx += 1
         off = end_off
 
@@ -1201,44 +1220,89 @@ def _collect_stub_snapshot_same_lineage(
     return (True, snap^, changed^)
 
 
+def _advance_line_col(text: String, mut cur_line: Int, mut cur_col: Int):
+    var bs = text.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        var b = bs[i]
+        if b == UInt8(13):  # '\r'
+            if i + 1 < n and bs[i + 1] == UInt8(10):
+                i += 1
+            cur_line += 1
+            cur_col = 0
+        elif b == UInt8(10):  # '\n'
+            cur_line += 1
+            cur_col = 0
+        else:
+            cur_col += 1
+        i += 1
+
+
 def _lex_nontrivia_sig(
     bs: ImmSpan[UInt8, _], start: Int, end: Int
-) -> Tuple[Bool, List[UInt16], List[String], List[Int]]:
-    """Return `(ok, token_kinds, token_texts, line_indents)` for a function BLOCK."""
+) -> Tuple[Bool, List[UInt16], List[String], List[Int], List[Int], List[Int]]:
+    """Return `(ok, token_kinds, token_texts, line_indents, token_lines, token_cols)` for a function BLOCK."""
     var arena = GreenArena()
     var out = List[GreenHandle]()
     var diags = List[SyntaxDiagnostic]()
     tokenize_range(arena, bs, start, end, out, diags, 0, False)
     if len(diags) > 0:
-        return (False, List[UInt16](), List[String](), List[Int]())
+        return (
+            False,
+            List[UInt16](),
+            List[String](),
+            List[Int](),
+            List[Int](),
+            List[Int](),
+        )
     var kinds = List[UInt16]()
     var texts = List[String]()
     var indents = List[Int]()
+    var lines = List[Int]()
+    var cols = List[Int]()
     var cur_indent = 0
+    var cur_line = 0
+    var cur_col = 0
     var at_line_start = True
     for i in range(len(out)):
         var h = out[i]
         var td = arena.token_data(h)
         var k = SyntaxKind(td.kind)
         if k == SyntaxKind.ERROR or k == SyntaxKind.MISSING:
-            return (False, List[UInt16](), List[String](), List[Int]())
+            return (
+                False,
+                List[UInt16](),
+                List[String](),
+                List[Int](),
+                List[Int](),
+                List[Int](),
+            )
         if k == SyntaxKind.TOK_NEWLINE:
             cur_indent = 0
+            cur_line += 1
+            cur_col = 0
             at_line_start = True
             continue
         if k == SyntaxKind.TOK_WS:
             if at_line_start:
                 cur_indent += Int(td.text_len)
+            cur_col += Int(td.text_len)
             continue
         if k == SyntaxKind.TOK_COMMENT:
             at_line_start = False
+            cur_col += Int(td.text_len)
             continue
         if at_line_start:
             indents.append(cur_indent)
             at_line_start = False
+        var tok_text = arena.token_text(h)
         kinds.append(td.kind)
-        texts.append(arena.token_text(h))
-    return (True, kinds^, texts^, indents^)
+        lines.append(cur_line)
+        cols.append(cur_col)
+        _advance_line_col(tok_text, cur_line, cur_col)
+        texts.append(tok_text^)
+    return (True, kinds^, texts^, indents^, lines^, cols^)
 
 
 def _is_trivia_only_slot_change(
@@ -1276,7 +1340,12 @@ def _is_trivia_only_slot_change(
     if len(o_sig[1]) != len(n_sig[1]) or len(o_sig[3]) != len(n_sig[3]):
         return False
     for i in range(len(o_sig[1])):
-        if o_sig[1][i] != n_sig[1][i] or o_sig[2][i] != n_sig[2][i]:
+        if (
+            o_sig[1][i] != n_sig[1][i]
+            or o_sig[2][i] != n_sig[2][i]
+            or o_sig[4][i] != n_sig[4][i]
+            or o_sig[5][i] != n_sig[5][i]
+        ):
             return False
     for i in range(len(o_sig[3])):
         if o_sig[3][i] != n_sig[3][i]:
@@ -1417,6 +1486,57 @@ def _collect_syntax_lsp_diags(
             )
         )
     return out^
+
+
+def _exclude_syntax_diags(
+    sem_diags: List[LspDiagnostic], syn_diags: List[LspDiagnostic]
+) -> List[LspDiagnostic]:
+    """Drop syntax diagnostics already produced by `_collect_syntax_lsp_diags`.
+
+    Keeping syntax diagnostics out of cached slot/`other` buckets prevents
+    stale unshifted syntax entries from duplicating fresh syntax diagnostics
+    after trivia line shifts.
+    """
+    if len(syn_diags) == 0:
+        return sem_diags.copy()
+    var out = List[LspDiagnostic](capacity=len(sem_diags))
+    for i in range(len(sem_diags)):
+        ref d = sem_diags[i]
+        var is_syn = False
+        for j in range(len(syn_diags)):
+            ref s = syn_diags[j]
+            if (
+                d.range.start.line == s.range.start.line
+                and d.severity.code == s.severity.code
+                and d.code == s.code
+                and d.message == s.message
+            ):
+                is_syn = True
+                break
+        if not is_syn:
+            out.append(d.copy())
+    return out^
+
+
+def _try_shift_other_diag_delta(
+    old_snap: _StubSnapshot,
+    new_snap: _StubSnapshot,
+    dline: UInt32,
+) -> Tuple[Bool, Int64]:
+    """Return `(ok, line_delta)` for a cached `other` diagnostic on `dline`."""
+    if (
+        len(old_snap.root_line_ranges) != len(new_snap.root_line_ranges)
+        or len(old_snap.root_line_ranges) != len(old_snap.root_handles)
+    ):
+        return (False, Int64(0))
+    for li in range(len(old_snap.root_line_ranges)):
+        var orng = old_snap.root_line_ranges[li]
+        if dline >= orng[0] and dline <= orng[1]:
+            var nrng = new_snap.root_line_ranges[li]
+            if (orng[1] - orng[0]) != (nrng[1] - nrng[0]):
+                return (False, Int64(0))
+            return (True, Int64(nrng[0]) - Int64(orng[0]))
+    return (False, Int64(0))
 
 
 def _append_diag_if_not_dup_line_msg(
@@ -1622,6 +1742,7 @@ struct _FileDiagSession(Deinitable, not Movable):
     var last_slot_match_diags: List[List[LspDiagnostic]]
     var last_other_diags: List[LspDiagnostic]
     var last_all_diags: List[LspDiagnostic]
+    var has_cross_file_diags: Bool
     var last_sem_snapshot: LspSemanticSnapshot
     var sem_snapshot_gen: UInt64
     var edit_count: Int
@@ -1662,6 +1783,7 @@ struct _FileDiagSession(Deinitable, not Movable):
         self.last_slot_match_diags = List[List[LspDiagnostic]]()
         self.last_other_diags = List[LspDiagnostic]()
         self.last_all_diags = List[LspDiagnostic]()
+        self.has_cross_file_diags = False
         self.last_sem_snapshot = LspSemanticSnapshot()
         self.sem_snapshot_gen = UInt64(0)
         self.edit_count = 0
@@ -1715,11 +1837,23 @@ struct _FileDiagSession(Deinitable, not Movable):
             ref rec = fres_diags[order[oi]]
             if rec.severity == Severity.NOTE or rec.code == "E_EMPTY_MATCH":
                 continue
+            var same_file = (
+                rec.span.file_path.byte_length() == 0
+                or rec.span.file_path == self.file_path
+            )
             var rng: LspRange
-            if rec.span.end_byte > rec.span.start_byte:
+            if same_file and rec.span.end_byte > rec.span.start_byte:
                 rng = line_index.utf16_range(
                     text, rec.span.start_byte, rec.span.end_byte
                 )
+            elif (
+                same_file
+                and rec.span.line <= UInt32(1)
+                and rec.span.col <= UInt32(1)
+                and rec.span.start_byte > UInt32(0)
+            ):
+                var pos = line_index.utf16_pos(text, rec.span.start_byte)
+                rng = LspRange(pos, pos)
             else:
                 var ln = (
                     rec.span.line - UInt32(1)
@@ -1749,6 +1883,79 @@ struct _FileDiagSession(Deinitable, not Movable):
                 )
             )
         return out^
+
+    def _records_have_cross_file_diag(
+        self, fres_diags: List[Diagnostic], order: List[Int]
+    ) -> Bool:
+        for oi in range(len(order)):
+            ref rec = fres_diags[order[oi]]
+            if rec.severity == Severity.NOTE or rec.code == "E_EMPTY_MATCH":
+                continue
+            if (
+                rec.span.file_path.byte_length() > 0
+                and rec.span.file_path != self.file_path
+            ):
+                return True
+        return False
+
+    def _try_shift_cached_diags(mut self, new_snap: _StubSnapshot) -> Bool:
+        """Shift cached slot, match, and `other` diagnostics to match `new_snap`.
+
+        Returns `False` if any diagnostic cannot be shifted unambiguously so
+        the caller falls through to a full check instead of serving stale lines.
+        """
+        if self.has_cross_file_diags:
+            return False
+        if (
+            len(self.last_snapshot.slots) != len(new_snap.slots)
+            or len(self.last_slot_diags) != len(new_snap.slots)
+            or len(self.last_slot_match_diags) != len(new_snap.slots)
+        ):
+            return False
+        var slot_deltas = List[Int64](capacity=len(new_snap.slots))
+        for si in range(len(new_snap.slots)):
+            ref old_s = self.last_snapshot.slots[si]
+            ref new_s = new_snap.slots[si]
+            var has_diags = (
+                len(self.last_slot_diags[si]) > 0
+                or len(self.last_slot_match_diags[si]) > 0
+            )
+            if has_diags:
+                if (old_s.end_line - old_s.start_line) != (
+                    new_s.end_line - new_s.start_line
+                ):
+                    return False
+                for di in range(len(self.last_slot_diags[si])):
+                    var ln = self.last_slot_diags[si][di].range.start.line
+                    if ln < old_s.start_line or ln > old_s.end_line:
+                        return False
+                for mi in range(len(self.last_slot_match_diags[si])):
+                    var ln = self.last_slot_match_diags[si][mi].range.start.line
+                    if ln < old_s.start_line or ln > old_s.end_line:
+                        return False
+            slot_deltas.append(
+                Int64(new_s.start_line) - Int64(old_s.start_line)
+            )
+        var new_other = List[LspDiagnostic](capacity=len(self.last_other_diags))
+        for oi in range(len(self.last_other_diags)):
+            var d = self.last_other_diags[oi].copy()
+            var sr = _try_shift_other_diag_delta(
+                self.last_snapshot, new_snap, d.range.start.line
+            )
+            if not sr[0]:
+                return False
+            if sr[1] != 0:
+                _shift_diag_lines(d, sr[1])
+            new_other.append(d^)
+        for si in range(len(new_snap.slots)):
+            var delta = slot_deltas[si]
+            if delta != 0:
+                for di in range(len(self.last_slot_diags[si])):
+                    _shift_diag_lines(self.last_slot_diags[si][di], delta)
+                for mi in range(len(self.last_slot_match_diags[si])):
+                    _shift_diag_lines(self.last_slot_match_diags[si][mi], delta)
+        self.last_other_diags = new_other^
+        return True
 
     def _capture_tables_metadata(
         mut self, snap: _StubSnapshot, arena_lineage_id: UInt64
@@ -1988,6 +2195,10 @@ struct _FileDiagSession(Deinitable, not Movable):
         var sem_diags = self._convert_records(
             fres.diags.records, order, text, line_index
         )
+        var syn_diags = _collect_syntax_lsp_diags(
+            self.file_path, tree, text, line_index
+        )
+        var non_syn_sem_diags = _exclude_syntax_diags(sem_diags, syn_diags)
         var match_diags = phase_a_match_diags.copy()
         var tail_mdiags = _collect_match_diags_slice(
             self.file_path,
@@ -2003,7 +2214,10 @@ struct _FileDiagSession(Deinitable, not Movable):
         for mi in range(len(tail_mdiags)):
             match_diags.append(tail_mdiags[mi].copy())
         var full_snap = _collect_stub_snapshot(tree, text, line_index)
-        self._partition_diags(full_snap, sem_diags, match_diags)
+        self._partition_diags(full_snap, non_syn_sem_diags, match_diags)
+        self.has_cross_file_diags = self._records_have_cross_file_diag(
+            fres.diags.records, order
+        )
         self._capture_tables_metadata(full_snap, arena_lineage_id)
         self.last_sem_snapshot = _extract_lsp_semantic_snapshot(tp[], rev)
         self.sem_snapshot_gen += UInt64(1)
@@ -2089,25 +2303,7 @@ struct _FileDiagSession(Deinitable, not Movable):
                     changed.append(si)
 
         if can_incremental and len(changed) == 0:
-            var merged = self._merge_cached_with_syntax_diags(
-                tree, text, line_index
-            )
-            self.last_all_diags = merged.copy()
-            self.last_text = text
-            self.last_snapshot = new_snap^
-            return (
-                True,
-                build_diagnostics_result(self.file_path, text, merged),
-            )
-
-        if can_incremental and len(changed) == 1:
-            var ci = changed[0]
-            if _is_trivia_only_slot_change(
-                self.last_text,
-                self.last_snapshot.slots[ci],
-                text,
-                new_snap.slots[ci],
-            ):
+            if self._try_shift_cached_diags(new_snap):
                 var merged = self._merge_cached_with_syntax_diags(
                     tree, text, line_index
                 )
@@ -2118,6 +2314,27 @@ struct _FileDiagSession(Deinitable, not Movable):
                     True,
                     build_diagnostics_result(self.file_path, text, merged),
                 )
+
+        if can_incremental and len(changed) == 1:
+            var ci = changed[0]
+            if _is_trivia_only_slot_change(
+                self.last_text,
+                self.last_snapshot.slots[ci],
+                text,
+                new_snap.slots[ci],
+            ):
+                if self._try_shift_cached_diags(new_snap):
+                    var merged = self._merge_cached_with_syntax_diags(
+                        tree, text, line_index
+                    )
+                    self.last_all_diags = merged.copy()
+                    self.last_text = text
+                    self.last_snapshot = new_snap^
+                    return (
+                        True,
+                        build_diagnostics_result(self.file_path, text, merged),
+                    )
+                can_incremental = False
 
         if (
             can_incremental
@@ -2185,7 +2402,7 @@ struct _FileDiagSession(Deinitable, not Movable):
                         offsets_match = False
                         break
 
-            if offsets_match:
+            if offsets_match and not self.has_cross_file_diags:
                 var tp = self._tables_ptr.value()
                 self._clear_engine_diags()
                 if self.working_dir.byte_length() > 0:
@@ -2245,60 +2462,8 @@ struct _FileDiagSession(Deinitable, not Movable):
                         else:
                             fresh_container_other.append(d.copy())
 
-                # Run `collect_match_diagnostics` ONLY on the changed slot slice(s).
-                for i in range(len(changed)):
-                    var si = changed[i]
-                    ref sl = new_snap.slots[si]
-                    var sl_start_b = (
-                        line_index.line_starts[Int(sl.start_line)]
-                        if Int(sl.start_line) < len(line_index.line_starts)
-                        else sl.item_start_byte
-                    )
-                    if sl_start_b > sl.item_start_byte:
-                        sl_start_b = sl.item_start_byte
-                    var sl_mdiags = _collect_match_diags_slice(
-                        self.file_path,
-                        text,
-                        line_index,
-                        tree,
-                        item_tree,
-                        interner,
-                        sl_start_b,
-                        sl.item_end_byte,
-                        sl.start_line,
-                    )
-                    self.last_slot_match_diags[si] = sl_mdiags^
-
-                # Replace refreshed semantic slots and shift unaffected cached diags.
-                for si in range(len(new_snap.slots)):
-                    if is_refresh_slot[si]:
-                        self.last_slot_diags[si] = fresh_slot_diags[si].copy()
-                    else:
-                        var delta = Int64(
-                            new_snap.slots[si].start_line
-                        ) - Int64(self.last_snapshot.slots[si].start_line)
-                        if delta != 0:
-                            for di in range(len(self.last_slot_diags[si])):
-                                _shift_diag_lines(
-                                    self.last_slot_diags[si][di], delta
-                                )
-                            for mi in range(len(self.last_slot_match_diags[si])):
-                                _shift_diag_lines(
-                                    self.last_slot_match_diags[si][mi], delta
-                                )
-                    if not is_ch_slot[si] and is_refresh_slot[si]:
-                        # Unchanged sibling method inside a refreshed container:
-                        # keep its cached match diags shifted to its new line.
-                        var delta = Int64(
-                            new_snap.slots[si].start_line
-                        ) - Int64(self.last_snapshot.slots[si].start_line)
-                        if delta != 0:
-                            for mi in range(len(self.last_slot_match_diags[si])):
-                                _shift_diag_lines(
-                                    self.last_slot_match_diags[si][mi], delta
-                                )
-
                 var kept_other = List[LspDiagnostic]()
+                var other_shift_ok = True
                 for oi in range(len(self.last_other_diags)):
                     var d = self.last_other_diags[oi].copy()
                     var dline = d.range.start.line
@@ -2313,39 +2478,90 @@ struct _FileDiagSession(Deinitable, not Movable):
                                 break
                     if in_refreshed_container:
                         continue
-                    var delta: Int64 = 0
-                    var found_after = False
-                    for si in range(len(self.last_snapshot.slots)):
-                        if self.last_snapshot.slots[si].start_line > dline:
-                            delta = Int64(
+                    var sr = _try_shift_other_diag_delta(
+                        self.last_snapshot, new_snap, dline
+                    )
+                    if not sr[0]:
+                        other_shift_ok = False
+                        break
+                    if sr[1] != 0:
+                        _shift_diag_lines(d, sr[1])
+                    kept_other.append(d^)
+
+                if other_shift_ok:
+                    for fi in range(len(fresh_container_other)):
+                        kept_other.append(fresh_container_other[fi].copy())
+
+                    # Run `collect_match_diagnostics` ONLY on the changed slot slice(s).
+                    for i in range(len(changed)):
+                        var si = changed[i]
+                        ref sl = new_snap.slots[si]
+                        var sl_start_b = (
+                            line_index.line_starts[Int(sl.start_line)]
+                            if Int(sl.start_line) < len(line_index.line_starts)
+                            else sl.item_start_byte
+                        )
+                        if sl_start_b > sl.item_start_byte:
+                            sl_start_b = sl.item_start_byte
+                        var sl_mdiags = _collect_match_diags_slice(
+                            self.file_path,
+                            text,
+                            line_index,
+                            tree,
+                            item_tree,
+                            interner,
+                            sl_start_b,
+                            sl.item_end_byte,
+                            sl.start_line,
+                        )
+                        self.last_slot_match_diags[si] = sl_mdiags^
+
+                    # Replace refreshed semantic slots and shift unaffected cached diags.
+                    for si in range(len(new_snap.slots)):
+                        if is_refresh_slot[si]:
+                            self.last_slot_diags[si] = fresh_slot_diags[si].copy()
+                        else:
+                            var delta = Int64(
                                 new_snap.slots[si].start_line
                             ) - Int64(self.last_snapshot.slots[si].start_line)
-                            found_after = True
-                            break
-                    if not found_after and len(self.last_snapshot.slots) > 0:
-                        var last_i = len(self.last_snapshot.slots) - 1
-                        if self.last_snapshot.slots[last_i].end_line < dline:
-                            delta = Int64(
-                                new_snap.slots[last_i].end_line
-                            ) - Int64(self.last_snapshot.slots[last_i].end_line)
-                    if delta != 0:
-                        _shift_diag_lines(d, delta)
-                    kept_other.append(d^)
-                for fi in range(len(fresh_container_other)):
-                    kept_other.append(fresh_container_other[fi].copy())
-                self.last_other_diags = kept_other^
+                            if delta != 0:
+                                for di in range(len(self.last_slot_diags[si])):
+                                    _shift_diag_lines(
+                                        self.last_slot_diags[si][di], delta
+                                    )
+                                for mi in range(
+                                    len(self.last_slot_match_diags[si])
+                                ):
+                                    _shift_diag_lines(
+                                        self.last_slot_match_diags[si][mi], delta
+                                    )
+                        if not is_ch_slot[si] and is_refresh_slot[si]:
+                            # Unchanged sibling method inside a refreshed container:
+                            # keep its cached match diags shifted to its new line.
+                            var delta = Int64(
+                                new_snap.slots[si].start_line
+                            ) - Int64(self.last_snapshot.slots[si].start_line)
+                            if delta != 0:
+                                for mi in range(
+                                    len(self.last_slot_match_diags[si])
+                                ):
+                                    _shift_diag_lines(
+                                        self.last_slot_match_diags[si][mi], delta
+                                    )
 
-                var merged = self._merge_cached_with_syntax_diags(
-                    tree, text, line_index
-                )
-                self.last_all_diags = merged.copy()
-                self.last_text = text
-                self.last_snapshot = new_snap^
-                self.edit_count += 1
-                return (
-                    True,
-                    build_diagnostics_result(self.file_path, text, merged),
-                )
+                    self.last_other_diags = kept_other^
+
+                    var merged = self._merge_cached_with_syntax_diags(
+                        tree, text, line_index
+                    )
+                    self.last_all_diags = merged.copy()
+                    self.last_text = text
+                    self.last_snapshot = new_snap^
+                    self.edit_count += 1
+                    return (
+                        True,
+                        build_diagnostics_result(self.file_path, text, merged),
+                    )
 
         # Full isolated check (fresh CheckerEngine prevents cross-edit/header drift).
         if self.imports_warm or self.edit_count > 0:
@@ -2407,11 +2623,18 @@ struct _FileDiagSession(Deinitable, not Movable):
         var sem_diags = self._convert_records(
             fres.diags.records, order, text, line_index
         )
+        var syn_diags = _collect_syntax_lsp_diags(
+            self.file_path, full_tree, text, line_index
+        )
+        var non_syn_sem_diags = _exclude_syntax_diags(sem_diags, syn_diags)
         var match_diags = collect_match_diagnostics(
             self.file_path, text, line_index, full_tree, full_items, full_int
         )
         var full_snap = _collect_stub_snapshot(full_tree, text, line_index)
-        self._partition_diags(full_snap, sem_diags, match_diags)
+        self._partition_diags(full_snap, non_syn_sem_diags, match_diags)
+        self.has_cross_file_diags = self._records_have_cross_file_diag(
+            fres.diags.records, order
+        )
         self._capture_tables_metadata(full_snap, arena_lineage_id)
         self.last_sem_snapshot = _extract_lsp_semantic_snapshot(tp[], rev)
         self.sem_snapshot_gen += UInt64(1)

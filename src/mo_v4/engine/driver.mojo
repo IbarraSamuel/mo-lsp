@@ -712,6 +712,41 @@ def _reset_resolver_for_file(mut ctx: ResolverContext, cancel: CancelToken):
     ctx.set_cancel_token(cancel)
 
 
+def _append_resolver_diag(
+    var d_in: Diagnostic,
+    mut out: FileDiagnostics,
+    file_path: String = "",
+    line_idx_opt: Optional[FileLineIndex] = None,
+):
+    """Normalize span line/col and replace `unresolved-import` with `E_UNRESOLVED_IMPORT`."""
+    var d = d_in^
+    if (
+        line_idx_opt
+        and d.span.file_path == file_path
+        and d.span.line <= UInt32(1)
+        and d.span.col <= UInt32(1)
+        and d.span.start_byte > UInt32(0)
+    ):
+        var lc = line_idx_opt.value().line_col(d.span.start_byte)
+        d.span.line = lc[0]
+        d.span.col = lc[1]
+    if d.code == "E_UNRESOLVED_IMPORT":
+        var replaced = False
+        for ei in range(len(out.diags.records)):
+            ref prev = out.diags.records[ei]
+            if (
+                prev.code == "unresolved-import"
+                and prev.span.file_path == d.span.file_path
+                and prev.span.start_byte == d.span.start_byte
+            ):
+                out.diags.records[ei] = d.copy()
+                replaced = True
+                break
+        if replaced:
+            return
+    _ = out.diags.emit(d^)
+
+
 def _drain_resolver_diags(
     mut ctx: ResolverContext,
     mut out: FileDiagnostics,
@@ -720,32 +755,9 @@ def _drain_resolver_diags(
 ):
     """Copy diagnostics emitted for the current file and clear the resolver buffer."""
     for di in range(len(ctx.db.diagnostics.records)):
-        var d = ctx.db.diagnostics.records[di].copy()
-        if (
-            line_idx_opt
-            and d.span.file_path == file_path
-            and d.span.line <= UInt32(1)
-            and d.span.col <= UInt32(1)
-            and d.span.start_byte > UInt32(0)
-        ):
-            var lc = line_idx_opt.value().line_col(d.span.start_byte)
-            d.span.line = lc[0]
-            d.span.col = lc[1]
-        if d.code == "E_UNRESOLVED_IMPORT":
-            var replaced = False
-            for ei in range(len(out.diags.records)):
-                ref prev = out.diags.records[ei]
-                if (
-                    prev.code == "unresolved-import"
-                    and prev.span.file_path == d.span.file_path
-                    and prev.span.start_byte == d.span.start_byte
-                ):
-                    out.diags.records[ei] = d.copy()
-                    replaced = True
-                    break
-            if replaced:
-                continue
-        _ = out.diags.emit(d^)
+        _append_resolver_diag(
+            ctx.db.diagnostics.records[di].copy(), out, file_path, line_idx_opt
+        )
     ctx.db.diagnostics.records.clear()
 
 
@@ -1023,12 +1035,11 @@ def _emit_syntax_diags(
     ref syntax_diags = tree.diagnostics[]
     for i in range(len(syntax_diags)):
         ref sd = syntax_diags[i]
-        var line = sd.line
-        var col = sd.col
-        if line == UInt32(0) or col == UInt32(0):
-            var lc = line_idx.line_col(sd.start_byte)
-            line = lc[0]
-            col = lc[1]
+        # `SyntaxDiagnostic.line/col` may be 0-based and chunk-relative; always
+        # derive 1-based `(line, col)` from the authoritative byte offset.
+        var lc = line_idx.line_col(sd.start_byte)
+        var line = lc[0]
+        var col = lc[1]
         var span = TextSpan(file_path, sd.start_byte, sd.end_byte, line, col)
         var notes = List[DiagNote]()
         if sd.code == "E_EXPR_TOO_DEEP":
@@ -2282,15 +2293,18 @@ struct CheckerEngine(Deinitable, not Movable):
         if changed_wd:
             self.resolver.set_working_dir(prev_wd)
 
+        var line_idx_opt = Optional(line_index.copy())
         if not is_filtered:
             _check_duplicate_defines(self.config.defines, resolved_path, out)
             if case .some(ref p1_diags) = self._pass1_resolve_diags.find(
                 file_id
             ):
                 for p1i in range(len(p1_diags)):
-                    _ = out.diags.emit(p1_diags[p1i].copy())
+                    _append_resolver_diag(
+                        p1_diags[p1i].copy(), out, resolved_path, line_idx_opt
+                    )
         _drain_resolver_diags(
-            self.resolver, out, resolved_path, Optional(line_index.copy())
+            self.resolver, out, resolved_path, line_idx_opt
         )
         self.resolver.set_cancel_token(CancelToken.none())
 
