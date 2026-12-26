@@ -2,6 +2,7 @@
 
 from std.collections import ImmSpan, List, Optional, Span
 from std.memory import unsafe_memmove
+from std.sys import stderr
 
 from mo_v4.lsp.json import bytes_to_lossy_utf8, write_decimal_u64_bytes
 from perno import (
@@ -20,6 +21,19 @@ comptime MAX_LSP_CONTENT_LENGTH: Int = 64 * 1024 * 1024
 comptime MAX_LSP_HEADER_BYTES: Int = 16 * 1024
 comptime DEFAULT_READ_CHUNK_SIZE: Int = 8192
 comptime DEFAULT_TRANSPORT_CHANNEL_CAP: Int = 64
+
+
+@inline(.never)
+def _log_transport_err(context: StaticString, detail: String):
+    print(
+        "[mo-lsp-v4] level=error method=transport.",
+        context,
+        " id=- detail=",
+        detail,
+        sep="",
+        file=stderr,
+        flush=True,
+    )
 
 
 enum TransportStatus(Equatable, Hashable, ImplicitlyCopyable, Writable):
@@ -412,7 +426,14 @@ struct AsyncFrameReader[S: AsyncRead & Movable & Deinitable](Movable):
                 try:
                     io.async_op(ch.send(TransportReadResult.err_msg(emsg)))
                 except send_err:
-                    _ = send_err
+                    if (
+                        send_err != IoError.EOF
+                        and send_err != IoError.STOPPED
+                        and send_err != IoError.PIPE
+                    ):
+                        _log_transport_err(
+                            "pump_to_channel.send_err", String(send_err)
+                        )
                 break
             var is_eof = msg.status == TransportStatus.eof
             if is_eof:
@@ -421,7 +442,14 @@ struct AsyncFrameReader[S: AsyncRead & Movable & Deinitable](Movable):
             try:
                 io.async_op(ch.send(msg^))
             except send_err:
-                _ = send_err
+                if (
+                    send_err != IoError.EOF
+                    and send_err != IoError.STOPPED
+                    and send_err != IoError.PIPE
+                ):
+                    _log_transport_err(
+                        "pump_to_channel.send", String(send_err)
+                    )
                 break
             if is_err:
                 break
@@ -484,6 +512,10 @@ struct AsyncFrameWriter[S: AsyncWrite & Movable & Deinitable](Movable):
             except recv_err:
                 if recv_err == IoError.EOF or recv_err == IoError.STOPPED:
                     break
+                if recv_err != IoError.PIPE:
+                    _log_transport_err(
+                        "drain_from_channel.recv", String(recv_err)
+                    )
                 break
             if msg.status == TransportStatus.eof:
                 break
@@ -492,7 +524,14 @@ struct AsyncFrameWriter[S: AsyncWrite & Movable & Deinitable](Movable):
             try:
                 self.write_message(io, msg.payload)
             except write_err:
-                _ = write_err
+                if (
+                    write_err != IoError.EOF
+                    and write_err != IoError.STOPPED
+                    and write_err != IoError.PIPE
+                ):
+                    _log_transport_err(
+                        "drain_from_channel.write", String(write_err)
+                    )
                 break
 
     def into_inner(deinit self) -> Self.S:

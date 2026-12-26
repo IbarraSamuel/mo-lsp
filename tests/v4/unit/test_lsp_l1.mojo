@@ -33,10 +33,13 @@ from mo_v4.lsp import (
     SemanticTokensCache,
     WheelDebouncer,
     collect_file_workspace_symbols,
+    compute_definition_l1,
     compute_definition_local,
     compute_document_symbols,
     compute_folding_ranges,
+    compute_hover_l1,
     compute_hover_local,
+    compute_lsp_module_name,
     compute_selection_ranges,
     compute_workspace_symbols,
     sim_run_cancel_race,
@@ -422,6 +425,111 @@ def test_pull_diagnostics_and_server_lifecycle() raises:
     assert_equal(srv.exit_code, 0)
 
 
+def test_sync_returns_null_and_module_name() raises:
+    var roots = List[String]()
+    roots.append(String("/ws"))
+    roots.append(String("/ws/src"))
+    assert_equal(
+        compute_lsp_module_name(String("/ws/src/pkg/sub.mojo"), roots),
+        String("pkg.sub"),
+    )
+    assert_equal(
+        compute_lsp_module_name(String("/ws/src/pkg/__init__.mojo"), roots),
+        String("pkg"),
+    )
+    assert_equal(
+        compute_lsp_module_name(String("/ws/src/fire.🔥"), roots),
+        String("fire"),
+    )
+
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var sync_resp = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":99,"method":"$/sync","params":{}}')
+    )
+    assert_equal(len(sync_resp), 1, "expected 1 response for $/sync")
+    assert_true(_contains(sync_resp[0], String('"result":null')), sync_resp[0])
+    assert_false(_contains(sync_resp[0], String("-32601")), sync_resp[0])
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":100,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
+def test_hover_def_qualifier_and_overload() raises:
+    var loaded = load_or_build_base_image()
+    var bimg = loaded.image
+    var src = String(
+        "struct Widget:\n"
+        "    def compute(self) -> String:\n"
+        "        return \"widget\"\n"
+        "\n"
+        "def compute() -> Int:\n"
+        "    return 99\n"
+        "\n"
+        "def pick(x: Int) -> Int:\n"
+        "    return x\n"
+        "\n"
+        "def pick(x: String) -> String:\n"
+        "    return x\n"
+        "\n"
+        "def caller(w: Widget):\n"
+        "    _ = w.compute()\n"
+        "    _ = pick(\"hi\")\n"
+        "    _ = compute()\n"
+    )
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = not Bool(bimg)
+    var srv = LspServerV4(cfg^, base_image_override=bimg)
+    var uri = String("file:///tmp/qual_ov.mojo")
+    var fid = srv.rctx.open_overlay(String("/tmp/qual_ov.mojo"), src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(fid, tree, interner)
+    var li = FileLineIndex(src)
+
+    # `w.compute()` (line 14, col 10) must NOT be shadowed by top-level `def compute() -> Int`.
+    var hov_w = compute_hover_l1(
+        uri, String("/tmp/qual_ov.mojo"), tree, itree, interner, src, li,
+        LspPosition(UInt32(14), UInt32(10)), bimg, srv.rctx, String("qual_ov")
+    )
+    assert_true(Bool(hov_w), "expected hover for w.compute")
+    assert_true(_contains(hov_w.value().contents, String("String")), hov_w.value().contents)
+    assert_false(_contains(hov_w.value().contents, String("-> Int")), hov_w.value().contents)
+
+    var def_w = compute_definition_l1(
+        uri, tree, itree, interner, src, li,
+        LspPosition(UInt32(14), UInt32(10)), bimg, srv.rctx, String("qual_ov")
+    )
+    assert_true(Bool(def_w), "expected definition for w.compute")
+    assert_equal(def_w.value().location.value().range.start.line, UInt32(1))
+
+    # Bare `compute()` (line 16, col 8) resolves to top-level `def compute()` at line 4.
+    var def_top = compute_definition_l1(
+        uri, tree, itree, interner, src, li,
+        LspPosition(UInt32(16), UInt32(8)), bimg, srv.rctx, String("qual_ov")
+    )
+    assert_true(Bool(def_top), "expected definition for top-level compute")
+    assert_equal(def_top.value().location.value().range.start.line, UInt32(4))
+
+    # `pick("hi")` (line 15, col 8) must select the `String` overload at line 10!
+    var hov_p = compute_hover_l1(
+        uri, String("/tmp/qual_ov.mojo"), tree, itree, interner, src, li,
+        LspPosition(UInt32(15), UInt32(8)), bimg, srv.rctx, String("qual_ov")
+    )
+    assert_true(Bool(hov_p), "expected hover for pick('hi')")
+    assert_true(_contains(hov_p.value().contents, String("String")), hov_p.value().contents)
+
+    var def_p = compute_definition_l1(
+        uri, tree, itree, interner, src, li,
+        LspPosition(UInt32(15), UInt32(8)), bimg, srv.rctx, String("qual_ov")
+    )
+    assert_true(Bool(def_p), "expected definition for pick('hi')")
+    assert_equal(def_p.value().location.value().range.start.line, UInt32(10))
+
+
 def main() raises:
     var runner = TestRunner("mo_v4.lsp.l1")
     runner.run("sim_debounce_coalescing", test_sim_debounce_coalescing)
@@ -433,4 +541,6 @@ def main() raises:
     runner.run("semantic_tokens_full_delta_range", test_semantic_tokens_full_delta_range)
     runner.run("folding_and_selection_ranges", test_folding_and_selection_ranges)
     runner.run("pull_diagnostics_and_server_lifecycle", test_pull_diagnostics_and_server_lifecycle)
+    runner.run("sync_returns_null_and_module_name", test_sync_returns_null_and_module_name)
+    runner.run("hover_def_qualifier_and_overload", test_hover_def_qualifier_and_overload)
     runner.finish()

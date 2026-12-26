@@ -26,7 +26,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.os.path import dirname, isdir, join
+from std.os.path import dirname, isdir, isfile, join, realpath
 from std.sys import CompilationTarget, argv, inlined_assembly, stderr
 
 from mo_v4.base import (
@@ -47,7 +47,8 @@ from mo_v4.engine import CheckerConfig, CheckerEngine, load_or_build_base_image
 from mo_v4.lsp.completion import (
     CompletionCache,
     CompletionHooks,
-    compute_completions,
+    CompletionLocalBinding,
+    compute_completions_with_ctx,
     resolve_completion_item,
 )
 from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter, bytes_to_lossy_utf8
@@ -63,6 +64,10 @@ from mo_v4.lsp.protocol import (
     JsonRpcId,
     LspDiagnostic,
     LspDiagnosticsResult,
+    LspFnSigSummary,
+    LspMemberSummary,
+    LspSemanticSnapshot,
+    LspSymbolSummary,
     LspWorkspaceSymbol,
     RpcMessageKind,
     TextDocumentContentChange,
@@ -133,12 +138,13 @@ from mo_v4.lsp.semantic_features import (
     collect_match_diagnostics,
     compute_code_actions,
     compute_document_highlight,
-    compute_implementation,
+    compute_implementation_with_ctx,
     compute_inlay_hints,
-    compute_rename,
-    compute_signature_help,
-    compute_type_definition,
-    compute_workspace_references,
+    compute_lsp_module_name,
+    compute_rename_with_ctx,
+    compute_signature_help_with_ctx,
+    compute_type_definition_with_ctx,
+    compute_workspace_references_with_ctx,
     prepare_rename,
 )
 from mo_v4.lsp.syntax_features import (
@@ -160,7 +166,11 @@ from mo_v4.lsp.transport import (
     encode_lsp_frame_bytes,
     open_async_stdio,
 )
-from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.mojoc_base import (
+    FrozenBaseImage,
+    find_default_std_mojoc_path,
+    posix_getenv,
+)
 from mo_v4.mojoc_base.mmap import (
     O_CLOEXEC,
     O_CREAT,
@@ -174,6 +184,7 @@ from mo_v4.mojoc_base.mmap import (
 )
 from mo_v4.resolve import ResolverContext, list_module_files
 from mo_v4.sema_expr import FileSemaTables
+from mo_v4.sig import DeclSignature, VariadicKind, print_decl_signature
 from mo_v4.syntax import (
     FLAG_HAS_ERROR,
     FLAG_HAS_LEX_ERROR,
@@ -1488,6 +1499,105 @@ def _compute_visible_phase_a_boundary(
     return (vis_end, off, end_line)
 
 
+def _summarize_decl_sig(sig: DeclSignature) -> LspFnSigSummary:
+    var anames = List[String](capacity=len(sig.args))
+    var atypes = List[String](capacity=len(sig.args))
+    var adefs = List[Bool](capacity=len(sig.args))
+    var is_var = False
+    for i in range(len(sig.args)):
+        ref a = sig.args[i]
+        if a.is_synthetic:
+            continue
+        anames.append(a.name.copy())
+        atypes.append(a.type_name.copy())
+        adefs.append(a.default_expr.byte_length() > 0)
+        if a.is_variadic or a.variadic_kind != VariadicKind.NONE:
+            is_var = True
+    return LspFnSigSummary(
+        name=sig.name,
+        owner_name=sig.owner_name,
+        signature_text=print_decl_signature(sig),
+        arg_names=anames,
+        arg_types=atypes,
+        arg_has_default=adefs,
+        return_type=sig.return_type,
+        is_init=sig.is_init,
+        is_static=sig.is_static,
+        is_variadic_args=is_var,
+    )
+
+
+def _extract_lsp_semantic_snapshot(
+    tables: FileSemaTables, rev: UInt64
+) -> LspSemanticSnapshot:
+    """Copy a compact, pointer-free semantic snapshot while owning `tables` exclusively."""
+    var snap = LspSemanticSnapshot()
+    snap.valid = True
+    snap.mod_name = tables.mod_name.copy()
+    snap.revision = rev
+    for kv in tables.local_alias_targets.items():
+        snap.local_alias_targets[kv.key] = kv.value.copy()
+    for kv in tables.file_alias_rhs_names.items():
+        if kv.key not in snap.local_alias_targets:
+            snap.local_alias_targets[kv.key] = kv.value.copy()
+    for kv in tables.local_struct_traits.items():
+        snap.local_struct_traits[kv.key] = kv.value.copy()
+    for skv in tables.local_struct_members.items():
+        var mdict = Dict[String, LspMemberSummary]()
+        for mkv in skv.value.items():
+            ref mi = mkv.value
+            mdict[mkv.key] = LspMemberSummary(
+                type_name=mi.type_name,
+                is_method=mi.is_method,
+                is_static=mi.is_static_method,
+                alias_target=mi.alias_target,
+                arg_names=mi.method_arg_names,
+            )
+        snap.local_struct_members[skv.key] = mdict^
+    for kv in tables.local_fn_sigs.items():
+        var slist = List[LspFnSigSummary](capacity=len(kv.value))
+        for si in range(len(kv.value)):
+            slist.append(_summarize_decl_sig(kv.value[si]))
+        snap.local_fn_sigs[kv.key] = slist^
+    for kv in tables.local_init_sigs.items():
+        var slist = List[LspFnSigSummary](capacity=len(kv.value))
+        for si in range(len(kv.value)):
+            slist.append(_summarize_decl_sig(kv.value[si]))
+        snap.local_init_sigs[kv.key] = slist^
+    for kv in tables.file_scope_symbols.items():
+        ref b = kv.value
+        snap.file_scope_symbols[kv.key] = LspSymbolSummary(
+            name=b.name_str,
+            type_name=b.type_name,
+            is_comptime=b.is_comptime,
+            is_type_value=b.is_type_value,
+            decl_offset=b.decl_offset,
+            decl_len=b.decl_len,
+        )
+    return snap^
+
+
+def _snapshot_extra_locals(
+    snap: LspSemanticSnapshot,
+) -> List[CompletionLocalBinding]:
+    var out = List[CompletionLocalBinding]()
+    if not snap.valid:
+        return out^
+    for kv in snap.file_scope_symbols.items():
+        ref sym = kv.value
+        if sym.type_name.byte_length() > 0:
+            out.append(
+                CompletionLocalBinding(
+                    sym.name,
+                    sym.type_name,
+                    False,
+                    sym.is_comptime,
+                    sym.decl_offset,
+                )
+            )
+    return out^
+
+
 struct _FileDiagSession(Deinitable, not Movable):
     """Per-URI isolated `CheckerEngine` and cached `FileSemaTables` diagnostic state."""
 
@@ -1512,6 +1622,8 @@ struct _FileDiagSession(Deinitable, not Movable):
     var last_slot_match_diags: List[List[LspDiagnostic]]
     var last_other_diags: List[LspDiagnostic]
     var last_all_diags: List[LspDiagnostic]
+    var last_sem_snapshot: LspSemanticSnapshot
+    var sem_snapshot_gen: UInt64
     var edit_count: Int
 
     def __init__(
@@ -1550,6 +1662,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         self.last_slot_match_diags = List[List[LspDiagnostic]]()
         self.last_other_diags = List[LspDiagnostic]()
         self.last_all_diags = List[LspDiagnostic]()
+        self.last_sem_snapshot = LspSemanticSnapshot()
+        self.sem_snapshot_gen = UInt64(0)
         self.edit_count = 0
 
     def _clear_sema_tables(mut self):
@@ -1891,6 +2005,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         var full_snap = _collect_stub_snapshot(tree, text, line_index)
         self._partition_diags(full_snap, sem_diags, match_diags)
         self._capture_tables_metadata(full_snap, arena_lineage_id)
+        self.last_sem_snapshot = _extract_lsp_semantic_snapshot(tp[], rev)
+        self.sem_snapshot_gen += UInt64(1)
         var combined = self._merge_cached_with_syntax_diags(
             tree, text, line_index
         )
@@ -2297,6 +2413,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         var full_snap = _collect_stub_snapshot(full_tree, text, line_index)
         self._partition_diags(full_snap, sem_diags, match_diags)
         self._capture_tables_metadata(full_snap, arena_lineage_id)
+        self.last_sem_snapshot = _extract_lsp_semantic_snapshot(tp[], rev)
+        self.sem_snapshot_gen += UInt64(1)
         var combined = self._merge_cached_with_syntax_diags(
             full_tree, text, line_index
         )
@@ -2485,21 +2603,25 @@ struct _DiagReadyResult(Copyable, Movable):
     var uri: String
     var generation: UInt64
     var diag_result: LspDiagnosticsResult
+    var sem_snapshot: Optional[LspSemanticSnapshot]
 
     def __init__(
         out self,
         uri: String,
         generation: UInt64,
         diag_result: LspDiagnosticsResult,
+        sem_snapshot: Optional[LspSemanticSnapshot] = None,
     ):
         self.uri = uri
         self.generation = generation
         self.diag_result = diag_result.copy()
+        self.sem_snapshot = sem_snapshot.copy()
 
     def __init__(out self, *, copy: Self):
         self.uri = copy.uri
         self.generation = copy.generation
         self.diag_result = copy.diag_result.copy()
+        self.sem_snapshot = copy.sem_snapshot.copy()
 
 
 def _diag_worker_entry(
@@ -2762,6 +2884,7 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                 var sess_p = self._sessions.get_or_create(
                     job.uri, job.file_path
                 )
+                var prev_snap_gen = sess_p[].sem_snapshot_gen
                 var rev = UInt64(job.version.or_else(Int64(0)))
                 var use_two_phase = (
                     job.force_full
@@ -2846,8 +2969,16 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                     if case .some(g) = self._uri_gens.find(job.uri):
                         cur_gen = g
                     if not self._stopping and cur_gen == job.generation:
+                        var ready_snap: Optional[LspSemanticSnapshot] = None
+                        if (
+                            sess_p[].sem_snapshot_gen != prev_snap_gen
+                            and sess_p[].last_sem_snapshot.valid
+                        ):
+                            ready_snap = Optional(
+                                sess_p[].last_sem_snapshot.copy()
+                            )
                         self._ready_results[job.uri] = _DiagReadyResult(
-                            job.uri, job.generation, diag_res
+                            job.uri, job.generation, diag_res, ready_snap
                         )
                         var prev_d = UInt64(0)
                         var had_prev = False
@@ -3221,6 +3352,7 @@ def _try_patch_item_tree_for_body_edit(
 struct OpenDocV4(Copyable, Movable):
     var uri: String
     var file_path: String
+    var module_name: String
     var file_id: FileId
     var text: String
     var version: Optional[Int64]
@@ -3235,6 +3367,7 @@ struct OpenDocV4(Copyable, Movable):
     var diag_gen: UInt64
     var tree_has_full_diags: Bool
     var arena_lineage_id: UInt64
+    var sem_snapshot: LspSemanticSnapshot
 
     def __init__(
         out self,
@@ -3244,9 +3377,11 @@ struct OpenDocV4(Copyable, Movable):
         text: String,
         version: Optional[Int64],
         skip_init_match_diags: Bool = False,
+        module_name: String = "",
     ):
         self.uri = uri
         self.file_path = file_path
+        self.module_name = module_name.copy()
         self.file_id = file_id
         self.text = text
         self.version = version
@@ -3272,10 +3407,12 @@ struct OpenDocV4(Copyable, Movable):
         self.diag_gen = UInt64(0)
         self.tree_has_full_diags = True
         self.arena_lineage_id = UInt64(1)
+        self.sem_snapshot = LspSemanticSnapshot()
 
     def __init__(out self, *, copy: Self):
         self.uri = copy.uri
         self.file_path = copy.file_path
+        self.module_name = copy.module_name.copy()
         self.file_id = copy.file_id
         self.text = copy.text
         self.version = copy.version
@@ -3290,6 +3427,7 @@ struct OpenDocV4(Copyable, Movable):
         self.diag_gen = copy.diag_gen
         self.tree_has_full_diags = copy.tree_has_full_diags
         self.arena_lineage_id = copy.arena_lineage_id
+        self.sem_snapshot = copy.sem_snapshot.copy()
 
     def refresh_text(mut self, new_text: String, version: Optional[Int64]):
         self.text = new_text
@@ -3372,6 +3510,99 @@ struct OpenDocV4(Copyable, Movable):
 # ---------------------------------------------------------------------------
 
 
+def _posix_setenv(name: String, value: String):
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var k = name
+        var v = value
+        var kc = k.as_c_string_span()
+        var vc = v.as_c_string_span()
+        var rc = external_call["setenv", c_int](kc, vc, c_int(1))
+        if rc != c_int(0):
+            _log_stderr(
+                "warn",
+                String("startup"),
+                String("-"),
+                String("setenv failed for ", k, " rc=", rc),
+            )
+
+
+def _posix_unsetenv(name: String):
+    comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
+        var k = name
+        var kc = k.as_c_string_span()
+        var rc = external_call["unsetenv", c_int](kc)
+        if rc != c_int(0):
+            _log_stderr(
+                "warn",
+                String("startup"),
+                String("-"),
+                String("unsetenv failed for ", k, " rc=", rc),
+            )
+
+
+def _check_conda_prefix_candidate(prefix: String) -> Optional[String]:
+    if prefix.byte_length() == 0:
+        return None
+    var candidate = join(prefix, "lib", "mojo", "std.mojoc")
+    if isfile(candidate):
+        return Optional(prefix.copy())
+    return None
+
+
+def _resolve_lsp_conda_prefix_fallback() -> Optional[String]:
+    """Locate a `<prefix>` containing `lib/mojo/std.mojoc` outside repo CWD."""
+    var mod_home = posix_getenv("MODULAR_HOME")
+    if mod_home.byte_length() > 0:
+        if case .some(p) = _check_conda_prefix_candidate(mod_home):
+            return Optional(p.copy())
+        var mod_parent = dirname(mod_home)
+        if case .some(p) = _check_conda_prefix_candidate(mod_parent):
+            return Optional(p.copy())
+
+    var exe_candidates = List[String]()
+    try:
+        exe_candidates.append(realpath(String("/proc/self/exe")))
+    except err:
+        _log_stderr(
+            "warn",
+            String("startup"),
+            String("/proc/self/exe"),
+            String("realpath failed: ", err),
+        )
+    var raw_args = argv()
+    if len(raw_args) > 0:
+        var a0 = String(raw_args[0])
+        if a0.byte_length() > 0:
+            try:
+                exe_candidates.append(realpath(a0))
+            except err:
+                _log_stderr(
+                    "warn",
+                    String("startup"),
+                    a0,
+                    String("realpath failed: ", err),
+                )
+
+    for i in range(len(exe_candidates)):
+        var exe_dir = dirname(exe_candidates[i])
+        if exe_dir.byte_length() == 0:
+            continue
+        var parent1 = dirname(exe_dir)
+        if case .some(p) = _check_conda_prefix_candidate(
+            join(parent1, ".pixi", "envs", "default")
+        ):
+            return Optional(p.copy())
+        if case .some(p) = _check_conda_prefix_candidate(parent1):
+            return Optional(p.copy())
+        var parent2 = dirname(parent1)
+        if parent2.byte_length() > 0 and parent2 != parent1:
+            if case .some(p) = _check_conda_prefix_candidate(
+                join(parent2, ".pixi", "envs", "default")
+            ):
+                return Optional(p.copy())
+    return None
+
+
 struct LspServerV4(Deinitable, not Movable):
     """Stateful concurrent LSP 3.17 server powered by `perno` + `mo_v4`."""
 
@@ -3405,10 +3636,21 @@ struct LspServerV4(Deinitable, not Movable):
         self.scheduler = LspScheduler()
         var bimg = base_image_override
         if not bimg and not config.disable_prebuilt_packages:
+            var prev_conda = posix_getenv("CONDA_PREFIX")
+            var restored_conda = False
+            if not find_default_std_mojoc_path():
+                if case .some(fb_prefix) = _resolve_lsp_conda_prefix_fallback():
+                    _posix_setenv(String("CONDA_PREFIX"), fb_prefix)
+                    restored_conda = True
             var loaded = load_or_build_base_image(
                 cache_dir=config.cache_dir,
                 disable_prebuilt=False,
             )
+            if restored_conda:
+                if prev_conda.byte_length() > 0:
+                    _posix_setenv(String("CONDA_PREFIX"), prev_conda)
+                else:
+                    _posix_unsetenv(String("CONDA_PREFIX"))
             if loaded.image:
                 bimg = loaded.image
             elif loaded.error_message.byte_length() > 0:
@@ -3417,6 +3659,16 @@ struct LspServerV4(Deinitable, not Movable):
                     String("startup"),
                     String("-"),
                     loaded.error_message,
+                )
+            else:
+                _log_stderr(
+                    "warn",
+                    String("startup"),
+                    String("-"),
+                    String(
+                        "stdlib base image not loaded: std.mojoc not found via "
+                        "CONDA_PREFIX, MODULAR_HOME, CWD, or executable path"
+                    ),
                 )
         self.disable_prebuilt_packages = config.disable_prebuilt_packages
         self.base_image = bimg
@@ -3481,6 +3733,9 @@ struct LspServerV4(Deinitable, not Movable):
                             self.docs[rr.uri].last_diag_result = rr.diag_result.copy()
                             self.docs[rr.uri].last_push_digest = rr.diag_result.diag_digest
                             self.docs[rr.uri].has_published = True
+                        if case .some(ref snap) = rr.sem_snapshot:
+                            if snap.valid:
+                                self.docs[rr.uri].sem_snapshot = snap.copy()
                     except err:
                         _log_stderr(
                             "warn",
@@ -3545,6 +3800,8 @@ struct LspServerV4(Deinitable, not Movable):
         )
         if res_pair[0]:
             self.docs[uri].last_diag_result = res_pair[1].copy()
+            if sess_p[].last_sem_snapshot.valid:
+                self.docs[uri].sem_snapshot = sess_p[].last_sem_snapshot.copy()
 
     def _collect_workspace_file_docs(mut self) -> List[WorkspaceFileDoc]:
         var out = List[WorkspaceFileDoc]()
@@ -3574,10 +3831,12 @@ struct LspServerV4(Deinitable, not Movable):
                     )
         return out^
 
-    def _completion_hooks(self) -> CompletionHooks:
+    def _completion_hooks(self, doc: OpenDocV4) -> CompletionHooks:
         var hooks = CompletionHooks()
         for i in range(len(self.include_roots)):
             hooks.include_roots.append(self.include_roots[i].copy())
+        if doc.sem_snapshot.valid:
+            hooks.local_types = _snapshot_extra_locals(doc.sem_snapshot)
         return hooks^
 
     def _decode_client_diagnostics(
@@ -3658,6 +3917,7 @@ struct LspServerV4(Deinitable, not Movable):
         var p = params_opt.value().copy()
         var path = self._uri_to_path(p.uri)
         var fid = self.rctx.open_overlay(path, p.text)
+        var mod_name = compute_lsp_module_name(path, self.include_roots)
         var doc = OpenDocV4(
             p.uri,
             path,
@@ -3665,6 +3925,7 @@ struct LspServerV4(Deinitable, not Movable):
             p.text,
             p.version,
             skip_init_match_diags=Bool(self._diag_worker_ptr),
+            module_name=mod_name,
         )
         if p.uri not in self.docs:
             self.doc_order.append(p.uri)
@@ -3804,6 +4065,12 @@ struct LspServerV4(Deinitable, not Movable):
                     if case .some(wp) = self._diag_worker_ptr:
                         wp[].add_include_root(roots[i])
                     self.include_roots.append(roots[i].copy())
+            for di in range(len(self.doc_order)):
+                var u = self.doc_order[di]
+                if u in self.docs:
+                    self.docs[u].module_name = compute_lsp_module_name(
+                        self.docs[u].file_path, self.include_roots
+                    )
             self.initialized = True
             outgoing.append(
                 encode_response_result(
@@ -3861,6 +4128,11 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             ref doc = self.docs[huri]
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
             var hov = compute_hover_l1(
                 huri,
                 doc.file_path,
@@ -3872,6 +4144,8 @@ struct LspServerV4(Deinitable, not Movable):
                 hpos,
                 self.base_image,
                 self.rctx,
+                doc.module_name,
+                snap_opt,
             )
             if case .some(h) = hov:
                 outgoing.append(encode_response_result(msg.id, encode_hover(h)))
@@ -3897,6 +4171,11 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             ref doc = self.docs[duri]
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
             var def_opt = compute_definition_l1(
                 duri,
                 doc.tree,
@@ -3907,6 +4186,8 @@ struct LspServerV4(Deinitable, not Movable):
                 dpos,
                 self.base_image,
                 self.rctx,
+                doc.module_name,
+                snap_opt,
             )
             if case .some(dt) = def_opt:
                 if dt.is_mojoc:
@@ -3939,7 +4220,13 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             var ws_files = self._collect_workspace_file_docs()
             ref doc = self.docs[duri]
-            var def_opt = compute_type_definition(
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var extra_locals = _snapshot_extra_locals(doc.sem_snapshot)
+            var def_opt = compute_type_definition_with_ctx(
                 doc.text,
                 doc.line_index,
                 dpos,
@@ -3947,7 +4234,11 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.item_tree,
                 doc.interner,
                 ws_files,
+                self.rctx,
+                doc.module_name,
                 self.base_image,
+                extra_locals,
+                snap_opt,
             )
             if case .some(dt) = def_opt:
                 if dt.is_mojoc:
@@ -3980,12 +4271,21 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             var ws_files = self._collect_workspace_file_docs()
             ref doc = self.docs[duri]
-            var impls = compute_implementation(
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var impls = compute_implementation_with_ctx(
                 doc.text,
                 doc.line_index,
                 dpos,
                 ws_files,
+                self.rctx,
+                self.include_roots,
+                doc.module_name,
                 self.base_image,
+                snap_opt,
             )
             var w = JsonWriter(capacity=len(impls) * 160 + 8)
             w.write_raw_lit("[")
@@ -4296,9 +4596,16 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             self.last_completion_uri = cp.uri.copy()
-            var hooks = self._completion_hooks()
             ref doc = self.docs[cp.uri]
-            var clist = compute_completions(
+            var hooks = self._completion_hooks(doc)
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            # Keep `vfs=None`: `VfsStore` is non-`Copyable` (`MutPointer[_VfsState]`);
+            # `_complete_vfs_modules` uses `OsFileSystem` fallback when `vfs` is `None`.
+            var clist = compute_completions_with_ctx(
                 doc.file_path,
                 doc.text,
                 doc.line_index,
@@ -4307,9 +4614,12 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.item_tree,
                 doc.interner,
                 self.comp_cache,
+                self.rctx,
+                doc.module_name,
                 self.base_image,
                 None,
                 hooks,
+                sem_snapshot=snap_opt,
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_completion_list(clist))
@@ -4382,14 +4692,25 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             ref doc = self.docs[p[0]]
-            var sh_opt = compute_signature_help(
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var extra_locals = _snapshot_extra_locals(doc.sem_snapshot)
+            var sh_opt = compute_signature_help_with_ctx(
                 doc.text,
                 doc.line_index,
                 p[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
+                self.rctx,
+                doc.module_name,
                 self.base_image,
+                extra_locals,
+                String(""),
+                snap_opt,
             )
             if case .some(sh) = sh_opt:
                 outgoing.append(
@@ -4409,6 +4730,12 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             ref doc = self.docs[p[0]]
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var extra_locals = _snapshot_extra_locals(doc.sem_snapshot)
             var hints = compute_inlay_hints(
                 doc.text,
                 doc.line_index,
@@ -4417,6 +4744,8 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.item_tree,
                 doc.interner,
                 self.base_image,
+                extra_locals,
+                snap_opt,
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_inlay_hints(hints))
@@ -4441,14 +4770,23 @@ struct LspServerV4(Deinitable, not Movable):
             var ws_files = self._collect_workspace_file_docs()
             var mentions = build_mention_index_snapshot(ws_files)
             ref doc = self.docs[rp.uri]
-            var locs = compute_workspace_references(
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var locs = compute_workspace_references_with_ctx(
                 rp.uri,
                 doc.text,
                 doc.line_index,
                 rp.position,
                 ws_files,
+                self.rctx,
+                self.include_roots,
+                doc.module_name,
                 rp.include_declaration,
                 Optional(mentions^),
+                snap_opt,
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_references(locs))
@@ -4521,15 +4859,24 @@ struct LspServerV4(Deinitable, not Movable):
             var ws_files = self._collect_workspace_file_docs()
             var mentions = build_mention_index_snapshot(ws_files)
             ref doc = self.docs[rn.uri]
-            var rres = compute_rename(
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var rres = compute_rename_with_ctx(
                 rn.uri,
                 doc.text,
                 doc.line_index,
                 rn.position,
                 rn.new_name,
                 ws_files,
+                self.rctx,
+                self.include_roots,
+                doc.module_name,
                 self.base_image,
                 Optional(mentions^),
+                snap_opt,
             )
             if case .some(ref edit) = rres[0]:
                 outgoing.append(
@@ -4592,6 +4939,8 @@ struct LspServerV4(Deinitable, not Movable):
             if case .some(wp) = self._diag_worker_ptr:
                 wp[].wait_all_idle()
                 self._drain_async_diag_results()
+            outgoing.append(encode_response_result(msg.id, String("null")))
+            return
 
         outgoing.append(
             encode_response_error(

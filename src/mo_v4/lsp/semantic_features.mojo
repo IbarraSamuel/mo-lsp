@@ -27,9 +27,12 @@ Optional hook structs (`SemanticTypeHint`, `MentionIndexSnapshot`) allow
 # upstream: Mojo/lib/MojoParser/DeclResolution.cpp
 # upstream: Mojo/lib/MojoParser/IREmitter.cpp
 # upstream: Mojo/lib/MojoParser/Signatures.cpp
+# upstream: Mojo/lib/MojoParser/Traits.cpp
 """
 
 from std.collections import Dict, List, Optional, Set
+from std.memory import MutPointer, Pointer
+from std.os.path import basename, dirname, normpath
 
 from mo_v4.base import (
     DeclId,
@@ -41,8 +44,15 @@ from mo_v4.base import (
     Severity,
     StringInterner,
     TextSpan,
+    TypeId,
 )
-from mo_v4.core_ir import ARG_SPEC_IMPLICIT, ARG_SPEC_SELF, CoreDeclKind
+from mo_v4.core_ir import (
+    ARG_SPEC_IMPLICIT,
+    ARG_SPEC_SELF,
+    CoreDeclKind,
+    CoreTypeStore,
+    ParamExprStore,
+)
 from mo_v4.lifetimes import (
     MATCH_CODE_ACTION_KIND,
     MATCH_CODE_ACTION_TITLE,
@@ -79,17 +89,43 @@ from mo_v4.lsp.protocol import (
     LspDefinitionTarget,
     LspDiagnostic,
     LspDocumentHighlight,
+    LspFnSigSummary,
     LspInlayHint,
     LspLocation,
     LspParamInfo,
     LspPrepareRenameResult,
+    LspSemanticSnapshot,
     LspSignatureHelp,
     LspSignatureInfo,
     LspTextEdit,
     LspWorkspaceEdit,
 )
-from mo_v4.lsp.syntax_features import make_mojoc_virtual_uri
+from mo_v4.lsp.syntax_features import (
+    compute_item_byte_offsets,
+    find_item_byte_offset,
+    make_mojoc_virtual_uri,
+)
 from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.resolve import (
+    PRELUDE_MODULE_NAME,
+    ResolverContext,
+    ResolvedSymbol,
+    SYMBOL_ORIGIN_BASE,
+    SYMBOL_ORIGIN_SOURCE,
+    load_module_item_tree,
+    lookup_member,
+    module_scope,
+    resolve_path,
+)
+from mo_v4.sema_infer import InferenceState
+from mo_v4.sema_overload import (
+    CallOperand,
+    CallSyntax,
+    OverloadCandidate,
+    OverloadResolutionKind,
+    resolve_overload_set,
+)
+from mo_v4.sema_traits import conforms_by_name, is_subtrait_by_name
 from mo_v4.sig import PassingKind
 from mo_v4.sig.builder import (
     build_decl_signature_from_base_image,
@@ -320,27 +356,22 @@ def _extract_ident_span_at_byte(
     return (String(src[byte = lo : hi]), lo, hi, qual^)
 
 
-def _find_node_byte_offset(
-    arena: GreenArena, cur: GreenHandle, target: GreenHandle, base_off: UInt32
-) -> Optional[UInt32]:
-    if cur == target:
-        return Optional(base_off)
-    if not cur.is_node():
-        return None
-    var nd = arena.node_data(cur)
-    var cs = Int(nd.children_start)
-    var cl = Int(nd.children_len)
-    var off = base_off
-    for i in range(cl):
-        var ch = arena.children[cs + i]
-        if ch == target:
-            return Optional(off)
-        if ch.is_node():
-            var found = _find_node_byte_offset(arena, ch, target, off)
-            if found:
-                return found
-        off += arena.child_text_len(ch)
-    return None
+def _item_name_range_with_offset(
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    src: String,
+    line_index: FileLineIndex,
+    item_idx: Int,
+    start_byte: UInt32,
+) -> LspRange:
+    ref it = item_tree.items[item_idx]
+    var name = interner.resolve(it.name)
+    var sel_s = start_byte + it.anchor_rel_offset
+    var sel_e = sel_s + UInt32(name.byte_length())
+    if Int(sel_e) > src.byte_length():
+        sel_e = UInt32(src.byte_length())
+    return line_index.utf16_range(src, sel_s, sel_e)
 
 
 def _item_name_range(
@@ -351,18 +382,10 @@ def _item_name_range(
     line_index: FileLineIndex,
     item_idx: Int,
 ) -> LspRange:
-    ref it = item_tree.items[item_idx]
-    var name = interner.resolve(it.name)
-    var sb: UInt32 = 0
-    if case .some(off) = _find_node_byte_offset(
-        tree.arena[], tree.root, it.node_handle, UInt32(0)
-    ):
-        sb = off
-    var sel_s = sb + it.anchor_rel_offset
-    var sel_e = sel_s + UInt32(name.byte_length())
-    if Int(sel_e) > src.byte_length():
-        sel_e = UInt32(src.byte_length())
-    return line_index.utf16_range(src, sel_s, sel_e)
+    var sb = find_item_byte_offset(tree, item_tree, item_idx)
+    return _item_name_range_with_offset(
+        tree, item_tree, interner, src, line_index, item_idx, sb
+    )
 
 
 def _zero_range() -> LspRange:
@@ -485,17 +508,264 @@ def _current_arg_kw_name(
     return String("")
 
 
+def _strip_mojo_mod_ext(rel: String) -> String:
+    if rel.endswith(".mojo"):
+        return String(rel[byte = 0 : rel.byte_length() - 5])
+    if rel.endswith(".🔥"):
+        return String(rel[byte = 0 : rel.byte_length() - 5])
+    return rel.copy()
+
+
+def _strip_trailing_slash_lsp(p: String) -> String:
+    var np = normpath(p)
+    var n = np.byte_length()
+    if n > 1 and np.as_bytes()[n - 1] == UInt8(ord("/")):
+        return String(np[byte = 0 : n - 1])
+    return np^
+
+
+def compute_lsp_module_name(
+    file_path: String, include_roots: List[String]
+) -> String:
+    """Compute dotted module name using longest matching `include_roots` prefix."""
+    if file_path.byte_length() == 0:
+        return String("")
+    var norm_fp = _strip_trailing_slash_lsp(file_path)
+    var best_len = -1
+    var best_mod = String("")
+    for i in range(len(include_roots)):
+        var root = _strip_trailing_slash_lsp(include_roots[i])
+        if root.byte_length() == 0:
+            continue
+        var prefix = String("/") if root == "/" else String(root, "/")
+        if not norm_fp.startswith(prefix):
+            continue
+        if root.byte_length() <= best_len:
+            continue
+        var rel = String(norm_fp[byte = prefix.byte_length() :])
+        var clean = _strip_mojo_mod_ext(rel)
+        if clean.endswith("/__init__"):
+            var trimmed_clean = String(clean[byte = 0 : clean.byte_length() - 9])
+            clean = trimmed_clean^
+        elif clean == "__init__":
+            clean = basename(root)
+        var dotted = clean.replace("/", ".")
+        if dotted.byte_length() > 0:
+            best_len = root.byte_length()
+            best_mod = dotted^
+    if best_mod.byte_length() > 0:
+        return best_mod^
+    var leaf = _strip_mojo_mod_ext(basename(norm_fp))
+    if leaf == "__init__":
+        return basename(dirname(norm_fp))
+    return leaf^
+
+
+def _unwrap_snap_alias_sem(
+    raw_name: String, sem_snapshot: Optional[LspSemanticSnapshot]
+) -> String:
+    var clean = _strip_generic_args(raw_name)
+    if case .some(ref snap) = sem_snapshot:
+        if snap.valid:
+            return _strip_generic_args(snap.unwrap_alias(clean))
+    return clean^
+
+
+def _intern_sem_type(
+    raw_type: String,
+    mut types: CoreTypeStore,
+    mut strings: StringInterner,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+) -> TypeId:
+    var ty = _unwrap_snap_alias_sem(raw_type, sem_snapshot)
+    if ty.byte_length() == 0:
+        return TypeId.INVALID
+    if ty == "Bool":
+        return types.bool_type()
+    if ty == "Int" or ty == "Int64":
+        return types.int_type(UInt32(64), False)
+    if ty == "Int32":
+        return types.int_type(UInt32(32), False)
+    if ty == "UInt64":
+        return types.int_type(UInt32(64), True)
+    if ty == "Float64":
+        return types.float_type(UInt32(64))
+    if ty == "Float32":
+        return types.float_type(UInt32(32))
+    var sym = strings.intern(ty)
+    return types.struct_type(DeclId.INVALID, sym)
+
+
+def _infer_sem_arg_type(
+    arg_expr: String,
+    locals_list: List[CompletionLocalBinding],
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    mut types: CoreTypeStore,
+    mut strings: StringInterner,
+) -> TypeId:
+    var ex = _trim_ws(arg_expr)
+    var n = ex.byte_length()
+    if n == 0:
+        return TypeId.INVALID
+    var bs = ex.as_bytes()
+    if bs[0] == UInt8(ord('"')) or bs[0] == UInt8(ord("'")):
+        return types.struct_type(DeclId.INVALID, strings.intern(String("String")))
+    if ex == "True" or ex == "False":
+        return types.bool_type()
+    if (bs[0] >= UInt8(ord("0")) and bs[0] <= UInt8(ord("9"))) or (
+        bs[0] == UInt8(ord("-"))
+        and n > 1
+        and bs[1] >= UInt8(ord("0"))
+        and bs[1] <= UInt8(ord("9"))
+    ):
+        for i in range(n):
+            if bs[i] == UInt8(ord(".")):
+                return types.float_type(UInt32(64))
+        return types.int_type(UInt32(64), False)
+    var is_ident = _is_ident_start(bs[0])
+    for i in range(1, n):
+        if not _is_ident_char(bs[i]):
+            is_ident = False
+            break
+    if is_ident:
+        var lt = _lookup_local_type(locals_list, ex)
+        if lt.byte_length() > 0:
+            return _intern_sem_type(lt, types, strings, sem_snapshot)
+        if case .some(ref snap) = sem_snapshot:
+            if snap.valid:
+                var st = snap.lookup_symbol_type(ex)
+                if st.byte_length() > 0:
+                    return _intern_sem_type(st, types, strings, sem_snapshot)
+    var head_end = 0
+    while head_end < n and _is_ident_char(bs[head_end]):
+        head_end += 1
+    if head_end > 0 and head_end < n and (bs[head_end] == UInt8(ord("(")) or bs[head_end] == UInt8(ord("["))):
+        var head = String(ex[byte = 0 : head_end])
+        if case .some(ref snap) = sem_snapshot:
+            if snap.valid:
+                if case .some(fsigs) = snap.local_fn_sigs.find(head):
+                    if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
+                        return _intern_sem_type(
+                            fsigs[0].return_type, types, strings, sem_snapshot
+                        )
+        var h0 = head.as_bytes()[0]
+        if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
+            return _intern_sem_type(head, types, strings, sem_snapshot)
+    return TypeId.INVALID
+
+
+def _extract_call_args_before_cursor(
+    src: String, bs: Span[UInt8, _], block_start: Int, cursor: Int
+) -> Tuple[List[String], List[String]]:
+    """Extract `(kw_names, arg_exprs)` inside the innermost enclosing call `(` before `cursor`."""
+    var p = cursor
+    var pd = 0
+    var open_p = -1
+    while p > block_start:
+        p -= 1
+        var b = bs[p]
+        if b == UInt8(ord(")")):
+            pd += 1
+        elif b == UInt8(ord("(")):
+            if pd == 0:
+                open_p = p
+                break
+            pd -= 1
+    if open_p < 0:
+        return (List[String](), List[String]())
+    var kws = List[String]()
+    var exprs = List[String]()
+    var n = len(bs)
+    var seg_s = open_p + 1
+    var d_p = 0
+    var d_b = 0
+    var d_c = 0
+    var i = open_p + 1
+    while i < n:
+        var b = bs[i]
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            i = _skip_string_literal(bs, i, n)
+            continue
+        if b == UInt8(ord("(")):
+            d_p += 1
+        elif b == UInt8(ord(")")):
+            if d_p == 0:
+                var seg = _trim_ws(String(src[byte = seg_s : i]))
+                if seg.byte_length() > 0:
+                    var kw = String("")
+                    var ex = seg.copy()
+                    if case .some(eq) = seg.find("="):
+                        var is_cmp = eq + 1 < seg.byte_length() and seg.as_bytes()[eq + 1] == UInt8(ord("="))
+                        if eq > 0 and not is_cmp:
+                            kw = _trim_ws(String(seg[byte = 0 : eq]))
+                            ex = _trim_ws(String(seg[byte = eq + 1 :]))
+                    kws.append(kw^)
+                    exprs.append(ex^)
+                break
+            d_p -= 1
+        elif b == UInt8(ord("[")):
+            d_b += 1
+        elif b == UInt8(ord("]")) and d_b > 0:
+            d_b -= 1
+        elif b == UInt8(ord("{")):
+            d_c += 1
+        elif b == UInt8(ord("}")) and d_c > 0:
+            d_c -= 1
+        elif b == UInt8(ord(",")) and d_p == 0 and d_b == 0 and d_c == 0:
+            var seg = _trim_ws(String(src[byte = seg_s : i]))
+            if seg.byte_length() > 0:
+                var kw = String("")
+                var ex = seg.copy()
+                if case .some(eq) = seg.find("="):
+                    var is_cmp = eq + 1 < seg.byte_length() and seg.as_bytes()[eq + 1] == UInt8(ord("="))
+                    if eq > 0 and not is_cmp:
+                        kw = _trim_ws(String(seg[byte = 0 : eq]))
+                        ex = _trim_ws(String(seg[byte = eq + 1 :]))
+                kws.append(kw^)
+                exprs.append(ex^)
+            seg_s = i + 1
+        i += 1
+    return (kws^, exprs^)
+
+
+def _snap_sig_to_lsp_sig_info(
+    fs: LspFnSigSummary, strip_self: Bool
+) -> LspSignatureInfo:
+    var params = List[LspParamInfo]()
+    for i in range(len(fs.arg_names)):
+        var nm = fs.arg_names[i]
+        if strip_self and i == 0 and nm == "self":
+            continue
+        var ty = fs.arg_types[i] if i < len(fs.arg_types) else String("")
+        var has_def = fs.arg_has_default[i] if i < len(fs.arg_has_default) else False
+        var pl = nm.copy()
+        if ty.byte_length() > 0:
+            pl.write(": ")
+            pl.write(ty)
+        params.append(LspParamInfo(pl^, ty^, has_def))
+    var label = fs.signature_text.copy()
+    if label.byte_length() == 0:
+        label = String("def ", fs.name, "(...)")
+        if fs.return_type.byte_length() > 0:
+            label.write(" -> ")
+            label.write(fs.return_type)
+    return LspSignatureInfo(label^, None, params^, DeclId.INVALID)
+
+
 # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:resolveOverload
-def compute_signature_help(
+def _compute_signature_help_impl(
     src: String,
     line_index: FileLineIndex,
     pos: LspPosition,
     tree: GreenTree,
     item_tree: ItemTree,
     interner: StringInterner,
-    base_image: Optional[FrozenBaseImage] = None,
-    extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
-    receiver_type_override: String = "",
+    base_image: Optional[FrozenBaseImage],
+    extra_locals: List[CompletionLocalBinding],
+    receiver_type_override: String,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    module_name: String,
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
 ) -> Optional[LspSignatureHelp]:
     """Compute LSP `SignatureHelp` with overload selection and `activeParameter`."""
     var cursor = Int(line_index.byte_offset_from_utf16(src, pos))
@@ -525,17 +795,18 @@ def compute_signature_help(
     var recv_type = String("")
     if is_method:
         if receiver_type_override.byte_length() > 0:
-            recv_type = _strip_generic_args(receiver_type_override)
+            recv_type = _unwrap_snap_alias_sem(receiver_type_override, sem_snapshot)
         elif callee_recv == "self" and binfo[3].byte_length() > 0:
-            recv_type = binfo[3].copy()
+            recv_type = _unwrap_snap_alias_sem(binfo[3], sem_snapshot)
         else:
-            recv_type = _strip_generic_args(
-                _lookup_local_type(locals_list, callee_recv)
+            recv_type = _unwrap_snap_alias_sem(
+                _lookup_local_type(locals_list, callee_recv), sem_snapshot
             )
             if recv_type.byte_length() == 0:
-                recv_type = _strip_generic_args(callee_recv)
+                recv_type = _unwrap_snap_alias_sem(callee_recv, sem_snapshot)
 
     var sigs = List[LspSignatureInfo]()
+    var decl_sigs = List[DeclSignature]()
 
     if is_method:
         for i in range(len(item_tree.items)):
@@ -546,7 +817,7 @@ def compute_signature_help(
                 or it.kind == ItemKind.ENUM
                 or it.kind == ItemKind.UNION
                 or it.kind == ItemKind.EXTENSION
-            ) and interner.resolve(it.name) == recv_type:
+            ) and _strip_generic_args(interner.resolve(it.name)) == recv_type:
                 var kids = item_tree.children_of(i)
                 for k in range(len(kids)):
                     var kidx = kids[k]
@@ -556,7 +827,15 @@ def compute_signature_help(
                             tree.arena[], kit, interner, DeclId(UInt32(kidx)), recv_type, True
                         )
                         if sres.is_known():
+                            decl_sigs.append(sres.value.value().copy())
                             sigs.append(_sig_to_lsp_sig_info(sres.value.value(), True))
+        if len(sigs) == 0:
+            if case .some(ref snap) = sem_snapshot:
+                if snap.valid:
+                    var mkey = String(recv_type, ".", callee_name)
+                    if case .some(sn_sigs) = snap.local_fn_sigs.find(mkey):
+                        for si in range(len(sn_sigs)):
+                            sigs.append(_snap_sig_to_lsp_sig_info(sn_sigs[si], True))
         if case .some(img) = base_image:
             var rmatches = img.lookup_decls_by_name_global(recv_type)
             for ri in range(len(rmatches)):
@@ -573,6 +852,7 @@ def compute_signature_help(
                                     img, cands[ci]
                                 )
                                 if sres.is_known():
+                                    decl_sigs.append(sres.value.value().copy())
                                     sigs.append(
                                         _sig_to_lsp_sig_info(sres.value.value(), True)
                                     )
@@ -586,6 +866,7 @@ def compute_signature_help(
                     tree.arena[], it, interner, DeclId(UInt32(i))
                 )
                 if sres.is_known():
+                    decl_sigs.append(sres.value.value().copy())
                     sigs.append(_sig_to_lsp_sig_info(sres.value.value(), False))
             elif it.kind == ItemKind.STRUCT:
                 var lres = build_struct_layout_from_cst(
@@ -595,6 +876,9 @@ def compute_signature_help(
                     ref layout = lres.value.value()
                     for si in range(len(layout.synthesized_methods)):
                         if layout.synthesized_methods[si].signature.is_init:
+                            decl_sigs.append(
+                                layout.synthesized_methods[si].signature.copy()
+                            )
                             sigs.append(
                                 _sig_to_lsp_sig_info(
                                     layout.synthesized_methods[si].signature, True
@@ -608,7 +892,59 @@ def compute_signature_help(
                             tree.arena[], kit, interner, DeclId(UInt32(kids[k])), callee_name, True
                         )
                         if sres.is_known():
+                            decl_sigs.append(sres.value.value().copy())
                             sigs.append(_sig_to_lsp_sig_info(sres.value.value(), True))
+
+        if len(sigs) == 0:
+            if case .some(ref snap) = sem_snapshot:
+                if snap.valid:
+                    if case .some(sn_sigs) = snap.local_fn_sigs.find(callee_name):
+                        for si in range(len(sn_sigs)):
+                            sigs.append(_snap_sig_to_lsp_sig_info(sn_sigs[si], False))
+                    if len(sigs) == 0:
+                        var un = _unwrap_snap_alias_sem(callee_name, sem_snapshot)
+                        if case .some(inits) = snap.local_init_sigs.find(un):
+                            for si in range(len(inits)):
+                                sigs.append(_snap_sig_to_lsp_sig_info(inits[si], True))
+
+        if len(sigs) == 0:
+            if case .some(rcp) = rctx_opt:
+                var mname = (
+                    module_name
+                    if module_name.byte_length() > 0
+                    else String(PRELUDE_MODULE_NAME)
+                )
+                var sc_res = module_scope(rcp[], mname)
+                if sc_res.is_known():
+                    var rres = resolve_path(rcp[], sc_res.value.value(), callee_name)
+                    if rres.is_known():
+                        var syms = rres.value.value().copy()
+                        for si in range(len(syms)):
+                            ref sym = syms[si]
+                            if sym.source_kind == SYMBOL_ORIGIN_SOURCE and sym.item_index >= 0:
+                                var tres = load_module_item_tree(rcp[], sym.file_id)
+                                var gt_opt = rcp[].green_tree_for_file(sym.file_id)
+                                if tres.is_known() and gt_opt:
+                                    var tit = tres.value.value().copy()
+                                    var idx = Int(sym.item_index)
+                                    if idx < len(tit.items) and tit.items[idx].kind == ItemKind.FUNC:
+                                        var item_copy = tit.items[idx].copy()
+                                        var tmp_int = StringInterner()
+                                        item_copy.name = tmp_int.intern(rcp[].sym_name(item_copy.name))
+                                        var sres = build_decl_signature_from_cst(
+                                            gt_opt.value().arena[], item_copy, tmp_int, sym.decl_id
+                                        )
+                                        if sres.is_known():
+                                            decl_sigs.append(sres.value.value().copy())
+                                            sigs.append(_sig_to_lsp_sig_info(sres.value.value(), False))
+                            elif sym.source_kind == SYMBOL_ORIGIN_BASE and sym.base_decl_idx != INVALID_RAW_ID:
+                                if case .some(img) = base_image:
+                                    var sres = build_decl_signature_from_base_image(
+                                        img, DeclId(sym.base_decl_idx)
+                                    )
+                                    if sres.is_known():
+                                        decl_sigs.append(sres.value.value().copy())
+                                        sigs.append(_sig_to_lsp_sig_info(sres.value.value(), False))
 
         if len(sigs) == 0:
             if case .some(img) = base_image:
@@ -621,6 +957,7 @@ def compute_signature_help(
                                 img, DeclId(did)
                             )
                             if sres.is_known():
+                                decl_sigs.append(sres.value.value().copy())
                                 sigs.append(
                                     _sig_to_lsp_sig_info(sres.value.value(), False)
                                 )
@@ -635,6 +972,7 @@ def compute_signature_help(
                                             img, inits[ii]
                                         )
                                         if sres.is_known():
+                                            decl_sigs.append(sres.value.value().copy())
                                             sigs.append(
                                                 _sig_to_lsp_sig_info(
                                                     sres.value.value(), True
@@ -644,34 +982,146 @@ def compute_signature_help(
     if len(sigs) == 0:
         return None
 
-    # Pick active overload: prefer kwarg match, then smallest arity >= active_param + 1.
+    # First consult `mo_v4.sema_overload.resolve_overload_set` using call-site arity, kwargs, and arg types.
     var active_sig = 0
-    var best_score = 1_000_000
-    for si in range(len(sigs)):
-        ref s = sigs[si]
-        var n_params = len(s.parameters)
-        if cur_kw.byte_length() > 0:
-            for pi in range(n_params):
-                var pl = s.parameters[pi].label
-                if pl.startswith(String(cur_kw, ":")) or pl == cur_kw:
-                    active_sig = si
-                    active_param = pi
-                    best_score = -1
+    var overload_picked = False
+    if len(decl_sigs) > 1 and len(decl_sigs) == len(sigs):
+        var call_args = _extract_call_args_before_cursor(src, bs, binfo[0], cursor)
+        var c_kws = call_args[0].copy()
+        var c_exprs = call_args[1].copy()
+        if len(c_exprs) > 0:
+            var types = CoreTypeStore()
+            var params = ParamExprStore()
+            var strings = StringInterner()
+            var state = InferenceState()
+            var cands = List[OverloadCandidate](capacity=len(decl_sigs))
+            for di in range(len(decl_sigs)):
+                var sc = decl_sigs[di].copy()
+                for ai in range(len(sc.args)):
+                    if not sc.args[ai].is_self and sc.args[ai].type_name.byte_length() > 0:
+                        sc.args[ai].type_id = _intern_sem_type(
+                            sc.args[ai].type_name, types, strings, sem_snapshot
+                        )
+                cands.append(OverloadCandidate(sc^, DeclId(UInt32(di))))
+            var operands = List[CallOperand](capacity=len(c_exprs))
+            for oi in range(len(c_exprs)):
+                var ty = _infer_sem_arg_type(
+                    c_exprs[oi], locals_list, sem_snapshot, types, strings
+                )
+                operands.append(CallOperand(type_id=ty, name_str=c_kws[oi]))
+            var ores = resolve_overload_set(
+                callee_name,
+                cands,
+                operands,
+                state,
+                types,
+                params,
+                strings,
+                syntax=CallSyntax.METHOD_CALL if is_method else CallSyntax.DIRECT_CALL,
+                has_self_operand=False,
+            )
+            if ores.kind == OverloadResolutionKind.SELECTED:
+                if case .some(ref win) = ores.selected:
+                    var widx = Int(win.decl_id.raw)
+                    if widx >= 0 and widx < len(sigs):
+                        active_sig = widx
+                        overload_picked = True
+
+    if not overload_picked:
+        # Fallback: prefer kwarg match, then smallest arity >= active_param + 1.
+        var best_score = 1_000_000
+        for si in range(len(sigs)):
+            ref s = sigs[si]
+            var n_params = len(s.parameters)
+            if cur_kw.byte_length() > 0:
+                for pi in range(n_params):
+                    var pl = s.parameters[pi].label
+                    if pl.startswith(String(cur_kw, ":")) or pl == cur_kw:
+                        active_sig = si
+                        active_param = pi
+                        best_score = -1
+                        break
+                if best_score < 0:
                     break
-            if best_score < 0:
-                break
-        if n_params > active_param:
-            var score = n_params - active_param
-            if score < best_score:
-                best_score = score
+            if n_params > active_param:
+                var score = n_params - active_param
+                if score < best_score:
+                    best_score = score
+                    active_sig = si
+            elif best_score == 1_000_000:
                 active_sig = si
-        elif best_score == 1_000_000:
-            active_sig = si
+    elif cur_kw.byte_length() > 0:
+        for pi in range(len(sigs[active_sig].parameters)):
+            var pl = sigs[active_sig].parameters[pi].label
+            if pl.startswith(String(cur_kw, ":")) or pl == cur_kw:
+                active_param = pi
+                break
 
     if active_param >= len(sigs[active_sig].parameters) and len(sigs[active_sig].parameters) > 0:
         active_param = len(sigs[active_sig].parameters) - 1
 
     return Optional(LspSignatureHelp(sigs^, active_sig, active_param))
+
+
+def compute_signature_help(
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage] = None,
+    extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
+    receiver_type_override: String = "",
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Optional[LspSignatureHelp]:
+    """Compute LSP `SignatureHelp` with overload selection and `activeParameter`."""
+    return _compute_signature_help_impl(
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        extra_locals,
+        receiver_type_override,
+        sem_snapshot,
+        String(""),
+        None,
+    )
+
+
+def compute_signature_help_with_ctx(
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut rctx: ResolverContext,
+    module_name: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
+    receiver_type_override: String = "",
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Optional[LspSignatureHelp]:
+    """Compute LSP `SignatureHelp` with cross-file `ResolverContext` fallback for imports/aliases."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    return _compute_signature_help_impl(
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        extra_locals,
+        receiver_type_override,
+        sem_snapshot,
+        module_name,
+        Optional(rctx_ptr),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +1136,7 @@ def _infer_rhs_type_for_hint(
     item_tree: ItemTree,
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> String:
     var rhs = _trim_ws(rhs_raw)
     var n = rhs.byte_length()
@@ -711,11 +1162,18 @@ def _infer_rhs_type_for_hint(
         if dot_idx > 0 and dot_idx + 1 < n and not ("(" in rhs):
             var obj_nm = _trim_ws(String(rhs[byte = 0 : dot_idx]))
             var fld_nm = _trim_ws(String(rhs[byte = dot_idx + 1 :]))
-            var obj_ty = _strip_generic_args(_lookup_local_type(locals_list, obj_nm))
+            var obj_ty = _unwrap_snap_alias_sem(
+                _lookup_local_type(locals_list, obj_nm), sem_snapshot
+            )
             if obj_ty.byte_length() > 0:
                 var fty = _lookup_field_type_on_type(
                     obj_ty, fld_nm, tree, item_tree, interner, base_image
                 )
+                if fty.byte_length() == 0:
+                    if case .some(ref snap) = sem_snapshot:
+                        if snap.valid:
+                            if case .some(ms) = snap.lookup_member(obj_ty, fld_nm):
+                                fty = ms.type_name.copy()
                 if fty.byte_length() > 0:
                     return fty^
 
@@ -726,7 +1184,13 @@ def _infer_rhs_type_for_hint(
     if head_end > 0:
         var head = String(rhs[byte = 0 : head_end])
         if head_end == n:
-            return _lookup_local_type(locals_list, head)
+            var lt = _lookup_local_type(locals_list, head)
+            if lt.byte_length() > 0:
+                return lt^
+            if case .some(ref snap) = sem_snapshot:
+                if snap.valid:
+                    return snap.lookup_symbol_type(head)
+            return String("")
         var after = head_end
         while after < n and (bs[after] == UInt8(ord(" ")) or bs[after] == UInt8(ord("\t"))):
             after += 1
@@ -747,6 +1211,11 @@ def _infer_rhs_type_for_hint(
             var h0 = head.as_bytes()[0]
             if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
                 return head^
+            if case .some(ref snap) = sem_snapshot:
+                if snap.valid:
+                    if case .some(fsigs) = snap.local_fn_sigs.find(head):
+                        if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
+                            return fsigs[0].return_type.copy()
             var ret = _lookup_fn_return_type(
                 head, tree, item_tree, interner, base_image
             )
@@ -763,14 +1232,17 @@ def _lookup_callee_param_names(
     item_tree: ItemTree,
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> List[String]:
     var names = List[String]()
     var is_method = recv_name.byte_length() > 0
     var recv_type = String("")
     if is_method:
-        recv_type = _strip_generic_args(_lookup_local_type(locals_list, recv_name))
+        recv_type = _unwrap_snap_alias_sem(
+            _lookup_local_type(locals_list, recv_name), sem_snapshot
+        )
         if recv_type.byte_length() == 0:
-            recv_type = _strip_generic_args(recv_name)
+            recv_type = _unwrap_snap_alias_sem(recv_name, sem_snapshot)
 
     if is_method:
         for i in range(len(item_tree.items)):
@@ -781,7 +1253,7 @@ def _lookup_callee_param_names(
                 or it.kind == ItemKind.ENUM
                 or it.kind == ItemKind.UNION
                 or it.kind == ItemKind.EXTENSION
-            ) and interner.resolve(it.name) == recv_type:
+            ) and _strip_generic_args(interner.resolve(it.name)) == recv_type:
                 var kids = item_tree.children_of(i)
                 for k in range(len(kids)):
                     ref kit = item_tree.items[kids[k]]
@@ -796,6 +1268,15 @@ def _lookup_callee_param_names(
                                     continue
                                 names.append(args[ai].name.copy())
                             return names^
+        if case .some(ref snap) = sem_snapshot:
+            if snap.valid:
+                if case .some(ms) = snap.lookup_member(recv_type, callee_name):
+                    for ai in range(len(ms.arg_names)):
+                        if ai == 0 and ms.arg_names[ai] == "self":
+                            continue
+                        names.append(ms.arg_names[ai].copy())
+                    if len(names) > 0:
+                        return names^
     else:
         for i in range(len(item_tree.items)):
             ref it = item_tree.items[i]
@@ -826,6 +1307,13 @@ def _lookup_callee_param_names(
                                     continue
                                 names.append(args[ai].name.copy())
                             return names^
+        if case .some(ref snap) = sem_snapshot:
+            if snap.valid:
+                if case .some(fsigs) = snap.local_fn_sigs.find(callee_name):
+                    if len(fsigs) > 0:
+                        for ai in range(len(fsigs[0].arg_names)):
+                            names.append(fsigs[0].arg_names[ai].copy())
+                        return names^
 
     if case .some(img) = base_image:
         if not is_method:
@@ -846,6 +1334,19 @@ def _lookup_callee_param_names(
     return names^
 
 
+def _line_starts_with_ascii_lit(
+    bs: Span[UInt8, _], start: Int, end: Int, lit: StaticString
+) -> Bool:
+    var lb = lit.as_bytes()
+    var ln = len(lb)
+    if end - start < ln:
+        return False
+    for i in range(ln):
+        if bs[start + i] != lb[i]:
+            return False
+    return True
+
+
 def compute_inlay_hints(
     src: String,
     line_index: FileLineIndex,
@@ -855,24 +1356,69 @@ def compute_inlay_hints(
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage] = None,
     type_hints_override: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> List[LspInlayHint]:
     """Compute LSP `InlayHint[]` for inferred local `var` types and call parameter names."""
     var hints = List[LspInlayHint]()
+    if range_filter.end.line < range_filter.start.line:
+        return hints^
     var bs = src.as_bytes()
     var n = len(bs)
+    if n == 0:
+        return hints^
     var locals_list = List[CompletionLocalBinding]()
     for i in range(len(type_hints_override)):
         locals_list.append(type_hints_override[i].copy())
 
+    # Jump to the enclosing function overlapping `range_filter.start.line` so
+    # windowed queries on large files never scan/allocate unrelated declarations.
     var pos = 0
     var line_no: UInt32 = 0
+    if range_filter.start.line > UInt32(0):
+        var range_start_byte = Int(
+            line_index.byte_offset_from_utf16(
+                src, LspPosition(range_filter.start.line, UInt32(0))
+            )
+        )
+        var binfo = extract_enclosing_block_slice(src, range_start_byte)
+        if binfo[0] > 0:
+            pos = binfo[0]
+            line_no = line_index.utf16_pos(src, UInt32(pos)).line
     while pos < n:
+        if line_no > range_filter.end.line:
+            break
         var nl = pos
         while nl < n and bs[nl] != UInt8(ord("\n")):
             nl += 1
+        var in_range = line_no >= range_filter.start.line and line_no <= range_filter.end.line
+        var first_nb = pos
+        while first_nb < nl and (
+            bs[first_nb] == UInt8(ord(" ")) or bs[first_nb] == UInt8(ord("\t"))
+        ):
+            first_nb += 1
+        if first_nb >= nl or bs[first_nb] == UInt8(ord("#")):
+            pos = nl + 1
+            line_no += UInt32(1)
+            continue
+        # Outside the target window, skip lines that cannot reset fn scope or bind a `var`.
+        if not in_range:
+            var maybe_fn = (
+                first_nb == pos
+                and (
+                    _line_starts_with_ascii_lit(bs, first_nb, nl, "def ")
+                    or _line_starts_with_ascii_lit(bs, first_nb, nl, "fn ")
+                    or _line_starts_with_ascii_lit(bs, first_nb, nl, "async def ")
+                    or _line_starts_with_ascii_lit(bs, first_nb, nl, "async fn ")
+                )
+            )
+            var maybe_var = _line_starts_with_ascii_lit(bs, first_nb, nl, "var ")
+            if not maybe_fn and not maybe_var:
+                pos = nl + 1
+                line_no += UInt32(1)
+                continue
+
         var line = String(src[byte = pos : nl])
         var trimmed = _trim_ws(line)
-        var in_range = line_no >= range_filter.start.line and line_no <= range_filter.end.line
 
         if trimmed.byte_length() > 0 and not trimmed.startswith("#"):
             # Track function scope resets at col-0 `def`/`fn`.
@@ -922,7 +1468,13 @@ def compute_inlay_hints(
                         var inf_ty = _lookup_local_type(type_hints_override, vname)
                         if inf_ty.byte_length() == 0:
                             inf_ty = _infer_rhs_type_for_hint(
-                                rhs, locals_list, tree, item_tree, interner, base_image
+                                rhs,
+                                locals_list,
+                                tree,
+                                item_tree,
+                                interner,
+                                base_image,
+                                sem_snapshot,
                             )
                         if inf_ty.byte_length() > 0:
                             locals_list.append(
@@ -1004,7 +1556,14 @@ def compute_inlay_hints(
                                     j += 1
                                 if close_p > i + 1:
                                     var pnames = _lookup_callee_param_names(
-                                        cname, recv, locals_list, tree, item_tree, interner, base_image
+                                        cname,
+                                        recv,
+                                        locals_list,
+                                        tree,
+                                        item_tree,
+                                        interner,
+                                        base_image,
+                                        sem_snapshot,
                                     )
                                     if len(pnames) > 0:
                                         var arg_s = i + 1
@@ -1267,17 +1826,279 @@ def compute_document_highlight(
     return out^
 
 
-def compute_workspace_references(
+def _find_fn_param_binding_offset(
+    src: String, bs: Span[UInt8, _], fn_start: Int, n: Int, var_name: String
+) -> Tuple[Int, Int]:
+    """Return `(param_byte_offset_or_neg1, header_colon_byte_offset)` for a fn header."""
+    var fn_colon = fn_start
+    var open_p = -1
+    var close_p = -1
+    var pd = 0
+    var bd = 0
+    while fn_colon < n:
+        var ch = bs[fn_colon]
+        if ch == UInt8(ord("#")):
+            while fn_colon < n and bs[fn_colon] != UInt8(ord("\n")):
+                fn_colon += 1
+            continue
+        if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+            fn_colon = _skip_string_literal(bs, fn_colon, n)
+            continue
+        if ch == UInt8(ord("(")):
+            if open_p < 0 and bd == 0:
+                open_p = fn_colon
+            pd += 1
+        elif ch == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+            if pd == 0 and open_p >= 0 and close_p < 0:
+                close_p = fn_colon
+        elif ch == UInt8(ord("[")):
+            bd += 1
+        elif ch == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif ch == UInt8(ord(":")) and pd == 0 and bd == 0:
+            break
+        fn_colon += 1
+    var scan_lim = close_p if close_p > open_p else fn_colon
+    if open_p >= 0 and scan_lim > open_p:
+        var hi = open_p + 1
+        var p_depth = 0
+        var b_depth = 0
+        var brace_depth = 0
+        var expect_param = True
+        while hi < scan_lim:
+            var ch = bs[hi]
+            if ch == UInt8(ord("#")):
+                while hi < scan_lim and bs[hi] != UInt8(ord("\n")):
+                    hi += 1
+                continue
+            if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+                hi = _skip_string_literal(bs, hi, scan_lim)
+                continue
+            if (
+                ch == UInt8(ord(" "))
+                or ch == UInt8(ord("\t"))
+                or ch == UInt8(ord("\n"))
+                or ch == UInt8(ord("\r"))
+            ):
+                hi += 1
+                continue
+            if ch == UInt8(ord("(")):
+                p_depth += 1
+                hi += 1
+                continue
+            if ch == UInt8(ord(")")) and p_depth > 0:
+                p_depth -= 1
+                hi += 1
+                continue
+            if ch == UInt8(ord("[")):
+                b_depth += 1
+                hi += 1
+                continue
+            if ch == UInt8(ord("]")) and b_depth > 0:
+                b_depth -= 1
+                hi += 1
+                continue
+            if ch == UInt8(ord("{")):
+                brace_depth += 1
+                hi += 1
+                continue
+            if ch == UInt8(ord("}")) and brace_depth > 0:
+                brace_depth -= 1
+                hi += 1
+                continue
+            if p_depth == 0 and b_depth == 0 and brace_depth == 0:
+                if ch == UInt8(ord(",")):
+                    expect_param = True
+                    hi += 1
+                    continue
+                if ch == UInt8(ord(":")) or ch == UInt8(ord("=")):
+                    expect_param = False
+                    hi += 1
+                    continue
+                if _is_ident_start(ch):
+                    var hs = hi
+                    while hi < scan_lim and _is_ident_char(bs[hi]):
+                        hi += 1
+                    if expect_param:
+                        var pkw = String(src[byte = hs : hi])
+                        var is_conv = (
+                            pkw == "read"
+                            or pkw == "mut"
+                            or pkw == "owned"
+                            or pkw == "out"
+                            or pkw == "var"
+                            or pkw == "deinit"
+                            or pkw == "ref"
+                            or pkw == "borrowed"
+                            or pkw == "inout"
+                        )
+                        if not is_conv:
+                            if pkw == var_name:
+                                return (hs, fn_colon)
+                            expect_param = False
+                    continue
+            hi += 1
+    return (-1, fn_colon)
+
+
+def _find_active_local_binding_offset(
+    src: String, block_start: Int, target_off: Int, var_name: String
+) -> Int:
+    """Return the byte offset of the `var`/`comptime`/param binding active at `target_off`."""
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var stack_ind = List[Int]()
+    var stack_off = List[Int]()
+
+    var outer_hdr = _find_fn_param_binding_offset(src, bs, block_start, n, var_name)
+    var fn_colon = outer_hdr[1]
+    if outer_hdr[0] >= 0:
+        stack_ind.append(-1)
+        stack_off.append(outer_hdr[0])
+
+    var p = min(fn_colon + 1, n)
+    var cur_line_end = min(target_off, n)
+    while cur_line_end < n and bs[cur_line_end] != UInt8(ord("\n")):
+        cur_line_end += 1
+    while p <= cur_line_end and p < n:
+        var le = p
+        while le < n and bs[le] != UInt8(ord("\n")):
+            le += 1
+        var ind = 0
+        var lp = p
+        while lp < le and (bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))):
+            ind += 4 if bs[lp] == UInt8(ord("\t")) else 1
+            lp += 1
+        if lp < le and bs[lp] != UInt8(ord("#")):
+            # Pop bindings from deeper scopes when we dedent.
+            while len(stack_ind) > 0 and stack_ind[len(stack_ind) - 1] > ind:
+                _ = stack_ind.pop()
+                _ = stack_off.pop()
+            # Track nested `def`/`fn`/`async def`/`async fn` parameters so outer
+            # parameter renames never clobber shadowed nested parameters.
+            var is_nested_fn = (
+                _line_starts_with_ascii_lit(bs, lp, le, "def ")
+                or _line_starts_with_ascii_lit(bs, lp, le, "fn ")
+                or _line_starts_with_ascii_lit(bs, lp, le, "async def ")
+                or _line_starts_with_ascii_lit(bs, lp, le, "async fn ")
+            )
+            if is_nested_fn:
+                var nhdr = _find_fn_param_binding_offset(src, bs, lp, n, var_name)
+                if nhdr[0] >= 0 and nhdr[0] <= target_off:
+                    # Push `ind + 1` so sibling statements after the nested fn pop it.
+                    stack_ind.append(ind + 1)
+                    stack_off.append(nhdr[0])
+                var ncol = nhdr[1]
+                var n_le = ncol
+                while n_le < n and bs[n_le] != UInt8(ord("\n")):
+                    n_le += 1
+                if n_le > le and target_off > n_le:
+                    p = n_le + 1
+                    continue
+                p = le + 1
+                continue
+            var is_var = _line_starts_with_ascii_lit(bs, lp, le, "var ")
+            var is_ct = _line_starts_with_ascii_lit(bs, lp, le, "comptime ")
+            if is_var or is_ct:
+                var np = lp + (4 if is_var else 9)
+                while np < le and bs[np] == UInt8(ord(" ")):
+                    np += 1
+                var ne = np
+                while ne < le and _is_ident_char(bs[ne]):
+                    ne += 1
+                if (
+                    ne > np
+                    and String(src[byte = np : ne]) == var_name
+                    and np <= target_off
+                    and (target_off <= ne or target_off > le)
+                ):
+                    stack_ind.append(ind)
+                    stack_off.append(np)
+        p = le + 1
+    if len(stack_off) > 0:
+        return stack_off[len(stack_off) - 1]
+    return -1
+
+
+def _resolve_member_owner_in_file(
+    src: String,
+    byte_off: Int,
+    qual: String,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+) -> String:
+    if qual.byte_length() == 0:
+        return String("")
+    var binfo = extract_enclosing_block_slice(src, byte_off)
+    if qual == "self" and binfo[3].byte_length() > 0:
+        return _unwrap_snap_alias_sem(binfo[3], sem_snapshot)
+    var locals_list = scan_block_locals(src, binfo[0], byte_off, binfo[3])
+    var lt = _lookup_local_type(locals_list, qual)
+    if lt.byte_length() > 0:
+        return _unwrap_snap_alias_sem(lt, sem_snapshot)
+    if case .some(ref snap) = sem_snapshot:
+        if snap.valid:
+            var st = snap.lookup_symbol_type(qual)
+            if st.byte_length() > 0:
+                return _unwrap_snap_alias_sem(st, sem_snapshot)
+    # Check if `qual` matches a struct/enum/union/trait/extension declared in this file.
+    var clean_q = _unwrap_snap_alias_sem(qual, sem_snapshot)
+    for i in range(len(item_tree.items)):
+        ref it = item_tree.items[i]
+        if (
+            it.kind == ItemKind.STRUCT
+            or it.kind == ItemKind.TRAIT
+            or it.kind == ItemKind.ENUM
+            or it.kind == ItemKind.UNION
+            or it.kind == ItemKind.EXTENSION
+        ) and _strip_generic_args(interner.resolve(it.name)) == clean_q:
+            return clean_q^
+    return String("")
+
+
+def _extract_import_alias_map(src: String, target_name: String) -> List[String]:
+    """Return local alias names created by `from ... import <target_name> as <alias>`."""
+    var aliases = List[String]()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = 0
+    while p < n:
+        var le = p
+        while le < n and bs[le] != UInt8(ord("\n")):
+            le += 1
+        var line = _trim_ws(String(src[byte = p : le]))
+        if line.startswith("from ") and " import " in line:
+            if case .some(imp_idx) = line.find(" import "):
+                var rhs = String(line[byte = imp_idx + 8 :])
+                var parts = rhs.split(",")
+                for pi in range(len(parts)):
+                    var item = _trim_ws(String(parts[pi]))
+                    if case .some(as_idx) = item.find(" as "):
+                        var orig = _trim_ws(String(item[byte = 0 : as_idx]))
+                        var ali = _trim_ws(String(item[byte = as_idx + 4 :]))
+                        if orig == target_name and ali.byte_length() > 0:
+                            aliases.append(ali^)
+        p = le + 1
+    return aliases^
+
+
+def _compute_workspace_references_impl(
     cur_uri: String,
     cur_src: String,
     line_index: FileLineIndex,
     pos: LspPosition,
     workspace_files: List[WorkspaceFileDoc],
-    include_declaration: Bool = True,
-    mentions: Optional[MentionIndexSnapshot] = None,
-    candidate_uris_override: List[String] = List[String](),
+    include_declaration: Bool,
+    mentions: Optional[MentionIndexSnapshot],
+    candidate_uris_override: List[String],
+    include_aliases_in_refs: Bool,
+    include_roots: List[String],
+    cur_module_name: String,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
 ) -> List[LspLocation]:
-    """Workspace-wide references using mention-index candidate narrowing + per-file resolution."""
     var results = List[LspLocation]()
     var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
@@ -1291,35 +2112,111 @@ def compute_workspace_references(
     var cur_itree = extract_item_tree_from_tree(FileId(UInt32(0)), cur_tree, cur_int)
     var binfo = extract_enclosing_block_slice(cur_src, byte_off)
 
-    var is_member = qual.byte_length() > 0
+    # Detect if cursor is directly on a member or top-level declaration name.
+    var decl_member_owner = String("")
+    var is_member_decl = False
+    var is_top_level_decl = False
+    var cur_offsets = compute_item_byte_offsets(cur_tree, cur_itree)
+    for ii in range(len(cur_itree.items)):
+        ref it = cur_itree.items[ii]
+        if it.kind != ItemKind.IMPORT and cur_int.resolve(it.name) == name:
+            var dr = _item_name_range_with_offset(
+                cur_tree, cur_itree, cur_int, cur_src, line_index, ii, cur_offsets[ii]
+            )
+            if dr.start.line == pos.line and pos.col >= dr.start.col and pos.col <= dr.end.col:
+                if it.parent_idx >= 0:
+                    is_member_decl = True
+                    decl_member_owner = _unwrap_snap_alias_sem(
+                        cur_int.resolve(cur_itree.items[Int(it.parent_idx)].name),
+                        sem_snapshot,
+                    )
+                else:
+                    is_top_level_decl = True
+                break
+
+    var is_member = qual.byte_length() > 0 or is_member_decl
+    var target_member_owner = decl_member_owner.copy()
+    if is_member and target_member_owner.byte_length() == 0:
+        target_member_owner = _resolve_member_owner_in_file(
+            cur_src, byte_off, qual, cur_itree, cur_int, sem_snapshot
+        )
+
+    var target_bind_off = -1
+    if not is_member and not is_top_level_decl and binfo[2].byte_length() > 0:
+        target_bind_off = _find_active_local_binding_offset(
+            cur_src, binfo[0], byte_off, name
+        )
     var is_local = (
         not is_member
+        and not is_top_level_decl
         and binfo[2].byte_length() > 0
-        and _is_fn_local_symbol(cur_src, binfo[0], binfo[1], name)
-        and not _is_top_level_decl_name(cur_itree, cur_int, name)
+        and (
+            target_bind_off >= 0
+            or (
+                _is_fn_local_symbol(cur_src, binfo[0], binfo[1], name)
+                and not _is_top_level_decl_name(cur_itree, cur_int, name)
+            )
+        )
     )
 
-    # Local variable/parameter -> strictly scoped to enclosing function!
+    # Local variable/parameter -> strictly scoped to enclosing function AND active shadowed binding!
     if is_local:
         var occs = _find_token_occurrences_in_slice(
             cur_src, line_index, binfo[0], binfo[1], name, False, True
         )
-        var decl_range: Optional[LspRange] = None
-        var locals_list = scan_block_locals(cur_src, binfo[0], binfo[1], binfo[3])
-        for li in range(len(locals_list)):
-            if locals_list[li].name == name:
-                for oi in range(len(occs)):
-                    if occs[oi][1] == LSP_HIGHLIGHT_WRITE:
-                        decl_range = Optional(occs[oi][0])
-                        break
-                break
         for oi in range(len(occs)):
-            if not include_declaration:
-                if case .some(dr) = decl_range:
-                    if occs[oi][0] == dr:
-                        continue
-            results.append(LspLocation(cur_uri, occs[oi][0]))
+            var rng = occs[oi][0]
+            var off = Int(line_index.byte_offset_from_utf16(cur_src, rng.start))
+            if target_bind_off >= 0:
+                var obind = _find_active_local_binding_offset(
+                    cur_src, binfo[0], off, name
+                )
+                if obind != target_bind_off:
+                    continue
+                if not include_declaration and off == target_bind_off:
+                    continue
+            elif not include_declaration and occs[oi][1] == LSP_HIGHLIGHT_WRITE:
+                continue
+            results.append(LspLocation(cur_uri, rng))
         return results^
+
+    # Optional canonical resolution via `rctx` for top-level symbols & cross-file re-exports/aliases.
+    var has_canon = False
+    var canon_is_base = False
+    var canon_base_idx = INVALID_RAW_ID
+    var canon_path = String("")
+    var canon_item_idx: Int32 = -1
+    var canon_name = name.copy()
+    if not is_member:
+        if case .some(rcp) = rctx_opt:
+            var mname = (
+                cur_module_name
+                if cur_module_name.byte_length() > 0
+                else String(PRELUDE_MODULE_NAME)
+            )
+            var sres = module_scope(rcp[], mname)
+            if sres.is_known():
+                var rres = resolve_path(rcp[], sres.value.value(), name)
+                if rres.is_known():
+                    var syms = rres.value.value().copy()
+                    if len(syms) > 0:
+                        ref sym0 = syms[0]
+                        if sym0.source_kind == SYMBOL_ORIGIN_BASE and sym0.base_decl_idx != INVALID_RAW_ID:
+                            has_canon = True
+                            canon_is_base = True
+                            canon_base_idx = sym0.base_decl_idx
+                        elif sym0.source_kind == SYMBOL_ORIGIN_SOURCE:
+                            if case .some(tp) = rcp[].state.vfs.path_for_file_id(sym0.file_id):
+                                has_canon = True
+                                canon_path = _strip_trailing_slash_lsp(tp)
+                                canon_item_idx = sym0.item_index
+                                var tres = load_module_item_tree(rcp[], sym0.file_id)
+                                if tres.is_known() and sym0.item_index >= 0:
+                                    var it_t = tres.value.value().copy()
+                                    if Int(sym0.item_index) < len(it_t.items):
+                                        canon_name = rcp[].sym_name(
+                                            it_t.items[Int(sym0.item_index)].name
+                                        )
 
     # Narrow candidate files via mention index (supports `engine.indices` override).
     var allowed = Set[String]()
@@ -1327,13 +2224,16 @@ def compute_workspace_references(
         for i in range(len(candidate_uris_override)):
             allowed.add(candidate_uris_override[i].copy())
     elif case .some(midx) = mentions:
-        var cands = midx.candidate_uris(name)
+        var cands = midx.candidate_uris(canon_name)
         for i in range(len(cands)):
             allowed.add(cands[i].copy())
+        if name != canon_name:
+            var cands2 = midx.candidate_uris(name)
+            for i in range(len(cands2)):
+                allowed.add(cands2[i].copy())
     else:
-        # Build transient mention filter over `workspace_files`.
         var auto_idx = build_mention_index_snapshot(workspace_files)
-        var cands = auto_idx.candidate_uris(name)
+        var cands = auto_idx.candidate_uris(canon_name)
         for i in range(len(cands)):
             allowed.add(cands[i].copy())
 
@@ -1341,28 +2241,96 @@ def compute_workspace_references(
         ref wf = workspace_files[fi]
         if wf.uri not in allowed and wf.uri != cur_uri:
             continue
+        var wf_norm_path = _strip_trailing_slash_lsp(wf.path)
+        var wf_mod = compute_lsp_module_name(wf.path, include_roots)
+
+        # If we have canonical top-level identity from `rctx`, verify this file actually refers to that symbol!
+        var file_matches_canon = True
+        if has_canon and not is_member:
+            if case .some(rcp) = rctx_opt:
+                if wf_norm_path != canon_path and wf_mod.byte_length() > 0:
+                    var wsres = module_scope(rcp[], wf_mod)
+                    if wsres.is_known():
+                        var wr = resolve_path(rcp[], wsres.value.value(), canon_name)
+                        var matched = False
+                        if wr.is_known():
+                            var wsyms = wr.value.value().copy()
+                            for wsi in range(len(wsyms)):
+                                if canon_is_base:
+                                    if wsyms[wsi].source_kind == SYMBOL_ORIGIN_BASE and wsyms[wsi].base_decl_idx == canon_base_idx:
+                                        matched = True
+                                        break
+                                else:
+                                    if wsyms[wsi].source_kind == SYMBOL_ORIGIN_SOURCE:
+                                        if case .some(wp) = rcp[].state.vfs.path_for_file_id(wsyms[wsi].file_id):
+                                            if _strip_trailing_slash_lsp(wp) == canon_path and (
+                                                canon_item_idx < 0 or wsyms[wsi].item_index == canon_item_idx
+                                            ):
+                                                matched = True
+                                                break
+                        if not matched:
+                            # Also check if file imported it under an alias (`from pkg import foo as alias`).
+                            var ali_cands = _extract_import_alias_map(wf.src, canon_name)
+                            if len(ali_cands) == 0:
+                                file_matches_canon = False
+                            else:
+                                for ai in range(len(ali_cands)):
+                                    var ar = resolve_path(rcp[], wsres.value.value(), ali_cands[ai])
+                                    if ar.is_known():
+                                        var asyms = ar.value.value().copy()
+                                        if len(asyms) > 0 and asyms[0].source_kind == SYMBOL_ORIGIN_SOURCE:
+                                            if case .some(ap) = rcp[].state.vfs.path_for_file_id(asyms[0].file_id):
+                                                if _strip_trailing_slash_lsp(ap) == canon_path:
+                                                    matched = True
+                                                    break
+                                if not matched:
+                                    file_matches_canon = False
+        if not file_matches_canon:
+            continue
+
         var wli = FileLineIndex(wf.src)
         var wtree = parse_source(wf.src, PARSE_FULL)
         var wint = StringInterner()
         var witree = extract_item_tree_from_tree(FileId(UInt32(fi)), wtree, wint)
 
         var decl_ranges = List[LspRange]()
+        var skip_member_decl_ranges = List[LspRange]()
+        var w_offsets = compute_item_byte_offsets(wtree, witree)
         for ii in range(len(witree.items)):
             ref it = witree.items[ii]
             if it.kind == ItemKind.IMPORT:
                 continue
-            if wint.resolve(it.name) == name:
+            if wint.resolve(it.name) == canon_name:
                 if is_member and it.parent_idx >= 0:
+                    if target_member_owner.byte_length() > 0:
+                        var p_owner = _unwrap_snap_alias_sem(
+                            wint.resolve(witree.items[Int(it.parent_idx)].name),
+                            sem_snapshot.copy() if wf.uri == cur_uri else None,
+                        )
+                        if p_owner != target_member_owner:
+                            continue
                     decl_ranges.append(
-                        _item_name_range(wtree, witree, wint, wf.src, wli, ii)
+                        _item_name_range_with_offset(
+                            wtree, witree, wint, wf.src, wli, ii, w_offsets[ii]
+                        )
                     )
                 elif not is_member and it.parent_idx < 0:
+                    if has_canon and not canon_is_base and wf_norm_path != canon_path:
+                        continue
                     decl_ranges.append(
-                        _item_name_range(wtree, witree, wint, wf.src, wli, ii)
+                        _item_name_range_with_offset(
+                            wtree, witree, wint, wf.src, wli, ii, w_offsets[ii]
+                        )
+                    )
+                elif not is_member and it.parent_idx >= 0:
+                    skip_member_decl_ranges.append(
+                        _item_name_range_with_offset(
+                            wtree, witree, wint, wf.src, wli, ii, w_offsets[ii]
+                        )
                     )
 
         var occs = _find_token_occurrences_in_slice(
-            wf.src, wli, 0, wf.src.byte_length(), name, False, False
+            wf.src, wli, 0, wf.src.byte_length(), canon_name, False, False
         )
         for oi in range(len(occs)):
             var rng = occs[oi][0]
@@ -1379,16 +2347,113 @@ def compute_workspace_references(
             var prev_is_dot = off > 0 and wf.src.as_bytes()[off - 1] == UInt8(ord("."))
             if is_member:
                 if prev_is_dot:
+                    if target_member_owner.byte_length() > 0:
+                        var qinfo = _extract_ident_span_at_byte(wf.src, off)
+                        var occ_owner = _resolve_member_owner_in_file(
+                            wf.src,
+                            off,
+                            qinfo[3],
+                            witree,
+                            wint,
+                            sem_snapshot.copy() if wf.uri == cur_uri else None,
+                        )
+                        if occ_owner.byte_length() > 0 and occ_owner != target_member_owner:
+                            continue
+                        if occ_owner.byte_length() == 0:
+                            continue
                     results.append(LspLocation(wf.uri, rng))
             else:
                 if prev_is_dot:
                     continue
-                # Skip occurrences shadowed by a local parameter/var in another function.
+                var is_member_decl_rng = False
+                for si in range(len(skip_member_decl_ranges)):
+                    if skip_member_decl_ranges[si] == rng:
+                        is_member_decl_rng = True
+                        break
+                if is_member_decl_rng:
+                    continue
+                # Skip occurrences shadowed by an active local parameter/var in another function.
                 var ob = extract_enclosing_block_slice(wf.src, off)
-                if ob[2].byte_length() > 0 and _is_fn_local_symbol(wf.src, ob[0], ob[1], name):
+                if ob[2].byte_length() > 0 and (
+                    _find_active_local_binding_offset(wf.src, ob[0], off, canon_name) >= 0
+                    or (
+                        _is_fn_local_symbol(wf.src, ob[0], ob[1], canon_name)
+                        and not _is_top_level_decl_name(witree, wint, canon_name)
+                    )
+                ):
                     continue
                 results.append(LspLocation(wf.uri, rng))
+
+        # Include local alias usages for `references` when `from pkg import canon_name as alias`.
+        if include_aliases_in_refs and not is_member:
+            var local_aliases = _extract_import_alias_map(wf.src, canon_name)
+            for ai in range(len(local_aliases)):
+                var aoccs = _find_token_occurrences_in_slice(
+                    wf.src, wli, 0, wf.src.byte_length(), local_aliases[ai], False, True
+                )
+                for aoi in range(len(aoccs)):
+                    results.append(LspLocation(wf.uri, aoccs[aoi][0]))
     return results^
+
+
+def compute_workspace_references(
+    cur_uri: String,
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    workspace_files: List[WorkspaceFileDoc],
+    include_declaration: Bool = True,
+    mentions: Optional[MentionIndexSnapshot] = None,
+    candidate_uris_override: List[String] = List[String](),
+) -> List[LspLocation]:
+    """Workspace-wide references using mention-index narrowing + owner/shadow filtering."""
+    return _compute_workspace_references_impl(
+        cur_uri,
+        cur_src,
+        line_index,
+        pos,
+        workspace_files,
+        include_declaration,
+        mentions,
+        candidate_uris_override,
+        True,
+        List[String](),
+        String(""),
+        None,
+        None,
+    )
+
+
+def compute_workspace_references_with_ctx(
+    cur_uri: String,
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    workspace_files: List[WorkspaceFileDoc],
+    mut rctx: ResolverContext,
+    include_roots: List[String],
+    cur_module_name: String,
+    include_declaration: Bool = True,
+    mentions: Optional[MentionIndexSnapshot] = None,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> List[LspLocation]:
+    """Workspace-wide references resolved to canonical `ResolverContext` symbol identity."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    return _compute_workspace_references_impl(
+        cur_uri,
+        cur_src,
+        line_index,
+        pos,
+        workspace_files,
+        include_declaration,
+        mentions,
+        List[String](),
+        True,
+        include_roots,
+        cur_module_name,
+        sem_snapshot,
+        Optional(rctx_ptr),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1428,20 +2493,20 @@ def prepare_rename(
     return Optional(LspPrepareRenameResult(rng, name^))
 
 
-def compute_rename(
+def _compute_rename_impl(
     cur_uri: String,
     cur_src: String,
     line_index: FileLineIndex,
     pos: LspPosition,
     new_name: String,
     workspace_files: List[WorkspaceFileDoc],
-    base_image: Optional[FrozenBaseImage] = None,
-    mentions: Optional[MentionIndexSnapshot] = None,
+    base_image: Optional[FrozenBaseImage],
+    mentions: Optional[MentionIndexSnapshot],
+    include_roots: List[String],
+    cur_module_name: String,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
 ) -> Tuple[Optional[LspWorkspaceEdit], String]:
-    """Compute workspace-wide `LspWorkspaceEdit` with keyword/stdlib/collision guards.
-
-    Returns `(Some(edit), "")` on success, or `(None, error_reason)` on rejection.
-    """
     if not _is_valid_identifier(new_name):
         return (None, String("invalid identifier name: '", new_name, "'"))
     if _is_mojo_keyword(new_name):
@@ -1460,16 +2525,52 @@ def compute_rename(
     if old_name == new_name:
         return (Optional(LspWorkspaceEdit()), String(""))
 
-    # Collision guards against same-scope bindings.
+    # Collision guards scoped to the same owner / enclosing function.
     var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
-    var is_member = info[3].byte_length() > 0
+    var decl_member_owner = String("")
+    var is_member_decl = False
+    var is_top_level_decl = False
+    var cur_offsets = compute_item_byte_offsets(cur_tree, cur_itree)
+    for ii in range(len(cur_itree.items)):
+        ref it = cur_itree.items[ii]
+        if it.kind != ItemKind.IMPORT and cur_int.resolve(it.name) == old_name:
+            var dr = _item_name_range_with_offset(
+                cur_tree, cur_itree, cur_int, cur_src, line_index, ii, cur_offsets[ii]
+            )
+            if dr.start.line == pos.line and pos.col >= dr.start.col and pos.col <= dr.end.col:
+                if it.parent_idx >= 0:
+                    is_member_decl = True
+                    decl_member_owner = _unwrap_snap_alias_sem(
+                        cur_int.resolve(cur_itree.items[Int(it.parent_idx)].name),
+                        sem_snapshot,
+                    )
+                else:
+                    is_top_level_decl = True
+                break
+    var is_member = info[3].byte_length() > 0 or is_member_decl
+    var target_owner = decl_member_owner.copy()
+    if is_member and target_owner.byte_length() == 0:
+        target_owner = _resolve_member_owner_in_file(
+            cur_src, byte_off, info[3], cur_itree, cur_int, sem_snapshot
+        )
     var binfo = extract_enclosing_block_slice(cur_src, byte_off)
+    var target_bind_off = -1
+    if not is_member and not is_top_level_decl and binfo[2].byte_length() > 0:
+        target_bind_off = _find_active_local_binding_offset(
+            cur_src, binfo[0], byte_off, old_name
+        )
     var is_local = (
         not is_member
+        and not is_top_level_decl
         and binfo[2].byte_length() > 0
-        and _is_fn_local_symbol(cur_src, binfo[0], binfo[1], old_name)
-        and not _is_top_level_decl_name(cur_itree, cur_int, old_name)
+        and (
+            target_bind_off >= 0
+            or (
+                _is_fn_local_symbol(cur_src, binfo[0], binfo[1], old_name)
+                and not _is_top_level_decl_name(cur_itree, cur_int, old_name)
+            )
+        )
     )
     if is_local:
         if _is_fn_local_symbol(cur_src, binfo[0], binfo[1], new_name):
@@ -1485,6 +2586,13 @@ def compute_rename(
         for i in range(len(cur_itree.items)):
             ref it = cur_itree.items[i]
             if it.parent_idx >= 0 and cur_int.resolve(it.name) == new_name:
+                if target_owner.byte_length() > 0:
+                    var p_owner = _unwrap_snap_alias_sem(
+                        cur_int.resolve(cur_itree.items[Int(it.parent_idx)].name),
+                        sem_snapshot,
+                    )
+                    if p_owner != target_owner:
+                        continue
                 return (
                     None,
                     String(
@@ -1508,8 +2616,20 @@ def compute_rename(
                     ),
                 )
 
-    var locs = compute_workspace_references(
-        cur_uri, cur_src, line_index, pos, workspace_files, True, mentions
+    var locs = _compute_workspace_references_impl(
+        cur_uri,
+        cur_src,
+        line_index,
+        pos,
+        workspace_files,
+        True,
+        mentions,
+        List[String](),
+        False,
+        include_roots,
+        cur_module_name,
+        sem_snapshot,
+        rctx_opt,
     )
     if len(locs) == 0:
         return (None, String("no renameable occurrences found"))
@@ -1518,6 +2638,68 @@ def compute_rename(
     for i in range(len(locs)):
         edit.add_edit(locs[i].file_path, LspTextEdit(locs[i].range, new_name))
     return (Optional(edit^), String(""))
+
+
+def compute_rename(
+    cur_uri: String,
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    new_name: String,
+    workspace_files: List[WorkspaceFileDoc],
+    base_image: Optional[FrozenBaseImage] = None,
+    mentions: Optional[MentionIndexSnapshot] = None,
+) -> Tuple[Optional[LspWorkspaceEdit], String]:
+    """Compute workspace-wide `LspWorkspaceEdit` with keyword/stdlib/collision guards.
+
+    Returns `(Some(edit), "")` on success, or `(None, error_reason)` on rejection.
+    """
+    return _compute_rename_impl(
+        cur_uri,
+        cur_src,
+        line_index,
+        pos,
+        new_name,
+        workspace_files,
+        base_image,
+        mentions,
+        List[String](),
+        String(""),
+        None,
+        None,
+    )
+
+
+def compute_rename_with_ctx(
+    cur_uri: String,
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    new_name: String,
+    workspace_files: List[WorkspaceFileDoc],
+    mut rctx: ResolverContext,
+    include_roots: List[String],
+    cur_module_name: String,
+    base_image: Optional[FrozenBaseImage] = None,
+    mentions: Optional[MentionIndexSnapshot] = None,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Tuple[Optional[LspWorkspaceEdit], String]:
+    """Compute canonical-identity workspace-wide `LspWorkspaceEdit` via `ResolverContext`."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    return _compute_rename_impl(
+        cur_uri,
+        cur_src,
+        line_index,
+        pos,
+        new_name,
+        workspace_files,
+        base_image,
+        mentions,
+        include_roots,
+        cur_module_name,
+        sem_snapshot,
+        Optional(rctx_ptr),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1584,6 +2766,74 @@ def _resolve_type_decl_target(
     return None
 
 
+def _resolve_type_target_via_rctx(
+    mut rctx: ResolverContext,
+    module_name: String,
+    type_name: String,
+    base_image: Optional[FrozenBaseImage],
+) -> Optional[LspDefinitionTarget]:
+    var clean = _strip_generic_args(type_name)
+    if clean.byte_length() == 0:
+        return None
+    var mname = (
+        module_name
+        if module_name.byte_length() > 0
+        else String(PRELUDE_MODULE_NAME)
+    )
+    var sres = module_scope(rctx, mname)
+    if not sres.is_known():
+        return None
+    var rres = resolve_path(rctx, sres.value.value(), clean)
+    if not rres.is_known():
+        return None
+    var syms = rres.value.value().copy()
+    if len(syms) == 0:
+        return None
+    ref sym = syms[0]
+    if sym.source_kind == SYMBOL_ORIGIN_BASE and sym.base_decl_idx != INVALID_RAW_ID:
+        if case .some(img) = base_image:
+            var target_idx = _follow_base_alias_chain(img, sym.base_decl_idx)
+            var mod_q = String("std")
+            var dname = clean.copy()
+            if case .some(rec) = img.decl_record(target_idx):
+                dname = String(img.get_str(rec.name_sym))
+                if case .some(mrec) = img.module_record(rec.module_id):
+                    mod_q = String(img.get_str(mrec.qualified_name_sym))
+            var sig_txt = dname.copy()
+            var sr = build_decl_signature_from_base_image(img, DeclId(target_idx))
+            if sr.is_known():
+                sig_txt = print_decl_signature(sr.value.value())
+            var vuri = make_mojoc_virtual_uri(mod_q, dname)
+            var stub = String("# Synthesized stub for ", mod_q, ".", dname, "\n", sig_txt, "\n")
+            return Optional(
+                LspDefinitionTarget(
+                    None, Optional(vuri^), Optional(stub^), True, DeclId(target_idx)
+                )
+            )
+    elif sym.source_kind == SYMBOL_ORIGIN_SOURCE and sym.item_index >= 0:
+        if case .some(tpath) = rctx.state.vfs.path_for_file_id(sym.file_id):
+            var rng = LspRange(LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(0), UInt32(0)))
+            var tres = load_module_item_tree(rctx, sym.file_id)
+            var gt_opt = rctx.green_tree_for_file(sym.file_id)
+            var src_opt = rctx.state.vfs.read(sym.file_id)
+            if tres.is_known() and gt_opt and src_opt:
+                var it_t = tres.value.value().copy()
+                var idx = Int(sym.item_index)
+                if idx < len(it_t.items):
+                    var tsrc = src_opt.value().get().text()
+                    var tli = FileLineIndex(tsrc)
+                    var tmp_int = StringInterner()
+                    var t_itree = extract_item_tree_from_tree(sym.file_id, gt_opt.value(), tmp_int)
+                    if idx < len(t_itree.items):
+                        rng = _item_name_range(gt_opt.value(), t_itree, tmp_int, tsrc, tli, idx)
+            return Optional(
+                LspDefinitionTarget(
+                    Optional(LspLocation(tpath, rng)), None, None, False, sym.decl_id
+                )
+            )
+    return None
+
+
 def compute_type_definition(
     cur_src: String,
     line_index: FileLineIndex,
@@ -1626,14 +2876,103 @@ def compute_type_definition(
     return _resolve_type_decl_target(target_type, workspace_files, base_image)
 
 
-def compute_implementation(
+def compute_type_definition_with_ctx(
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    workspace_files: List[WorkspaceFileDoc],
+    mut rctx: ResolverContext,
+    module_name: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Optional[LspDefinitionTarget]:
+    """Resolve `textDocument/typeDefinition` using `LspSemanticSnapshot` and `ResolverContext`."""
+    var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
+    var info = _extract_ident_span_at_byte(cur_src, byte_off)
+    var name = info[0]
+    var qual = info[3]
+    if name.byte_length() == 0:
+        return None
+
+    var binfo = extract_enclosing_block_slice(cur_src, byte_off)
+    var locals_list = scan_block_locals(cur_src, binfo[0], binfo[1], binfo[3], extra_locals)
+
+    var target_type: String
+    if qual.byte_length() > 0:
+        var recv_ty = _unwrap_snap_alias_sem(
+            _lookup_local_type(locals_list, qual), sem_snapshot
+        )
+        if recv_ty.byte_length() == 0:
+            recv_ty = _unwrap_snap_alias_sem(qual, sem_snapshot)
+        target_type = _lookup_field_type_on_type(
+            recv_ty, name, tree, item_tree, interner, base_image
+        )
+        if target_type.byte_length() == 0:
+            if case .some(ref snap) = sem_snapshot:
+                if snap.valid:
+                    if case .some(ms) = snap.lookup_member(recv_ty, name):
+                        target_type = ms.type_name.copy()
+    else:
+        target_type = _lookup_local_type(locals_list, name)
+        if target_type.byte_length() == 0:
+            if case .some(ref snap) = sem_snapshot:
+                if snap.valid:
+                    target_type = snap.lookup_symbol_type(name)
+                    if target_type.byte_length() == 0:
+                        if case .some(fsigs) = snap.local_fn_sigs.find(name):
+                            if len(fsigs) > 0:
+                                target_type = fsigs[0].return_type.copy()
+        if target_type.byte_length() == 0:
+            target_type = _lookup_fn_return_type(
+                name, tree, item_tree, interner, base_image
+            )
+        if target_type.byte_length() == 0:
+            target_type = name.copy()
+
+    var unwrapped = _unwrap_snap_alias_sem(target_type, sem_snapshot)
+    var via_ctx = _resolve_type_target_via_rctx(
+        rctx, module_name, unwrapped, base_image
+    )
+    if via_ctx:
+        return via_ctx^
+    return _resolve_type_decl_target(unwrapped, workspace_files, base_image)
+
+
+def _dedup_append_impl_target(
+    mut out: List[LspDefinitionTarget], var target: LspDefinitionTarget
+):
+    for i in range(len(out)):
+        if out[i].is_mojoc != target.is_mojoc:
+            continue
+        if target.is_mojoc:
+            if out[i].virtual_uri and target.virtual_uri:
+                if out[i].virtual_uri.value() == target.virtual_uri.value():
+                    return
+        elif Bool(out[i].location) and Bool(target.location):
+            if (
+                out[i].location.value().file_path == target.location.value().file_path
+                and out[i].location.value().range.start.line == target.location.value().range.start.line
+            ):
+                return
+    out.append(target^)
+
+
+def _compute_implementation_impl(
     cur_src: String,
     line_index: FileLineIndex,
     pos: LspPosition,
     workspace_files: List[WorkspaceFileDoc],
-    base_image: Optional[FrozenBaseImage] = None,
+    base_image: Optional[FrozenBaseImage],
+    include_roots: List[String],
+    module_name: String,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
 ) -> List[LspDefinitionTarget]:
-    """Find trait conformances, struct `__extension` blocks, and method overrides."""
+    """Find trait conformances (`sema_traits.conforms_by_name`), `__extension` blocks, and overrides."""
     var out = List[LspDefinitionTarget]()
     var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
@@ -1641,7 +2980,11 @@ def compute_implementation(
     if name.byte_length() == 0:
         return out^
 
-    # Classify target across workspace files.
+    var canon_name = _unwrap_snap_alias_sem(name, sem_snapshot)
+    if canon_name.byte_length() == 0:
+        canon_name = name.copy()
+
+    # Classify target across workspace files + `rctx` + `FrozenBaseImage`.
     var is_trait = False
     var is_method = False
     for fi in range(len(workspace_files)):
@@ -1650,15 +2993,42 @@ def compute_implementation(
         var wit = extract_item_tree_from_tree(FileId(UInt32(fi)), wt, wi)
         for ii in range(len(wit.items)):
             ref it = wit.items[ii]
-            if wi.resolve(it.name) == name:
+            if wi.resolve(it.name) == canon_name:
                 if it.kind == ItemKind.TRAIT:
                     is_trait = True
                 elif it.kind == ItemKind.FUNC and it.parent_idx >= 0:
                     is_method = True
 
+    if not is_trait:
+        if case .some(rcp) = rctx_opt:
+            var mname = (
+                module_name
+                if module_name.byte_length() > 0
+                else String(PRELUDE_MODULE_NAME)
+            )
+            var sres = module_scope(rcp[], mname)
+            if sres.is_known():
+                var rres = resolve_path(rcp[], sres.value.value(), name)
+                if rres.is_known():
+                    var syms = rres.value.value().copy()
+                    if len(syms) > 0:
+                        canon_name = rcp[].sym_name(syms[0].name)
+                        if syms[0].source_kind == SYMBOL_ORIGIN_BASE and syms[0].base_decl_idx != INVALID_RAW_ID:
+                            if case .some(img) = base_image:
+                                if case .some(rec) = img.decl_record(syms[0].base_decl_idx):
+                                    if rec.kind == CoreDeclKind.TRAIT.code:
+                                        is_trait = True
+                        elif syms[0].source_kind == SYMBOL_ORIGIN_SOURCE and syms[0].item_index >= 0:
+                            var tres = load_module_item_tree(rcp[], syms[0].file_id)
+                            if tres.is_known():
+                                var it_t = tres.value.value().copy()
+                                if Int(syms[0].item_index) < len(it_t.items):
+                                    if it_t.items[Int(syms[0].item_index)].kind == ItemKind.TRAIT:
+                                        is_trait = True
+
     if not is_trait and base_image:
         var img = base_image.value()
-        var bmatches = img.lookup_decls_by_name_global(name)
+        var bmatches = img.lookup_decls_by_name_global(canon_name)
         for mi in range(len(bmatches)):
             if case .some(rec) = img.decl_record(bmatches[mi].raw):
                 if rec.kind == CoreDeclKind.TRAIT.code:
@@ -1671,6 +3041,7 @@ def compute_implementation(
         var wint = StringInterner()
         var witree = extract_item_tree_from_tree(FileId(UInt32(fi)), wtree, wint)
         var wli = FileLineIndex(wf.src)
+        var wf_mod = compute_lsp_module_name(wf.path, include_roots)
         for ii in range(len(witree.items)):
             ref it = witree.items[ii]
             var iname = wint.resolve(it.name)
@@ -1679,54 +3050,96 @@ def compute_implementation(
                     it.kind == ItemKind.STRUCT
                     or it.kind == ItemKind.ENUM
                     or it.kind == ItemKind.UNION
+                    or it.kind == ItemKind.EXTENSION
                 ):
+                    var matched = False
                     var traits = _extract_declared_traits_list(
                         wtree.arena[], it.node_handle
                     )
                     for ti in range(len(traits)):
-                        if traits[ti] == name:
-                            var rng = _item_name_range(
-                                wtree, witree, wint, wf.src, wli, ii
-                            )
-                            out.append(
-                                LspDefinitionTarget(
-                                    Optional(LspLocation(wf.uri, rng)),
-                                    None,
-                                    None,
-                                    False,
-                                    DeclId(UInt32(ii)),
-                                )
-                            )
+                        if traits[ti] == canon_name:
+                            matched = True
                             break
+                    if not matched and it.kind != ItemKind.EXTENSION:
+                        if case .some(ref snap) = sem_snapshot:
+                            if snap.valid and wf_mod == module_name:
+                                if case .some(st_traits) = snap.local_struct_traits.find(iname):
+                                    for ti in range(len(st_traits)):
+                                        if _strip_generic_args(st_traits[ti]) == canon_name:
+                                            matched = True
+                                            break
+                    if not matched and it.kind != ItemKind.EXTENSION:
+                        if case .some(rcp) = rctx_opt:
+                            var qmod = wf_mod if wf_mod.byte_length() > 0 else module_name
+                            if qmod.byte_length() == 0:
+                                qmod = String(PRELUDE_MODULE_NAME)
+                            var sc_res = module_scope(rcp[], qmod)
+                            if sc_res.is_known():
+                                var cres = conforms_by_name(
+                                    rcp[],
+                                    sc_res.value.value(),
+                                    _strip_generic_args(iname),
+                                    canon_name,
+                                    InferenceState(),
+                                )
+                                if cres.is_conforms():
+                                    matched = True
+                                else:
+                                    # Check subtrait relationship against directly declared traits.
+                                    for ti in range(len(traits)):
+                                        if is_subtrait_by_name(
+                                            rcp[],
+                                            sc_res.value.value(),
+                                            traits[ti],
+                                            canon_name,
+                                        ):
+                                            matched = True
+                                            break
+                    if matched:
+                        var rng = _item_name_range(
+                            wtree, witree, wint, wf.src, wli, ii
+                        )
+                        _dedup_append_impl_target(
+                            out,
+                            LspDefinitionTarget(
+                                Optional(LspLocation(wf.uri, rng)),
+                                None,
+                                None,
+                                False,
+                                DeclId(UInt32(ii)),
+                            ),
+                        )
             elif is_method:
-                if it.kind == ItemKind.FUNC and it.parent_idx >= 0 and iname == name:
+                if it.kind == ItemKind.FUNC and it.parent_idx >= 0 and iname == canon_name:
                     var rng = _item_name_range(wtree, witree, wint, wf.src, wli, ii)
-                    out.append(
+                    _dedup_append_impl_target(
+                        out,
                         LspDefinitionTarget(
                             Optional(LspLocation(wf.uri, rng)),
                             None,
                             None,
                             False,
                             DeclId(UInt32(ii)),
-                        )
+                        ),
                     )
             else:
-                if it.kind == ItemKind.EXTENSION and _strip_generic_args(iname) == name:
+                if it.kind == ItemKind.EXTENSION and _strip_generic_args(iname) == canon_name:
                     var rng = _item_name_range(wtree, witree, wint, wf.src, wli, ii)
-                    out.append(
+                    _dedup_append_impl_target(
+                        out,
                         LspDefinitionTarget(
                             Optional(LspLocation(wf.uri, rng)),
                             None,
                             None,
                             False,
                             DeclId(UInt32(ii)),
-                        )
+                        ),
                     )
 
     # Also consult `FrozenBaseImage` conformance index for trait implementors (capped at 64).
     if is_trait:
         if case .some(img) = base_image:
-            var tmatches = img.lookup_decls_by_name_global(name)
+            var tmatches = img.lookup_decls_by_name_global(canon_name)
             var tset = Set[UInt32]()
             for ti in range(len(tmatches)):
                 tset.add(_follow_base_alias_chain(img, tmatches[ti].raw))
@@ -1745,19 +3158,67 @@ def compute_implementation(
                                 mq = String(img.get_str(mrec.qualified_name_sym))
                             var vuri = make_mojoc_virtual_uri(mq, sname)
                             var stub = String(
-                                "# ", sname, " conforms to ", name, "\n"
+                                "# ", sname, " conforms to ", canon_name, "\n"
                             )
-                            out.append(
+                            _dedup_append_impl_target(
+                                out,
                                 LspDefinitionTarget(
                                     None,
                                     Optional(vuri^),
                                     Optional(stub^),
                                     True,
                                     DeclId(ent.subject_decl),
-                                )
+                                ),
                             )
                             added += 1
     return out^
+
+
+def compute_implementation(
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    workspace_files: List[WorkspaceFileDoc],
+    base_image: Optional[FrozenBaseImage] = None,
+) -> List[LspDefinitionTarget]:
+    """Find trait conformances, struct `__extension` blocks, and method overrides."""
+    return _compute_implementation_impl(
+        cur_src,
+        line_index,
+        pos,
+        workspace_files,
+        base_image,
+        List[String](),
+        String(""),
+        None,
+        None,
+    )
+
+
+def compute_implementation_with_ctx(
+    cur_src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    workspace_files: List[WorkspaceFileDoc],
+    mut rctx: ResolverContext,
+    include_roots: List[String],
+    module_name: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> List[LspDefinitionTarget]:
+    """Find trait conformances (via `mo_v4.sema_traits.conforms_by_name`), `__extension`s, and overrides."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    return _compute_implementation_impl(
+        cur_src,
+        line_index,
+        pos,
+        workspace_files,
+        base_image,
+        include_roots,
+        module_name,
+        sem_snapshot,
+        Optional(rctx_ptr),
+    )
 
 
 # ---------------------------------------------------------------------------

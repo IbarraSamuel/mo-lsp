@@ -33,6 +33,7 @@ Optional hooks (`local_types`, `receiver_type_override`,
 """
 
 from std.collections import Dict, List, Optional, Set
+from std.memory import MutPointer, Pointer
 from std.os.path import dirname, join
 from std.sys import stderr
 
@@ -62,13 +63,18 @@ from mo_v4.lsp.protocol import (
     LspCompletionItem,
     LspCompletionKind,
     LspCompletionList,
+    LspSemanticSnapshot,
 )
 from mo_v4.lsp.syntax_features import make_mojoc_virtual_uri
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.resolve import (
     PRELUDE_MODULE_NAME,
     ResolverContext,
+    SYMBOL_ORIGIN_BASE,
+    SYMBOL_ORIGIN_SOURCE,
+    load_module_item_tree,
     module_scope,
+    resolve_path,
 )
 from mo_v4.sig.builder import (
     build_decl_signature_from_base_image,
@@ -91,7 +97,7 @@ from mo_v4.syntax import (
     parse_source,
     reparse_edit,
 )
-from mo_v4.vfs import VfsStore
+from mo_v4.vfs import OsFileSystem, VfsStore
 
 
 comptime DEFAULT_COMPLETION_LIMIT: Int = 200
@@ -287,20 +293,27 @@ struct CompletionCache(Copyable, Movable):
                 child_seg = String(qname[byte = dot + 1 : qname.byte_length()])
             if child_seg.byte_length() == 0:
                 continue
-            if case .some(existing) = self._child_modules.find(parent_key):
-                var lst = existing.copy()
-                var dup = False
-                for j in range(len(lst)):
-                    if lst[j] == child_seg:
-                        dup = True
-                        break
-                if not dup:
-                    lst.append(child_seg^)
-                    self._child_modules[parent_key] = lst^
-            else:
-                var fresh = List[String]()
-                fresh.append(child_seg^)
-                self._child_modules[parent_key] = fresh^
+            try:
+                if parent_key in self._child_modules:
+                    var dup = False
+                    for j in range(len(self._child_modules[parent_key])):
+                        if self._child_modules[parent_key][j] == child_seg:
+                            dup = True
+                            break
+                    if not dup:
+                        self._child_modules[parent_key].append(child_seg^)
+                else:
+                    var fresh = List[String]()
+                    fresh.append(child_seg^)
+                    self._child_modules[parent_key] = fresh^
+            except err:
+                print(
+                    "[mo-lsp-v4] level=warn method=completion detail=",
+                    err,
+                    sep="",
+                    file=stderr,
+                    flush=True,
+                )
 
         var all_decls = img.decls()
         for di in range(len(all_decls)):
@@ -310,31 +323,30 @@ struct CompletionCache(Copyable, Movable):
                 or rec.kind == CoreDeclKind.PACKAGE.code
             ):
                 continue
-            if rec.parent_decl != INVALID_RAW_ID:
-                if case .some(existing) = self._decls_by_parent.find(rec.parent_decl):
-                    var lst = existing.copy()
-                    lst.append(rec.decl_id)
-                    self._decls_by_parent[rec.parent_decl] = lst^
-                else:
-                    var fresh = List[UInt32]()
-                    fresh.append(rec.decl_id)
-                    self._decls_by_parent[rec.parent_decl] = fresh^
-            var is_top = rec.parent_decl == INVALID_RAW_ID
-            if not is_top:
-                if case .some(prec) = img.decl_record(rec.parent_decl):
-                    is_top = (
-                        prec.kind == CoreDeclKind.MODULE.code
-                        or prec.kind == CoreDeclKind.PACKAGE.code
-                    )
-            if is_top and rec.module_id != INVALID_RAW_ID:
-                if case .some(existing) = self._decls_by_module.find(rec.module_id):
-                    var lst = existing.copy()
-                    lst.append(rec.decl_id)
-                    self._decls_by_module[rec.module_id] = lst^
-                else:
-                    var fresh = List[UInt32]()
-                    fresh.append(rec.decl_id)
-                    self._decls_by_module[rec.module_id] = fresh^
+            try:
+                if rec.parent_decl != INVALID_RAW_ID:
+                    if rec.parent_decl not in self._decls_by_parent:
+                        self._decls_by_parent[rec.parent_decl] = List[UInt32]()
+                    self._decls_by_parent[rec.parent_decl].append(rec.decl_id)
+                var is_top = rec.parent_decl == INVALID_RAW_ID
+                if not is_top:
+                    if case .some(prec) = img.decl_record(rec.parent_decl):
+                        is_top = (
+                            prec.kind == CoreDeclKind.MODULE.code
+                            or prec.kind == CoreDeclKind.PACKAGE.code
+                        )
+                if is_top and rec.module_id != INVALID_RAW_ID:
+                    if rec.module_id not in self._decls_by_module:
+                        self._decls_by_module[rec.module_id] = List[UInt32]()
+                    self._decls_by_module[rec.module_id].append(rec.decl_id)
+            except err:
+                print(
+                    "[mo-lsp-v4] level=warn method=completion detail=",
+                    err,
+                    sep="",
+                    file=stderr,
+                    flush=True,
+                )
 
         # Populate prelude symbol names from `FrozenBaseImage` direct public decls
         # and non-internal `SEC_IMPORTS` entries on `std.prelude` / `std.prelude.__init__`.
@@ -713,13 +725,164 @@ def _make_mod_data_json(mod_qname: String) -> String:
 # ---------------------------------------------------------------------------
 
 
+def _classify_header_line(
+    src: String, bs: Span[UInt8, _], ls: Int, le: Int
+) -> Tuple[Int, String]:
+    """Return `(0=other, 1=fn, 2=type)` and declared name for header line `ls..le`."""
+    var kw_info = _extract_leading_keyword(src, bs, ls, le)
+    var kw = kw_info[0]
+    if kw == "def" or kw == "fn":
+        return (1, _extract_decl_name_after_kw(src, bs, kw_info[1], le))
+    if kw == "async":
+        var kw2 = _extract_leading_keyword(src, bs, kw_info[1], le)
+        if kw2[0] == "def" or kw2[0] == "fn":
+            return (1, _extract_decl_name_after_kw(src, bs, kw2[1], le))
+    if (
+        kw == "struct"
+        or kw == "enum"
+        or kw == "union"
+        or kw == "trait"
+        or kw == "__extension"
+    ):
+        return (2, _extract_decl_name_after_kw(src, bs, kw_info[1], le))
+    return (0, String(""))
+
+
+def _find_fn_header_colon_line_end(
+    bs: Span[UInt8, _], fn_start: Int, n: Int
+) -> Int:
+    """Return line-end byte offset of the `:` terminating a (possibly multi-line) fn header."""
+    var pd = 0
+    var bd = 0
+    var quote: UInt8 = 0
+    var i = fn_start
+    while i < n:
+        var b = bs[i]
+        if quote != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == quote:
+                quote = 0
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            quote = b
+            i += 1
+            continue
+        if b == UInt8(ord("(")):
+            pd += 1
+        elif b == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif b == UInt8(ord("[")):
+            bd += 1
+        elif b == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif b == UInt8(ord(":")) and pd == 0 and bd == 0:
+            var le = i
+            while le < n and bs[le] != UInt8(ord("\n")):
+                le += 1
+            return le
+        i += 1
+    var fallback = fn_start
+    while fallback < n and bs[fallback] != UInt8(ord("\n")):
+        fallback += 1
+    return fallback
+
+
+def _line_has_unmatched_close_before_colon(
+    bs: Span[UInt8, _], ls: Int, le: Int
+) -> Bool:
+    """Return True if `ls..le` has an unmatched `)` or `]` before a top-level `:`."""
+    var pd = 0
+    var bd = 0
+    var quote: UInt8 = 0
+    var unmatched_close = False
+    var i = ls
+    while i < le:
+        var b = bs[i]
+        if quote != 0:
+            if b == UInt8(ord("\\")) and i + 1 < le:
+                i += 2
+                continue
+            if b == quote:
+                quote = 0
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            break
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            quote = b
+            i += 1
+            continue
+        if b == UInt8(ord("(")):
+            pd += 1
+        elif b == UInt8(ord(")")):
+            if pd > 0:
+                pd -= 1
+            else:
+                unmatched_close = True
+        elif b == UInt8(ord("[")):
+            bd += 1
+        elif b == UInt8(ord("]")):
+            if bd > 0:
+                bd -= 1
+            else:
+                unmatched_close = True
+        elif b == UInt8(ord(":")) and pd == 0 and bd == 0 and unmatched_close:
+            return True
+        i += 1
+    return False
+
+
+def _match_multiline_fn_header_closing_line(
+    src: String, bs: Span[UInt8, _], ls: Int, le: Int, n: Int
+) -> Tuple[Int, String]:
+    """Match a line closing a multi-line `def`/`fn` header to its opening header line.
+
+    Handles both standalone `) -> T:` / `):` lines and trailing-`)` parameter lines
+    such as `    elem_e: ExprId, default_mode: UInt8) -> UInt8:`. Verifies via the
+    forward comment/string-aware `_find_fn_header_colon_line_end` scan so multi-line
+    `if (...)` or dict/call expressions never misclassify as function headers.
+    """
+    if not _line_has_unmatched_close_before_colon(bs, ls, le):
+        return (-1, String(""))
+    var up_end = ls
+    var steps = 0
+    while up_end > 0 and steps < 128:
+        var ols = up_end - 1
+        while ols > 0 and bs[ols - 1] != UInt8(ord("\n")):
+            ols -= 1
+        var ole = up_end - 1
+        up_end = ols
+        steps += 1
+        if _is_blank_or_comment_line(bs, ols, ole):
+            continue
+        var ohdr = _classify_header_line(src, bs, ols, ole)
+        if ohdr[0] == 1:
+            if _find_fn_header_colon_line_end(bs, ols, n) == le:
+                return (ols, ohdr[1].copy())
+            return (-1, String(""))
+        if ohdr[0] == 2:
+            return (-1, String(""))
+        if _line_indent_cols(bs, ols, ole) == 0:
+            return (-1, String(""))
+    return (-1, String(""))
+
+
 def extract_enclosing_block_slice(
     src: String, byte_off: Int
 ) -> Tuple[Int, Int, String, String]:
     """Return `(block_start, block_end, enclosing_fn_name, enclosing_type_name)`.
 
     Scans strictly outward from `byte_off` along indentation boundaries so
-    completion never reparses unrelated declarations in large files.
+    completion never reparses unrelated declarations in large files. Includes
+    the cursor's own `def`/`fn` header line (and multi-line signature closing
+    line) so parameter rename/references stay scoped to that function.
     """
     var bs = src.as_bytes()
     var n = len(bs)
@@ -735,20 +898,46 @@ def extract_enclosing_block_slice(
     var cur_le = cur
     while cur_le < n and bs[cur_le] != UInt8(ord("\n")):
         cur_le += 1
-    var cur_indent = (
-        _line_indent_cols(bs, cur_ls, cur_le)
-        if not _is_blank_or_comment_line(bs, cur_ls, cur_le)
-        else 9999
-    )
+    var cur_is_blank = _is_blank_or_comment_line(bs, cur_ls, cur_le)
+    var cur_indent = _line_indent_cols(bs, cur_ls, cur_le) if not cur_is_blank else 9999
 
     var block_start = 0
     var fn_name = String("")
     var type_name = String("")
     var min_indent = cur_indent
     var found_fn = False
+    var found_type = False
+
+    # Inspect the cursor line itself first so `def foo(x: Int):` and nested
+    # `def inner(x: Int):` own their own header and body scope.
+    if not cur_is_blank:
+        var cur_hdr = _classify_header_line(src, bs, cur_ls, cur_le)
+        if cur_hdr[0] == 1:
+            fn_name = cur_hdr[1].copy()
+            block_start = cur_ls
+            found_fn = True
+            min_indent = cur_indent
+        elif cur_hdr[0] == 2:
+            type_name = cur_hdr[1].copy()
+            block_start = cur_ls
+            found_type = True
+        else:
+            # Handle closing line `) -> T:` or `last_param: T) -> T:` of a multi-line `def`.
+            var cur_ml = _match_multiline_fn_header_closing_line(
+                src, bs, cur_ls, cur_le, n
+            )
+            if cur_ml[0] >= 0:
+                var ole = cur_ml[0]
+                while ole < n and bs[ole] != UInt8(ord("\n")):
+                    ole += 1
+                fn_name = cur_ml[1].copy()
+                block_start = cur_ml[0]
+                found_fn = True
+                min_indent = _line_indent_cols(bs, cur_ml[0], ole)
+                cur_ls = cur_ml[0]
 
     var scan_end = cur_ls
-    while scan_end > 0:
+    while scan_end > 0 and not found_type:
         var ls = scan_end - 1
         while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
             ls -= 1
@@ -759,42 +948,51 @@ def extract_enclosing_block_slice(
         var ind = _line_indent_cols(bs, ls, le)
         if ind >= min_indent:
             continue
-        var kw_info = _extract_leading_keyword(src, bs, ls, le)
-        var kw = kw_info[0]
-        if kw == "def" or kw == "fn":
+        var hdr = _classify_header_line(src, bs, ls, le)
+        if hdr[0] == 1:
             if not found_fn:
-                fn_name = _extract_decl_name_after_kw(src, bs, kw_info[1], le)
+                fn_name = hdr[1].copy()
                 block_start = ls
                 found_fn = True
             min_indent = ind
-        elif kw == "async":
-            var kw2 = _extract_leading_keyword(src, bs, kw_info[1], le)
-            if (kw2[0] == "def" or kw2[0] == "fn") and not found_fn:
-                fn_name = _extract_decl_name_after_kw(src, bs, kw2[1], le)
-                block_start = ls
-                found_fn = True
-            min_indent = ind
-        elif (
-            kw == "struct"
-            or kw == "enum"
-            or kw == "union"
-            or kw == "trait"
-            or kw == "__extension"
-        ):
-            type_name = _extract_decl_name_after_kw(src, bs, kw_info[1], le)
-            if not found_fn:
-                block_start = ls
-            break
-        elif ind == 0:
+            if min_indent == 0:
+                break
+        elif hdr[0] == 2:
+            type_name = hdr[1].copy()
             if not found_fn:
                 block_start = ls
             break
         else:
-            min_indent = ind
+            var ml_hdr = _match_multiline_fn_header_closing_line(
+                src, bs, ls, le, n
+            )
+            if ml_hdr[0] >= 0:
+                if not found_fn:
+                    fn_name = ml_hdr[1].copy()
+                    block_start = ml_hdr[0]
+                    found_fn = True
+                var ole = ml_hdr[0]
+                while ole < n and bs[ole] != UInt8(ord("\n")):
+                    ole += 1
+                min_indent = _line_indent_cols(bs, ml_hdr[0], ole)
+                scan_end = ml_hdr[0]
+                if min_indent == 0:
+                    break
+            elif ind == 0:
+                if not found_fn:
+                    block_start = ls
+                break
+            else:
+                min_indent = ind
 
-    # Clamp `block_end` at the next col-0 or outer decl boundary.
+    # Clamp `block_end` at the next outer/sibling decl boundary AFTER the signature colon.
     var block_end = n
-    var pos = cur_le
+    var body_scan_le = cur_le
+    if found_fn:
+        var colon_le = _find_fn_header_colon_line_end(bs, block_start, n)
+        if colon_le > body_scan_le:
+            body_scan_le = colon_le
+    var pos = body_scan_le
     if pos < n and bs[pos] == UInt8(ord("\n")):
         pos += 1
     var header_indent = _line_indent_cols(bs, block_start, n)
@@ -804,7 +1002,7 @@ def extract_enclosing_block_slice(
             nl += 1
         if not _is_blank_or_comment_line(bs, pos, nl):
             var ind = _line_indent_cols(bs, pos, nl)
-            if ind <= header_indent and pos > cur_le:
+            if ind <= header_indent and pos > body_scan_le:
                 block_end = pos
                 break
         pos = nl + 1
@@ -1817,6 +2015,16 @@ def _follow_base_alias_chain(
     return target
 
 
+def _unwrap_completion_alias(
+    raw_name: String, sem_snapshot: Optional[LspSemanticSnapshot]
+) -> String:
+    var clean = _strip_generic_args(raw_name)
+    if case .some(ref snap) = sem_snapshot:
+        if snap.valid:
+            return _strip_generic_args(snap.unwrap_alias(clean))
+    return clean^
+
+
 def _resolve_receiver_type_name(
     ctx: CompletionCursorContext,
     locals_list: List[CompletionLocalBinding],
@@ -1825,38 +2033,55 @@ def _resolve_receiver_type_name(
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
     hooks: CompletionHooks,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> String:
     if hooks.receiver_type_override.byte_length() > 0:
-        return _strip_generic_args(hooks.receiver_type_override)
+        return _unwrap_completion_alias(hooks.receiver_type_override, sem_snapshot)
     var rname = ctx.receiver_name
     if rname == "self" and ctx.enclosing_type_name.byte_length() > 0:
-        return ctx.enclosing_type_name.copy()
+        return _unwrap_completion_alias(ctx.enclosing_type_name, sem_snapshot)
     if len(ctx.receiver_chain) > 1:
         var cur_type = _lookup_local_type(locals_list, ctx.receiver_chain[0])
         if cur_type.byte_length() == 0:
             cur_type = ctx.receiver_chain[0].copy()
-        cur_type = _strip_generic_args(cur_type)
+        cur_type = _unwrap_completion_alias(cur_type, sem_snapshot)
         for ci in range(1, len(ctx.receiver_chain)):
             var field_nm = ctx.receiver_chain[ci]
             var next_type = _lookup_field_type_on_type(
                 cur_type, field_nm, tree, item_tree, interner, base_image
             )
             if next_type.byte_length() == 0:
+                if case .some(ref snap) = sem_snapshot:
+                    if snap.valid:
+                        if case .some(ms) = snap.lookup_member(cur_type, field_nm):
+                            next_type = ms.type_name.copy()
+            if next_type.byte_length() == 0:
                 return ctx.receiver_name.copy()
-            cur_type = _strip_generic_args(next_type)
+            cur_type = _unwrap_completion_alias(next_type, sem_snapshot)
         return cur_type^
 
     var lt = _lookup_local_type(locals_list, rname)
     if lt.byte_length() > 0:
-        return _strip_generic_args(lt)
+        return _unwrap_completion_alias(lt, sem_snapshot)
+
+    if case .some(ref snap) = sem_snapshot:
+        if snap.valid:
+            var st = snap.lookup_symbol_type(rname)
+            if st.byte_length() > 0:
+                return _unwrap_completion_alias(st, sem_snapshot)
+            if case .some(fsigs) = snap.local_fn_sigs.find(rname):
+                if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
+                    return _unwrap_completion_alias(
+                        fsigs[0].return_type, sem_snapshot
+                    )
 
     # Check if receiver is a function call result (`make_pair().`).
     var ret = _lookup_fn_return_type(rname, tree, item_tree, interner, base_image)
     if ret.byte_length() > 0:
-        return _strip_generic_args(ret)
+        return _unwrap_completion_alias(ret, sem_snapshot)
 
     # Could be a type name directly (`Color.`, `MyStruct.`) or module alias.
-    return _strip_generic_args(rname)
+    return _unwrap_completion_alias(rname, sem_snapshot)
 
 
 def _lookup_field_type_on_type(
@@ -2156,6 +2381,32 @@ def _complete_module_members(
                 )
 
 
+def _ident_token_in_text(haystack: String, needle: String) -> Bool:
+    var hb = haystack.as_bytes()
+    var nb = needle.as_bytes()
+    var hn = len(hb)
+    var nn = len(nb)
+    if nn == 0 or nn > hn:
+        return False
+    var i = 0
+    while i <= hn - nn:
+        if _is_ident_char(hb[i]):
+            var s = i
+            while i < hn and _is_ident_char(hb[i]):
+                i += 1
+            if i - s == nn:
+                var eq = True
+                for j in range(nn):
+                    if hb[s + j] != nb[j]:
+                        eq = False
+                        break
+                if eq:
+                    return True
+            continue
+        i += 1
+    return False
+
+
 def _complete_member_access(
     ctx: CompletionCursorContext,
     locals_list: List[CompletionLocalBinding],
@@ -2167,10 +2418,20 @@ def _complete_member_access(
     hooks: CompletionHooks,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    module_name: String = "",
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
 ):
-    """Mode 1: member completion (`foo.`) from struct/trait/extension/module/BaseImage."""
+    """Mode 1: member completion (`foo.`) from struct/trait/extension/module/snapshot/BaseImage/rctx."""
     var target_type = _resolve_receiver_type_name(
-        ctx, locals_list, tree, item_tree, interner, base_image, hooks
+        ctx,
+        locals_list,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        hooks,
+        sem_snapshot,
     )
     if target_type.byte_length() == 0:
         return
@@ -2187,6 +2448,55 @@ def _complete_member_access(
         out,
         seen,
     )
+
+    if case .some(ref snap) = sem_snapshot:
+        if snap.valid:
+            if case .some(members) = snap.local_struct_members.find(target_type):
+                for kv in members.items():
+                    var mname = kv.key
+                    ref ms = kv.value
+                    var kind = (
+                        LspCompletionKind.method
+                        if ms.is_method
+                        else LspCompletionKind.field
+                    )
+                    var prio: UInt8 = UInt8(1) if ms.is_method else UInt8(0)
+                    var detail = (
+                        String("method")
+                        if ms.is_method
+                        else (
+                            ms.type_name
+                            if ms.type_name.byte_length() > 0
+                            else String("field")
+                        )
+                    )
+                    _add_candidate(
+                        out,
+                        seen,
+                        mname,
+                        kind,
+                        detail,
+                        ctx.prefix,
+                        prio,
+                        allow_private=True,
+                        hide_dunder_unless_prefixed=True,
+                    )
+            if case .some(traits) = snap.local_struct_traits.find(target_type):
+                for ti in range(len(traits)):
+                    var tr_name = _strip_generic_args(traits[ti])
+                    if tr_name.byte_length() > 0:
+                        _collect_local_type_members(
+                            tree,
+                            item_tree,
+                            interner,
+                            tr_name,
+                            ctx.prefix,
+                            False,
+                            base_image,
+                            cache,
+                            out,
+                            seen,
+                        )
 
     if case .some(img) = base_image:
         var matches = img.lookup_decls_by_name_global(target_type)
@@ -2228,6 +2538,82 @@ def _complete_member_access(
                 _complete_module_members(
                     full_q, ctx.prefix, base_image, cache, out, seen
                 )
+
+    # Cross-file fallback via `ResolverContext` for imported workspace types (e.g. `from pkg import Point`).
+    # Guard against calling `module_scope()` on `self` or unimported field names in large files.
+    if len(out) == 0 and target_type != "self":
+        if case .some(rcp) = rctx_opt:
+            var root_recv = (
+                ctx.receiver_chain[0]
+                if len(ctx.receiver_chain) > 0
+                else target_type
+            )
+            var maybe_imported = False
+            for ii in range(len(item_tree.items)):
+                ref imp = item_tree.items[ii]
+                if imp.kind != ItemKind.IMPORT:
+                    continue
+                var ihdr = tree.arena[].render(imp.node_handle)
+                if "*" in ihdr or _ident_token_in_text(ihdr, target_type) or (
+                    root_recv != target_type and _ident_token_in_text(ihdr, root_recv)
+                ):
+                    maybe_imported = True
+                    break
+            if not maybe_imported:
+                return
+            var mname = (
+                module_name
+                if module_name.byte_length() > 0
+                else String(PRELUDE_MODULE_NAME)
+            )
+            var sc_res = module_scope(rcp[], mname)
+            if sc_res.is_known():
+                var rres = resolve_path(rcp[], sc_res.value.value(), target_type)
+                if rres.is_known():
+                    var syms = rres.value.value().copy()
+                    for si in range(len(syms)):
+                        ref sym = syms[si]
+                        if sym.source_kind == SYMBOL_ORIGIN_SOURCE and sym.item_index >= 0:
+                            var tres = load_module_item_tree(rcp[], sym.file_id)
+                            if tres.is_known():
+                                var tit = tres.value.value().copy()
+                                var idx = Int(sym.item_index)
+                                if idx < len(tit.items):
+                                    var kids = tit.children_of(idx)
+                                    for ki in range(len(kids)):
+                                        ref kit = tit.items[kids[ki]]
+                                        var kname = rcp[].sym_name(kit.name)
+                                        var prio: UInt8 = (
+                                            UInt8(0)
+                                            if (kit.kind == ItemKind.VAR or kit.kind == ItemKind.VARIANT)
+                                            else UInt8(1)
+                                        )
+                                        var detail = (
+                                            String("method")
+                                            if kit.kind == ItemKind.FUNC
+                                            else (
+                                                String("field")
+                                                if kit.kind == ItemKind.VAR
+                                                else String("member")
+                                            )
+                                        )
+                                        _add_candidate(
+                                            out,
+                                            seen,
+                                            kname,
+                                            _item_kind_to_completion_kind(kit.kind, True),
+                                            detail,
+                                            ctx.prefix,
+                                            prio,
+                                            allow_private=True,
+                                            hide_dunder_unless_prefixed=True,
+                                        )
+                        elif sym.source_kind == SYMBOL_ORIGIN_BASE and sym.base_decl_idx != INVALID_RAW_ID:
+                            if case .some(img) = base_image:
+                                var target = _follow_base_alias_chain(img, sym.base_decl_idx)
+                                _collect_base_type_members(
+                                    img, target, ctx.prefix, False, cache, out, seen
+                                )
 
 
 # ---------------------------------------------------------------------------
@@ -2294,6 +2680,53 @@ def _complete_vfs_modules(
                     continue
                 var full = join(dir_path, name)
                 if store.is_dir(full):
+                    _add_candidate(
+                        out,
+                        seen,
+                        name,
+                        LspCompletionKind.module,
+                        String("package"),
+                        prefix,
+                        UInt8(0),
+                        data_json=_make_mod_data_json(name),
+                        allow_private=False,
+                    )
+                else:
+                    var stem = _strip_mojo_suffix(name)
+                    if stem.byte_length() > 0:
+                        _add_candidate(
+                            out,
+                            seen,
+                            stem,
+                            LspCompletionKind.module,
+                            String("module"),
+                            prefix,
+                            UInt8(0),
+                            data_json=_make_mod_data_json(stem),
+                            allow_private=False,
+                        )
+        except err:
+            print(
+                "[mo-lsp-v4] level=warn method=completion dir=",
+                dir_path,
+                " detail=",
+                err,
+                sep="",
+                file=stderr,
+                flush=True,
+            )
+    else:
+        var osfs = OsFileSystem()
+        if not osfs.is_dir(dir_path):
+            return
+        try:
+            var entries = osfs.list_dir(dir_path)
+            for i in range(len(entries)):
+                var name = entries[i]
+                if name == "__init__.mojo" or name == "__init__.🔥" or name.startswith("__"):
+                    continue
+                var full = join(dir_path, name)
+                if osfs.is_dir(full):
                     _add_candidate(
                         out,
                         seen,
@@ -2777,7 +3210,7 @@ def _complete_lexical_scope(
 # ---------------------------------------------------------------------------
 
 
-def compute_completions(
+def _compute_completions_impl(
     file_path: String,
     src: String,
     line_index: FileLineIndex,
@@ -2786,16 +3219,14 @@ def compute_completions(
     item_tree: ItemTree,
     interner: StringInterner,
     mut cache: CompletionCache,
-    base_image: Optional[FrozenBaseImage] = None,
-    vfs: Optional[VfsStore] = None,
-    hooks: CompletionHooks = CompletionHooks(),
-    limit: Int = DEFAULT_COMPLETION_LIMIT,
+    base_image: Optional[FrozenBaseImage],
+    vfs: Optional[VfsStore],
+    hooks: CompletionHooks,
+    limit: Int,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    module_name: String,
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
 ) -> LspCompletionList:
-    """Fast 5-way completion endpoint targeting `p99 <= 10 ms`.
-
-    Uses incremental enclosing-block prefix scanning and emits lightweight
-    items carrying compact `data_json` for lazy `completionItem/resolve`.
-    """
     var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
     var ctx = analyze_completion_cursor(
         src, byte_off, tree, item_tree, interner, base_image, hooks
@@ -2831,6 +3262,9 @@ def compute_completions(
             hooks,
             out,
             seen,
+            sem_snapshot,
+            module_name,
+            rctx_opt,
         )
     elif ctx.kind == CompletionContextKind.contextual_dot:
         _complete_contextual_dot(
@@ -2865,6 +3299,83 @@ def compute_completions(
             trimmed.append(out[i].copy())
         return LspCompletionList(True, trimmed^)
     return LspCompletionList(False, out^)
+
+
+def compute_completions(
+    file_path: String,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut cache: CompletionCache,
+    base_image: Optional[FrozenBaseImage] = None,
+    vfs: Optional[VfsStore] = None,
+    hooks: CompletionHooks = CompletionHooks(),
+    limit: Int = DEFAULT_COMPLETION_LIMIT,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> LspCompletionList:
+    """Fast 5-way completion endpoint targeting `p99 <= 10 ms`.
+
+    Uses incremental enclosing-block prefix scanning and emits lightweight
+    items carrying compact `data_json` for lazy `completionItem/resolve`.
+    """
+    return _compute_completions_impl(
+        file_path,
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        cache,
+        base_image,
+        vfs,
+        hooks,
+        limit,
+        sem_snapshot,
+        String(""),
+        None,
+    )
+
+
+def compute_completions_with_ctx(
+    file_path: String,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut cache: CompletionCache,
+    mut rctx: ResolverContext,
+    module_name: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    vfs: Optional[VfsStore] = None,
+    hooks: CompletionHooks = CompletionHooks(),
+    limit: Int = DEFAULT_COMPLETION_LIMIT,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> LspCompletionList:
+    """5-way completion with cross-file `ResolverContext` member fallback."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    return _compute_completions_impl(
+        file_path,
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        cache,
+        base_image,
+        vfs,
+        hooks,
+        limit,
+        sem_snapshot,
+        module_name,
+        Optional(rctx_ptr),
+    )
 
 
 def compute_completions_fast_block(

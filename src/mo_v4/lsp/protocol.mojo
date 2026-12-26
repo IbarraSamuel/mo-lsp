@@ -1,6 +1,6 @@
 """Complete LSP 3.17 protocol types, JSON-RPC 2.0 codecs, RFC 3986 `file://` & `mojoc://` URIs, and UTF-16 incremental edits."""
 
-from std.collections import ImmSpan, List, Optional
+from std.collections import Dict, ImmSpan, List, Optional
 
 from mo_v4.base.ids import DeclId
 from mo_v4.base.line_index import FileLineIndex, LspPosition, LspRange
@@ -2530,3 +2530,185 @@ def encode_virtual_document(uri: String, content: String) -> String:
     w.write_str(content)
     w.write_raw_lit("}")
     return w^.take()
+
+
+# ---------------------------------------------------------------------------- #
+# Race-Free Semantic Snapshot (copied from background worker `FileSemaTables`)
+# ---------------------------------------------------------------------------- #
+
+
+struct LspMemberSummary(Copyable, Movable):
+    """Compact value summary of one struct/trait/extension member."""
+
+    var type_name: String
+    var is_method: Bool
+    var is_static: Bool
+    var alias_target: String
+    var arg_names: List[String]
+
+    def __init__(
+        out self,
+        type_name: String = "",
+        is_method: Bool = False,
+        is_static: Bool = False,
+        alias_target: String = "",
+        arg_names: List[String] = List[String](),
+    ):
+        self.type_name = type_name.copy()
+        self.is_method = is_method
+        self.is_static = is_static
+        self.alias_target = alias_target.copy()
+        self.arg_names = arg_names.copy()
+
+    def __init__(out self, *, copy: Self):
+        self.type_name = copy.type_name.copy()
+        self.is_method = copy.is_method
+        self.is_static = copy.is_static
+        self.alias_target = copy.alias_target.copy()
+        self.arg_names = copy.arg_names.copy()
+
+
+struct LspFnSigSummary(Copyable, Movable):
+    """Compact value summary of one function/method/init overload signature."""
+
+    var name: String
+    var owner_name: String
+    var signature_text: String
+    var arg_names: List[String]
+    var arg_types: List[String]
+    var arg_has_default: List[Bool]
+    var return_type: String
+    var is_init: Bool
+    var is_static: Bool
+    var is_variadic_args: Bool
+
+    def __init__(
+        out self,
+        name: String = "",
+        owner_name: String = "",
+        signature_text: String = "",
+        arg_names: List[String] = List[String](),
+        arg_types: List[String] = List[String](),
+        arg_has_default: List[Bool] = List[Bool](),
+        return_type: String = "",
+        is_init: Bool = False,
+        is_static: Bool = False,
+        is_variadic_args: Bool = False,
+    ):
+        self.name = name.copy()
+        self.owner_name = owner_name.copy()
+        self.signature_text = signature_text.copy()
+        self.arg_names = arg_names.copy()
+        self.arg_types = arg_types.copy()
+        self.arg_has_default = arg_has_default.copy()
+        self.return_type = return_type.copy()
+        self.is_init = is_init
+        self.is_static = is_static
+        self.is_variadic_args = is_variadic_args
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.owner_name = copy.owner_name.copy()
+        self.signature_text = copy.signature_text.copy()
+        self.arg_names = copy.arg_names.copy()
+        self.arg_types = copy.arg_types.copy()
+        self.arg_has_default = copy.arg_has_default.copy()
+        self.return_type = copy.return_type.copy()
+        self.is_init = copy.is_init
+        self.is_static = copy.is_static
+        self.is_variadic_args = copy.is_variadic_args
+
+
+struct LspSymbolSummary(Copyable, Movable):
+    """Compact value summary of one file-scope binding."""
+
+    var name: String
+    var type_name: String
+    var is_comptime: Bool
+    var is_type_value: Bool
+    var decl_offset: UInt32
+    var decl_len: UInt32
+
+    def __init__(
+        out self,
+        name: String = "",
+        type_name: String = "",
+        is_comptime: Bool = False,
+        is_type_value: Bool = False,
+        decl_offset: UInt32 = UInt32(0),
+        decl_len: UInt32 = UInt32(0),
+    ):
+        self.name = name.copy()
+        self.type_name = type_name.copy()
+        self.is_comptime = is_comptime
+        self.is_type_value = is_type_value
+        self.decl_offset = decl_offset
+        self.decl_len = decl_len
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.type_name = copy.type_name.copy()
+        self.is_comptime = copy.is_comptime
+        self.is_type_value = copy.is_type_value
+        self.decl_offset = copy.decl_offset
+        self.decl_len = copy.decl_len
+
+
+struct LspSemanticSnapshot(Copyable, Movable):
+    """Thread-safe, pointer-free semantic summary copied once per full file check."""
+
+    var valid: Bool
+    var mod_name: String
+    var revision: UInt64
+    var local_alias_targets: Dict[String, String]
+    var local_struct_traits: Dict[String, List[String]]
+    var local_struct_members: Dict[String, Dict[String, LspMemberSummary]]
+    var local_fn_sigs: Dict[String, List[LspFnSigSummary]]
+    var local_init_sigs: Dict[String, List[LspFnSigSummary]]
+    var file_scope_symbols: Dict[String, LspSymbolSummary]
+
+    def __init__(out self):
+        self.valid = False
+        self.mod_name = String("")
+        self.revision = UInt64(0)
+        self.local_alias_targets = Dict[String, String]()
+        self.local_struct_traits = Dict[String, List[String]]()
+        self.local_struct_members = Dict[String, Dict[String, LspMemberSummary]]()
+        self.local_fn_sigs = Dict[String, List[LspFnSigSummary]]()
+        self.local_init_sigs = Dict[String, List[LspFnSigSummary]]()
+        self.file_scope_symbols = Dict[String, LspSymbolSummary]()
+
+    def __init__(out self, *, copy: Self):
+        self.valid = copy.valid
+        self.mod_name = copy.mod_name.copy()
+        self.revision = copy.revision
+        self.local_alias_targets = copy.local_alias_targets.copy()
+        self.local_struct_traits = copy.local_struct_traits.copy()
+        self.local_struct_members = copy.local_struct_members.copy()
+        self.local_fn_sigs = copy.local_fn_sigs.copy()
+        self.local_init_sigs = copy.local_init_sigs.copy()
+        self.file_scope_symbols = copy.file_scope_symbols.copy()
+
+    def unwrap_alias(self, name: String) -> String:
+        var cur = name.copy()
+        for _ in range(8):
+            if case .some(rhs) = self.local_alias_targets.find(cur):
+                if rhs.byte_length() == 0 or rhs == cur:
+                    break
+                cur = rhs.copy()
+            else:
+                break
+        return cur^
+
+    def lookup_symbol_type(self, name: String) -> String:
+        if case .some(sym) = self.file_scope_symbols.find(name):
+            return sym.type_name.copy()
+        return String("")
+
+    def lookup_member(
+        self, owner_name: String, member_name: String
+    ) -> Optional[LspMemberSummary]:
+        if case .some(members) = self.local_struct_members.find(owner_name):
+            if case .some(m) = members.find(member_name):
+                return Optional(m.copy())
+        return None

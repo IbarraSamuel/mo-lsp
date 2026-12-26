@@ -1,6 +1,6 @@
 """Unit & latency benchmark tests for L2 semantic LSP (`completion` & `semantic_features`)."""
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional
 from std.os.path import join
 from std.time import perf_counter_ns
 
@@ -31,6 +31,9 @@ from mo_v4.lsp.protocol import (
     LspCompletionItem,
     LspCompletionKind,
     LspDiagnostic,
+    LspFnSigSummary,
+    LspMemberSummary,
+    LspSemanticSnapshot,
     LspWorkspaceEdit,
 )
 from mo_v4.lsp.json import JsonDoc
@@ -40,6 +43,7 @@ from mo_v4.lsp.semantic_features import (
     compute_code_actions,
     compute_document_highlight,
     compute_implementation,
+    compute_implementation_with_ctx,
     compute_inlay_hints,
     compute_rename,
     compute_signature_help,
@@ -48,6 +52,7 @@ from mo_v4.lsp.semantic_features import (
     prepare_rename,
 )
 from mo_v4.lsp.server import LspServerV4, LspV4CliConfig
+from mo_v4.lsp.syntax_features import compute_document_symbols
 from mo_v4.mojoc_base import (
     BASE_IMAGE_SECTION_COUNT,
     FrozenBaseImage,
@@ -1550,6 +1555,377 @@ def test_incremental_sema_tables_parity() raises:
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
+def test_semantic_snapshot_and_isolated_refs_rename() raises:
+    var bimg = _load_cached_base_image()
+    var src = String(
+        "struct Alpha:\n"
+        "    var v: Int\n"
+        "    def run(self) -> Int:\n"
+        "        return self.v\n"
+        "\n"
+        "struct Beta:\n"
+        "    var v: Int\n"
+        "    def run(self) -> Int:\n"
+        "        return self.v\n"
+        "\n"
+        "def pick(x: Int) -> Int:\n"
+        "    return x\n"
+        "\n"
+        "def pick(x: String) -> String:\n"
+        "    return x\n"
+        "\n"
+        "def driver(a: Alpha, b: Beta) -> Int:\n"
+        "    var ra = a.run()\n"
+        "    var rb = b.run()\n"
+        "    _ = pick(\"str\")\n"
+        "    var outer = 1\n"
+        "    if ra > 0:\n"
+        "        var outer = 2\n"
+        "        ra += outer\n"
+        "    return ra + rb + outer\n"
+    )
+    var files = List[WorkspaceFileDoc]()
+    var uri = String("file:///iso.mojo")
+    files.append(WorkspaceFileDoc(uri, String("/iso.mojo"), src, True))
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(20)), tree, interner)
+
+    # 1. Alpha.run refs must include a.run() (line 17) and EXCLUDE b.run() (line 18) and Beta.run (line 7).
+    var refs_a = compute_workspace_references(
+        uri, src, li, LspPosition(UInt32(2), UInt32(8)), files, True
+    )
+    var saw_a_call = False
+    var saw_b_call = False
+    var saw_b_decl = False
+    for i in range(len(refs_a)):
+        var ln = refs_a[i].range.start.line
+        if ln == UInt32(17):
+            saw_a_call = True
+        if ln == UInt32(18):
+            saw_b_call = True
+        if ln == UInt32(7):
+            saw_b_decl = True
+    assert_true(saw_a_call, "expected a.run() in Alpha.run references")
+    assert_false(saw_b_call, "Beta call b.run() must NOT leak into Alpha.run references")
+    assert_false(saw_b_decl, "Beta.run decl must NOT leak into Alpha.run references")
+
+    # 2. Rename Alpha.run must NOT rename b.run() or Beta.run.
+    var ren_a = compute_rename(
+        uri, src, li, LspPosition(UInt32(2), UInt32(8)), String("alpha_run"), files, bimg
+    )
+    assert_true(Bool(ren_a[0]), ren_a[1])
+    var a_edit = ren_a[0].value().copy()
+    assert_equal(len(a_edit.uris), 1)
+    assert_equal(len(a_edit.edits[0]), 2, "only Alpha.run decl + a.run() call")
+
+    # 3. Shadowed local `outer` (decl at line 20, inner shadow at line 22).
+    var ren_outer = compute_rename(
+        uri, src, li, LspPosition(UInt32(20), UInt32(8)), String("outer_v"), files, bimg
+    )
+    assert_true(Bool(ren_outer[0]), ren_outer[1])
+    var o_edits = ren_outer[0].value().edits[0].copy()
+    assert_equal(len(o_edits), 2, "outer decl (line 20) + return (line 24) only")
+    for ei in range(len(o_edits)):
+        assert_true(o_edits[ei].range.start.line != UInt32(22), "inner shadowed outer must stay untouched")
+        assert_true(o_edits[ei].range.start.line != UInt32(23), "inner shadowed use must stay untouched")
+
+    # 4. signatureHelp selects String overload at `pick(|"str")` via sema_overload.
+    var sh = compute_signature_help(
+        src, li, LspPosition(UInt32(19), UInt32(13)), tree, itree, interner, bimg
+    )
+    assert_true(Bool(sh), "expected signatureHelp for pick")
+    var sh_v = sh.value().copy()
+    assert_equal(len(sh_v.signatures), 2)
+    assert_true("String" in sh_v.signatures[sh_v.active_signature].label, sh_v.signatures[sh_v.active_signature].label)
+
+    # 5. Stale-while-revalidate snapshot survives partial syntax edit inside LspServerV4.
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = not Bool(bimg)
+    var srv = LspServerV4(cfg^, base_image_override=bimg)
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'))
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":'
+            '{"textDocument":{"uri":"',
+            uri,
+            '","languageId":"mojo","version":1,"text":"struct SnapBox:\\n    var val: Int\\n"}}}'
+        )
+    )
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"$/sync","params":{}}'))
+    assert_true(srv.docs[uri].sem_snapshot.valid, "expected valid LspSemanticSnapshot after full check")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+            '{"textDocument":{"uri":"',
+            uri,
+            '","version":2},"contentChanges":[{"range":{"start":{"line":1,"character":16},'
+            '"end":{"line":1,"character":16}},"text":"\\n    def broken("}]}}'
+        )
+    )
+    assert_true(srv.docs[uri].sem_snapshot.valid, "stale-while-revalidate must preserve last good sem_snapshot")
+
+    # 6. Snapshot alias & member completion + inlayHint return type lookup.
+    var snap = LspSemanticSnapshot()
+    snap.valid = True
+    snap.local_alias_targets[String("MyAlpha")] = String("Alpha")
+    var mdict = Dict[String, LspMemberSummary]()
+    mdict[String("ext_method")] = LspMemberSummary(String("() -> Int"), True, False, String(""), List[String]())
+    snap.local_struct_members[String("Alpha")] = mdict^
+    var fn_src = String("def use_alias(x: MyAlpha):\n    _ = x.\n")
+    var fli = FileLineIndex(fn_src)
+    var ftree = parse_source(fn_src, PARSE_FULL)
+    var fint = StringInterner()
+    var fit = extract_item_tree_from_tree(FileId(UInt32(21)), ftree, fint)
+    var ccache = CompletionCache()
+    var clist = compute_completions(
+        String("/alias.mojo"), fn_src, fli, LspPosition(UInt32(1), UInt32(10)),
+        ftree, fit, fint, ccache, bimg, None, CompletionHooks(), 100, Optional(snap.copy())
+    )
+    assert_true(_has_label(clist.items, String("ext_method")), "expected snapshot extension method after alias unwrap")
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+
+def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
+    var bimg = _load_cached_base_image()
+
+    # B1: identical member subtrees across Alpha & Beta must resolve to distinct lines.
+    var dup_src = String(
+        "struct Alpha:\n"
+        "    var val: Int\n"
+        "\n"
+        "struct Beta:\n"
+        "    var val: Int\n"
+        "    def double(self) -> Int:\n"
+        "        return self.val * 2\n"
+    )
+    var dup_uri = String("file:///dup_b1.mojo")
+    var dup_files = List[WorkspaceFileDoc]()
+    dup_files.append(WorkspaceFileDoc(dup_uri, String("/dup_b1.mojo"), dup_src, True))
+    var dup_li = FileLineIndex(dup_src)
+    var dup_tree = parse_source(dup_src, PARSE_FULL)
+    var dup_int = StringInterner()
+    var dup_itree = extract_item_tree_from_tree(FileId(UInt32(30)), dup_tree, dup_int)
+    var dsyms = compute_document_symbols(dup_tree, dup_itree, dup_int, dup_src, dup_li)
+    var beta_val_line: UInt32 = 999
+    for ri in range(len(dsyms.roots)):
+        var r_idx = dsyms.roots[ri]
+        var pname = dsyms.nodes[r_idx].name
+        for ci in range(len(dsyms.nodes[r_idx].children)):
+            var c_idx = dsyms.nodes[r_idx].children[ci]
+            if dsyms.nodes[c_idx].name == "val":
+                if pname == "Beta":
+                    beta_val_line = dsyms.nodes[c_idx].selection_range.start.line
+                elif pname == "Alpha":
+                    assert_equal(dsyms.nodes[c_idx].selection_range.start.line, UInt32(1))
+    assert_equal(beta_val_line, UInt32(4), "Beta.val documentSymbol must point to line 4, not Alpha.val")
+
+    var ren_bv = compute_rename(
+        dup_uri, dup_src, dup_li, LspPosition(UInt32(4), UInt32(8)), String("beta_val"), dup_files, bimg
+    )
+    assert_true(Bool(ren_bv[0]), ren_bv[1])
+    var bv_edits = ren_bv[0].value().edits[0].copy()
+    assert_equal(len(bv_edits), 2, "only Beta.val decl (line 4) and self.val (line 6)")
+    for ei in range(len(bv_edits)):
+        var ln = bv_edits[ei].range.start.line
+        assert_true(ln == UInt32(4) or ln == UInt32(6), "Alpha.val must NOT be renamed")
+
+    # B2 & B3: top-level param, nested def param, and local shadowing top-level `def value()`.
+    var sc_src = String(
+        "def value() -> Int:\n"
+        "    return 0\n"
+        "\n"
+        "def other(x: Int) -> Int:\n"
+        "    return x\n"
+        "\n"
+        "def test_scopes(x: Int) -> Int:\n"
+        "    var value = 1\n"
+        "    def inner(x: Int) -> Int:\n"
+        "        return x + 5\n"
+        "    return x + value + inner(x)\n"
+    )
+    var sc_uri = String("file:///scope_b2b3.mojo")
+    var sc_files = List[WorkspaceFileDoc]()
+    sc_files.append(WorkspaceFileDoc(sc_uri, String("/scope_b2b3.mojo"), sc_src, True))
+    var sc_li = FileLineIndex(sc_src)
+
+    var ren_outer_x = compute_rename(
+        sc_uri, sc_src, sc_li, LspPosition(UInt32(6), UInt32(16)), String("outer_x"), sc_files, bimg
+    )
+    assert_true(Bool(ren_outer_x[0]), ren_outer_x[1])
+    var ox_edits = ren_outer_x[0].value().edits[0].copy()
+    assert_equal(len(ox_edits), 3, "test_scopes param (line 6) + 2 usages on line 10 only")
+    for ei in range(len(ox_edits)):
+        var ln = ox_edits[ei].range.start.line
+        assert_true(ln == UInt32(6) or ln == UInt32(10), "other/inner x must NOT be renamed")
+
+    var ren_inner_x = compute_rename(
+        sc_uri, sc_src, sc_li, LspPosition(UInt32(8), UInt32(14)), String("inner_x"), sc_files, bimg
+    )
+    assert_true(Bool(ren_inner_x[0]), ren_inner_x[1])
+    var ix_edits = ren_inner_x[0].value().edits[0].copy()
+    assert_equal(len(ix_edits), 2, "inner param (line 8) + inner body (line 9) only")
+    for ei in range(len(ix_edits)):
+        var ln = ix_edits[ei].range.start.line
+        assert_true(ln == UInt32(8) or ln == UInt32(9), "outer x must NOT be renamed")
+
+    var ren_local_val = compute_rename(
+        sc_uri, sc_src, sc_li, LspPosition(UInt32(7), UInt32(8)), String("local_v"), sc_files, bimg
+    )
+    assert_true(Bool(ren_local_val[0]), ren_local_val[1])
+    var lv_edits = ren_local_val[0].value().edits[0].copy()
+    assert_equal(len(lv_edits), 2, "local var value (line 7) + usage (line 10) only")
+    for ei in range(len(lv_edits)):
+        var ln = lv_edits[ei].range.start.line
+        assert_true(ln == UInt32(7) or ln == UInt32(10), "top-level def value() must NOT be renamed")
+
+    # R1 / W2-B1 & NB-1: multi-line top-level defs (incl. comment in param list and
+    # trailing-`)` parameter line), multi-line struct methods, multi-line local
+    # shadowing top-level `def top_c()`, and top-level `def value()` vs `struct S: var value`.
+    var ml_src = String(
+        "def top_c() -> Int:\n"
+        "    return 99\n"
+        "\n"
+        "def value() -> Int:\n"
+        "    return 0\n"
+        "\n"
+        "struct S:\n"
+        "    var value: Int\n"
+        "\n"
+        "def ml_a(\n"
+        "    x: Int,\n"
+        "    y: Int, # (fake: a,\n"
+        ") -> Int:\n"
+        "    var tmp = x + 1\n"
+        "    var top_c = y\n"
+        "    return tmp + top_c\n"
+        "\n"
+        "def ml_b(\n"
+        "    x: Int,\n"
+        "    elem_e: Int, default_mode: Int) -> Int:\n"
+        "    var tmp = x + elem_e\n"
+        "    return tmp\n"
+        "\n"
+        "struct BoxML:\n"
+        "    var base: Int\n"
+        "    def m1(\n"
+        "        self,\n"
+        "        x: Int,\n"
+        "    ) -> Int:\n"
+        "        var tmp = self.base + x\n"
+        "        return tmp\n"
+        "\n"
+        "    def m2(\n"
+        "        self,\n"
+        "        x: Int,\n"
+        "    ) -> Int:\n"
+        "        var tmp = self.base - x\n"
+        "        return tmp\n"
+    )
+    var ml_uri = String("file:///multiline_r1.mojo")
+    var ml_files = List[WorkspaceFileDoc]()
+    ml_files.append(WorkspaceFileDoc(ml_uri, String("/multiline_r1.mojo"), ml_src, True))
+    var ml_li = FileLineIndex(ml_src)
+
+    # Multi-line top-level `ml_a`: param `x` from body usage (line 13 -> param line 10).
+    var refs_mla_x = compute_workspace_references(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(14)), ml_files
+    )
+    assert_equal(len(refs_mla_x), 2, "ml_a param x refs from body must be lines 10 & 13")
+    for ri in range(len(refs_mla_x)):
+        var ln = refs_mla_x[ri].range.start.line
+        assert_true(ln == UInt32(10) or ln == UInt32(13), "ml_a param x leaked outside ml_a")
+    var ren_mla_x = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(14)), String("x_a"), ml_files, bimg
+    )
+    assert_true(Bool(ren_mla_x[0]), ren_mla_x[1])
+    var mla_x_edits = ren_mla_x[0].value().edits[0].copy()
+    assert_equal(len(mla_x_edits), 2, "ml_a param x rename from body must hit lines 10 & 13 only")
+    for ei in range(len(mla_x_edits)):
+        var ln = mla_x_edits[ei].range.start.line
+        assert_true(ln == UInt32(10) or ln == UInt32(13), "ml_a param x rename leaked")
+
+    # Multi-line top-level `ml_a`: local `var tmp` (isolated from ml_b, m1, m2).
+    var refs_mla_tmp = compute_workspace_references(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(8)), ml_files
+    )
+    assert_equal(len(refs_mla_tmp), 2, "ml_a local tmp refs must be lines 13 & 15 only")
+    var ren_mla_tmp = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(8)), String("tmp_a"), ml_files, bimg
+    )
+    assert_true(Bool(ren_mla_tmp[0]), ren_mla_tmp[1])
+    var mla_tmp_edits = ren_mla_tmp[0].value().edits[0].copy()
+    assert_equal(len(mla_tmp_edits), 2, "ml_a local tmp rename must hit lines 13 & 15 only")
+    for ei in range(len(mla_tmp_edits)):
+        var ln = mla_tmp_edits[ei].range.start.line
+        assert_true(ln == UInt32(13) or ln == UInt32(15), "ml_a tmp leaked outside ml_a")
+
+    # Multi-line `ml_b` with trailing `)` on last param line: `elem_e` from body (20 -> 19) and decl (19 -> 20).
+    var ren_mlb_elem = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(20), UInt32(18)), String("el"), ml_files, bimg
+    )
+    assert_true(Bool(ren_mlb_elem[0]), ren_mlb_elem[1])
+    var mlb_el_edits = ren_mlb_elem[0].value().edits[0].copy()
+    assert_equal(len(mlb_el_edits), 2, "ml_b elem_e rename from body must hit lines 19 & 20")
+    for ei in range(len(mlb_el_edits)):
+        var ln = mlb_el_edits[ei].range.start.line
+        assert_true(ln == UInt32(19) or ln == UInt32(20), "ml_b elem_e rename wrong lines")
+    var ren_mlb_elem_decl = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(19), UInt32(4)), String("el2"), ml_files, bimg
+    )
+    assert_true(Bool(ren_mlb_elem_decl[0]), ren_mlb_elem_decl[1])
+    var mlb_eld_edits = ren_mlb_elem_decl[0].value().edits[0].copy()
+    assert_equal(len(mlb_eld_edits), 2, "ml_b elem_e rename from trailing-`)` line must hit 19 & 20")
+
+    # Multi-line `struct BoxML` method `m1`: param `x` (29 -> 27) and local `var tmp` (29, 30).
+    var refs_m1_x = compute_workspace_references(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(29), UInt32(30)), ml_files
+    )
+    assert_equal(len(refs_m1_x), 2, "BoxML.m1 param x refs must be lines 27 & 29 only")
+    var ren_m1_x = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(29), UInt32(30)), String("xm1"), ml_files, bimg
+    )
+    assert_true(Bool(ren_m1_x[0]), ren_m1_x[1])
+    var m1_x_edits = ren_m1_x[0].value().edits[0].copy()
+    assert_equal(len(m1_x_edits), 2, "BoxML.m1 param x rename must hit lines 27 & 29 only")
+    for ei in range(len(m1_x_edits)):
+        var ln = m1_x_edits[ei].range.start.line
+        assert_true(ln == UInt32(27) or ln == UInt32(29), "BoxML.m1 param x leaked")
+
+    var ren_m1_tmp = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(29), UInt32(12)), String("tm1"), ml_files, bimg
+    )
+    assert_true(Bool(ren_m1_tmp[0]), ren_m1_tmp[1])
+    var m1_tmp_edits = ren_m1_tmp[0].value().edits[0].copy()
+    assert_equal(len(m1_tmp_edits), 2, "BoxML.m1 local tmp rename must hit lines 29 & 30 only")
+    for ei in range(len(m1_tmp_edits)):
+        var ln = m1_tmp_edits[ei].range.start.line
+        assert_true(ln == UInt32(29) or ln == UInt32(30), "BoxML.m1 tmp leaked")
+
+    # Multi-line `def` local `var top_c` shadowing top-level `def top_c()`.
+    var ren_ml_topc = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(14), UInt32(8)), String("local_tc"), ml_files, bimg
+    )
+    assert_true(Bool(ren_ml_topc[0]), ren_ml_topc[1])
+    var ml_tc_edits = ren_ml_topc[0].value().edits[0].copy()
+    assert_equal(len(ml_tc_edits), 2, "multi-line local top_c must hit lines 14 & 15 only")
+    for ei in range(len(ml_tc_edits)):
+        var ln = ml_tc_edits[ei].range.start.line
+        assert_true(ln == UInt32(14) or ln == UInt32(15), "top-level def top_c() must NOT be renamed")
+
+    # NB-1: renaming top-level `def value()` must NOT touch `struct S: var value: Int`.
+    var ren_top_val = compute_rename(
+        ml_uri, ml_src, ml_li, LspPosition(UInt32(3), UInt32(4)), String("top_value"), ml_files, bimg
+    )
+    assert_true(Bool(ren_top_val[0]), ren_top_val[1])
+    var tv_edits = ren_top_val[0].value().edits[0].copy()
+    assert_equal(len(tv_edits), 1, "top-level def value() must NOT rename struct S.value")
+    assert_equal(tv_edits[0].range.start.line, UInt32(3))
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -1570,4 +1946,6 @@ def main() raises:
     r.run("prebuilt_packages_enabled_by_default", test_prebuilt_packages_enabled_by_default)
     r.run("isolated_per_file_diagnostics_and_edits", test_isolated_per_file_diagnostics_and_edits)
     r.run("incremental_sema_tables_parity", test_incremental_sema_tables_parity)
+    r.run("semantic_snapshot_and_isolated_refs_rename", test_semantic_snapshot_and_isolated_refs_rename)
+    r.run("b1_b2_b3_scoping_and_dedup_ranges", test_b1_b2_b3_scoping_and_dedup_ranges)
     r.finish()
