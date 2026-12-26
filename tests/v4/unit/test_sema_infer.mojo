@@ -851,6 +851,76 @@ def test_match_param_type_invalid_and_oob_ids() raises:
     assert_true(r_oob_exp.is_indeterminate(), "OOB expected must return indeterminate")
 
 
+def test_param_inf_comptime_eval_wiring() raises:
+    var types = CoreTypeStore()
+    var exprs = ParamExprStore()
+    var strings = StringInterner()
+
+    var c2 = exprs.int_const(Int64(2))
+    var c3 = exprs.int_const(Int64(3))
+    var c5 = exprs.int_const(Int64(5))
+    var c6 = exprs.int_const(Int64(6))
+    var c10 = exprs.int_const(Int64(10))
+    var c0 = exprs.int_const(Int64(0))
+    var sum_2_3 = exprs.binary(ParamOpKind.ADD, c2, c3)
+    var prod_2_3 = exprs.binary(ParamOpKind.MUL, c2, c3)
+    var db0 = exprs.debruijn(UInt32(0), UInt32(0))
+
+    # 1. Closed equality constraint (2 + 3 == 5) -> matched & discharged.
+    var s_eq_ok = InferenceState().with_deferred(
+        DeferredObligation.for_equality(UInt32(10), sum_2_3, c5)
+    )
+    var r_eq_ok = solve_deferred_obligations(s_eq_ok, types, exprs, strings)
+    assert_true(r_eq_ok.is_matched(), "closed 2+3 == 5 should match")
+    assert_true(r_eq_ok.state.is_constraint_discharged(UInt32(10)))
+
+    # 2. Closed false equality constraint (2 + 3 == 6) -> mismatch.
+    var s_eq_bad = InferenceState().with_deferred(
+        DeferredObligation.for_equality(UInt32(11), sum_2_3, c6)
+    )
+    var r_eq_bad = solve_deferred_obligations(s_eq_bad, types, exprs, strings)
+    assert_true(r_eq_bad.is_mismatch(), "closed 2+3 == 6 should mismatch")
+    assert_equal(len(r_eq_bad.diags), 1)
+
+    # 3. Closed CONSTRAINT_PROP (2 * 3 < 10) -> matched; (2 * 3 > 10) -> mismatch.
+    var c_lt_ok = ConstraintSpec()
+    c_lt_ok.kind = CONSTRAINT_PROP
+    c_lt_ok.prop_expr = exprs.binary(ParamOpKind.LT, prod_2_3, c10)
+    var r_lt_ok = check_body_constraints(
+        InferenceState(), [c_lt_ok], types, exprs, strings
+    )
+    assert_true(r_lt_ok.is_matched(), "closed 2*3 < 10 should match")
+
+    var c_gt_bad = ConstraintSpec()
+    c_gt_bad.kind = CONSTRAINT_PROP
+    c_gt_bad.prop_expr = exprs.binary(ParamOpKind.GT, prod_2_3, c10)
+    var r_gt_bad = check_body_constraints(
+        InferenceState(), [c_gt_bad], types, exprs, strings
+    )
+    assert_true(r_gt_bad.is_mismatch(), "closed 2*3 > 10 should mismatch")
+    assert_equal(len(r_gt_bad.diags), 1)
+
+    # 4. Symbolic equality (db0 + 2 == 5) stays Indeterminate(SYMBOLIC_PARAM), 0 FPs.
+    var sym_sum = exprs.binary(ParamOpKind.ADD, db0, c2)
+    var s_sym = InferenceState().with_deferred(
+        DeferredObligation.for_equality(UInt32(12), sym_sum, c5)
+    )
+    var r_sym = solve_deferred_obligations(s_sym, types, exprs, strings)
+    assert_true(r_sym.is_indeterminate(), "symbolic eq must stay indeterminate")
+    assert_equal(r_sym.outcome.reason, IndeterminateReason.SYMBOLIC_PARAM)
+    assert_equal(len(r_sym.diags), 0)
+
+    # 5. Closed div-by-zero stays Indeterminate(SYMBOLIC_PARAM) (no crash / no FP).
+    var bad_div = exprs.binary(ParamOpKind.DIV, c5, c0)
+    var s_div0 = InferenceState().with_deferred(
+        DeferredObligation.for_equality(UInt32(13), bad_div, c0)
+    )
+    var r_div0 = solve_deferred_obligations(s_div0, types, exprs, strings)
+    assert_true(r_div0.is_indeterminate(), "div-by-zero eq must stay indeterminate")
+    assert_equal(r_div0.outcome.reason, IndeterminateReason.SYMBOLIC_PARAM)
+    assert_equal(len(r_div0.diags), 0)
+
+
 def main() raises:
     var filter = String("")
     var args = argv()
@@ -880,5 +950,9 @@ def main() raises:
     runner.run(
         "match_param_type_invalid_and_oob_ids",
         test_match_param_type_invalid_and_oob_ids,
+    )
+    runner.run(
+        "param_inf_comptime_eval_wiring",
+        test_param_inf_comptime_eval_wiring,
     )
     runner.finish()

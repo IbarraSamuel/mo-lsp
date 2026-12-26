@@ -411,7 +411,7 @@ def test_base_image_cache_and_hello_world_timing() raises:
             "def main():\n    print(\"hello world\")\n",
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v6).
+        # 1. Cold build into fresh cache directory (schema mov4-base-v7).
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")

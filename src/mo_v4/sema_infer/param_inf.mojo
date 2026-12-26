@@ -46,6 +46,12 @@ from mo_v4.core_ir import (
     ParamOpKind,
     ParamSpec,
 )
+from mo_v4.interp import (
+    ComptimeValue,
+    ComptimeValueKind,
+    ComptimeValueStore,
+    eval_param_expr,
+)
 from mo_v4.sema_infer.param_matcher import (
     apply_substitutions,
     apply_substitutions_expr,
@@ -495,6 +501,39 @@ def _eval_constraint_obligation(
                     ),
                     False,
                 )
+            if (
+                (en.flags & PARAM_FLAG_HAS_UNKNOWN) == UInt16(0)
+                and not _is_expr_param_open(rs.state, exprs, eq_node)
+            ):
+                var empty_env = List[ComptimeValue]()
+                var tmp_store = ComptimeValueStore()
+                var cv = eval_param_expr(exprs, eq_node, empty_env, tmp_store)
+                var verdict: Int = -1
+                if cv.kind == ComptimeValueKind.BOOL:
+                    verdict = 1 if cv.as_bool() else 0
+                if verdict == 1:
+                    return (
+                        rs.state.with_discharged_constraint(ob.id, True),
+                        UInt8(0),
+                        MatchOutcome.matched(),
+                        True,
+                    )
+                if verdict == 0:
+                    var err = rs.state.with_error(
+                        E_PARAM_UNPROVEN_CONSTRAINT,
+                        String("equality constraint evaluated to False"),
+                        ob.deferral_span,
+                    )
+                    return (
+                        err[0].copy(),
+                        UInt8(2),
+                        MatchOutcome.mismatch(
+                            err[1],
+                            MatchFailureKind.VALUE_CONFLICT,
+                            String("equality constraint evaluated to False"),
+                        ),
+                        False,
+                    )
             return (
                 rs.state.copy(),
                 UInt8(1),
@@ -557,6 +596,35 @@ def _eval_constraint_obligation(
                 ps.state.copy(),
                 UInt8(1),
                 MatchOutcome.indeterminate(IndeterminateReason.SYMBOLIC_PARAM),
+                False,
+            )
+        var empty_env = List[ComptimeValue]()
+        var tmp_store = ComptimeValueStore()
+        var cv = eval_param_expr(exprs, ps.expr_id, empty_env, tmp_store)
+        var verdict: Int = -1
+        if cv.kind == ComptimeValueKind.BOOL:
+            verdict = 1 if cv.as_bool() else 0
+        if verdict == 1:
+            return (
+                ps.state.with_discharged_constraint(ob.id, True),
+                UInt8(0),
+                MatchOutcome.matched(),
+                True,
+            )
+        if verdict == 0:
+            var err = ps.state.with_error(
+                E_PARAM_UNPROVEN_CONSTRAINT,
+                String("constraint evaluated to False"),
+                ob.deferral_span,
+            )
+            return (
+                err[0].copy(),
+                UInt8(2),
+                MatchOutcome.mismatch(
+                    err[1],
+                    MatchFailureKind.UNCLASSIFIED,
+                    String("constraint evaluated to False"),
+                ),
                 False,
             )
         return (

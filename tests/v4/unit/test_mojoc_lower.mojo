@@ -587,6 +587,41 @@ def test_lower_real_std_mojoc() raises:
                 empty_bracket_hits += 1
     assert_equal(empty_bracket_hits, 0, "expected 0 StringLiteral[] hits in BaseImage")
 
+    # Verify M6a body-op mappings and metadata extraction on real std.mojoc.
+    var saw_mojo_ver_builtin = False
+    var saw_pop_shuffle = False
+    var saw_pop_cmp_pred = False
+    var saw_array_get_meta = False
+    var saw_array_replace_meta = False
+    var saw_shuffle_mask_meta = False
+    var all_ops = img.ops()
+    for oi in range(len(all_ops)):
+        var op = all_ops[oi]
+        var nm = String(img.get_str(op.name_sym))
+        var ok = CoreOpKind(op.kind)
+        if nm == "lit.mojo.version.major":
+            assert_equal(ok, CoreOpKind.BUILTIN_CONST)
+            saw_mojo_ver_builtin = True
+        elif nm == "pop.simd.shuffle":
+            assert_equal(ok, CoreOpKind.POP_SHUFFLE)
+            saw_pop_shuffle = True
+            if op.param_expr != INVALID_RAW_ID:
+                saw_shuffle_mask_meta = True
+        elif nm.startswith("pop.cmp."):
+            assert_equal(ok, CoreOpKind.POP_CMP)
+            if op.param_expr != INVALID_RAW_ID:
+                saw_pop_cmp_pred = True
+        elif nm == "pop.array.get" and op.param_expr != INVALID_RAW_ID:
+            saw_array_get_meta = True
+        elif nm == "pop.array.replace" and op.param_expr != INVALID_RAW_ID:
+            saw_array_replace_meta = True
+    assert_true(saw_mojo_ver_builtin, "expected lit.mojo.version.major -> BUILTIN_CONST")
+    assert_true(saw_pop_shuffle, "expected pop.simd.shuffle -> POP_SHUFFLE")
+    assert_true(saw_pop_cmp_pred, "expected pop.cmp predicate metadata")
+    assert_true(saw_array_get_meta, "expected pop.array.get index metadata")
+    assert_true(saw_array_replace_meta, "expected pop.array.replace index metadata")
+    assert_true(saw_shuffle_mask_meta, "expected pop.simd.shuffle mask metadata")
+
     _ = posix_unlink(tmp_img)
 
 

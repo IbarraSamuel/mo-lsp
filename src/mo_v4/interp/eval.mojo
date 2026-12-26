@@ -57,7 +57,47 @@ from mo_v4.core_ir import (
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.query_db import FuelConfig, FuelCounter
 
-from .builtins import BuiltinResult, eval_builtin_op
+from .builtins import (
+    DTYPE_CODE_BFLOAT16,
+    DTYPE_CODE_BOOL,
+    DTYPE_CODE_FLOAT16,
+    DTYPE_CODE_FLOAT32,
+    DTYPE_CODE_FLOAT4_E2M1FN,
+    DTYPE_CODE_FLOAT64,
+    DTYPE_CODE_FLOAT6_E2M3FN,
+    DTYPE_CODE_FLOAT6_E3M2FN,
+    DTYPE_CODE_FLOAT8_E3M4,
+    DTYPE_CODE_FLOAT8_E4M3FN,
+    DTYPE_CODE_FLOAT8_E4M3FNUZ,
+    DTYPE_CODE_FLOAT8_E5M2,
+    DTYPE_CODE_FLOAT8_E5M2FNUZ,
+    DTYPE_CODE_FLOAT8_E8M0FNU,
+    DTYPE_CODE_INDEX,
+    DTYPE_CODE_INT128,
+    DTYPE_CODE_INT16,
+    DTYPE_CODE_INT256,
+    DTYPE_CODE_INT32,
+    DTYPE_CODE_INT64,
+    DTYPE_CODE_INT8,
+    DTYPE_CODE_INVALID,
+    DTYPE_CODE_UINDEX,
+    DTYPE_CODE_UINT1,
+    DTYPE_CODE_UINT128,
+    DTYPE_CODE_UINT16,
+    DTYPE_CODE_UINT2,
+    DTYPE_CODE_UINT256,
+    DTYPE_CODE_UINT32,
+    DTYPE_CODE_UINT4,
+    DTYPE_CODE_UINT64,
+    DTYPE_CODE_UINT8,
+    BuiltinResult,
+    eval_array_get,
+    eval_array_repeat,
+    eval_array_replace,
+    eval_builtin_op,
+    eval_simd_shuffle,
+    eval_simd_splat,
+)
 from .ffi import (
     ComptimeFFIAllowlist,
     ComptimeFFIPolicy,
@@ -82,6 +122,142 @@ comptime _FLOW_RAISE: UInt8 = UInt8(5)
 comptime _FLOW_STOP: UInt8 = UInt8(6)
 
 
+def _trim_ascii(s: String) -> String:
+    var bs = s.as_bytes()
+    var lo = 0
+    var hi = len(bs)
+    while lo < hi and (bs[lo] == 32 or bs[lo] == 9):
+        lo += 1
+    while hi > lo and (bs[hi - 1] == 32 or bs[hi - 1] == 9):
+        hi -= 1
+    return String(StringSpan(unsafe_from_utf8=bs[lo:hi]))
+
+
+def _parse_nonneg_int(s: String) -> Int:
+    var t = _trim_ascii(s)
+    var bs = t.as_bytes()
+    if len(bs) == 0:
+        return -1
+    var acc = 0
+    for i in range(len(bs)):
+        var b = bs[i]
+        if b < 48 or b > 57:
+            return -1
+        if acc > 1_000_000:
+            return -1
+        acc = acc * 10 + Int(b - 48)
+    return acc
+
+
+def _dtype_code_from_name(raw_name: String) -> UInt64:
+    var n = _trim_ascii(raw_name)
+    if n.startswith("DType."):
+        var stripped = String(StringSpan(unsafe_from_utf8=n.as_bytes()[6:]))
+        n = stripped^
+    if n == "bool":
+        return DTYPE_CODE_BOOL
+    if n == "int" or n == "index" or n == "Int":
+        return DTYPE_CODE_INDEX
+    if n == "uint" or n == "uindex" or n == "UInt":
+        return DTYPE_CODE_UINDEX
+    if n == "uint1" or n == "UInt1":
+        return DTYPE_CODE_UINT1
+    if n == "uint2" or n == "UInt2":
+        return DTYPE_CODE_UINT2
+    if n == "uint4" or n == "UInt4":
+        return DTYPE_CODE_UINT4
+    if n == "uint8" or n == "UInt8" or n == "ui8" or n == "Byte":
+        return DTYPE_CODE_UINT8
+    if n == "int8" or n == "Int8" or n == "si8":
+        return DTYPE_CODE_INT8
+    if n == "uint16" or n == "UInt16" or n == "ui16":
+        return DTYPE_CODE_UINT16
+    if n == "int16" or n == "Int16" or n == "si16":
+        return DTYPE_CODE_INT16
+    if n == "uint32" or n == "UInt32" or n == "ui32":
+        return DTYPE_CODE_UINT32
+    if n == "int32" or n == "Int32" or n == "si32":
+        return DTYPE_CODE_INT32
+    if n == "uint64" or n == "UInt64" or n == "ui64":
+        return DTYPE_CODE_UINT64
+    if n == "int64" or n == "Int64" or n == "si64":
+        return DTYPE_CODE_INT64
+    if n == "uint128" or n == "UInt128" or n == "ui128":
+        return DTYPE_CODE_UINT128
+    if n == "int128" or n == "Int128" or n == "si128":
+        return DTYPE_CODE_INT128
+    if n == "uint256" or n == "UInt256" or n == "ui256":
+        return DTYPE_CODE_UINT256
+    if n == "int256" or n == "Int256" or n == "si256":
+        return DTYPE_CODE_INT256
+    if n == "float4_e2m1fn" or n == "Float4_e2m1fn":
+        return DTYPE_CODE_FLOAT4_E2M1FN
+    if n == "float6_e2m3fn" or n == "Float6_e2m3fn":
+        return DTYPE_CODE_FLOAT6_E2M3FN
+    if n == "float6_e3m2fn" or n == "Float6_e3m2fn":
+        return DTYPE_CODE_FLOAT6_E3M2FN
+    if n == "float8_e8m0fnu" or n == "Float8_e8m0fnu":
+        return DTYPE_CODE_FLOAT8_E8M0FNU
+    if n == "float8_e3m4" or n == "Float8_e3m4":
+        return DTYPE_CODE_FLOAT8_E3M4
+    if n == "float8_e4m3fn" or n == "Float8_e4m3fn":
+        return DTYPE_CODE_FLOAT8_E4M3FN
+    if n == "float8_e4m3fnuz" or n == "Float8_e4m3fnuz":
+        return DTYPE_CODE_FLOAT8_E4M3FNUZ
+    if n == "float8_e5m2" or n == "Float8_e5m2":
+        return DTYPE_CODE_FLOAT8_E5M2
+    if n == "float8_e5m2fnuz" or n == "Float8_e5m2fnuz":
+        return DTYPE_CODE_FLOAT8_E5M2FNUZ
+    if n == "float16" or n == "Float16" or n == "f16":
+        return DTYPE_CODE_FLOAT16
+    if n == "bfloat16" or n == "BFloat16" or n == "bf16":
+        return DTYPE_CODE_BFLOAT16
+    if n == "float32" or n == "Float32" or n == "f32":
+        return DTYPE_CODE_FLOAT32
+    if n == "float64" or n == "Float64" or n == "f64":
+        return DTYPE_CODE_FLOAT64
+    return DTYPE_CODE_INVALID
+
+
+def _parse_dtype_code_from_type_str(tstr: String) -> UInt64:
+    var t = _trim_ascii(tstr)
+    if t == "Bool":
+        return DTYPE_CODE_BOOL
+    if t.startswith("SIMD[") and t.endswith("]"):
+        var inner = String(StringSpan(unsafe_from_utf8=t.as_bytes()[5 : len(t.as_bytes()) - 1]))
+        if case .some(comma) = inner.find(","):
+            return _dtype_code_from_name(String(StringSpan(unsafe_from_utf8=inner.as_bytes()[:comma])))
+        return _dtype_code_from_name(inner)
+    if t.startswith("Scalar[") and t.endswith("]"):
+        var inner = String(StringSpan(unsafe_from_utf8=t.as_bytes()[7 : len(t.as_bytes()) - 1]))
+        return _dtype_code_from_name(inner)
+    return _dtype_code_from_name(t)
+
+
+def _parse_simd_width_from_type_str(tstr: String) -> Int:
+    var t = _trim_ascii(tstr)
+    if t.startswith("SIMD[") and t.endswith("]"):
+        var inner = String(StringSpan(unsafe_from_utf8=t.as_bytes()[5 : len(t.as_bytes()) - 1]))
+        if case .some(comma) = inner.find(","):
+            return _parse_nonneg_int(String(StringSpan(unsafe_from_utf8=inner.as_bytes()[comma + 1 :])))
+    if t.startswith("Scalar["):
+        return 1
+    return -1
+
+
+def _parse_array_len_from_type_str(tstr: String) -> Int:
+    var t = _trim_ascii(tstr)
+    if t.startswith("InlineArray[") and t.endswith("]"):
+        var inner = String(StringSpan(unsafe_from_utf8=t.as_bytes()[12 : len(t.as_bytes()) - 1]))
+        if case .some(comma) = inner.rfind(","):
+            return _parse_nonneg_int(String(StringSpan(unsafe_from_utf8=inner.as_bytes()[comma + 1 :])))
+    if t.startswith("array<") and t.endswith(">"):
+        var inner = String(StringSpan(unsafe_from_utf8=t.as_bytes()[6 : len(t.as_bytes()) - 1]))
+        if case .some(comma) = inner.find(","):
+            return _parse_nonneg_int(String(StringSpan(unsafe_from_utf8=inner.as_bytes()[:comma])))
+    return -1
+
+
 # ===-----------------------------------------------------------------------===#
 # Configuration & result types
 # ===-----------------------------------------------------------------------===#
@@ -97,6 +273,9 @@ struct InterpConfig(Copyable, Movable):
     var loop_unroll_warn_threshold: UInt64
     var allowlist: ComptimeFFIAllowlist
     var cancel_token: CancelToken
+    var mojo_version_major: Int64
+    var mojo_version_minor: Int64
+    var mojo_version_patch: Int64
 
     def __init__(
         out self,
@@ -107,6 +286,9 @@ struct InterpConfig(Copyable, Movable):
         loop_unroll_warn_threshold: UInt64 = DEFAULT_LOOP_UNROLL_WARN_THRESHOLD,
         allowlist: ComptimeFFIAllowlist = ComptimeFFIAllowlist(),
         cancel_token: CancelToken = CancelToken.none(),
+        mojo_version_major: Int64 = 1,
+        mojo_version_minor: Int64 = 3,
+        mojo_version_patch: Int64 = 0,
     ):
         self.fuel = fuel
         self.target_triple = target_triple
@@ -115,6 +297,9 @@ struct InterpConfig(Copyable, Movable):
         self.loop_unroll_warn_threshold = loop_unroll_warn_threshold
         self.allowlist = allowlist.copy()
         self.cancel_token = cancel_token.copy()
+        self.mojo_version_major = mojo_version_major
+        self.mojo_version_minor = mojo_version_minor
+        self.mojo_version_patch = mojo_version_patch
 
     @staticmethod
     def default_cli(
@@ -1333,9 +1518,30 @@ struct CoreInterpreter(Copyable, Movable):
             var fv = self._trip_failed(String("E_COMPTIME_RAISE"), msg, span)
             return _FlowOutcome(_FLOW_STOP, fv)
 
-        # Benign end-of-function marker emitted by MLIR lowering.
-        if k == CoreOpKind.UNKNOWN_OP and op_name == "lit.end_fn":
+        # Benign end-of-function, lifetime, and debuginfo markers emitted by MLIR lowering.
+        # upstream: Mojo/include/Mojo/LITDialect/LITOps.td:1253,1655,1675
+        if k == CoreOpKind.UNKNOWN_OP and (
+            op_name == "lit.end_fn"
+            or op_name == "lit.ownership.use"
+            or op_name == "lit.ownership.mark_initialized"
+            or op_name == "debuginfo.line_table_loc"
+        ):
             return _FlowOutcome.next(ComptimeValue.unit())
+
+        # `kgen.rebind` bridges parametric/alias type domains without changing runtime representation.
+        # upstream: Mojo/include/Mojo/KGENDialect/KGENOps.td:953
+        if op_name == "kgen.rebind":
+            if op.operand_count < UInt32(1):
+                var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                self._bind_op_result(source, op, u)
+                return _FlowOutcome(_FLOW_STOP, u)
+            var rv = self._lookup_value(source.get_operand(op.operand_start))
+            if rv.is_indeterminate():
+                var iv = self._trip_indeterminate(rv.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            self._bind_op_result(source, op, rv)
+            return _FlowOutcome.next(rv)
 
         # -- Comptime control flow --
         if k == CoreOpKind.HLCF_COMPTIME_IF:
@@ -1395,6 +1601,215 @@ struct CoreInterpreter(Copyable, Movable):
             or k == CoreOpKind.INTERP_CALL
         ):
             return self._exec_call(source, op, op_name, span)
+
+        # -- POP ops carrying lowered metadata in `op.param_expr` / `op.type_id` --
+        if k == CoreOpKind.POP_SHUFFLE or op_name == "pop.simd.shuffle":
+            var args = self._read_operands(source, op)
+            var mask_val: ComptimeValue
+            if len(args) == 2 and op.param_expr.is_valid():
+                var param_env = (
+                    self.frames[len(self.frames) - 1].param_env.copy()
+                    if len(self.frames) > 0
+                    else List[ComptimeValue]()
+                )
+                mask_val = self._eval_param_expr_from_source(
+                    source, op.param_expr, param_env, List[ComptimeValue]()
+                )
+            elif len(args) == 3:
+                mask_val = args[2]
+            else:
+                var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                self._bind_op_result(source, op, u)
+                return _FlowOutcome(_FLOW_STOP, u)
+            for ai in range(2):
+                var av = args[ai]
+                if av.is_indeterminate():
+                    var iv = self._trip_indeterminate(av.as_reason())
+                    self._bind_op_result(source, op, iv)
+                    return _FlowOutcome(_FLOW_STOP, iv)
+                if av.is_symbolic():
+                    var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                    self._bind_op_result(source, op, iv)
+                    return _FlowOutcome(_FLOW_STOP, iv)
+            if mask_val.is_indeterminate():
+                var iv = self._trip_indeterminate(mask_val.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if mask_val.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var br = eval_simd_shuffle(args[0], args[1], mask_val, self.values)
+            return self._apply_builtin_result(source, op, br, span)
+
+        if (
+            k == CoreOpKind.POP_CAST or k == CoreOpKind.POP_BITCAST
+        ) and op.operand_count == UInt32(1):
+            var args = self._read_operands(source, op)
+            if not op.type_id.is_valid():
+                var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                self._bind_op_result(source, op, u)
+                return _FlowOutcome(_FLOW_STOP, u)
+            var dst_code = _parse_dtype_code_from_type_str(
+                source.format_type(op.type_id)
+            )
+            if dst_code == DTYPE_CODE_INVALID:
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            args.append(ComptimeValue.dtype_val(dst_code))
+            var br = eval_builtin_op(
+                op_name,
+                k,
+                args,
+                self.values,
+                self.config.target_triple,
+                self.config.defines,
+            )
+            if br.handled:
+                return self._apply_builtin_result(source, op, br, span)
+
+        if k == CoreOpKind.POP_CMP and op.operand_count == UInt32(2) and op_name == "pop.cmp" and op.param_expr.is_valid():
+            var param_env = (
+                self.frames[len(self.frames) - 1].param_env.copy()
+                if len(self.frames) > 0
+                else List[ComptimeValue]()
+            )
+            var pred_v = self._eval_param_expr_from_source(
+                source, op.param_expr, param_env, List[ComptimeValue]()
+            )
+            if pred_v.is_indeterminate():
+                var iv = self._trip_indeterminate(pred_v.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if pred_v.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var raw_args = self._read_operands(source, op)
+            var full_args = List[ComptimeValue](capacity=3)
+            full_args.append(pred_v)
+            full_args.append(raw_args[0])
+            full_args.append(raw_args[1])
+            var br = eval_builtin_op(
+                op_name,
+                k,
+                full_args,
+                self.values,
+                self.config.target_triple,
+                self.config.defines,
+            )
+            if br.handled:
+                return self._apply_builtin_result(source, op, br, span)
+
+        if op_name == "pop.array.get" and op.operand_count == UInt32(1) and op.param_expr.is_valid():
+            var param_env = (
+                self.frames[len(self.frames) - 1].param_env.copy()
+                if len(self.frames) > 0
+                else List[ComptimeValue]()
+            )
+            var idx_v = self._eval_param_expr_from_source(
+                source, op.param_expr, param_env, List[ComptimeValue]()
+            )
+            if idx_v.is_indeterminate():
+                var iv = self._trip_indeterminate(idx_v.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if idx_v.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var arr_v = self._lookup_value(source.get_operand(op.operand_start))
+            if arr_v.is_indeterminate():
+                var iv = self._trip_indeterminate(arr_v.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if arr_v.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var br = eval_array_get(arr_v, idx_v, self.values)
+            return self._apply_builtin_result(source, op, br, span)
+
+        if op_name == "pop.array.replace" and op.operand_count == UInt32(2) and op.param_expr.is_valid():
+            var param_env = (
+                self.frames[len(self.frames) - 1].param_env.copy()
+                if len(self.frames) > 0
+                else List[ComptimeValue]()
+            )
+            var idx_v = self._eval_param_expr_from_source(
+                source, op.param_expr, param_env, List[ComptimeValue]()
+            )
+            if idx_v.is_indeterminate():
+                var iv = self._trip_indeterminate(idx_v.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if idx_v.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var val_v = self._lookup_value(source.get_operand(op.operand_start))
+            var arr_v = self._lookup_value(source.get_operand(op.operand_start + UInt32(1)))
+            if val_v.is_indeterminate():
+                var iv = self._trip_indeterminate(val_v.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if val_v.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if arr_v.is_indeterminate():
+                var iv = self._trip_indeterminate(arr_v.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if arr_v.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var br = eval_array_replace(val_v, arr_v, idx_v, self.values)
+            return self._apply_builtin_result(source, op, br, span)
+
+        if op_name == "pop.array.repeat" and op.type_id.is_valid():
+            var target_len = _parse_array_len_from_type_str(
+                source.format_type(op.type_id)
+            )
+            if target_len < 0:
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var args = self._read_operands(source, op)
+            for ai in range(len(args)):
+                var av = args[ai]
+                if av.is_indeterminate():
+                    var iv = self._trip_indeterminate(av.as_reason())
+                    self._bind_op_result(source, op, iv)
+                    return _FlowOutcome(_FLOW_STOP, iv)
+                if av.is_symbolic():
+                    var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                    self._bind_op_result(source, op, iv)
+                    return _FlowOutcome(_FLOW_STOP, iv)
+            var br = eval_array_repeat(args, target_len, self.values)
+            return self._apply_builtin_result(source, op, br, span)
+
+        if op_name == "pop.simd.splat" and op.operand_count == UInt32(1) and op.type_id.is_valid():
+            var width = _parse_simd_width_from_type_str(
+                source.format_type(op.type_id)
+            )
+            if width <= 0:
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var sc = self._lookup_value(source.get_operand(op.operand_start))
+            if sc.is_indeterminate():
+                var iv = self._trip_indeterminate(sc.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if sc.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            var br = eval_simd_splat(sc, width, self.values)
+            return self._apply_builtin_result(source, op, br, span)
 
         # -- Genuine POP/KGEN primitives delegated to builtins.mojo --
         if (
@@ -1891,6 +2306,13 @@ struct CoreInterpreter(Copyable, Movable):
     def _exec_getattr[S: CoreIrSource](
         mut self, source: S, op: CoreOp, span: TextSpan
     ) -> _FlowOutcome:
+        # `kgen.struct.gep` returns a pointer/REF to a field, not the field value.
+        # Until ComptimeMemory models interior field subobject refs, fail soundly.
+        # upstream: Mojo/include/Mojo/KGENDialect/KGENOps.td:1310,1375-1380
+        if self._resolve_op_name(source, op) == "kgen.struct.gep":
+            var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+            self._bind_op_result(source, op, u)
+            return _FlowOutcome(_FLOW_STOP, u)
         if op.operand_count < UInt32(1):
             var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
             return _FlowOutcome(_FLOW_STOP, u)
@@ -1905,6 +2327,7 @@ struct CoreInterpreter(Copyable, Movable):
             return _FlowOutcome(_FLOW_STOP, iv)
         var fname = String("")
         var fidx = -1
+        var has_explicit_idx = False
         if op.operand_count >= UInt32(2):
             var key = self._lookup_value(
                 source.get_operand(op.operand_start + UInt32(1))
@@ -1916,11 +2339,96 @@ struct CoreInterpreter(Copyable, Movable):
                 or key.kind == ComptimeValueKind.UINT
             ):
                 fidx = Int(key.as_int())
+                has_explicit_idx = True
+        elif op.param_expr.is_valid():
+            var param_env = (
+                self.frames[len(self.frames) - 1].param_env.copy()
+                if len(self.frames) > 0
+                else List[ComptimeValue]()
+            )
+            var key = self._eval_param_expr_from_source(
+                source, op.param_expr, param_env, List[ComptimeValue]()
+            )
+            if key.is_indeterminate():
+                var iv = self._trip_indeterminate(key.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if key.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if key.kind == ComptimeValueKind.TUPLE or key.kind == ComptimeValueKind.ARRAY:
+                var idxs = (
+                    self.values.get_tuple(key)
+                    if key.kind == ComptimeValueKind.TUPLE
+                    else self.values.get_array(key)
+                )
+                var cur = target
+                for ii in range(len(idxs)):
+                    var iv = idxs[ii]
+                    if iv.kind != ComptimeValueKind.INT and iv.kind != ComptimeValueKind.UINT:
+                        var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                        self._bind_op_result(source, op, u)
+                        return _FlowOutcome(_FLOW_STOP, u)
+                    var cur_val = cur
+                    if cur_val.kind == ComptimeValueKind.REF:
+                        var cur_loaded = self.memory.read_ref(cur_val)
+                        if not cur_loaded:
+                            var iv = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                            self._bind_op_result(source, op, iv)
+                            return _FlowOutcome(_FLOW_STOP, iv)
+                        cur_val = cur_loaded.unsafe_value()
+                    if (
+                        cur_val.kind != ComptimeValueKind.STRUCT
+                        and cur_val.kind != ComptimeValueKind.TUPLE
+                        and cur_val.kind != ComptimeValueKind.ARRAY
+                    ):
+                        var iv = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                        self._bind_op_result(source, op, iv)
+                        return _FlowOutcome(_FLOW_STOP, iv)
+                    var next_opt = self._resolve_field_value(cur_val, String(""), Int(iv.as_int()))
+                    if not next_opt:
+                        var fv = self._trip_failed(
+                            String("E_NO_FIELD"),
+                            String("missing field in comptime getattr"),
+                            span,
+                        )
+                        return _FlowOutcome(_FLOW_STOP, fv)
+                    cur = next_opt.unsafe_value()
+                self._bind_op_result(source, op, cur)
+                return _FlowOutcome.next(cur)
+            if key.kind == ComptimeValueKind.INT or key.kind == ComptimeValueKind.UINT:
+                fidx = Int(key.as_int())
+                has_explicit_idx = True
         elif op.name_sym.is_valid():
             var raw_name = source.get_str(op.name_sym)
-            if raw_name != "lit.getattr":
+            if (
+                raw_name != "lit.getattr"
+                and raw_name != "lit.struct.extract"
+                and raw_name != "kgen.struct.extract"
+            ):
                 fname = raw_name
-        var found = self._resolve_field_value(target, fname, fidx)
+        if fname.byte_length() == 0 and fidx < 0 and not has_explicit_idx:
+            var iv = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+            self._bind_op_result(source, op, iv)
+            return _FlowOutcome(_FLOW_STOP, iv)
+        var deref_target = target
+        if deref_target.kind == ComptimeValueKind.REF:
+            var loaded = self.memory.read_ref(deref_target)
+            if not loaded:
+                var iv = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            deref_target = loaded.unsafe_value()
+        if (
+            deref_target.kind != ComptimeValueKind.STRUCT
+            and deref_target.kind != ComptimeValueKind.TUPLE
+            and deref_target.kind != ComptimeValueKind.ARRAY
+        ):
+            var iv = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+            self._bind_op_result(source, op, iv)
+            return _FlowOutcome(_FLOW_STOP, iv)
+        var found = self._resolve_field_value(deref_target, fname, fidx)
         if not found:
             var fv = self._trip_failed(
                 String("E_NO_FIELD"),
@@ -1935,17 +2443,61 @@ struct CoreInterpreter(Copyable, Movable):
     def _exec_setattr[S: CoreIrSource](
         mut self, source: S, op: CoreOp, span: TextSpan
     ) -> _FlowOutcome:
+        var op_name = self._resolve_op_name(source, op)
+        # `kgen.struct.create(e0, e1, ...)` builds a fresh struct value from its operands.
+        # upstream: Mojo/include/Mojo/KGENDialect/KGENOps.td:1185
+        if op_name == "kgen.struct.create":
+            var elems = self._read_operands(source, op)
+            var fnames = List[String](capacity=len(elems))
+            for i in range(len(elems)):
+                fnames.append(String(i))
+            var st_val = self.values.intern_struct(
+                ComptimeStructVal(
+                    type_id=op.type_id,
+                    type_name=source.format_type(op.type_id) if op.type_id.is_valid() else String("struct"),
+                    field_names=fnames,
+                    field_values=elems,
+                )
+            )
+            self._bind_op_result(source, op, st_val)
+            return _FlowOutcome.next(st_val)
+
         if op.operand_count < UInt32(2):
             var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
             return _FlowOutcome(_FLOW_STOP, u)
-        var target = self._lookup_value(source.get_operand(op.operand_start))
-        if target.is_indeterminate():
-            var iv = self._trip_indeterminate(target.as_reason())
-            return _FlowOutcome(_FLOW_STOP, iv)
+        var target: ComptimeValue
         var fname = String("")
         var fidx = -1
         var new_val: ComptimeValue
-        if op.operand_count >= UInt32(3):
+        # `kgen.struct.replace` operand order is (value, container) with index in `op.param_expr`.
+        # upstream: Mojo/include/Mojo/KGENDialect/KGENOps.td:1357
+        if op_name == "kgen.struct.replace" and op.operand_count == UInt32(2) and op.param_expr.is_valid():
+            new_val = self._lookup_value(source.get_operand(op.operand_start))
+            target = self._lookup_value(source.get_operand(op.operand_start + UInt32(1)))
+            var param_env = (
+                self.frames[len(self.frames) - 1].param_env.copy()
+                if len(self.frames) > 0
+                else List[ComptimeValue]()
+            )
+            var key = self._eval_param_expr_from_source(
+                source, op.param_expr, param_env, List[ComptimeValue]()
+            )
+            if key.is_indeterminate():
+                var iv = self._trip_indeterminate(key.as_reason())
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if key.is_symbolic():
+                var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+                self._bind_op_result(source, op, iv)
+                return _FlowOutcome(_FLOW_STOP, iv)
+            if key.kind == ComptimeValueKind.INT or key.kind == ComptimeValueKind.UINT:
+                fidx = Int(key.as_int())
+            else:
+                var u = self._trip_indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+                self._bind_op_result(source, op, u)
+                return _FlowOutcome(_FLOW_STOP, u)
+        elif op.operand_count >= UInt32(3):
+            target = self._lookup_value(source.get_operand(op.operand_start))
             var key = self._lookup_value(
                 source.get_operand(op.operand_start + UInt32(1))
             )
@@ -1960,6 +2512,7 @@ struct CoreInterpreter(Copyable, Movable):
             ):
                 fidx = Int(key.as_int())
         else:
+            target = self._lookup_value(source.get_operand(op.operand_start))
             new_val = self._lookup_value(
                 source.get_operand(op.operand_start + UInt32(1))
             )
@@ -1967,6 +2520,13 @@ struct CoreInterpreter(Copyable, Movable):
                 var raw_name = source.get_str(op.name_sym)
                 if raw_name != "lit.setattr":
                     fname = raw_name
+
+        if target.is_indeterminate():
+            var iv = self._trip_indeterminate(target.as_reason())
+            return _FlowOutcome(_FLOW_STOP, iv)
+        if target.is_symbolic():
+            var iv = self._trip_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+            return _FlowOutcome(_FLOW_STOP, iv)
 
         var is_ref = target.kind == ComptimeValueKind.REF
         var agg = target
@@ -2042,6 +2602,19 @@ struct CoreInterpreter(Copyable, Movable):
     def _exec_param_constant[S: CoreIrSource](
         mut self, source: S, op: CoreOp, op_name: String, span: TextSpan
     ) -> _FlowOutcome:
+        # upstream: Mojo/include/Mojo/LITDialect/LITOps.td:2279,2293,2307
+        if op_name == "lit.mojo.version.major":
+            var v = ComptimeValue.int_val(self.config.mojo_version_major, 64)
+            self._bind_op_result(source, op, v)
+            return _FlowOutcome.next(v)
+        if op_name == "lit.mojo.version.minor":
+            var v = ComptimeValue.int_val(self.config.mojo_version_minor, 64)
+            self._bind_op_result(source, op, v)
+            return _FlowOutcome.next(v)
+        if op_name == "lit.mojo.version.patch":
+            var v = ComptimeValue.int_val(self.config.mojo_version_patch, 64)
+            self._bind_op_result(source, op, v)
+            return _FlowOutcome.next(v)
         if op.param_expr.is_valid():
             var param_env = (
                 self.frames[len(self.frames) - 1].param_env.copy()

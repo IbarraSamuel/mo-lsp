@@ -4,12 +4,19 @@ from std.collections import Dict, List
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 
+from std.sys import size_of
+
 from mo_v4.base import AnalysisStatus, DeclId, IndeterminateReason, SymId
 from mo_v4.core_ir import CoreOpKind, ParamExprId, ParamExprStore, ParamOpKind
 from mo_v4.interp.builtins import (
+    DTYPE_CODE_BFLOAT16,
     DTYPE_CODE_BOOL,
+    DTYPE_CODE_FLOAT16,
     DTYPE_CODE_FLOAT32,
+    DTYPE_CODE_FLOAT4_E2M1FN,
     DTYPE_CODE_FLOAT64,
+    DTYPE_CODE_FLOAT6_E2M3FN,
+    DTYPE_CODE_FLOAT8_E4M3FN,
     DTYPE_CODE_INDEX,
     DTYPE_CODE_INT128,
     DTYPE_CODE_INT256,
@@ -17,13 +24,21 @@ from mo_v4.interp.builtins import (
     DTYPE_CODE_INT64,
     DTYPE_CODE_INT8,
     DTYPE_CODE_UINDEX,
+    DTYPE_CODE_UINT1,
+    DTYPE_CODE_UINT128,
+    DTYPE_CODE_UINT2,
+    DTYPE_CODE_UINT256,
     DTYPE_CODE_UINT32,
+    DTYPE_CODE_UINT4,
     DTYPE_CODE_UINT64,
     DTYPE_CODE_UINT8,
+    E_COMPTIME_ARITY_ERROR,
     E_COMPTIME_CAST_ERROR,
     E_COMPTIME_DIV_BY_ZERO,
+    E_COMPTIME_INDEX_ERROR,
     E_COMPTIME_OVERFLOW,
     E_COMPTIME_SHIFT_OUT_OF_RANGE,
+    E_COMPTIME_TYPE_ERROR,
     E_COMPTIME_UNDEFINED_DEFINE,
     checked_add_i64,
     checked_mul_i64,
@@ -31,8 +46,17 @@ from mo_v4.interp.builtins import (
     dtype_alignof,
     dtype_bitwidthof,
     dtype_sizeof,
+    eval_array_create,
+    eval_array_get,
+    eval_array_repeat,
+    eval_array_replace,
     eval_builtin_op,
+    eval_fma,
+    eval_simd_reduce,
+    eval_simd_shuffle,
+    eval_simd_splat,
 )
+from mo_v4.interp.eval import InterpConfig
 from mo_v4.interp.ffi import (
     ComptimeFFIAllowlist,
     ComptimeFFIPolicy,
@@ -523,6 +547,380 @@ def test_ffi_policy_isolation() raises:
     assert_equal(r_allowed.diag_code, String(E_COMPTIME_FFI_UNSUPPORTED))
 
 
+def test_rounding_fma_and_param_expr_ops() raises:
+    var store = ComptimeValueStore()
+
+    # Round-half-to-even + ceil/floor/1-arg trunc.
+    var p25 = List[ComptimeValue]([ComptimeValue.float_val(2.5, 64)])
+    var p35 = List[ComptimeValue]([ComptimeValue.float_val(3.5, 64)])
+    var m25 = List[ComptimeValue]([ComptimeValue.float_val(-2.5, 64)])
+    var m35 = List[ComptimeValue]([ComptimeValue.float_val(-3.5, 64)])
+    assert_true(_call_builtin("pop.round", CoreOpKind.POP_GENERIC, p25, store)[3].as_float() == 2.0)
+    assert_true(_call_builtin("pop.round", CoreOpKind.POP_GENERIC, p35, store)[3].as_float() == 4.0)
+    assert_true(_call_builtin("pop.round", CoreOpKind.POP_GENERIC, m25, store)[3].as_float() == -2.0)
+    assert_true(_call_builtin("pop.round", CoreOpKind.POP_GENERIC, m35, store)[3].as_float() == -4.0)
+    assert_true(_call_builtin("pop.ceil", CoreOpKind.POP_GENERIC, m25, store)[3].as_float() == -2.0)
+    assert_true(_call_builtin("pop.ceil", CoreOpKind.POP_GENERIC, p25, store)[3].as_float() == 3.0)
+    assert_true(_call_builtin("pop.floor", CoreOpKind.POP_GENERIC, m25, store)[3].as_float() == -3.0)
+    assert_true(_call_builtin("pop.floor", CoreOpKind.POP_GENERIC, p25, store)[3].as_float() == 2.0)
+    assert_true(_call_builtin("pop.trunc", CoreOpKind.POP_GENERIC, m25, store)[3].as_float() == -2.0)
+    assert_true(_call_builtin("pop.trunc", CoreOpKind.POP_GENERIC, p25, store)[3].as_float() == 2.0)
+
+    # NaN / Inf preservation.
+    var z0 = List[ComptimeValue]([ComptimeValue.float_val(0.0, 64), ComptimeValue.float_val(0.0, 64)])
+    var nan_v = _call_builtin("pop.div", CoreOpKind.POP_DIV, z0, store)[3]
+    var nan_r = _call_builtin("pop.floor", CoreOpKind.POP_GENERIC, [nan_v], store)[3].as_float()
+    assert_true(nan_r != nan_r)
+
+    var one_z = List[ComptimeValue]([ComptimeValue.float_val(1.0, 64), ComptimeValue.float_val(0.0, 64)])
+    var inf_v = _call_builtin("pop.div", CoreOpKind.POP_DIV, one_z, store)[3]
+    assert_true(_call_builtin("pop.ceil", CoreOpKind.POP_GENERIC, [inf_v], store)[3].as_float() == inf_v.as_float())
+
+    # Integer/bool passthrough per POPOps.td.
+    assert_equal(_call_builtin("pop.floor", CoreOpKind.POP_GENERIC, [ComptimeValue.int_val(-7, 64)], store)[3].as_int(), Int64(-7))
+    assert_true(_call_builtin("pop.round", CoreOpKind.POP_GENERIC, [ComptimeValue.bool_val(True)], store)[3].as_bool())
+
+    # Float32 rounding & FMA (float, int, uint).
+    var f32_r = _call_builtin("pop.ceil", CoreOpKind.POP_GENERIC, [ComptimeValue.float_val(1.25, 32)], store)
+    assert_equal(f32_r[1], AnalysisStatus.KNOWN)
+    assert_equal(f32_r[3].bitwidth, UInt16(32))
+    assert_true(f32_r[3].as_float() == 2.0)
+
+    var fma_f = _call_builtin(
+        "pop.fma",
+        CoreOpKind.POP_GENERIC,
+        [ComptimeValue.float_val(2.5, 64), ComptimeValue.float_val(4.0, 64), ComptimeValue.float_val(-1.5, 64)],
+        store,
+    )
+    assert_equal(fma_f[1], AnalysisStatus.KNOWN)
+    assert_true(fma_f[3].as_float() == 8.5)
+    var fma_i = _call_builtin(
+        "pop.fma",
+        CoreOpKind.POP_GENERIC,
+        [ComptimeValue.int_val(3, 64), ComptimeValue.int_val(5, 64), ComptimeValue.int_val(2, 64)],
+        store,
+    )
+    assert_equal(fma_i[3].as_int(), Int64(17))
+    var fma_u8 = _call_builtin(
+        "pop.fma",
+        CoreOpKind.POP_GENERIC,
+        [ComptimeValue.uint_val(200, 8), ComptimeValue.uint_val(2, 8), ComptimeValue.uint_val(1, 8)],
+        store,
+    )
+    assert_equal(fma_u8[3].as_uint(), UInt64(145))
+
+    # kgen.param.expr<...> signed/unsigned division, remainder, str_concat, and target queries.
+    var neg7_3 = List[ComptimeValue]([ComptimeValue.int_val(-7, 64), ComptimeValue.int_val(3, 64)])
+    assert_equal(_call_builtin("kgen.param.expr<div_s>", CoreOpKind.UNKNOWN_OP, neg7_3, store)[3].as_int(), Int64(-2))
+    assert_equal(_call_builtin("kgen.param.expr<floor_div_s>", CoreOpKind.UNKNOWN_OP, neg7_3, store)[3].as_int(), Int64(-3))
+    assert_equal(_call_builtin("kgen.param.expr<ceil_div_s>", CoreOpKind.UNKNOWN_OP, neg7_3, store)[3].as_int(), Int64(-2))
+    assert_equal(_call_builtin("kgen.param.expr<rem_s>", CoreOpKind.UNKNOWN_OP, neg7_3, store)[3].as_int(), Int64(-1))
+    var pos7_3 = List[ComptimeValue]([ComptimeValue.int_val(7, 64), ComptimeValue.int_val(3, 64)])
+    assert_equal(_call_builtin("kgen.param.expr<ceil_div_s>", CoreOpKind.UNKNOWN_OP, pos7_3, store)[3].as_int(), Int64(3))
+    var neg7_neg3 = List[ComptimeValue]([ComptimeValue.int_val(-7, 64), ComptimeValue.int_val(-3, 64)])
+    assert_equal(_call_builtin("kgen.param.expr<ceil_div_s>", CoreOpKind.UNKNOWN_OP, neg7_neg3, store)[3].as_int(), Int64(3))
+    var u7_3 = List[ComptimeValue]([ComptimeValue.uint_val(7, 64), ComptimeValue.uint_val(3, 64)])
+    assert_equal(_call_builtin("kgen.param.expr<ceil_div_u>", CoreOpKind.UNKNOWN_OP, u7_3, store)[3].as_uint(), UInt64(3))
+    assert_equal(_call_builtin("kgen.param.expr<div_u>", CoreOpKind.UNKNOWN_OP, u7_3, store)[3].as_uint(), UInt64(2))
+    assert_equal(_call_builtin("kgen.param.expr<rem_u>", CoreOpKind.UNKNOWN_OP, u7_3, store)[3].as_uint(), UInt64(1))
+    # Div-by-zero and INT64_MIN // -1 edges.
+    var d0 = List[ComptimeValue]([ComptimeValue.int_val(5, 64), ComptimeValue.int_val(0, 64)])
+    assert_equal(_call_builtin("kgen.param.expr<ceil_div_s>", CoreOpKind.UNKNOWN_OP, d0, store)[4], String(E_COMPTIME_DIV_BY_ZERO))
+    assert_equal(_call_builtin("kgen.param.expr<div_s>", CoreOpKind.UNKNOWN_OP, d0, store)[4], String(E_COMPTIME_DIV_BY_ZERO))
+    var ov = List[ComptimeValue]([ComptimeValue.int_val(Int64.min, 64), ComptimeValue.int_val(-1, 64)])
+    assert_equal(_call_builtin("kgen.param.expr<div_s>", CoreOpKind.UNKNOWN_OP, ov, store)[4], String(E_COMPTIME_OVERFLOW))
+    assert_equal(_call_builtin("kgen.param.expr<ceil_div_s>", CoreOpKind.UNKNOWN_OP, ov, store)[4], String(E_COMPTIME_OVERFLOW))
+    assert_equal(_call_builtin("kgen.param.expr<rem_s>", CoreOpKind.UNKNOWN_OP, ov, store)[4], String(E_COMPTIME_OVERFLOW))
+
+    var s_pair = List[ComptimeValue]([store.intern_string("mo"), store.intern_string("jo")])
+    var r_cat = _call_builtin("kgen.param.expr<str_concat>", CoreOpKind.UNKNOWN_OP, s_pair, store)
+    assert_equal(r_cat[1], AnalysisStatus.KNOWN)
+    assert_equal(store.get_string(r_cat[3]), String("mojo"))
+
+    var r_tgt = _call_builtin("kgen.param.expr<current_target>", CoreOpKind.UNKNOWN_OP, List[ComptimeValue](), store, "arm64-apple-darwin")
+    assert_equal(r_tgt[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(r_tgt[2], IndeterminateReason.UNSUPPORTED_OP)
+    var r_cross = _call_builtin("kgen.param.expr<cross_compilation>", CoreOpKind.UNKNOWN_OP, List[ComptimeValue](), store)
+    assert_equal(r_cross[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(r_cross[2], IndeterminateReason.UNSUPPORTED_OP)
+    var r_feat = _call_builtin("kgen.param.expr<target_has_feature>", CoreOpKind.UNKNOWN_OP, List[ComptimeValue](), store)
+    assert_equal(r_feat[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(r_feat[2], IndeterminateReason.UNSUPPORTED_OP)
+
+
+def test_array_and_simd_ops_and_edge_cases() raises:
+    var store = ComptimeValueStore()
+
+    var arr_r = _call_builtin(
+        "pop.array.create",
+        CoreOpKind.POP_GENERIC,
+        [ComptimeValue.int_val(10), ComptimeValue.int_val(20), ComptimeValue.int_val(30)],
+        store,
+    )
+    assert_equal(arr_r[1], AnalysisStatus.KNOWN)
+    var arr = arr_r[3]
+    assert_equal(len(store.get_array(arr)), 3)
+
+    # array.get & OOB.
+    assert_equal(_call_builtin("pop.array.get", CoreOpKind.POP_GENERIC, [arr, ComptimeValue.int_val(1)], store)[3].as_int(), Int64(20))
+    var get_oob = _call_builtin("pop.array.get", CoreOpKind.POP_GENERIC, [arr, ComptimeValue.int_val(3)], store)
+    assert_equal(get_oob[1], AnalysisStatus.FAILED)
+    assert_equal(get_oob[4], String(E_COMPTIME_INDEX_ERROR))
+    var get_neg = _call_builtin("pop.array.get", CoreOpKind.POP_GENERIC, [arr, ComptimeValue.int_val(-1)], store)
+    assert_equal(get_neg[4], String(E_COMPTIME_INDEX_ERROR))
+
+    # array.replace (value, array, index) operand order.
+    var rep_r = _call_builtin("pop.array.replace", CoreOpKind.POP_GENERIC, [ComptimeValue.int_val(99), arr, ComptimeValue.int_val(1)], store)
+    assert_equal(rep_r[1], AnalysisStatus.KNOWN)
+    assert_equal(store.get_array(rep_r[3])[1].as_int(), Int64(99))
+    assert_equal(store.get_array(arr)[1].as_int(), Int64(20))
+
+    # array.repeat.
+    var rept = _call_builtin(
+        "pop.array.repeat",
+        CoreOpKind.POP_GENERIC,
+        [ComptimeValue.int_val(1), ComptimeValue.int_val(2), ComptimeValue.int_val(5)],
+        store,
+    )
+    var r_elems = store.get_array(rept[3])
+    assert_equal(len(r_elems), 5)
+    assert_equal(r_elems[4].as_int(), Int64(1))
+
+    # simd.splat / extractelement / insertelement (vec, val, pos) / shuffle / reduce_and / reduce_or.
+    var v_lhs = _call_builtin("pop.simd.splat", CoreOpKind.POP_GENERIC, [ComptimeValue.int_val(1), ComptimeValue.int_val(2)], store)[3]
+    var v_rhs = _call_builtin("pop.simd.splat", CoreOpKind.POP_GENERIC, [ComptimeValue.int_val(9), ComptimeValue.int_val(2)], store)[3]
+    var v_mod = _call_builtin("pop.simd.insertelement", CoreOpKind.POP_GENERIC, [v_lhs, ComptimeValue.int_val(7), ComptimeValue.int_val(1)], store)[3]
+    assert_equal(_call_builtin("pop.simd.extractelement", CoreOpKind.POP_GENERIC, [v_mod, ComptimeValue.int_val(0)], store)[3].as_int(), Int64(1))
+    assert_equal(_call_builtin("pop.simd.extractelement", CoreOpKind.POP_GENERIC, [v_mod, ComptimeValue.int_val(1)], store)[3].as_int(), Int64(7))
+    assert_equal(_call_builtin("pop.simd.extractelement", CoreOpKind.POP_GENERIC, [v_mod, ComptimeValue.int_val(2)], store)[4], String(E_COMPTIME_INDEX_ERROR))
+
+    var mask = store.intern_tuple([ComptimeValue.int_val(1), ComptimeValue.int_val(2), ComptimeValue.int_val(0), ComptimeValue.int_val(3)])
+    var shuf = _call_builtin("pop.simd.shuffle", CoreOpKind.POP_SHUFFLE, [v_mod, v_rhs, mask], store)
+    assert_equal(shuf[1], AnalysisStatus.KNOWN)
+    var s_elems = store.get_array(shuf[3])
+    assert_equal(s_elems[0].as_int(), Int64(7))
+    assert_equal(s_elems[1].as_int(), Int64(9))
+    assert_equal(s_elems[2].as_int(), Int64(1))
+    assert_equal(s_elems[3].as_int(), Int64(9))
+
+    # Shuffle -1 undef -> Indeterminate(UNSUPPORTED_OP), OOB -> FAILED, len mismatch -> FAILED.
+    var mask_u = store.intern_tuple([ComptimeValue.int_val(-1)])
+    var shuf_u = _call_builtin("pop.simd.shuffle", CoreOpKind.POP_SHUFFLE, [v_mod, v_rhs, mask_u], store)
+    assert_equal(shuf_u[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(shuf_u[2], IndeterminateReason.UNSUPPORTED_OP)
+    var mask_oob = store.intern_tuple([ComptimeValue.int_val(4)])
+    assert_equal(_call_builtin("pop.simd.shuffle", CoreOpKind.POP_SHUFFLE, [v_mod, v_rhs, mask_oob], store)[4], String(E_COMPTIME_INDEX_ERROR))
+    var v3 = _call_builtin("pop.simd.splat", CoreOpKind.POP_GENERIC, [ComptimeValue.int_val(0), ComptimeValue.int_val(3)], store)[3]
+    assert_equal(_call_builtin("pop.simd.shuffle", CoreOpKind.POP_SHUFFLE, [v_mod, v3, mask], store)[4], String(E_COMPTIME_TYPE_ERROR))
+
+    # reduce_and / reduce_or on bool & int vectors.
+    var bv = store.intern_array([ComptimeValue.bool_val(True), ComptimeValue.bool_val(False), ComptimeValue.bool_val(True)])
+    assert_false(_call_builtin("pop.simd.reduce_and", CoreOpKind.POP_GENERIC, [bv], store)[3].as_bool())
+    assert_true(_call_builtin("pop.simd.reduce_or", CoreOpKind.POP_GENERIC, [bv], store)[3].as_bool())
+    var iv = store.intern_array([ComptimeValue.uint_val(0b1100, 8), ComptimeValue.uint_val(0b1010, 8)])
+    assert_equal(_call_builtin("pop.simd.reduce_and", CoreOpKind.POP_GENERIC, [iv], store)[3].as_uint(), UInt64(0b1000))
+    assert_equal(_call_builtin("pop.simd.reduce_or", CoreOpKind.POP_GENERIC, [iv], store)[3].as_uint(), UInt64(0b1110))
+
+    # Elementwise SIMD add / length mismatch.
+    var v_add = _call_builtin("pop.add", CoreOpKind.POP_ADD, [v_mod, v_rhs], store)
+    assert_equal(v_add[1], AnalysisStatus.KNOWN)
+    assert_equal(store.get_array(v_add[3])[0].as_int(), Int64(10))
+    assert_equal(store.get_array(v_add[3])[1].as_int(), Int64(16))
+    assert_equal(_call_builtin("pop.add", CoreOpKind.POP_ADD, [v_mod, v3], store)[4], String(E_COMPTIME_TYPE_ERROR))
+
+
+def test_wide_and_float_casts_indeterminate_and_pod_size() raises:
+    assert_equal(size_of[ComptimeValue](), 24)
+    assert_equal(InterpConfig().ffi_policy, ComptimeFFIPolicy.DISABLED_CLI)
+    assert_equal(InterpConfig.default_cli().ffi_policy, ComptimeFFIPolicy.DISABLED_CLI)
+    assert_equal(InterpConfig.default_lsp().ffi_policy, ComptimeFFIPolicy.DISABLED_LSP)
+
+    var store = ComptimeValueStore()
+    var wide_codes = List[UInt64](
+        [
+            DTYPE_CODE_INT128,
+            DTYPE_CODE_UINT128,
+            DTYPE_CODE_INT256,
+            DTYPE_CODE_UINT256,
+            DTYPE_CODE_FLOAT16,
+            DTYPE_CODE_BFLOAT16,
+            DTYPE_CODE_FLOAT8_E4M3FN,
+            DTYPE_CODE_FLOAT6_E2M3FN,
+            DTYPE_CODE_FLOAT4_E2M1FN,
+        ]
+    )
+    for i in range(len(wide_codes)):
+        var r = _call_builtin(
+            "pop.cast",
+            CoreOpKind.POP_CAST,
+            [ComptimeValue.int_val(1, 64), ComptimeValue.dtype_val(wide_codes[i])],
+            store,
+        )
+        assert_equal(r[1], AnalysisStatus.INDETERMINATE)
+        assert_equal(r[2], IndeterminateReason.UNSUPPORTED_OP)
+        assert_equal(r[4], String(""))
+
+    # Raw bitwidth > 64 -> Indeterminate(UNSUPPORTED_OP), raw bitwidth <= 0 -> FAILED.
+    var raw128 = _call_builtin("zext", CoreOpKind.UNKNOWN_OP, [ComptimeValue.uint_val(1, 8), ComptimeValue.int_val(128, 32)], store)
+    assert_equal(raw128[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(raw128[2], IndeterminateReason.UNSUPPORTED_OP)
+    var raw0 = _call_builtin("zext", CoreOpKind.UNKNOWN_OP, [ComptimeValue.uint_val(1, 8), ComptimeValue.int_val(0, 32)], store)
+    assert_equal(raw0[1], AnalysisStatus.FAILED)
+    assert_equal(raw0[4], String(E_COMPTIME_CAST_ERROR))
+
+    # Float64 -> Float32 cast and sub-byte UINT1/2/4 recognition.
+    var f64_32 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.float_val(1.5, 64), ComptimeValue.dtype_val(DTYPE_CODE_FLOAT32)], store)
+    assert_equal(f64_32[1], AnalysisStatus.KNOWN)
+    assert_equal(f64_32[3].bitwidth, UInt16(32))
+    assert_true(f64_32[3].as_float() == 1.5)
+    var u4 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(0x1F, 8), ComptimeValue.dtype_val(DTYPE_CODE_UINT4)], store)
+    assert_equal(u4[1], AnalysisStatus.KNOWN)
+    assert_equal(u4[3].as_uint(), UInt64(0xF))
+    var u2 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(0x7, 8), ComptimeValue.dtype_val(DTYPE_CODE_UINT2)], store)
+    assert_equal(u2[3].as_uint(), UInt64(3))
+    var u1 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(0x5, 8), ComptimeValue.dtype_val(DTYPE_CODE_UINT1)], store)
+    assert_equal(u1[1], AnalysisStatus.KNOWN)
+    assert_equal(u1[3].kind, ComptimeValueKind.UINT)
+    assert_equal(u1[3].bitwidth, UInt16(1))
+    assert_equal(u1[3].as_uint(), UInt64(1))
+
+    # B4: cross-signedness, bool, and UINT1 casts preserve exact target kind/bitwidth/value.
+    var c1 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(5, 8), ComptimeValue.dtype_val(DTYPE_CODE_INT32)], store)
+    assert_equal(c1[1], AnalysisStatus.KNOWN)
+    assert_equal(c1[3].kind, ComptimeValueKind.INT)
+    assert_equal(c1[3].bitwidth, UInt16(32))
+    assert_equal(c1[3].as_int(), Int64(5))
+
+    var c2 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.bool_val(True), ComptimeValue.dtype_val(DTYPE_CODE_INT8)], store)
+    assert_equal(c2[1], AnalysisStatus.KNOWN)
+    assert_equal(c2[3].kind, ComptimeValueKind.INT)
+    assert_equal(c2[3].bitwidth, UInt16(8))
+    assert_equal(c2[3].as_int(), Int64(1))
+
+    var c3 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.int_val(255, 64), ComptimeValue.dtype_val(DTYPE_CODE_UINT8)], store)
+    assert_equal(c3[1], AnalysisStatus.KNOWN)
+    assert_equal(c3[3].kind, ComptimeValueKind.UINT)
+    assert_equal(c3[3].bitwidth, UInt16(8))
+    assert_equal(c3[3].as_uint(), UInt64(255))
+
+    var c4 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(255, 64), ComptimeValue.dtype_val(DTYPE_CODE_INT8)], store)
+    assert_equal(c4[1], AnalysisStatus.KNOWN)
+    assert_equal(c4[3].kind, ComptimeValueKind.INT)
+    assert_equal(c4[3].bitwidth, UInt16(8))
+    assert_equal(c4[3].as_int(), Int64(-1))
+
+    var c5 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(1, 8), ComptimeValue.dtype_val(DTYPE_CODE_UINT1)], store)
+    assert_equal(c5[1], AnalysisStatus.KNOWN)
+    assert_equal(c5[3].kind, ComptimeValueKind.UINT)
+    assert_equal(c5[3].bitwidth, UInt16(1))
+    assert_equal(c5[3].as_uint(), UInt64(1))
+
+    var cb1 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(1, 8), ComptimeValue.dtype_val(DTYPE_CODE_BOOL)], store)
+    assert_equal(cb1[3].kind, ComptimeValueKind.BOOL)
+    assert_true(cb1[3].as_bool())
+    var cb2 = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.uint_val(2, 8), ComptimeValue.dtype_val(DTYPE_CODE_BOOL)], store)
+    assert_equal(cb2[3].kind, ComptimeValueKind.BOOL)
+    assert_true(cb2[3].as_bool())
+    var cs_u = _call_builtin("pop.cast", CoreOpKind.POP_CAST, [ComptimeValue.int_val(-1, 8), ComptimeValue.dtype_val(DTYPE_CODE_UINT32)], store)
+    assert_equal(cs_u[3].kind, ComptimeValueKind.UINT)
+    assert_equal(cs_u[3].bitwidth, UInt16(32))
+    assert_equal(cs_u[3].as_uint(), UInt64(0xFFFF_FFFF))
+
+
+def test_non_concrete_guards_and_fma_widths() raises:
+    var store = ComptimeValueStore()
+    var indet = ComptimeValue.indeterminate(IndeterminateReason.UNSUPPORTED_OP)
+    var sym = ComptimeValue.symbolic_val(ParamExprId(1))
+    var arr = store.intern_array([ComptimeValue.int_val(1, 64), ComptimeValue.int_val(2, 64)])
+    var arr_with_sym = store.intern_array([ComptimeValue.int_val(1, 64), sym])
+    var arr_with_indet = store.intern_array([ComptimeValue.int_val(1, 64), indet])
+    var mask = store.intern_tuple([ComptimeValue.int_val(0), ComptimeValue.int_val(1)])
+
+    # Direct array/SIMD APIs propagate INDETERMINATE/SYMBOLIC operands and inner elements.
+    var g1 = eval_array_get(indet, ComptimeValue.int_val(0), store)
+    assert_equal(g1.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(g1.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var g2 = eval_array_get(sym, ComptimeValue.int_val(0), store)
+    assert_equal(g2.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(g2.reason, IndeterminateReason.SYMBOLIC_PARAM)
+    var g3 = eval_array_get(arr_with_sym, ComptimeValue.int_val(1), store)
+    assert_equal(g3.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(g3.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    var rp1 = eval_array_replace(ComptimeValue.int_val(1), indet, ComptimeValue.int_val(0), store)
+    assert_equal(rp1.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rp1.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var rp2 = eval_array_replace(sym, arr, ComptimeValue.int_val(0), store)
+    assert_equal(rp2.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rp2.reason, IndeterminateReason.SYMBOLIC_PARAM)
+    var rp3 = eval_array_replace(ComptimeValue.int_val(9), arr_with_indet, ComptimeValue.int_val(0), store)
+    assert_equal(rp3.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rp3.reason, IndeterminateReason.UNSUPPORTED_OP)
+
+    var ac = eval_array_create([ComptimeValue.int_val(1), sym], store)
+    assert_equal(ac.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(ac.reason, IndeterminateReason.SYMBOLIC_PARAM)
+    var ar = eval_array_repeat([indet], 3, store)
+    assert_equal(ar.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(ar.reason, IndeterminateReason.UNSUPPORTED_OP)
+
+    var sh1 = eval_simd_shuffle(indet, arr, mask, store)
+    assert_equal(sh1.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(sh1.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var mask_rhs = store.intern_tuple([ComptimeValue.int_val(0), ComptimeValue.int_val(3)])
+    var sh2 = eval_simd_shuffle(arr, arr_with_sym, mask_rhs, store)
+    assert_equal(sh2.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(sh2.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    var sp1 = eval_simd_splat(indet, 4, store)
+    assert_equal(sp1.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(sp1.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var sp2 = eval_simd_splat(sym, 4, store)
+    assert_equal(sp2.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(sp2.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    var rd1 = eval_simd_reduce("reduce_and", arr_with_sym, store)
+    assert_equal(rd1.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rd1.reason, IndeterminateReason.SYMBOLIC_PARAM)
+    var rd2 = eval_simd_reduce("reduce_or", arr_with_indet, store)
+    assert_equal(rd2.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rd2.reason, IndeterminateReason.UNSUPPORTED_OP)
+
+    # Elementwise ARRAY unary/rounding/binary ops propagate inner non-concrete elements.
+    var neg_r = _call_builtin("pop.neg", CoreOpKind.POP_GENERIC, [arr_with_sym], store)
+    assert_equal(neg_r[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(neg_r[2], IndeterminateReason.SYMBOLIC_PARAM)
+    var flr_r = _call_builtin("pop.floor", CoreOpKind.POP_GENERIC, [arr_with_indet], store)
+    assert_equal(flr_r[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(flr_r[2], IndeterminateReason.UNSUPPORTED_OP)
+    var add_r = _call_builtin("pop.add", CoreOpKind.POP_ADD, [arr, arr_with_sym], store)
+    assert_equal(add_r[1], AnalysisStatus.INDETERMINATE)
+    assert_equal(add_r[2], IndeterminateReason.SYMBOLIC_PARAM)
+
+    # S1: eval_fma rejects >64-bit ints, f16 in any operand, and mismatched widths.
+    var fma_i128 = eval_fma(ComptimeValue.int_val(1, 128), ComptimeValue.int_val(2, 128), ComptimeValue.int_val(3, 128), store)
+    assert_equal(fma_i128.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(fma_i128.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var fma_u128 = eval_fma(ComptimeValue.uint_val(1, 128), ComptimeValue.uint_val(2, 128), ComptimeValue.uint_val(3, 128), store)
+    assert_equal(fma_u128.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(fma_u128.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var fma_f16_b = eval_fma(ComptimeValue.float_val(1.5, 32), ComptimeValue.float_val(2.0, 16), ComptimeValue.float_val(0.5, 32), store)
+    assert_equal(fma_f16_b.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(fma_f16_b.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var fma_f16_all = eval_fma(ComptimeValue.float_val(1.5, 16), ComptimeValue.float_val(2.0, 16), ComptimeValue.float_val(0.5, 16), store)
+    assert_equal(fma_f16_all.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(fma_f16_all.reason, IndeterminateReason.UNSUPPORTED_OP)
+    var fma_f_mix = eval_fma(ComptimeValue.float_val(1.5, 32), ComptimeValue.float_val(2.0, 64), ComptimeValue.float_val(0.5, 64), store)
+    assert_equal(fma_f_mix.status, AnalysisStatus.FAILED)
+    assert_equal(fma_f_mix.diag_code, String(E_COMPTIME_TYPE_ERROR))
+    var fma_i_mix = eval_fma(ComptimeValue.int_val(2, 8), ComptimeValue.int_val(200, 64), ComptimeValue.int_val(1, 64), store)
+    assert_equal(fma_i_mix.status, AnalysisStatus.FAILED)
+    assert_equal(fma_i_mix.diag_code, String(E_COMPTIME_TYPE_ERROR))
+    var fma_sym = eval_fma(sym, ComptimeValue.int_val(2, 64), ComptimeValue.int_val(1, 64), store)
+    assert_equal(fma_sym.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(fma_sym.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+
 def main() raises:
     var runner = TestRunner("interp_builtins")
     runner.run("arithmetic_and_bitwise_edge_cases", test_arithmetic_and_bitwise_edge_cases)
@@ -532,4 +930,8 @@ def main() raises:
     runner.run("target_and_define_queries", test_target_and_define_queries)
     runner.run("symbolic_param_expr_partial_evaluation", test_symbolic_param_expr_partial_evaluation)
     runner.run("ffi_policy_isolation", test_ffi_policy_isolation)
+    runner.run("rounding_fma_and_param_expr_ops", test_rounding_fma_and_param_expr_ops)
+    runner.run("array_and_simd_ops_and_edge_cases", test_array_and_simd_ops_and_edge_cases)
+    runner.run("wide_and_float_casts_indeterminate_and_pod_size", test_wide_and_float_casts_indeterminate_and_pod_size)
+    runner.run("non_concrete_guards_and_fma_widths", test_non_concrete_guards_and_fma_widths)
     runner.finish()

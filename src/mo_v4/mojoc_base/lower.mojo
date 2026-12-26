@@ -114,6 +114,7 @@ from mo_v4.mojoc_base.generated import (
     HlcfOpTag,
     KgenArgConvention,
     KgenAttrTag,
+    KgenCmpPredicate,
     KgenFnEffects,
     KgenOpTag,
     KgenPassingKind,
@@ -789,6 +790,12 @@ def _map_core_op_kind(dialect_id: UInt8, full_name: StringSpan[_]) -> CoreOpKind
             return CoreOpKind.HLCF_RUNTIME_FOR
         if t == LitOpTag.OWNERSHIP_MARK_DESTROYED or t == LitOpTag.OWNERSHIP_MARK_CONSUMED:
             return CoreOpKind.LIT_DROP
+        if (
+            t == LitOpTag.MOJO_VERSION_MAJOR
+            or t == LitOpTag.MOJO_VERSION_MINOR
+            or t == LitOpTag.MOJO_VERSION_PATCH
+        ):
+            return CoreOpKind.BUILTIN_CONST
         return CoreOpKind.UNKNOWN_OP
     if dialect_id == DIALECT_ID_KGEN:
         var t = kgen_op_tag_from_name(full_name)
@@ -858,6 +865,8 @@ def _map_core_op_kind(dialect_id: UInt8, full_name: StringSpan[_]) -> CoreOpKind
             return CoreOpKind.POP_STORE
         if t == PopOpTag.EXTERNAL_CALL or t == PopOpTag.CALL_LLVM_INTRINSIC:
             return CoreOpKind.POP_CALL
+        if t == PopOpTag.SIMD_SHUFFLE:
+            return CoreOpKind.POP_SHUFFLE
         if t != PopOpTag.INVALID:
             return CoreOpKind.POP_GENERIC
         return CoreOpKind.UNKNOWN_OP
@@ -2979,10 +2988,28 @@ struct _MojocLowerer(Movable):
                         return self.mod.param_exprs.unknown_symbolic(
                             self.mod.intern_str(String(fval))
                         )
+            if rec.tag == PopAttrTag.ARRAY_ATTR:
+                # upstream: Mojo/include/Mojo/POPDialect/POPDialectBytecode.td:70
+                var vf = self._field_at(rec, 0)
+                var st = Int(vf.list_span.start)
+                var cnt = Int(vf.list_span.count)
+                var args = List[ParamExprId](capacity=cnt)
+                for i in range(cnt):
+                    var p = self._lower_param_attr_to_expr(
+                        bc, Int(self.u32_pool[st + i]), depth + 1
+                    )
+                    if not p.is_valid():
+                        return ParamExprId.INVALID
+                    args.append(p)
+                return self.mod.param_exprs.tuple_expr(args)
             return self.mod.param_exprs.unknown_symbolic(
                 self.mod.intern_str("pop.const")
             )
         if rec.dialect_id == DIALECT_ID_KGEN:
+            if rec.tag == KgenAttrTag.CMP_PREDICATE_ATTR:
+                # upstream: Mojo/include/Mojo/KGENDialect/KGENDialectBytecode.td:321
+                var fv0 = self._field_at(rec, 0)
+                return self.mod.param_exprs.int_const(fv0.int_val)
             if rec.tag == KgenAttrTag.D_TYPE_CONSTANT_ATTR:
                 var fv0 = self._field_at(rec, 0)
                 var dt_code = UInt8(fv0.int_val & 0xFF)
@@ -3026,7 +3053,12 @@ struct _MojocLowerer(Movable):
                     if p.is_valid():
                         args.append(p)
                 return self.mod.param_exprs.tuple_expr(args)
-            if rec.tag == KgenAttrTag.UPCAST_ATTR or rec.tag == KgenAttrTag.DOWNCAST_ATTR:
+            if (
+                rec.tag == KgenAttrTag.UPCAST_ATTR
+                or rec.tag == KgenAttrTag.DOWNCAST_ATTR
+                or rec.tag == KgenAttrTag.CAST_TO_BUILTIN_ATTR
+                or rec.tag == KgenAttrTag.CAST_FROM_BUILTIN_ATTR
+            ):
                 var f0 = self._field_at(rec, 0)
                 if f0.ref_idx >= 0:
                     return self._lower_param_attr_to_expr(bc, Int(f0.ref_idx), depth + 1)
@@ -4797,6 +4829,24 @@ struct _MojocLowerer(Movable):
                 var ca = props.get_attr("kgen.call_param", "callee")
                 if ca >= 0:
                     core_op.callee_decl = self._resolve_callee_attr_to_decl(bc, ca)
+            elif (
+                t == KgenOpTag.STRUCT_EXTRACT
+                or t == KgenOpTag.STRUCT_GEP
+                or t == KgenOpTag.STRUCT_REPLACE
+            ):
+                var op_name_s: StaticString = "kgen.struct.extract"
+                if t == KgenOpTag.STRUCT_GEP:
+                    op_name_s = "kgen.struct.gep"
+                elif t == KgenOpTag.STRUCT_REPLACE:
+                    op_name_s = "kgen.struct.replace"
+                var props = self._read_body_op_props(bc, op_name_s, prop_idx)
+                var ia = props.get_attr(op_name_s, "indices")
+                if ia >= 0:
+                    var elems = self._get_array_attr_elems(bc, ia)
+                    if len(elems) == 1:
+                        core_op.param_expr = self._lower_param_attr_to_expr(bc, elems[0])
+                    elif len(elems) > 1:
+                        core_op.param_expr = self._lower_param_attr_to_expr(bc, ia)
         elif d_id == DIALECT_ID_HLCF:
             var t = hlcf_op_tag_from_name(full_name)
             if t == HlcfOpTag.COMPTIME_IF:
@@ -4825,6 +4875,40 @@ struct _MojocLowerer(Movable):
                     var inm = self._get_string_attr(bc, ia)
                     if inm.byte_length() > 0:
                         core_op.name_sym = self.mod.intern_str(inm)
+            elif t == PopOpTag.CMP:
+                var props = self._read_body_op_props(bc, "pop.cmp", prop_idx)
+                var pa = props.get_attr("pop.cmp", "pred")
+                if pa >= 0:
+                    self.decode_attr(bc, pa)
+                    var pr = self.attrs[pa].copy()
+                    if (
+                        pr.dialect_id == DIALECT_ID_KGEN
+                        and pr.tag == KgenAttrTag.CMP_PREDICATE_ATTR
+                    ):
+                        var fv0 = self._field_at(pr, 0)
+                        var code = Int(fv0.int_val)
+                        core_op.param_expr = self.mod.param_exprs.int_const(fv0.int_val)
+                        if code >= 0 and code < KgenCmpPredicate.CASE_COUNT:
+                            core_op.name_sym = self.mod.intern_str(
+                                String("pop.cmp.", KgenCmpPredicate.name(code))
+                            )
+                    else:
+                        core_op.param_expr = self._lower_param_attr_to_expr(bc, pa)
+            elif t == PopOpTag.ARRAY_GET:
+                var props = self._read_body_op_props(bc, "pop.array.get", prop_idx)
+                var ia = props.get_attr("pop.array.get", "index")
+                if ia >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, ia)
+            elif t == PopOpTag.ARRAY_REPLACE:
+                var props = self._read_body_op_props(bc, "pop.array.replace", prop_idx)
+                var ia = props.get_attr("pop.array.replace", "index")
+                if ia >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, ia)
+            elif t == PopOpTag.SIMD_SHUFFLE:
+                var props = self._read_body_op_props(bc, "pop.simd.shuffle", prop_idx)
+                var ma = props.get_attr("pop.simd.shuffle", "mask")
+                if ma >= 0:
+                    core_op.param_expr = self._lower_param_attr_to_expr(bc, ma)
 
     def _lower_ir_region_into(
         mut self,

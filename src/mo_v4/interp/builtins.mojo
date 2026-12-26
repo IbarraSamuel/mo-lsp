@@ -28,6 +28,7 @@ Covers:
 """
 
 from std.collections import Dict, List, Optional
+from std.math import ceil, floor, fma, round, trunc
 from std.memory.unsafe import bitcast
 
 from mo_v4.base import AnalysisStatus, IndeterminateReason
@@ -50,6 +51,7 @@ comptime E_COMPTIME_CAST_ERROR: StaticString = "E_COMPTIME_CAST_ERROR"
 comptime E_COMPTIME_TYPE_ERROR: StaticString = "E_COMPTIME_TYPE_ERROR"
 comptime E_COMPTIME_ARITY_ERROR: StaticString = "E_COMPTIME_ARITY_ERROR"
 comptime E_COMPTIME_UNDEFINED_DEFINE: StaticString = "E_COMPTIME_UNDEFINED_DEFINE"
+comptime E_COMPTIME_INDEX_ERROR: StaticString = "E_COMPTIME_INDEX_ERROR"
 
 
 # ===-----------------------------------------------------------------------===#
@@ -289,22 +291,54 @@ def checked_mul_u64(a: UInt64, b: UInt64) -> Optional[UInt64]:
 
 
 def _floor_div_i64(a: Int64, b: Int64) -> Int64:
+    # Mojo's `//` is Python-style floor division (`-7 // 3 == -3`).
+    return a // b
+
+
+def _trunc_div_i64(a: Int64, b: Int64) -> Int64:
+    # Caller guarantees b != 0 and not (a == Int64.min and b == -1).
+    var abs_a = UInt64(0) - UInt64(a) if a < 0 else UInt64(a)
+    var abs_b = UInt64(0) - UInt64(b) if b < 0 else UInt64(b)
+    var q_u = abs_a // abs_b
+    if (a < 0) != (b < 0):
+        return Int64(UInt64(0) - q_u)
+    return Int64(q_u)
+
+
+def _trunc_rem_i64(a: Int64, b: Int64) -> Int64:
+    var q = _trunc_div_i64(a, b)
+    return Int64(UInt64(a) - UInt64(q) * UInt64(b))
+
+
+def _ceil_div_i64(a: Int64, b: Int64) -> Int64:
+    # Since `//` is floor division: ceil(a/b) == floor(a/b) + (a % b != 0).
     var q = a // b
-    var r = a % b
-    if r != 0 and ((r < 0) != (b < 0)):
-        q -= 1
+    if a % b != 0:
+        return q + 1
     return q
+
+
+def _ceil_div_u64(a: UInt64, b: UInt64) -> UInt64:
+    var q = a // b
+    if a % b != 0:
+        return q + 1
+    return q
+
+
+def _check_non_concrete_val(v: ComptimeValue) -> Optional[BuiltinResult]:
+    if v.is_indeterminate():
+        return Optional(BuiltinResult.indeterminate(v.as_reason()))
+    if v.is_symbolic():
+        return Optional(
+            BuiltinResult.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
+        )
+    return None
 
 
 def _propagate_non_concrete(args: Span[ComptimeValue, _]) -> Optional[BuiltinResult]:
     for i in range(len(args)):
-        var a = args[i]
-        if a.is_indeterminate():
-            return Optional(BuiltinResult.indeterminate(a.as_reason()))
-        if a.is_symbolic():
-            return Optional(
-                BuiltinResult.indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
-            )
+        if case .some(prop) = _check_non_concrete_val(args[i]):
+            return Optional(prop.copy())
     return None
 
 
@@ -753,7 +787,30 @@ def eval_binary_arith(
                     String("signed integer division overflow"),
                 )
             return BuiltinResult.ok(ComptimeValue.int_val(a // b, bw))
-        if op == "floordiv":
+        if op == "div_s":
+            if b == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("division by zero in comptime evaluation"),
+                )
+            if a == _signed_min_i64(bw) and b == -1:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_OVERFLOW),
+                    String("signed integer division overflow"),
+                )
+            return BuiltinResult.ok(
+                ComptimeValue.int_val(_trunc_div_i64(a, b), bw)
+            )
+        if op == "div_u":
+            var ua = _mask_u64(UInt64(a), bw)
+            var ub = _mask_u64(UInt64(b), bw)
+            if ub == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("division by zero in comptime evaluation"),
+                )
+            return BuiltinResult.ok(ComptimeValue.uint_val(ua // ub, bw))
+        if op == "floordiv" or op == "floor_div_s":
             if b == 0:
                 return BuiltinResult.failed(
                     String(E_COMPTIME_DIV_BY_ZERO),
@@ -767,6 +824,31 @@ def eval_binary_arith(
             return BuiltinResult.ok(
                 ComptimeValue.int_val(_floor_div_i64(a, b), bw)
             )
+        if op == "ceil_div_s":
+            if b == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("division by zero in comptime evaluation"),
+                )
+            if a == _signed_min_i64(bw) and b == -1:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_OVERFLOW),
+                    String("signed integer ceil division overflow"),
+                )
+            return BuiltinResult.ok(
+                ComptimeValue.int_val(_ceil_div_i64(a, b), bw)
+            )
+        if op == "ceil_div_u":
+            var ua = _mask_u64(UInt64(a), bw)
+            var ub = _mask_u64(UInt64(b), bw)
+            if ub == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("division by zero in comptime evaluation"),
+                )
+            return BuiltinResult.ok(
+                ComptimeValue.uint_val(_ceil_div_u64(ua, ub), bw)
+            )
         if op == "rem":
             if b == 0:
                 return BuiltinResult.failed(
@@ -779,6 +861,29 @@ def eval_binary_arith(
                     String("signed integer remainder overflow"),
                 )
             return BuiltinResult.ok(ComptimeValue.int_val(a % b, bw))
+        if op == "rem_s":
+            if b == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("remainder by zero in comptime evaluation"),
+                )
+            if a == _signed_min_i64(bw) and b == -1:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_OVERFLOW),
+                    String("signed integer remainder overflow"),
+                )
+            return BuiltinResult.ok(
+                ComptimeValue.int_val(_trunc_rem_i64(a, b), bw)
+            )
+        if op == "rem_u":
+            var ua = _mask_u64(UInt64(a), bw)
+            var ub = _mask_u64(UInt64(b), bw)
+            if ub == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("remainder by zero in comptime evaluation"),
+                )
+            return BuiltinResult.ok(ComptimeValue.uint_val(ua % ub, bw))
         if op == "and":
             return BuiltinResult.ok(
                 ComptimeValue.int_val(_sext_i64(UInt64(a & b), bw), bw)
@@ -851,14 +956,23 @@ def eval_binary_arith(
                 String(E_COMPTIME_OVERFLOW),
                 String("unsigned integer multiplication overflow"),
             )
-        if op == "div" or op == "floordiv":
+        if op == "div" or op == "div_u" or op == "floordiv":
             if b == 0:
                 return BuiltinResult.failed(
                     String(E_COMPTIME_DIV_BY_ZERO),
                     String("division by zero in comptime evaluation"),
                 )
             return BuiltinResult.ok(ComptimeValue.uint_val(a // b, bw))
-        if op == "rem":
+        if op == "ceil_div_u":
+            if b == 0:
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_DIV_BY_ZERO),
+                    String("division by zero in comptime evaluation"),
+                )
+            return BuiltinResult.ok(
+                ComptimeValue.uint_val(_ceil_div_u64(a, b), bw)
+            )
+        if op == "rem" or op == "rem_u":
             if b == 0:
                 return BuiltinResult.failed(
                     String(E_COMPTIME_DIV_BY_ZERO),
@@ -1038,6 +1152,592 @@ def eval_unary_arith(op: String, v: ComptimeValue) -> BuiltinResult:
             String(E_COMPTIME_TYPE_ERROR), String("invalid operand for not")
         )
     return BuiltinResult.unhandled()
+
+
+# ===-----------------------------------------------------------------------===#
+# Pure rounding, FMA, array, and SIMD primitives
+# # upstream: Mojo/include/Mojo/POPDialect/POPOps.td:90,110,130,150,527,788-944,1311-1459,2597-2620
+# ===-----------------------------------------------------------------------===#
+
+
+def eval_rounding_unary(op: String, v: ComptimeValue) -> BuiltinResult:
+    """Evaluate `pop.floor`, `pop.ceil`, `pop.trunc`, and `pop.round` (round-half-to-even).
+
+    Integer, unsigned, and boolean scalars pass through unchanged per POPOps.td.
+    """
+    if (
+        v.kind == ComptimeValueKind.INT
+        or v.kind == ComptimeValueKind.UINT
+        or v.kind == ComptimeValueKind.BOOL
+    ):
+        return BuiltinResult.ok(v)
+    if v.kind == ComptimeValueKind.FLOAT:
+        var bw = v.bitwidth if v.bitwidth != 0 else UInt16(64)
+        if bw != 32 and bw != 64:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported float width ", bw, " for ", op),
+            )
+        if bw == 32:
+            var f32 = Float32(v.as_float())
+            var r32: Float32
+            if op == "floor":
+                r32 = floor(f32)
+            elif op == "ceil":
+                r32 = ceil(f32)
+            elif op == "trunc":
+                r32 = trunc(f32)
+            elif op == "round":
+                r32 = round(f32)
+            else:
+                return BuiltinResult.unhandled()
+            return BuiltinResult.ok(ComptimeValue.float_val(Float64(r32), 32))
+        var f64 = v.as_float()
+        var r64: Float64
+        if op == "floor":
+            r64 = floor(f64)
+        elif op == "ceil":
+            r64 = ceil(f64)
+        elif op == "trunc":
+            r64 = trunc(f64)
+        elif op == "round":
+            r64 = round(f64)
+        else:
+            return BuiltinResult.unhandled()
+        return BuiltinResult.ok(ComptimeValue.float_val(r64, 64))
+    return BuiltinResult.failed(
+        String(E_COMPTIME_TYPE_ERROR),
+        String("invalid operand type for ", op),
+    )
+
+
+def eval_fma(
+    a: ComptimeValue,
+    b: ComptimeValue,
+    c: ComptimeValue,
+    mut store: ComptimeValueStore,
+) -> BuiltinResult:
+    """Evaluate `pop.fma(a, b, c)` = `a * b + c` (fused for Float32/Float64)."""
+    if case .some(prop) = _check_non_concrete_val(a):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(b):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(c):
+        return prop.copy()
+    if (
+        a.kind == ComptimeValueKind.ARRAY
+        and b.kind == ComptimeValueKind.ARRAY
+        and c.kind == ComptimeValueKind.ARRAY
+    ):
+        var ea = store.get_array(a)
+        var eb = store.get_array(b)
+        var ec = store.get_array(c)
+        if len(ea) != len(eb) or len(ea) != len(ec):
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("mismatched vector lengths for pop.fma"),
+            )
+        var out = List[ComptimeValue](capacity=len(ea))
+        for i in range(len(ea)):
+            var er = eval_fma(ea[i], eb[i], ec[i], store)
+            if er.status != AnalysisStatus.KNOWN:
+                return er.copy()
+            out.append(er.value)
+        return BuiltinResult.ok(store.intern_array(out))
+    if (
+        a.kind == ComptimeValueKind.FLOAT
+        and b.kind == ComptimeValueKind.FLOAT
+        and c.kind == ComptimeValueKind.FLOAT
+    ):
+        var bw_a = a.bitwidth if a.bitwidth != 0 else UInt16(64)
+        var bw_b = b.bitwidth if b.bitwidth != 0 else UInt16(64)
+        var bw_c = c.bitwidth if c.bitwidth != 0 else UInt16(64)
+        if (
+            (bw_a != 32 and bw_a != 64)
+            or (bw_b != 32 and bw_b != 64)
+            or (bw_c != 32 and bw_c != 64)
+        ):
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported float width for pop.fma"),
+            )
+        if bw_a != bw_b or bw_a != bw_c:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("mismatched float operand widths for pop.fma"),
+            )
+        if bw_a == 32:
+            var r32 = fma(
+                Float32(a.as_float()),
+                Float32(b.as_float()),
+                Float32(c.as_float()),
+            )
+            return BuiltinResult.ok(ComptimeValue.float_val(Float64(r32), 32))
+        var r64 = fma(a.as_float(), b.as_float(), c.as_float())
+        return BuiltinResult.ok(ComptimeValue.float_val(r64, 64))
+    if (
+        a.kind == ComptimeValueKind.INT
+        and b.kind == ComptimeValueKind.INT
+        and c.kind == ComptimeValueKind.INT
+    ):
+        if a.bitwidth > 64 or b.bitwidth > 64 or c.bitwidth > 64:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported >64-bit integer width for pop.fma"),
+            )
+        var bw_a = _norm_bw(a.bitwidth)
+        var bw_b = _norm_bw(b.bitwidth)
+        var bw_c = _norm_bw(c.bitwidth)
+        if bw_a != bw_b or bw_a != bw_c:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("mismatched integer operand widths for pop.fma"),
+            )
+        var av = UInt64(_sext_i64(UInt64(a.as_int()), bw_a))
+        var bv = UInt64(_sext_i64(UInt64(b.as_int()), bw_a))
+        var cv = UInt64(_sext_i64(UInt64(c.as_int()), bw_a))
+        return BuiltinResult.ok(
+            ComptimeValue.int_val(_sext_i64(av * bv + cv, bw_a), bw_a)
+        )
+    if (
+        a.kind == ComptimeValueKind.UINT
+        and b.kind == ComptimeValueKind.UINT
+        and c.kind == ComptimeValueKind.UINT
+    ):
+        if a.bitwidth > 64 or b.bitwidth > 64 or c.bitwidth > 64:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported >64-bit unsigned integer width for pop.fma"),
+            )
+        var bw_a = _norm_bw(a.bitwidth)
+        var bw_b = _norm_bw(b.bitwidth)
+        var bw_c = _norm_bw(c.bitwidth)
+        if bw_a != bw_b or bw_a != bw_c:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("mismatched unsigned operand widths for pop.fma"),
+            )
+        var av = _mask_u64(a.as_uint(), bw_a)
+        var bv = _mask_u64(b.as_uint(), bw_a)
+        var cv = _mask_u64(c.as_uint(), bw_a)
+        return BuiltinResult.ok(
+            ComptimeValue.uint_val(_mask_u64(av * bv + cv, bw_a), bw_a)
+        )
+    return BuiltinResult.failed(
+        String(E_COMPTIME_TYPE_ERROR),
+        String("mismatched operand types for pop.fma"),
+    )
+
+
+def _as_index_int(v: ComptimeValue) -> Optional[Int]:
+    if v.kind == ComptimeValueKind.INT:
+        return Optional(Int(v.as_int()))
+    if v.kind == ComptimeValueKind.UINT:
+        var u = v.as_uint()
+        if u > UInt64(Int64.max):
+            return None
+        return Optional(Int(u))
+    return None
+
+
+def eval_array_create(
+    args: Span[ComptimeValue, _], mut store: ComptimeValueStore
+) -> BuiltinResult:
+    """Evaluate `pop.array.create [e0, e1, ...]`."""
+    if case .some(prop) = _propagate_non_concrete(args):
+        return prop.copy()
+    var elems = List[ComptimeValue](capacity=len(args))
+    for i in range(len(args)):
+        elems.append(args[i])
+    return BuiltinResult.ok(store.intern_array(elems))
+
+
+def eval_array_get(
+    arr: ComptimeValue, idx_val: ComptimeValue, store: ComptimeValueStore
+) -> BuiltinResult:
+    """Evaluate `pop.array.get arr[idx]` with strict bounds checking."""
+    if case .some(prop) = _check_non_concrete_val(arr):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(idx_val):
+        return prop.copy()
+    if arr.kind != ComptimeValueKind.ARRAY:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.array.get expects an array operand"),
+        )
+    var idx_opt = _as_index_int(idx_val)
+    if not idx_opt:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.array.get index must be an integer"),
+        )
+    var elems = store.get_array(arr)
+    var idx = idx_opt.unsafe_value()
+    if idx < 0 or idx >= len(elems):
+        return BuiltinResult.failed(
+            String(E_COMPTIME_INDEX_ERROR),
+            String("pop.array.get index ", idx, " out of bounds for length ", len(elems)),
+        )
+    if case .some(prop) = _check_non_concrete_val(elems[idx]):
+        return prop.copy()
+    return BuiltinResult.ok(elems[idx])
+
+
+def eval_array_replace(
+    new_val: ComptimeValue,
+    arr: ComptimeValue,
+    idx_val: ComptimeValue,
+    mut store: ComptimeValueStore,
+) -> BuiltinResult:
+    """Evaluate `pop.array.replace value, arr[idx]` returning a new array."""
+    if case .some(prop) = _check_non_concrete_val(new_val):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(arr):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(idx_val):
+        return prop.copy()
+    if arr.kind != ComptimeValueKind.ARRAY:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.array.replace expects an array operand"),
+        )
+    var idx_opt = _as_index_int(idx_val)
+    if not idx_opt:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.array.replace index must be an integer"),
+        )
+    var elems = store.get_array(arr)
+    var idx = idx_opt.unsafe_value()
+    if idx < 0 or idx >= len(elems):
+        return BuiltinResult.failed(
+            String(E_COMPTIME_INDEX_ERROR),
+            String(
+                "pop.array.replace index ",
+                idx,
+                " out of bounds for length ",
+                len(elems),
+            ),
+        )
+    var out = List[ComptimeValue](capacity=len(elems))
+    for i in range(len(elems)):
+        var ev = new_val if i == idx else elems[i]
+        if case .some(prop) = _check_non_concrete_val(ev):
+            return prop.copy()
+        out.append(ev)
+    return BuiltinResult.ok(store.intern_array(out))
+
+
+def eval_array_repeat(
+    elems: Span[ComptimeValue, _],
+    target_len: Int,
+    mut store: ComptimeValueStore,
+) -> BuiltinResult:
+    """Evaluate `pop.array.repeat [e0, ...] : !pop.array<target_len, T>`."""
+    if case .some(prop) = _propagate_non_concrete(elems):
+        return prop.copy()
+    if target_len < 0:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_INDEX_ERROR),
+            String("pop.array.repeat target length must be non-negative"),
+        )
+    if target_len == 0:
+        return BuiltinResult.ok(store.intern_array(List[ComptimeValue]()))
+    if len(elems) == 0:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_ARITY_ERROR),
+            String("pop.array.repeat requires at least 1 operand for non-empty array"),
+        )
+    var out = List[ComptimeValue](capacity=target_len)
+    for i in range(target_len):
+        out.append(elems[i % len(elems)])
+    return BuiltinResult.ok(store.intern_array(out))
+
+
+def eval_simd_splat(
+    scalar: ComptimeValue, width: Int, mut store: ComptimeValueStore
+) -> BuiltinResult:
+    """Evaluate `pop.simd.splat scalar -> simd<width, T>`."""
+    if case .some(prop) = _check_non_concrete_val(scalar):
+        return prop.copy()
+    if width <= 0:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.splat width must be positive"),
+        )
+    if (
+        scalar.kind != ComptimeValueKind.INT
+        and scalar.kind != ComptimeValueKind.UINT
+        and scalar.kind != ComptimeValueKind.FLOAT
+        and scalar.kind != ComptimeValueKind.BOOL
+    ):
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.splat expects a scalar operand"),
+        )
+    if width == 1:
+        return BuiltinResult.ok(scalar)
+    var out = List[ComptimeValue](capacity=width)
+    for _ in range(width):
+        out.append(scalar)
+    return BuiltinResult.ok(store.intern_array(out))
+
+
+def eval_simd_extractelement(
+    vec: ComptimeValue, pos_val: ComptimeValue, store: ComptimeValueStore
+) -> BuiltinResult:
+    """Evaluate `pop.simd.extractelement vec[pos]` with strict bounds checks."""
+    var pos_opt = _as_index_int(pos_val)
+    if not pos_opt:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.extractelement position must be an integer"),
+        )
+    var pos = pos_opt.unsafe_value()
+    if vec.kind == ComptimeValueKind.ARRAY:
+        var elems = store.get_array(vec)
+        if pos < 0 or pos >= len(elems):
+            return BuiltinResult.failed(
+                String(E_COMPTIME_INDEX_ERROR),
+                String(
+                    "pop.simd.extractelement index ",
+                    pos,
+                    " out of bounds for width ",
+                    len(elems),
+                ),
+            )
+        return BuiltinResult.ok(elems[pos])
+    if (
+        vec.kind == ComptimeValueKind.INT
+        or vec.kind == ComptimeValueKind.UINT
+        or vec.kind == ComptimeValueKind.FLOAT
+        or vec.kind == ComptimeValueKind.BOOL
+    ):
+        if pos != 0:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_INDEX_ERROR),
+                String("pop.simd.extractelement index ", pos, " out of bounds for scalar"),
+            )
+        return BuiltinResult.ok(vec)
+    return BuiltinResult.failed(
+        String(E_COMPTIME_TYPE_ERROR),
+        String("pop.simd.extractelement expects a SIMD vector or scalar"),
+    )
+
+
+def eval_simd_insertelement(
+    vec: ComptimeValue,
+    elem_val: ComptimeValue,
+    pos_val: ComptimeValue,
+    mut store: ComptimeValueStore,
+) -> BuiltinResult:
+    """Evaluate `pop.simd.insertelement(vec, value, pos)` (POPOps.td operand order)."""
+    var pos_opt = _as_index_int(pos_val)
+    if not pos_opt:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.insertelement position must be an integer"),
+        )
+    var pos = pos_opt.unsafe_value()
+    if vec.kind == ComptimeValueKind.ARRAY:
+        var elems = store.get_array(vec)
+        if pos < 0 or pos >= len(elems):
+            return BuiltinResult.failed(
+                String(E_COMPTIME_INDEX_ERROR),
+                String(
+                    "pop.simd.insertelement index ",
+                    pos,
+                    " out of bounds for width ",
+                    len(elems),
+                ),
+            )
+        var out = List[ComptimeValue](capacity=len(elems))
+        for i in range(len(elems)):
+            out.append(elem_val if i == pos else elems[i])
+        return BuiltinResult.ok(store.intern_array(out))
+    if (
+        vec.kind == ComptimeValueKind.INT
+        or vec.kind == ComptimeValueKind.UINT
+        or vec.kind == ComptimeValueKind.FLOAT
+        or vec.kind == ComptimeValueKind.BOOL
+    ):
+        if pos != 0:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_INDEX_ERROR),
+                String("pop.simd.insertelement index ", pos, " out of bounds for scalar"),
+            )
+        if elem_val.kind != vec.kind:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("pop.simd.insertelement element type mismatch"),
+            )
+        return BuiltinResult.ok(elem_val)
+    return BuiltinResult.failed(
+        String(E_COMPTIME_TYPE_ERROR),
+        String("pop.simd.insertelement expects a SIMD vector or scalar"),
+    )
+
+
+def eval_simd_shuffle(
+    lhs: ComptimeValue,
+    rhs: ComptimeValue,
+    mask_val: ComptimeValue,
+    mut store: ComptimeValueStore,
+) -> BuiltinResult:
+    """Evaluate `pop.simd.shuffle lhs, rhs, mask`."""
+    if case .some(prop) = _check_non_concrete_val(lhs):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(rhs):
+        return prop.copy()
+    if case .some(prop) = _check_non_concrete_val(mask_val):
+        return prop.copy()
+    var lhs_elems = List[ComptimeValue]()
+    if lhs.kind == ComptimeValueKind.ARRAY:
+        lhs_elems = store.get_array(lhs)
+    elif (
+        lhs.kind == ComptimeValueKind.INT
+        or lhs.kind == ComptimeValueKind.UINT
+        or lhs.kind == ComptimeValueKind.FLOAT
+        or lhs.kind == ComptimeValueKind.BOOL
+    ):
+        lhs_elems.append(lhs)
+    else:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.shuffle lhs must be a SIMD vector or scalar"),
+        )
+
+    var rhs_elems = List[ComptimeValue]()
+    if rhs.kind == ComptimeValueKind.ARRAY:
+        rhs_elems = store.get_array(rhs)
+    elif (
+        rhs.kind == ComptimeValueKind.INT
+        or rhs.kind == ComptimeValueKind.UINT
+        or rhs.kind == ComptimeValueKind.FLOAT
+        or rhs.kind == ComptimeValueKind.BOOL
+    ):
+        rhs_elems.append(rhs)
+    else:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.shuffle rhs must be a SIMD vector or scalar"),
+        )
+
+    if len(lhs_elems) != len(rhs_elems):
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String(
+                "pop.simd.shuffle vector length mismatch: ",
+                len(lhs_elems),
+                " vs ",
+                len(rhs_elems),
+            ),
+        )
+
+    var mask_elems: List[ComptimeValue]
+    if mask_val.kind == ComptimeValueKind.ARRAY:
+        mask_elems = store.get_array(mask_val)
+    elif mask_val.kind == ComptimeValueKind.TUPLE:
+        mask_elems = store.get_tuple(mask_val)
+    else:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.shuffle mask must be an array or tuple of indices"),
+        )
+
+    var n = len(lhs_elems)
+    var total = n * 2
+    var out = List[ComptimeValue](capacity=len(mask_elems))
+    for i in range(len(mask_elems)):
+        var mv = mask_elems[i]
+        if mv.is_indeterminate() or mv.is_symbolic():
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.SYMBOLIC_PARAM
+                if mv.is_symbolic()
+                else mv.as_reason()
+            )
+        var idx_opt = _as_index_int(mv)
+        if not idx_opt:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("pop.simd.shuffle mask element must be an integer"),
+            )
+        var idx = idx_opt.unsafe_value()
+        if idx == -1:
+            # Undef / poison lane is not concretely determined.
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("pop.simd.shuffle mask contains poison/undef lane -1"),
+            )
+        if idx < 0 or idx >= total:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_INDEX_ERROR),
+                String(
+                    "pop.simd.shuffle mask index ",
+                    idx,
+                    " out of bounds for combined width ",
+                    total,
+                ),
+            )
+        var chosen = lhs_elems[idx] if idx < n else rhs_elems[idx - n]
+        if case .some(prop) = _check_non_concrete_val(chosen):
+            return prop.copy()
+        out.append(chosen)
+    return BuiltinResult.ok(store.intern_array(out))
+
+
+def eval_simd_reduce(
+    op: String, vec: ComptimeValue, store: ComptimeValueStore
+) -> BuiltinResult:
+    """Evaluate `pop.simd.reduce_and` or `pop.simd.reduce_or`."""
+    var is_and = op == "reduce_and"
+    if not is_and and op != "reduce_or":
+        return BuiltinResult.unhandled()
+    if case .some(prop) = _check_non_concrete_val(vec):
+        return prop.copy()
+    if (
+        vec.kind == ComptimeValueKind.BOOL
+        or vec.kind == ComptimeValueKind.INT
+        or vec.kind == ComptimeValueKind.UINT
+    ):
+        return BuiltinResult.ok(vec)
+    if vec.kind != ComptimeValueKind.ARRAY:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.", op, " expects a bool or integer SIMD vector"),
+        )
+    var elems = store.get_array(vec)
+    if len(elems) == 0:
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.", op, " expects a non-empty vector"),
+        )
+    var acc = elems[0]
+    if case .some(prop) = _check_non_concrete_val(acc):
+        return prop.copy()
+    if (
+        acc.kind != ComptimeValueKind.BOOL
+        and acc.kind != ComptimeValueKind.INT
+        and acc.kind != ComptimeValueKind.UINT
+    ):
+        return BuiltinResult.failed(
+            String(E_COMPTIME_TYPE_ERROR),
+            String("pop.simd.", op, " element must be bool or integer"),
+        )
+    var bin_op = String("and") if is_and else String("or")
+    for i in range(1, len(elems)):
+        if case .some(prop) = _check_non_concrete_val(elems[i]):
+            return prop.copy()
+        var step = eval_binary_arith(bin_op, acc, elems[i])
+        if step.status != AnalysisStatus.KNOWN:
+            return step.copy()
+        acc = step.value
+    return BuiltinResult.ok(acc)
 
 
 def _cmp_str(a: String, b: String) -> Int:
@@ -1400,8 +2100,22 @@ def eval_bitcast(
 
     # upstream: Mojo/include/Mojo/POPDialect/POPOps.td:672
     """
-    var src_bw: UInt16 = 1 if v.kind == ComptimeValueKind.BOOL else _norm_bw(v.bitwidth)
-    var dst_bw: UInt16 = 1 if target_kind == ComptimeValueKind.BOOL else _norm_bw(target_bw_in)
+    var src_bw: UInt16 = 1 if v.kind == ComptimeValueKind.BOOL else (v.bitwidth if v.bitwidth != 0 else UInt16(64))
+    var dst_bw: UInt16 = 1 if target_kind == ComptimeValueKind.BOOL else (target_bw_in if target_bw_in != 0 else UInt16(64))
+    if src_bw > 64 or dst_bw > 64:
+        return BuiltinResult.indeterminate(
+            IndeterminateReason.UNSUPPORTED_OP,
+            String(""),
+            String("unsupported >64-bit bitcast width: source=", src_bw, " target=", dst_bw),
+        )
+    if (v.kind == ComptimeValueKind.FLOAT and src_bw != 32 and src_bw != 64) or (
+        target_kind == ComptimeValueKind.FLOAT and dst_bw != 32 and dst_bw != 64
+    ):
+        return BuiltinResult.indeterminate(
+            IndeterminateReason.UNSUPPORTED_OP,
+            String(""),
+            String("unsupported float bitcast width: source=", src_bw, " target=", dst_bw),
+        )
     if src_bw != dst_bw:
         return BuiltinResult.failed(
             String(E_COMPTIME_CAST_ERROR),
@@ -1425,8 +2139,9 @@ def eval_bitcast(
         elif src_bw == 64:
             raw_bits = _bits_from_f64(v.as_float())
         else:
-            return BuiltinResult.failed(
-                String(E_COMPTIME_CAST_ERROR),
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
                 String("unsupported float bitcast width ", src_bw),
             )
     else:
@@ -1456,8 +2171,9 @@ def eval_bitcast(
             return BuiltinResult.ok(
                 ComptimeValue.float_val(_f64_from_bits(raw_bits), 64)
             )
-        return BuiltinResult.failed(
-            String(E_COMPTIME_CAST_ERROR),
+        return BuiltinResult.indeterminate(
+            IndeterminateReason.UNSUPPORTED_OP,
+            String(""),
             String("unsupported float bitcast width ", dst_bw),
         )
     return BuiltinResult.failed(
@@ -1476,6 +2192,12 @@ def _dtype_to_kind_and_bw(
         return Optional((ComptimeValueKind.INT, UInt16(info.index_bytes * 8)))
     if code == DTYPE_CODE_UINDEX:
         return Optional((ComptimeValueKind.UINT, UInt16(info.index_bytes * 8)))
+    if code == DTYPE_CODE_UINT1:
+        return Optional((ComptimeValueKind.UINT, UInt16(1)))
+    if code == DTYPE_CODE_UINT2:
+        return Optional((ComptimeValueKind.UINT, UInt16(2)))
+    if code == DTYPE_CODE_UINT4:
+        return Optional((ComptimeValueKind.UINT, UInt16(4)))
     if code == DTYPE_CODE_UINT8:
         return Optional((ComptimeValueKind.UINT, UInt16(8)))
     if code == DTYPE_CODE_INT8:
@@ -1492,6 +2214,29 @@ def _dtype_to_kind_and_bw(
         return Optional((ComptimeValueKind.UINT, UInt16(64)))
     if code == DTYPE_CODE_INT64:
         return Optional((ComptimeValueKind.INT, UInt16(64)))
+    if code == DTYPE_CODE_UINT128:
+        return Optional((ComptimeValueKind.UINT, UInt16(128)))
+    if code == DTYPE_CODE_INT128:
+        return Optional((ComptimeValueKind.INT, UInt16(128)))
+    if code == DTYPE_CODE_UINT256:
+        return Optional((ComptimeValueKind.UINT, UInt16(256)))
+    if code == DTYPE_CODE_INT256:
+        return Optional((ComptimeValueKind.INT, UInt16(256)))
+    if code == DTYPE_CODE_FLOAT4_E2M1FN:
+        return Optional((ComptimeValueKind.FLOAT, UInt16(4)))
+    if code == DTYPE_CODE_FLOAT6_E2M3FN or code == DTYPE_CODE_FLOAT6_E3M2FN:
+        return Optional((ComptimeValueKind.FLOAT, UInt16(6)))
+    if (
+        code == DTYPE_CODE_FLOAT8_E8M0FNU
+        or code == DTYPE_CODE_FLOAT8_E3M4
+        or code == DTYPE_CODE_FLOAT8_E4M3FN
+        or code == DTYPE_CODE_FLOAT8_E4M3FNUZ
+        or code == DTYPE_CODE_FLOAT8_E5M2
+        or code == DTYPE_CODE_FLOAT8_E5M2FNUZ
+    ):
+        return Optional((ComptimeValueKind.FLOAT, UInt16(8)))
+    if code == DTYPE_CODE_FLOAT16 or code == DTYPE_CODE_BFLOAT16:
+        return Optional((ComptimeValueKind.FLOAT, UInt16(16)))
     if code == DTYPE_CODE_FLOAT32:
         return Optional((ComptimeValueKind.FLOAT, UInt16(32)))
     if code == DTYPE_CODE_FLOAT64:
@@ -1650,6 +2395,8 @@ def _normalize_op_name(op_name: String, op_kind: CoreOpKind) -> String:
         return String("cast")
     if op_kind == CoreOpKind.POP_BITCAST:
         return String("bitcast")
+    if op_kind == CoreOpKind.POP_SHUFFLE:
+        return String("shuffle")
     return String("")
 
 
@@ -1685,6 +2432,44 @@ def eval_builtin_op(
         if case .some(prop) = _propagate_non_concrete(args):
             return prop.copy()
         return eval_target_query(op, args, store, target_triple)
+
+    if (
+        op == "current_target"
+        or op == "target_has_feature"
+        or op == "target_get_field"
+        or op == "accelerator_arch"
+        or op == "cross_compilation"
+    ):
+        # Soundly indeterminate: !kgen.target and target feature/host-vs-target metadata are not modeled.
+        # upstream: Mojo/lib/KGENDialect/KGENAttrs.cpp:2772,4626
+        # upstream: Mojo/stdlib/std/sys/info.mojo:39
+        return BuiltinResult.indeterminate(
+            IndeterminateReason.UNSUPPORTED_OP,
+            String(""),
+            String("target metadata query '", op, "' is not statically modeled"),
+        )
+
+    if op == "str_concat":
+        if len(args) != 2:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_ARITY_ERROR),
+                String("str_concat expects 2 arguments"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        if (
+            args[0].kind != ComptimeValueKind.STRING
+            or args[1].kind != ComptimeValueKind.STRING
+        ):
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("str_concat expects string operands"),
+            )
+        return BuiltinResult.ok(
+            store.intern_string(
+                String(store.get_string(args[0]), store.get_string(args[1]))
+            )
+        )
 
     if op == "is_run_in_comptime_interpreter":
         # upstream: Mojo/include/Mojo/KGENDialect/KGENOps.td:1675
@@ -1757,9 +2542,162 @@ def eval_builtin_op(
             )
         if case .some(prop) = _propagate_non_concrete(args):
             return prop.copy()
+        if args[0].kind == ComptimeValueKind.ARRAY:
+            var elems = store.get_array(args[0])
+            var out = List[ComptimeValue](capacity=len(elems))
+            for i in range(len(elems)):
+                if case .some(prop) = _check_non_concrete_val(elems[i]):
+                    return prop.copy()
+                var er = eval_unary_arith(op, elems[i])
+                if er.status != AnalysisStatus.KNOWN:
+                    return er.copy()
+                out.append(er.value)
+            return BuiltinResult.ok(store.intern_array(out))
         return eval_unary_arith(op, args[0])
 
-    # Select / cond.
+    # Float rounding ops (`pop.floor`, `pop.ceil`, `pop.round`, and 1-arg `pop.trunc`).
+    if (
+        op == "floor"
+        or op == "ceil"
+        or op == "round"
+        or (op == "trunc" and len(args) == 1)
+    ):
+        if len(args) != 1:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_ARITY_ERROR),
+                String(op, " expects 1 argument"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        if args[0].kind == ComptimeValueKind.ARRAY:
+            var elems = store.get_array(args[0])
+            var out = List[ComptimeValue](capacity=len(elems))
+            for i in range(len(elems)):
+                if case .some(prop) = _check_non_concrete_val(elems[i]):
+                    return prop.copy()
+                var er = eval_rounding_unary(op, elems[i])
+                if er.status != AnalysisStatus.KNOWN:
+                    return er.copy()
+                out.append(er.value)
+            return BuiltinResult.ok(store.intern_array(out))
+        return eval_rounding_unary(op, args[0])
+
+    # FMA (`pop.fma(a, b, c)`).
+    if op == "fma":
+        if len(args) != 3:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_ARITY_ERROR),
+                String("pop.fma expects 3 arguments"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_fma(args[0], args[1], args[2], store)
+
+    # Array & SIMD vector ops.
+    if op == "array.create":
+        return eval_array_create(args, store)
+
+    if op == "array.get":
+        if len(args) != 2:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("pop.array.get requires (array, index)"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_array_get(args[0], args[1], store)
+
+    if op == "array.replace":
+        if len(args) != 3:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("pop.array.replace requires (value, array, index)"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_array_replace(args[0], args[1], args[2], store)
+
+    if op == "array.repeat":
+        if len(args) < 2:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("pop.array.repeat requires target array length"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        var n_opt = _as_index_int(args[len(args) - 1])
+        if not n_opt:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("pop.array.repeat target length must be an integer"),
+            )
+        var rep_elems = List[ComptimeValue](capacity=len(args) - 1)
+        for i in range(len(args) - 1):
+            rep_elems.append(args[i])
+        return eval_array_repeat(rep_elems, n_opt.unsafe_value(), store)
+
+    if op == "splat":
+        if len(args) != 2:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("pop.simd.splat requires target vector width"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        var w_opt = _as_index_int(args[1])
+        if not w_opt:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_TYPE_ERROR),
+                String("pop.simd.splat width must be an integer"),
+            )
+        return eval_simd_splat(args[0], w_opt.unsafe_value(), store)
+
+    if op == "extractelement":
+        if len(args) != 2:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_ARITY_ERROR),
+                String("pop.simd.extractelement expects (vector, position)"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_simd_extractelement(args[0], args[1], store)
+
+    if op == "insertelement":
+        if len(args) != 3:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_ARITY_ERROR),
+                String("pop.simd.insertelement expects (vector, value, position)"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_simd_insertelement(args[0], args[1], args[2], store)
+
+    if op == "shuffle":
+        if len(args) != 3:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("pop.simd.shuffle requires (lhs, rhs, mask)"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_simd_shuffle(args[0], args[1], args[2], store)
+
+    if op == "reduce_and" or op == "reduce_or":
+        if len(args) != 1:
+            return BuiltinResult.failed(
+                String(E_COMPTIME_ARITY_ERROR),
+                String("pop.simd.", op, " expects 1 argument"),
+            )
+        if case .some(prop) = _propagate_non_concrete(args):
+            return prop.copy()
+        return eval_simd_reduce(op, args[0], store)
+
+    # Select / cond (scalar or elementwise SIMD).
     if op == "select" or op == "cond":
         if len(args) != 3:
             return BuiltinResult.failed(
@@ -1772,6 +2710,38 @@ def eval_builtin_op(
             return BuiltinResult.indeterminate(
                 IndeterminateReason.SYMBOLIC_PARAM
             )
+        if args[0].kind == ComptimeValueKind.ARRAY:
+            if (
+                args[1].kind != ComptimeValueKind.ARRAY
+                or args[2].kind != ComptimeValueKind.ARRAY
+            ):
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_TYPE_ERROR),
+                    String(op, " vector select expects array branches"),
+                )
+            var cs = store.get_array(args[0])
+            var ts = store.get_array(args[1])
+            var fs = store.get_array(args[2])
+            if len(cs) != len(ts) or len(cs) != len(fs):
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_TYPE_ERROR),
+                    String(op, " vector select length mismatch"),
+                )
+            var out = List[ComptimeValue](capacity=len(cs))
+            for i in range(len(cs)):
+                if cs[i].is_indeterminate():
+                    return BuiltinResult.indeterminate(cs[i].as_reason())
+                if cs[i].is_symbolic():
+                    return BuiltinResult.indeterminate(
+                        IndeterminateReason.SYMBOLIC_PARAM
+                    )
+                if cs[i].kind != ComptimeValueKind.BOOL:
+                    return BuiltinResult.failed(
+                        String(E_COMPTIME_TYPE_ERROR),
+                        String(op, " vector condition elements must be Bool"),
+                    )
+                out.append(ts[i] if cs[i].as_bool() else fs[i])
+            return BuiltinResult.ok(store.intern_array(out))
         if args[0].kind != ComptimeValueKind.BOOL:
             return BuiltinResult.failed(
                 String(E_COMPTIME_TYPE_ERROR),
@@ -1779,15 +2749,22 @@ def eval_builtin_op(
             )
         return BuiltinResult.ok(args[1] if args[0].as_bool() else args[2])
 
-    # Binary arithmetic / bitwise ops.
+    # Binary arithmetic / bitwise ops (scalar or equal-length SIMD arrays).
     if (
         op == "add"
         or op == "sub"
         or op == "mul"
         or op == "mul_no_wrap"
         or op == "div"
+        or op == "div_s"
+        or op == "div_u"
         or op == "floordiv"
+        or op == "floor_div_s"
+        or op == "ceil_div_s"
+        or op == "ceil_div_u"
         or op == "rem"
+        or op == "rem_s"
+        or op == "rem_u"
         or op == "and"
         or op == "or"
         or op == "xor"
@@ -1803,6 +2780,28 @@ def eval_builtin_op(
             )
         if case .some(prop) = _propagate_non_concrete(args):
             return prop.copy()
+        if (
+            args[0].kind == ComptimeValueKind.ARRAY
+            and args[1].kind == ComptimeValueKind.ARRAY
+        ):
+            var la = store.get_array(args[0])
+            var ra = store.get_array(args[1])
+            if len(la) != len(ra):
+                return BuiltinResult.failed(
+                    String(E_COMPTIME_TYPE_ERROR),
+                    String("mismatched vector lengths for binary op '", op, "'"),
+                )
+            var out = List[ComptimeValue](capacity=len(la))
+            for i in range(len(la)):
+                if case .some(prop) = _check_non_concrete_val(la[i]):
+                    return prop.copy()
+                if case .some(prop) = _check_non_concrete_val(ra[i]):
+                    return prop.copy()
+                var er = eval_binary_arith(op, la[i], ra[i])
+                if er.status != AnalysisStatus.KNOWN:
+                    return er.copy()
+                out.append(er.value)
+            return BuiltinResult.ok(store.intern_array(out))
         return eval_binary_arith(op, args[0], args[1])
 
     # Comparisons: `eq`/`ne`/`lt`/`le`/`gt`/`ge`, `cmp.<pred>`, or `cmp(pred, lhs, rhs)`.
@@ -1890,18 +2889,30 @@ def eval_builtin_op(
                 )
         elif args[1].kind == ComptimeValueKind.INT:
             var w = args[1].as_int()
-            if w <= 0 or w > 64:
+            if w <= 0:
                 return BuiltinResult.failed(
                     String(E_COMPTIME_CAST_ERROR),
                     String("invalid target bitwidth ", w, " for ", op),
                 )
+            if w > 64:
+                return BuiltinResult.indeterminate(
+                    IndeterminateReason.UNSUPPORTED_OP,
+                    String(""),
+                    String("unsupported >64-bit target bitwidth ", w, " for ", op),
+                )
             dst_bw = UInt16(w)
         elif args[1].kind == ComptimeValueKind.UINT:
             var w = args[1].as_uint()
-            if w == 0 or w > 64:
+            if w == 0:
                 return BuiltinResult.failed(
                     String(E_COMPTIME_CAST_ERROR),
                     String("invalid target bitwidth ", w, " for ", op),
+                )
+            if w > 64:
+                return BuiltinResult.indeterminate(
+                    IndeterminateReason.UNSUPPORTED_OP,
+                    String(""),
+                    String("unsupported >64-bit target bitwidth ", w, " for ", op),
                 )
             dst_bw = UInt16(w)
         else:
@@ -1910,10 +2921,45 @@ def eval_builtin_op(
                 String(op, " target must be a DType or bitwidth"),
             )
 
+        if dst_bw > 64:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported >64-bit target width ", dst_bw, " for ", op),
+            )
+        if dst_kind == ComptimeValueKind.FLOAT and dst_bw != 32 and dst_bw != 64:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported float target width ", dst_bw, " for ", op),
+            )
+        if args[0].bitwidth > 64:
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported >64-bit source width ", args[0].bitwidth, " for ", op),
+            )
+        if (
+            args[0].kind == ComptimeValueKind.FLOAT
+            and args[0].bitwidth != 0
+            and args[0].bitwidth != 32
+            and args[0].bitwidth != 64
+        ):
+            return BuiltinResult.indeterminate(
+                IndeterminateReason.UNSUPPORTED_OP,
+                String(""),
+                String("unsupported float source width ", args[0].bitwidth, " for ", op),
+            )
+
         if op == "bitcast":
             return eval_bitcast(args[0], dst_kind, dst_bw)
         if op == "cast" or op == "cast_to_builtin" or op == "cast_from_builtin":
             var src = args[0]
+            if src.kind == ComptimeValueKind.FLOAT and dst_kind == ComptimeValueKind.FLOAT:
+                var fv = src.as_float()
+                if dst_bw == 32:
+                    fv = Float64(Float32(fv))
+                return BuiltinResult.ok(ComptimeValue.float_val(fv, dst_bw))
             if src.kind == ComptimeValueKind.FLOAT and (
                 dst_kind == ComptimeValueKind.INT
             ):
@@ -1934,19 +2980,26 @@ def eval_builtin_op(
                 or src.kind == ComptimeValueKind.BOOL
             ):
                 var src_bw: UInt16 = 1 if src.kind == ComptimeValueKind.BOOL else _norm_bw(src.bitwidth)
-                if dst_bw < src_bw:
-                    return eval_cast(String("trunc"), src, dst_bw)
-                if dst_kind == ComptimeValueKind.INT and src.kind == ComptimeValueKind.INT:
-                    return eval_cast(String("sext"), src, dst_bw)
-                if dst_kind == ComptimeValueKind.INT and src.kind == ComptimeValueKind.UINT:
-                    if dst_bw == src_bw:
-                        return BuiltinResult.ok(
-                            ComptimeValue.int_val(
-                                _sext_i64(src.as_uint(), dst_bw), dst_bw
-                            )
-                        )
-                    return eval_cast(String("zext"), src, dst_bw)
-                return eval_cast(String("zext"), src, dst_bw)
+                var raw_bits: UInt64
+                if src.kind == ComptimeValueKind.BOOL:
+                    raw_bits = UInt64(1 if src.as_bool() else 0)
+                elif src.kind == ComptimeValueKind.INT:
+                    raw_bits = UInt64(_sext_i64(UInt64(src.as_int()), src_bw))
+                else:
+                    raw_bits = _mask_u64(src.as_uint(), src_bw)
+                # Normalize strictly to dst_kind using C cast semantics (POPOps.td:752).
+                if dst_kind == ComptimeValueKind.BOOL:
+                    return BuiltinResult.ok(
+                        ComptimeValue.bool_val(raw_bits != UInt64(0))
+                    )
+                if dst_kind == ComptimeValueKind.INT:
+                    return BuiltinResult.ok(
+                        ComptimeValue.int_val(_sext_i64(raw_bits, dst_bw), dst_bw)
+                    )
+                if dst_kind == ComptimeValueKind.UINT:
+                    return BuiltinResult.ok(
+                        ComptimeValue.uint_val(_mask_u64(raw_bits, dst_bw), dst_bw)
+                    )
             return BuiltinResult.failed(
                 String(E_COMPTIME_CAST_ERROR),
                 String("unsupported cast operand combination"),

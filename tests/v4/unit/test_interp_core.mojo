@@ -17,6 +17,8 @@ from mo_v4.base import (
     Severity,
     TypeId,
 )
+from std.sys import size_of
+
 from mo_v4.core_ir import (
     BlockId,
     CoreDecl,
@@ -24,6 +26,7 @@ from mo_v4.core_ir import (
     CoreModule,
     CoreOp,
     CoreOpKind,
+    FlatDeclRecord,
     OpId,
     OriginRef,
     ParamExprId,
@@ -877,6 +880,281 @@ def test_struct_getattr_setattr_and_tuple_loop() raises:
     assert_true(rk.value.is_bool() and rk.value.as_bool())
 
 
+def test_m6a_metadata_rebind_version_and_struct_ops() raises:
+    assert_equal(size_of[ComptimeValue](), 24)
+    assert_equal(size_of[FlatDeclRecord](), 104)
+    assert_equal(InterpConfig().ffi_policy, ComptimeFFIPolicy.DISABLED_CLI)
+    assert_equal(InterpConfig.default_cli().ffi_policy, ComptimeFFIPolicy.DISABLED_CLI)
+    assert_equal(InterpConfig.default_lsp().ffi_policy, ComptimeFFIPolicy.DISABLED_LSP)
+
+    var m = CoreModule()
+    var i64_ty = m.types.int_type(64, False)
+    var i32_ty = m.types.int_type(32, False)
+    var i128_ty = m.types.int_type(128, False)
+    var bool_ty = m.types.bool_type()
+    var interp = CoreInterpreter(InterpConfig())
+
+    # 1. kgen.rebind + ownership/debuginfo markers + lit.mojo.version.{major,minor,patch}
+    var rfn = _make_fn_decl(m, "test_rebind_and_markers")
+    var rblk = m.new_block(rfn[1])
+    var vmaj = m.get_op_result(
+        m.add_op(rblk, CoreOp.make(CoreOpKind.BUILTIN_CONST, name_sym=m.intern_str("lit.mojo.version.major")), List[ValueId](), [i64_ty], List[RegionId]())
+    )
+    var vmin = m.get_op_result(
+        m.add_op(rblk, CoreOp.make(CoreOpKind.BUILTIN_CONST, name_sym=m.intern_str("lit.mojo.version.minor")), List[ValueId](), [i64_ty], List[RegionId]())
+    )
+    var vpat = m.get_op_result(
+        m.add_op(rblk, CoreOp.make(CoreOpKind.BUILTIN_CONST, name_sym=m.intern_str("lit.mojo.version.patch")), List[ValueId](), [i64_ty], List[RegionId]())
+    )
+    var reb = m.get_op_result(
+        m.add_op(rblk, CoreOp.make(CoreOpKind.UNKNOWN_OP, name_sym=m.intern_str("kgen.rebind")), [vmin], [i64_ty], List[RegionId]())
+    )
+    _ = m.add_op(rblk, CoreOp.make(CoreOpKind.UNKNOWN_OP, name_sym=m.intern_str("lit.ownership.use")), [reb], List[TypeId](), List[RegionId]())
+    _ = m.add_op(rblk, CoreOp.make(CoreOpKind.UNKNOWN_OP, name_sym=m.intern_str("lit.ownership.mark_initialized")), [reb], List[TypeId](), List[RegionId]())
+    _ = m.add_op(rblk, CoreOp.make(CoreOpKind.UNKNOWN_OP, name_sym=m.intern_str("debuginfo.line_table_loc")), List[ValueId](), List[TypeId](), List[RegionId]())
+    var ver_sum = _emit_pop_bin(m, rblk, CoreOpKind.POP_ADD, "pop.add", vmaj, reb)
+    var ver_all = _emit_pop_bin(m, rblk, CoreOpKind.POP_ADD, "pop.add", ver_sum, vpat)
+    _emit_return(m, rblk, ver_all)
+    var rr = interp.eval_module_decl(m, rfn[0])
+    assert_true(rr.is_known() and rr.value.as_int() == 4)
+
+    # 2. pop.cmp with lowered param_expr predicate + 1-operand pop.cast with op.type_id
+    var cfn = _make_fn_decl(m, "test_cmp_and_cast_meta")
+    var cblk = m.new_block(cfn[1])
+    var a10 = _emit_const_int(m, cblk, 10)
+    var b20 = _emit_const_int(m, cblk, 20)
+    var c_op = m.add_op(
+        cblk,
+        CoreOp.make(CoreOpKind.POP_CMP, name_sym=m.intern_str("pop.cmp"), param_expr=m.param_exprs.int_const(2)),
+        [a10, b20],
+        [bool_ty],
+        List[RegionId](),
+    )
+    var cast_op = m.add_op(
+        cblk,
+        CoreOp.make(CoreOpKind.POP_CAST, type_id=i32_ty, name_sym=m.intern_str("pop.cast")),
+        [a10],
+        [i32_ty],
+        List[RegionId](),
+    )
+    var kpack = m.get_op_result(
+        m.add_op(cblk, CoreOp.make(CoreOpKind.KGEN_PACK), [m.get_op_result(c_op), m.get_op_result(cast_op)], [TypeId(11)], List[RegionId]())
+    )
+    _emit_return(m, cblk, kpack)
+    var rc = interp.eval_module_decl(m, cfn[0])
+    assert_true(rc.is_known())
+    var celem = rc.values.get_tuple(rc.value)
+    assert_true(celem[0].is_bool() and celem[0].as_bool())
+    assert_equal(celem[1].bitwidth, UInt16(32))
+    assert_equal(celem[1].as_int(), Int64(10))
+
+    # 1-operand pop.cast to >64-bit type -> Indeterminate(UNSUPPORTED_OP)
+    var wfn = _make_fn_decl(m, "test_wide_cast_meta")
+    var wblk = m.new_block(wfn[1])
+    var wa = _emit_const_int(m, wblk, 7)
+    var wc = m.get_op_result(
+        m.add_op(wblk, CoreOp.make(CoreOpKind.POP_CAST, type_id=i128_ty, name_sym=m.intern_str("pop.cast")), [wa], [i128_ty], List[RegionId]())
+    )
+    _emit_return(m, wblk, wc)
+    var rw = interp.eval_module_decl(m, wfn[0])
+    assert_true(rw.is_indeterminate() and rw.reason == IndeterminateReason.UNSUPPORTED_OP)
+
+    # 3. pop.simd.shuffle with lowered mask in op.param_expr + pop.array.{get,replace}
+    var sfn = _make_fn_decl(m, "test_shuffle_and_array_meta")
+    var sblk = m.new_block(sfn[1])
+    var e1 = _emit_const_int(m, sblk, 1)
+    var e2 = _emit_const_int(m, sblk, 2)
+    var e3 = _emit_const_int(m, sblk, 3)
+    var e4 = _emit_const_int(m, sblk, 4)
+    var arr_l = m.get_op_result(
+        m.add_op(sblk, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.create")), [e1, e2], [TypeId(12)], List[RegionId]())
+    )
+    var arr_r = m.get_op_result(
+        m.add_op(sblk, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.create")), [e3, e4], [TypeId(12)], List[RegionId]())
+    )
+    var mask_pe = m.param_exprs.tuple_expr([m.param_exprs.int_const(3), m.param_exprs.int_const(0)])
+    var shuf_v = m.get_op_result(
+        m.add_op(sblk, CoreOp.make(CoreOpKind.POP_SHUFFLE, name_sym=m.intern_str("pop.simd.shuffle"), param_expr=mask_pe), [arr_l, arr_r], [TypeId(12)], List[RegionId]())
+    )
+    var rep_v = m.get_op_result(
+        m.add_op(sblk, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.replace"), param_expr=m.param_exprs.int_const(1)), [e4, shuf_v], [TypeId(12)], List[RegionId]())
+    )
+    var got_v = m.get_op_result(
+        m.add_op(sblk, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.get"), param_expr=m.param_exprs.int_const(0)), [rep_v], [i64_ty], List[RegionId]())
+    )
+    _emit_return(m, sblk, got_v)
+    var rs = interp.eval_module_decl(m, sfn[0])
+    assert_true(rs.is_known() and rs.value.as_int() == 4)
+
+    # 4. kgen.struct.{create,replace,extract} with param_expr indices and (value, container) order
+    var kfn = _make_fn_decl(m, "test_kgen_struct_ops")
+    var kblk = m.new_block(kfn[1])
+    var k1 = _emit_const_int(m, kblk, 11)
+    var k2 = _emit_const_int(m, kblk, 22)
+    var k99 = _emit_const_int(m, kblk, 99)
+    var st0 = m.get_op_result(
+        m.add_op(kblk, CoreOp.make(CoreOpKind.LIT_SETATTR, name_sym=m.intern_str("kgen.struct.create")), [k1, k2], [TypeId(10)], List[RegionId]())
+    )
+    var st1 = m.get_op_result(
+        m.add_op(kblk, CoreOp.make(CoreOpKind.LIT_SETATTR, name_sym=m.intern_str("kgen.struct.replace"), param_expr=m.param_exprs.int_const(1)), [k99, st0], [TypeId(10)], List[RegionId]())
+    )
+    var ex1 = m.get_op_result(
+        m.add_op(kblk, CoreOp.make(CoreOpKind.LIT_GETATTR, name_sym=m.intern_str("kgen.struct.extract"), param_expr=m.param_exprs.int_const(1)), [st1], [i64_ty], List[RegionId]())
+    )
+    _emit_return(m, kblk, ex1)
+    var rk = interp.eval_module_decl(m, kfn[0])
+    assert_true(rk.is_known() and rk.value.as_int() == 99)
+
+
+def test_m6a_fix1_symbolic_propagation_gep_and_getattr() raises:
+    var m = CoreModule()
+    var i64_ty = m.types.int_type(64, False)
+    var vec4_ty = m.types.struct_type(DeclId.INVALID, m.intern_str("SIMD[Int64, 4]"))
+    var arr4_ty = m.types.struct_type(DeclId.INVALID, m.intern_str("InlineArray[Int64, 4]"))
+    var interp = CoreInterpreter(InterpConfig())
+    var caller_store = ComptimeValueStore()
+    var sym_arg = ComptimeValue.symbolic_val(ParamExprId(1))
+    var concrete_arr = caller_store.intern_array([ComptimeValue.int_val(1, 64)])
+    var concrete_st = caller_store.intern_struct(
+        ComptimeStructVal(
+            type_id=TypeId(10),
+            decl_id=DeclId(1),
+            type_name="S",
+            field_names=["x", "y"],
+            field_values=[ComptimeValue.int_val(77, 64), ComptimeValue.int_val(88, 64)],
+        )
+    )
+
+    # 1. SYMBOLIC block arg into pop.array.get -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_get = _make_fn_decl(m, "fix1_sym_array_get")
+    var b_get = m.new_block(f_get[1])
+    var ag_sym = m.add_block_arg(b_get, arr4_ty)
+    var ag_res = m.get_op_result(
+        m.add_op(b_get, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.get"), param_expr=m.param_exprs.int_const(0)), [ag_sym], [i64_ty], List[RegionId]())
+    )
+    _emit_return(m, b_get, ag_res)
+    var rg = interp.eval_module_decl_with_args(m, f_get[0], [sym_arg], caller_store)
+    assert_equal(rg.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rg.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 2. SYMBOLIC block arg into pop.simd.shuffle -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_shuf = _make_fn_decl(m, "fix1_sym_shuffle")
+    var b_shuf = m.new_block(f_shuf[1])
+    var sh_sym = m.add_block_arg(b_shuf, vec4_ty)
+    var mask_pe = m.param_exprs.tuple_expr([m.param_exprs.int_const(0)])
+    var sh_res = m.get_op_result(
+        m.add_op(b_shuf, CoreOp.make(CoreOpKind.POP_SHUFFLE, name_sym=m.intern_str("pop.simd.shuffle"), param_expr=mask_pe), [sh_sym, sh_sym], [vec4_ty], List[RegionId]())
+    )
+    _emit_return(m, b_shuf, sh_res)
+    var rsh = interp.eval_module_decl_with_args(m, f_shuf[0], [sym_arg], caller_store)
+    assert_equal(rsh.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rsh.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 3. SYMBOLIC container into pop.array.replace -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_rep_c = _make_fn_decl(m, "fix1_sym_replace_container")
+    var b_rep_c = m.new_block(f_rep_c[1])
+    var rc_sym = m.add_block_arg(b_rep_c, arr4_ty)
+    var c9 = _emit_const_int(m, b_rep_c, 9)
+    var rc_res = m.get_op_result(
+        m.add_op(b_rep_c, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.replace"), param_expr=m.param_exprs.int_const(0)), [c9, rc_sym], [arr4_ty], List[RegionId]())
+    )
+    _emit_return(m, b_rep_c, rc_res)
+    var rrc = interp.eval_module_decl_with_args(m, f_rep_c[0], [sym_arg], caller_store)
+    assert_equal(rrc.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rrc.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 4. SYMBOLIC replacement value into pop.array.replace -> INDETERMINATE(SYMBOLIC_PARAM) (never KNOWN array!)
+    var f_rep_v = _make_fn_decl(m, "fix1_sym_replace_value")
+    var b_rep_v = m.new_block(f_rep_v[1])
+    var rv_sym = m.add_block_arg(b_rep_v, i64_ty)
+    var rv_arr = m.add_block_arg(b_rep_v, arr4_ty)
+    var rv_res = m.get_op_result(
+        m.add_op(b_rep_v, CoreOp.make(CoreOpKind.POP_GENERIC, name_sym=m.intern_str("pop.array.replace"), param_expr=m.param_exprs.int_const(0)), [rv_sym, rv_arr], [arr4_ty], List[RegionId]())
+    )
+    _emit_return(m, b_rep_v, rv_res)
+    var rrv = interp.eval_module_decl_with_args(m, f_rep_v[0], [sym_arg, concrete_arr], caller_store)
+    assert_equal(rrv.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rrv.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 5. SYMBOLIC block arg into pop.array.repeat -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_rpt = _make_fn_decl(m, "fix1_sym_repeat")
+    var b_rpt = m.new_block(f_rpt[1])
+    var rpt_sym = m.add_block_arg(b_rpt, i64_ty)
+    var rpt_res = m.get_op_result(
+        m.add_op(b_rpt, CoreOp.make(CoreOpKind.POP_GENERIC, type_id=arr4_ty, name_sym=m.intern_str("pop.array.repeat")), [rpt_sym], [arr4_ty], List[RegionId]())
+    )
+    _emit_return(m, b_rpt, rpt_res)
+    var rrpt = interp.eval_module_decl_with_args(m, f_rpt[0], [sym_arg], caller_store)
+    assert_equal(rrpt.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rrpt.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 6. SYMBOLIC block arg into pop.simd.splat -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_spl = _make_fn_decl(m, "fix1_sym_splat")
+    var b_spl = m.new_block(f_spl[1])
+    var spl_sym = m.add_block_arg(b_spl, i64_ty)
+    var spl_res = m.get_op_result(
+        m.add_op(b_spl, CoreOp.make(CoreOpKind.POP_GENERIC, type_id=vec4_ty, name_sym=m.intern_str("pop.simd.splat")), [spl_sym], [vec4_ty], List[RegionId]())
+    )
+    _emit_return(m, b_spl, spl_res)
+    var rspl = interp.eval_module_decl_with_args(m, f_spl[0], [sym_arg], caller_store)
+    assert_equal(rspl.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rspl.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 7. B3: kgen.struct.gep(REF<S>, 0) -> INDETERMINATE(UNSUPPORTED_OP), NOT KNOWN int value 77!
+    var f_gep = _make_fn_decl(m, "fix1_struct_gep")
+    var b_gep = m.new_block(f_gep[1])
+    var st_arg = m.add_block_arg(b_gep, TypeId(10))
+    var ptr = m.get_op_result(
+        m.add_op(b_gep, CoreOp.make(CoreOpKind.LIT_ALLOCA), [st_arg], [TypeId(9)], List[RegionId]())
+    )
+    var gep_res = m.get_op_result(
+        m.add_op(b_gep, CoreOp.make(CoreOpKind.LIT_GETATTR, name_sym=m.intern_str("kgen.struct.gep"), param_expr=m.param_exprs.int_const(0)), [ptr], [TypeId(9)], List[RegionId]())
+    )
+    _emit_return(m, b_gep, gep_res)
+    var rgep = interp.eval_module_decl_with_args(m, f_gep[0], [concrete_st], caller_store)
+    assert_equal(rgep.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rgep.reason, IndeterminateReason.UNSUPPORTED_OP)
+
+    # 8. S3: explicit negative index -1 on a real STRUCT in _exec_getattr -> FAILED(E_NO_FIELD)
+    var f_neg = _make_fn_decl(m, "fix1_getattr_neg_idx")
+    var b_neg = m.new_block(f_neg[1])
+    var st_n = m.add_block_arg(b_neg, TypeId(10))
+    var neg_res = m.get_op_result(
+        m.add_op(b_neg, CoreOp.make(CoreOpKind.LIT_GETATTR, name_sym=m.intern_str("kgen.struct.extract"), param_expr=m.param_exprs.int_const(-1)), [st_n], [i64_ty], List[RegionId]())
+    )
+    _emit_return(m, b_neg, neg_res)
+    var rneg = interp.eval_module_decl_with_args(m, f_neg[0], [concrete_st], caller_store)
+    assert_equal(rneg.status, AnalysisStatus.FAILED)
+    assert_equal(rneg.diagnostics[0].code, String("E_NO_FIELD"))
+
+    # 9. _exec_setattr with SYMBOLIC target -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_sa = _make_fn_decl(m, "fix1_setattr_sym_target")
+    var b_sa = m.new_block(f_sa[1])
+    var sa_sym = m.add_block_arg(b_sa, TypeId(10))
+    var sa_v = _emit_const_int(m, b_sa, 5)
+    var sa_res = m.get_op_result(
+        m.add_op(b_sa, CoreOp.make(CoreOpKind.LIT_SETATTR, name_sym=m.intern_str("x")), [sa_sym, sa_v], [TypeId(10)], List[RegionId]())
+    )
+    _emit_return(m, b_sa, sa_res)
+    var rsa = interp.eval_module_decl_with_args(m, f_sa[0], [sym_arg], caller_store)
+    assert_equal(rsa.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rsa.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+    # 10. kgen.struct.replace with SYMBOLIC key -> INDETERMINATE(SYMBOLIC_PARAM)
+    var f_sr = _make_fn_decl(m, "fix1_struct_replace_sym_key")
+    var b_sr = m.new_block(f_sr[1])
+    var sr_st = m.add_block_arg(b_sr, TypeId(10))
+    var sr_v = _emit_const_int(m, b_sr, 5)
+    var sym_pe = m.param_exprs.unknown_symbolic(m.intern_str("IDX"))
+    var sr_res = m.get_op_result(
+        m.add_op(b_sr, CoreOp.make(CoreOpKind.LIT_SETATTR, name_sym=m.intern_str("kgen.struct.replace"), param_expr=sym_pe), [sr_v, sr_st], [TypeId(10)], List[RegionId]())
+    )
+    _emit_return(m, b_sr, sr_res)
+    var rsr = interp.eval_module_decl_with_args(m, f_sr[0], [concrete_st], caller_store)
+    assert_equal(rsr.status, AnalysisStatus.INDETERMINATE)
+    assert_equal(rsr.reason, IndeterminateReason.SYMBOLIC_PARAM)
+
+
 def main() raises:
     var runner = TestRunner("interp_core")
     runner.run("values_and_canonical_hashing", test_values_and_canonical_hashing)
@@ -885,4 +1163,6 @@ def main() raises:
     runner.run("fuel_cancel_and_loop_unroll_warning", test_fuel_cancel_and_loop_unroll_warning)
     runner.run("recursive_calls_and_depth_limit", test_recursive_calls_and_depth_limit)
     runner.run("struct_getattr_setattr_and_tuple_loop", test_struct_getattr_setattr_and_tuple_loop)
+    runner.run("m6a_metadata_rebind_version_and_struct_ops", test_m6a_metadata_rebind_version_and_struct_ops)
+    runner.run("m6a_fix1_symbolic_propagation_gep_and_getattr", test_m6a_fix1_symbolic_propagation_gep_and_getattr)
     runner.finish()
