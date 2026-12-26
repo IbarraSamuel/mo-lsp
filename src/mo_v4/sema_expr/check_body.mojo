@@ -103,9 +103,21 @@ from mo_v4.sema_traits import (
     WhereClause,
     check_where_clause,
     conforms_by_name,
+    format_where_proposition_for_diag,
     is_subtrait_by_name,
     parse_where_clause,
     resolve_deinitability,
+    split_conjunctive_assumptions,
+)
+from .where_checks import (
+    check_specialized_where_clauses,
+    collect_type_param_names_from_sig,
+    expand_bool_alias_in_prop,
+    is_addr_space_default_under_assumptions,
+    is_type_trivially_copyable_under_assumptions,
+    parse_ref_param_addr_space_arg,
+    validate_conformance_list_where_messages,
+    validate_where_header_messages,
 )
 from mo_v4.sig import (
     ABI_C,
@@ -4297,6 +4309,17 @@ def _d3_is_concrete_builtin_type_head(s: String) -> Bool:
         return False
     if t.startswith("DType.") or t.startswith("StringLiteral["):
         return True
+    # Integer literal parameters (e.g. SIMD width `4` vs `8`, InlineArray size `4` vs `8`).
+    var tb = t.as_bytes()
+    var ti = 1 if (len(tb) > 1 and tb[0] == UInt8(ord("-"))) else 0
+    var all_digits = ti < len(tb)
+    while ti < len(tb):
+        if tb[ti] < UInt8(ord("0")) or tb[ti] > UInt8(ord("9")):
+            all_digits = False
+            break
+        ti += 1
+    if all_digits:
+        return True
     var h = _strip_type_params(t)
     if _is_concrete_scalar_type_name(h):
         return True
@@ -4367,7 +4390,14 @@ def _d3_could_differ_only_by_cross_file_alias(a_ty: String, e_ty: String) -> Boo
             var ei = _trim(ea[i])
             if ai == ei:
                 continue
-            if _d3_is_concrete_builtin_type_head(ai) and _d3_is_concrete_builtin_type_head(ei):
+            if (
+                _d3_is_concrete_builtin_type_head(ai)
+                and _d3_is_concrete_builtin_type_head(ei)
+            ) or (
+                "[" in ai
+                and "[" in ei
+                and _strip_type_params(ai) == _strip_type_params(ei)
+            ):
                 if ai.byte_length() < a.byte_length() and ei.byte_length() < e.byte_length():
                     work_a.append(ai)
                     work_e.append(ei)
@@ -4967,6 +4997,13 @@ struct FileSemaTables(Copyable, Movable):
     var local_struct_method_sigs: Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]
     var local_trait_method_sigs: Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]
     var local_struct_decl_spans: Dict[String, Tuple[UInt32, UInt32]]
+    var local_struct_sigs: Dict[String, DeclSignature]
+    var local_struct_field_types: Dict[String, List[String]]
+    var local_trait_names: Set[String]
+    var local_alias_sigs: Dict[String, DeclSignature]
+    var local_param_alias_params: Dict[String, List[String]]
+    var local_param_alias_rhs: Dict[String, String]
+    var local_fn_decl_spans: Dict[String, Tuple[UInt32, UInt32]]
 
     def __init__(
         out self,
@@ -5004,6 +5041,13 @@ struct FileSemaTables(Copyable, Movable):
         self.local_struct_method_sigs = Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]()
         self.local_trait_method_sigs = Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]]()
         self.local_struct_decl_spans = Dict[String, Tuple[UInt32, UInt32]]()
+        self.local_struct_sigs = Dict[String, DeclSignature]()
+        self.local_struct_field_types = Dict[String, List[String]]()
+        self.local_trait_names = Set[String]()
+        self.local_alias_sigs = Dict[String, DeclSignature]()
+        self.local_param_alias_params = Dict[String, List[String]]()
+        self.local_param_alias_rhs = Dict[String, String]()
+        self.local_fn_decl_spans = Dict[String, Tuple[UInt32, UInt32]]()
         self.file_scope_symbols = Dict[String, LocalBinding]()
         self.file_comptime_aliases = Dict[String, _FileComptimeAliasInfo]()
         self.unresolved_import_syms = Set[String]()
@@ -5315,6 +5359,7 @@ struct _BodyChecker(Deinitable, not Movable):
     var _pending_lambda_sigs: List[FnTypeSig]
     var _pending_lambda_ret_types: List[String]
     var _cur_fn_had_parametric_fn_arg: Bool
+    var _local_ref_arg_addr_space_params: Dict[Int, String]
 
     def __init__(
         out self,
@@ -5476,6 +5521,7 @@ struct _BodyChecker(Deinitable, not Movable):
         self._pending_lambda_sigs = List[FnTypeSig]()
         self._pending_lambda_ret_types = List[String]()
         self._cur_fn_had_parametric_fn_arg = False
+        self._local_ref_arg_addr_space_params = Dict[Int, String]()
 
     def _rewrite_ref_to_decl_ref(mut self, vid: ValueId):
         if not vid.is_valid():
@@ -8381,8 +8427,30 @@ struct _BodyChecker(Deinitable, not Movable):
         depends_on_indeterminate: Bool = False,
     ) -> DiagId:
         var dep = depends_on_indeterminate or self.in_comptime_branch
+        var resolved_notes = List[DiagNote](capacity=len(notes))
+        for ni in range(len(notes)):
+            ref n = notes[ni]
+            if (
+                n.span.start_byte > UInt32(0)
+                and n.span.line == UInt32(1)
+                and n.span.col == UInt32(1)
+            ):
+                var nlc = self.line_index_ptr[].line_col(n.span.start_byte)
+                var nf = (
+                    n.span.file_path
+                    if n.span.file_path.byte_length() > 0
+                    else self.file_path
+                )
+                resolved_notes.append(
+                    DiagNote(
+                        n.message,
+                        TextSpan(nf, n.span.start_byte, n.span.end_byte, nlc[0], nlc[1]),
+                    )
+                )
+            else:
+                resolved_notes.append(n.copy())
         return self.body.emit_error(
-            code, message, abs_start, abs_end, self.line_index_ptr[], notes, dep
+            code, message, abs_start, abs_end, self.line_index_ptr[], resolved_notes, dep
         )
 
     def _emit_expr_too_deep(mut self, abs_start: UInt32, abs_end: UInt32):
@@ -9123,6 +9191,37 @@ struct _BodyChecker(Deinitable, not Movable):
                     is_call_syntax=False,
                     check_local_fn_single=False,
                 )
+            if (
+                is_parameterized
+                and not self._collect_deferred_type_diags
+            ):
+                if case .some(ref s_sig) = self.tables_ptr[].local_struct_sigs.find(base_name):
+                    if len(s_sig.where_clauses) > 0:
+                        var s_args = _split_type_args_str(raw_name)
+                        var sd_start = s_sig.decl_byte_offset
+                        var sd_end = sd_start + max(UInt32(1), s_sig.decl_byte_len)
+                        if case .some(ref sp_p) = self.tables_ptr[].local_struct_decl_spans.find(base_name):
+                            sd_start = sp_p[0]
+                            sd_end = sp_p[1]
+                        _ = check_specialized_where_clauses(
+                            String("struct"),
+                            base_name,
+                            sd_start,
+                            sd_end,
+                            s_sig.params,
+                            s_sig.where_clauses,
+                            s_args,
+                            toks[s].abs_start,
+                            toks[end - 1].abs_end,
+                            self._active_assumptions,
+                            self.tables_ptr[].local_param_alias_params,
+                            self.tables_ptr[].local_param_alias_rhs,
+                            self.tables_ptr[].local_fn_decl_spans,
+                            ctx,
+                            self.line_index_ptr[],
+                            self.body,
+                            scope=self.tables_ptr[].scope,
+                        )
             var ty = _intern_type_for_name(self.body, raw_name, fb.decl_id)
             return (ty, raw_name, fb.decl_id, fb.is_indeterminate)
 
@@ -10464,6 +10563,27 @@ struct _BodyChecker(Deinitable, not Movable):
                     if case .some(ref info) = mems.find(attr_name):
                         cur_mem_opt = Optional(info.copy())
             if case .some(ref info) = cur_mem_opt:
+                # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:2449-2453
+                # Exempt `Self.X` inside trait definitions (`default_associated_alias.mojo`).
+                var _in_same_trait_self = (
+                    len(self.type_stack) > 0
+                    and self.type_stack[len(self.type_stack) - 1].is_trait
+                    and self.type_stack[len(self.type_stack) - 1].type_name == cur_owner
+                )
+                if (
+                    base.is_type_value
+                    and not _in_same_trait_self
+                    and base.type_name != "Self"
+                    and _strip_type_params(base.type_name) in self.tables_ptr[].local_trait_names
+                    and cur_owner in self.tables_ptr[].local_trait_names
+                ):
+                    _ = self._emit_error(
+                        String("E_TRAIT_MEMBER_ACCESS"),
+                        String("Direct access of trait members is not supported"),
+                        base.abs_start,
+                        attr_end,
+                    )
+                    return _ExprVal.error_val(base.abs_start, attr_end)
                 var out_name = (
                     info.alias_target
                     if info.alias_target.byte_length() > 0
@@ -14059,6 +14179,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         or dst_res_chk == "String"
                         or dst_res_chk == "StaticString"
                         or dst_res_chk in self.tables_ptr[].local_struct_traits
+                        or dst_res_chk in self.tables_ptr[].local_struct_decl_spans
                     )
                 )
                 if dst_known_non_fn:
@@ -14542,6 +14663,37 @@ struct _BodyChecker(Deinitable, not Movable):
                 embedded_origins=ctor_emb,
             )
 
+        # Concrete `trait_downcast[Trait](val)` (`trait_downcast_error.mojo:27`).
+        if _strip_type_params(callee.type_name) == "trait_downcast" and len(arg_metas) == 1:
+            var td_val_ty = _strip_type_params(arg_metas[0].type_name)
+            var td_args = _split_type_args_str(callee.type_name)
+            if (
+                len(td_args) == 1
+                and td_val_ty.byte_length() > 0
+                and td_val_ty in self.tables_ptr[].local_struct_decl_spans
+                and not (td_val_ty in self.tables_ptr[].local_trait_names)
+                and td_val_ty != "Some"
+            ):
+                var td_target = _strip_type_params(td_args[0])
+                var td_conf = conforms_by_name(
+                    ctx,
+                    self.tables_ptr[].scope,
+                    td_val_ty,
+                    td_target,
+                    InferenceState(),
+                )
+                if td_conf.is_does_not_conform():
+                    var td_ty = _intern_type_for_name(self.body, arg_metas[0].type_name)
+                    return _ExprVal(
+                        type_id=td_ty,
+                        type_name=arg_metas[0].type_name,
+                        decl_id=arg_metas[0].decl_id,
+                        is_rvalue=True,
+                        is_indeterminate=False,
+                        abs_start=callee.abs_start,
+                        abs_end=call_end,
+                    )
+
         if callee.is_indeterminate:
             var cl_oid = self._emit_body_op(self.cur_block, call_op, ir_ops)
             if callee.place_var_name.byte_length() > 0 and callee.place_var_name in self._local_closure_captures:
@@ -14574,7 +14726,16 @@ struct _BodyChecker(Deinitable, not Movable):
                         var cdecl = lsigs[ci].decl_id
                         if not cdecl.is_valid():
                             cdecl = DeclId(UInt32(ci + 1))
-                        candidates.append(OverloadCandidate(lsigs[ci].copy(), cdecl))
+                        candidates.append(
+                            OverloadCandidate(
+                                lsigs[ci].copy(),
+                                cdecl,
+                                decl_span=TextSpan(
+                                    start_byte=lsigs[ci].decl_byte_offset,
+                                    end_byte=lsigs[ci].decl_byte_offset + max(UInt32(1), lsigs[ci].decl_byte_len),
+                                ),
+                            )
+                        )
             if not found_cs_ov:
                 if case .some(ref lsigs) = self.tables_ptr[].local_fn_sigs.find(callee_base):
                     used_local_sigs = True
@@ -14582,7 +14743,16 @@ struct _BodyChecker(Deinitable, not Movable):
                         var cdecl = lsigs[ci].decl_id
                         if not cdecl.is_valid():
                             cdecl = DeclId(UInt32(ci + 1))
-                        candidates.append(OverloadCandidate(lsigs[ci].copy(), cdecl))
+                        candidates.append(
+                            OverloadCandidate(
+                                lsigs[ci].copy(),
+                                cdecl,
+                                decl_span=TextSpan(
+                                    start_byte=lsigs[ci].decl_byte_offset,
+                                    end_byte=lsigs[ci].decl_byte_offset + max(UInt32(1), lsigs[ci].decl_byte_len),
+                                ),
+                            )
+                        )
         if not used_local_sigs and len(callee.overload_group) > 0:
             for ci in range(len(callee.overload_group)):
                 var did = callee.overload_group[ci]
@@ -14590,13 +14760,73 @@ struct _BodyChecker(Deinitable, not Movable):
                 if self.sig_cache_ptr[].sig_entries[s_idx].is_known():
                     ref s = self.sig_cache_ptr[].sig_entries[s_idx].value.value()
                     if s.kind == CoreDeclKind.FN:
-                        candidates.append(OverloadCandidate(s.copy(), did))
+                        candidates.append(
+                            OverloadCandidate(
+                                s.copy(),
+                                did,
+                                decl_span=TextSpan(
+                                    start_byte=s.decl_byte_offset,
+                                    end_byte=s.decl_byte_offset + max(UInt32(1), s.decl_byte_len),
+                                ),
+                            )
+                        )
         elif not used_local_sigs and callee.decl_id.is_valid():
             var s_idx = self._sig_idx(ctx, callee.decl_id)
             if self.sig_cache_ptr[].sig_entries[s_idx].is_known():
                 ref s = self.sig_cache_ptr[].sig_entries[s_idx].value.value()
                 if s.kind == CoreDeclKind.FN:
-                    candidates.append(OverloadCandidate(s.copy(), callee.decl_id))
+                    candidates.append(
+                        OverloadCandidate(
+                            s.copy(),
+                            callee.decl_id,
+                            decl_span=TextSpan(
+                                start_byte=s.decl_byte_offset,
+                                end_byte=s.decl_byte_offset + max(UInt32(1), s.decl_byte_len),
+                            ),
+                        )
+                    )
+        # Load local struct method overloads strictly for non-default address-space receivers
+        # (`GlobalOnly.get` in `var_address_space.mojo` / `var_address_space_diags.mojo`)
+        # so convention-overloaded methods (e.g. `TrivSelfOverload.which`) stay untouched.
+        var _early_recv_as = String("")
+        if callee.is_bound_method and callee.receiver_name.byte_length() > 0:
+            var _erli_as = self._lookup_local_idx(callee.receiver_name)
+            if _erli_as >= 0:
+                if case .some(ref _eras_pair) = self._local_var_addr_spaces.find(_erli_as):
+                    if _eras_pair[1].byte_length() > 0 and not is_addr_space_default_under_assumptions(
+                        _eras_pair[1],
+                        self._active_assumptions,
+                        ctx,
+                        self.tables_ptr[].scope,
+                    ):
+                        _early_recv_as = _eras_pair[1]
+        if (
+            len(candidates) == 0
+            and callee.is_method
+            and _early_recv_as.byte_length() > 0
+            and callee.method_owner.byte_length() > 0
+            and callee.method_name.byte_length() > 0
+        ):
+            var _mo_key = _strip_type_params(callee.method_owner)
+            if case .some(ref sms) = self.tables_ptr[].local_struct_method_sigs.find(_mo_key):
+                for _smi in range(len(sms)):
+                    if sms[_smi][0].name == callee.method_name:
+                        var _msig = sms[_smi][0].copy()
+                        var _mdecl = _msig.decl_id if _msig.decl_id.is_valid() else DeclId(UInt32(_smi + 1))
+                        var _m_start = _msig.decl_byte_offset if _msig.decl_byte_offset > UInt32(0) else sms[_smi][1]
+                        var _m_len = max(UInt32(1), _msig.decl_byte_len)
+                        candidates.append(
+                            OverloadCandidate(
+                                _msig^,
+                                _mdecl,
+                                decl_span=TextSpan(
+                                    start_byte=_m_start,
+                                    end_byte=_m_start + _m_len,
+                                ),
+                            )
+                        )
+                if len(candidates) > 0:
+                    used_local_sigs = True
 
         # Strip `self` for bound instance method calls (`obj.method(x)` does not include `self`
         # in `operands`) and named `out <name>: T` return parameters (not call arguments in Mojo 1.3).
@@ -14880,9 +15110,131 @@ struct _BodyChecker(Deinitable, not Movable):
                         self.body.ir.types, csig_chk.args[ai].type_id
                     ):
                         csig_chk.args[ai].type_id = TypeId.INVALID
+            # Check if any candidate has explicit `where` clauses (expand param aliases & explicit args).
+            var _any_cand_has_where = False
+            var _recv_addr_space = String("")
+            if callee.is_bound_method and callee.receiver_name.byte_length() > 0:
+                var _rli_as = self._lookup_local_idx(callee.receiver_name)
+                if _rli_as >= 0:
+                    if case .some(ref _ras_pair) = self._local_var_addr_spaces.find(_rli_as):
+                        if _ras_pair[1].byte_length() > 0 and not is_addr_space_default_under_assumptions(
+                            _ras_pair[1],
+                            self._active_assumptions,
+                            ctx,
+                            self.tables_ptr[].scope,
+                        ):
+                            _recv_addr_space = _ras_pair[1]
+            # Address-space copy-out ranking (`ParamInf.cpp:1769-1774`, `var_address_space_diags.mojo:206-221`):
+            # When receiver lives in a non-default AS, penalize non-`ref` overloads by +2
+            # (`copiesOutOfAddressSpace`) instead of hard-filtering them out.
+            if _recv_addr_space.byte_length() > 0 and len(candidates) > 1:
+                var _recv_as_expr = _recv_addr_space
+                if _recv_addr_space == "0":
+                    _recv_as_expr = String("AddressSpace.generic")
+                elif _recv_addr_space == "1":
+                    _recv_as_expr = String("AddressSpace.global")
+                elif _recv_addr_space == "2":
+                    _recv_as_expr = String("AddressSpace.shared")
+                elif _recv_addr_space == "3":
+                    _recv_as_expr = String("AddressSpace.constant")
+                elif _recv_addr_space == "4":
+                    _recv_as_expr = String("AddressSpace.local")
+                elif _recv_addr_space == "5":
+                    _recv_as_expr = String("AddressSpace.shared_cluster")
+                elif _recv_addr_space == "6":
+                    _recv_as_expr = String("AddressSpace.buffer_resource")
+                var _mo_owner_as = _strip_type_params(callee.method_owner)
+                for _ci_as in range(len(candidates)):
+                    var _c_is_ref_as = False
+                    var _c_as_pname = String("")
+                    var _ras_key_as = callee.method_name if callee.method_name.byte_length() > 0 else candidates[_ci_as].signature.name
+                    if case .some(ref _ral) = self.tables_ptr[].fn_ref_arg_addr_spaces.find(_ras_key_as):
+                        for _rai in range(len(_ral)):
+                            if (
+                                _ral[_rai].arg_name == "self"
+                                and (
+                                    _ral[_rai].owner_type.byte_length() == 0
+                                    or _mo_owner_as.byte_length() == 0
+                                    or _ral[_rai].owner_type == _mo_owner_as
+                                )
+                                and (
+                                    _ral[_rai].decl_byte_offset == UInt32(0)
+                                    or candidates[_ci_as].signature.decl_byte_offset == UInt32(0)
+                                    or _ral[_rai].decl_byte_offset == candidates[_ci_as].signature.decl_byte_offset
+                                )
+                            ):
+                                _c_is_ref_as = True
+                                _c_as_pname = _ral[_rai].addr_space_expr
+                                break
+                    if _c_is_ref_as:
+                        if _c_as_pname.byte_length() > 0:
+                            for _wi_as in range(len(candidates[_ci_as].signature.where_clauses)):
+                                ref _wcs_as = candidates[_ci_as].signature.where_clauses[_wi_as]
+                                var _sub_as = _substitute_where_param_map(
+                                    _wcs_as.text,
+                                    _build_explicit_param_map(
+                                        [ParamSig(_c_as_pname, String("AddressSpace"))],
+                                        [_recv_as_expr],
+                                    ),
+                                )
+                                _wcs_as.text = _sub_as
+                                _wcs_as.orig_text = _sub_as
+                    elif not candidates[_ci_as].is_static:
+                        candidates[_ci_as].extra_convention_penalty += 2
+            for _ci_w in range(len(candidates)):
+                if len(candidates[_ci_w].signature.where_clauses) > 0:
+                    _any_cand_has_where = True
+                    var _pmap_c = (
+                        _build_explicit_param_map(
+                            candidates[_ci_w].signature.params,
+                            callee.explicit_param_texts,
+                        )
+                        if len(callee.explicit_param_texts) > 0
+                        else Dict[String, String]()
+                    )
+                    for _wi_c in range(len(candidates[_ci_w].signature.where_clauses)):
+                        ref _wce = candidates[_ci_w].signature.where_clauses[_wi_c]
+                        var _exp_w = expand_bool_alias_in_prop(
+                            _wce.text,
+                            self.tables_ptr[].local_param_alias_params,
+                            self.tables_ptr[].local_param_alias_rhs,
+                        )
+                        var _exp_orig = _exp_w
+                        if len(_pmap_c) > 0:
+                            var _sub_w = _substitute_where_param_map(_exp_w, _pmap_c)
+                            # Keep pre-substitution text for violated checks (`(sc > Int(1))`),
+                            # use substituted text when proposition contains a call (`is_prime(Int(2))`)
+                            # or param-to-param comparison (`N == K`, `A == B`).
+                            if _exp_w.find("(") and not _exp_w.startswith("("):
+                                _exp_orig = _sub_w
+                            elif "(" in _sub_w and not _sub_w.startswith("conforms_to") and not _sub_w.startswith("not conforms_to"):
+                                _exp_orig = _sub_w
+                            elif len(callee.explicit_param_texts) > 0:
+                                var _any_non_lit = False
+                                for _epi in range(len(callee.explicit_param_texts)):
+                                    var _ept = _trim(callee.explicit_param_texts[_epi])
+                                    if _ept.byte_length() > 0:
+                                        var _eb0 = _ept.as_bytes()[0]
+                                        if not (
+                                            (_eb0 >= UInt8(ord("0")) and _eb0 <= UInt8(ord("9")))
+                                            or _eb0 == UInt8(ord("-"))
+                                        ):
+                                            _any_non_lit = True
+                                if _any_non_lit:
+                                    _exp_orig = _sub_w
+                            _wce.text = _sub_w
+                        else:
+                            _wce.text = _exp_w
+                        _wce.orig_text = _exp_orig
+            var _use_where_ctx = len(self._active_assumptions) > 0 or _any_cand_has_where
+            var _call_disp_name = (
+                callee.method_name
+                if (callee.is_method and callee.method_name.byte_length() > 0)
+                else callee_base
+            )
             var ores = (
                 resolve_overload_set_with_ctx(
-                    callee_base,
+                    _call_disp_name,
                     candidates,
                     operands,
                     base_state,
@@ -14893,10 +15245,11 @@ struct _BodyChecker(Deinitable, not Movable):
                     call_span=call_span,
                     syntax=CallSyntax.DIRECT_CALL,
                     assumptions=self._active_assumptions,
+                    scope=self.tables_ptr[].scope,
                 )
-                if len(self._active_assumptions) > 0
+                if _use_where_ctx
                 else resolve_overload_set(
-                    callee_base,
+                    _call_disp_name,
                     candidates,
                     operands,
                     base_state,
@@ -14910,23 +15263,29 @@ struct _BodyChecker(Deinitable, not Movable):
             # An unrelated non-"True" `comptime assert` must not turn an ambiguous
             # opaque `where`-clause overload set into silent INDETERMINATE.
             if (
-                len(self._active_assumptions) > 0
+                _use_where_ctx
                 and ores.kind == OverloadResolutionKind.INDETERMINATE
                 and len(ores.candidates) > 1
             ):
-                var ores_plain = resolve_overload_set(
-                    callee_base,
-                    candidates,
-                    operands,
-                    base_state,
-                    self.body.ir.types,
-                    self.body.ir.param_exprs,
-                    self.body.ir.strings,
-                    call_span=call_span,
-                    syntax=CallSyntax.DIRECT_CALL,
-                )
-                if ores_plain.kind == OverloadResolutionKind.AMBIGUOUS:
-                    ores = ores_plain^
+                var _any_explicit_inc = False
+                for _oci in range(len(ores.candidates)):
+                    if len(ores.candidates[_oci].unprovable_clauses) > 0:
+                        _any_explicit_inc = True
+                        break
+                if not _any_explicit_inc:
+                    var ores_plain = resolve_overload_set(
+                        callee_base,
+                        candidates,
+                        operands,
+                        base_state,
+                        self.body.ir.types,
+                        self.body.ir.param_exprs,
+                        self.body.ir.strings,
+                        call_span=call_span,
+                        syntax=CallSyntax.DIRECT_CALL,
+                    )
+                    if ores_plain.kind == OverloadResolutionKind.AMBIGUOUS:
+                        ores = ores_plain^
             if ores.kind == OverloadResolutionKind.SELECTED:
                 if case .some(ref win) = ores.selected:
                     for ci in range(len(candidates)):
@@ -15222,6 +15581,7 @@ struct _BodyChecker(Deinitable, not Movable):
                                 call_span=call_span,
                                 syntax=CallSyntax.DIRECT_CALL,
                                 assumptions=self._active_assumptions,
+                                scope=self.tables_ptr[].scope,
                             )
                             if len(self._active_assumptions) > 0
                             else resolve_overload_set(
@@ -15250,14 +15610,82 @@ struct _BodyChecker(Deinitable, not Movable):
                             ores.diags[di].message,
                             callee.abs_start,
                             call_end,
+                            ores.diags[di].notes,
                         )
                     _ = self._emit_body_op(self.cur_block, call_op, ir_ops)
                     self._emit_ir_arg_transfers(ir_ops, ir_arg_transfers, callee.abs_start, call_end)
                     return _ExprVal.error_val(callee.abs_start, call_end)
             elif (
                 ores.kind == OverloadResolutionKind.INDETERMINATE
-                and len(candidates) == 1
+                and (len(candidates) == 1 or _recv_addr_space.byte_length() > 0)
             ):
+                # Emit `E_OVERLOAD_INDETERMINATE` strictly when an explicit local `where` constraint
+                # lacked evidence (never on unrelated stdlib / symbolic inference gaps).
+                if (
+                    (used_local_sigs or _recv_addr_space.byte_length() > 0)
+                    and len(ores.candidates) == 1
+                    and len(ores.candidates[0].unprovable_clauses) > 0
+                    and len(ores.diags) > 0
+                    and (
+                        len(callee.explicit_param_texts) > 0
+                        or _recv_addr_space.byte_length() > 0
+                        or len(self._active_assumptions) > 0
+                    )
+                ):
+                    # Skip auto-parameterized hole projections (`x.N`, `type_of(x).T.T`)
+                    # and starred variadic parameter unpacks (`_par_fns_into[*fns]`)
+                    # until D4c propagates struct/pack constraints into signatures.
+                    var _is_auto_param_hole_prop = False
+                    for _ep_s in range(len(callee.explicit_param_texts)):
+                        if _trim(callee.explicit_param_texts[_ep_s]).startswith("*"):
+                            _is_auto_param_hole_prop = True
+                            break
+                    for _ui_h in range(len(ores.candidates[0].unprovable_clauses)):
+                        if _is_auto_param_hole_prop:
+                            break
+                        var _u_raw = ores.candidates[0].unprovable_clauses[_ui_h].raw_text
+                        if "type_of(" in _u_raw:
+                            _is_auto_param_hole_prop = True
+                            break
+                        var _dot_p = _u_raw.find(".")
+                        if _dot_p and _dot_p.value() > 0:
+                            var _dhead = _trim(String(_u_raw[byte=0 : _dot_p.value()]))
+                            if _dhead.startswith("("):
+                                _dhead = _trim(String(_dhead[byte=1:]))
+                            var _dlidx = self._lookup_local_idx(_dhead)
+                            if _dlidx >= 0 and _dlidx < len(self.body.bindings):
+                                if self.body.bindings[_dlidx].is_param:
+                                    _is_auto_param_hole_prop = True
+                                    break
+                    if not _is_auto_param_hole_prop:
+                        var inc_notes = ores.diags[0].notes.copy()
+                        for _ui_n in range(len(ores.candidates[0].unprovable_clauses)):
+                            var _up_txt = ores.candidates[0].unprovable_clauses[_ui_n].raw_text
+                            var _lp_n = _up_txt.find("(")
+                            if _lp_n and _lp_n.value() > 0:
+                                var _cnm = _trim(String(_up_txt[byte=0 : _lp_n.value()]))
+                                if (
+                                    _cnm != "conforms_to"
+                                    and _cnm != "cond"
+                                    and _cnm != "identical"
+                                    and _cnm != "Bool"
+                                ):
+                                    if case .some(ref _fsp) = self.tables_ptr[].local_fn_decl_spans.find(_cnm):
+                                        var _flc = self.line_index_ptr[].line_col(_fsp[0])
+                                        inc_notes.insert(
+                                            0,
+                                            DiagNote(
+                                                String("cannot evaluate call to non-builtin function declared here"),
+                                                TextSpan(self.file_path, _fsp[0], _fsp[1], _flc[0], _flc[1]),
+                                            ),
+                                        )
+                        _ = self._emit_error(
+                            ores.diags[0].code,
+                            ores.diags[0].message,
+                            callee.abs_start,
+                            call_end,
+                            inc_notes,
+                        )
                 ref ws_i = candidates[0].signature
                 var r_i = _strip_ref_prefix(ws_i.return_type)
                 if r_i.byte_length() > 0:
@@ -15818,6 +16246,61 @@ struct _BodyChecker(Deinitable, not Movable):
                                 self.line_index_ptr[],
                                 self.body,
                             )
+            # Generic `ref[AS]` copy-out check (`trivially_copyable_where_clause.mojo`).
+            # Only fire when a resolved candidate takes the argument by value (not `ref`/`mut`/`out`
+            # or an unresolved method call such as `self.async_copy(..., mem_barrier, ...)`).
+            var _co_idx = (
+                selected_sig_idx
+                if (selected_sig_idx >= 0 and selected_sig_idx < len(candidates))
+                else (0 if (used_local_sigs and len(candidates) == 1) else -1)
+            )
+            if len(self._local_ref_arg_addr_space_params) > 0 and _co_idx >= 0:
+                ref _co_sig = candidates[_co_idx].signature
+                var _co_convs = List[ArgConvention]()
+                for _csi in range(len(_co_sig.args)):
+                    ref _csa = _co_sig.args[_csi]
+                    if _csa.is_synthetic or _csa.passing_kind == PassingKind.IMPLICIT:
+                        continue
+                    _co_convs.append(_csa.convention)
+                for _am_i in range(len(arg_metas)):
+                    if _am_i >= len(_co_convs):
+                        break
+                    var _cv = _co_convs[_am_i]
+                    if (
+                        _cv == ArgConvention.REF
+                        or _cv == ArgConvention.IMM_REF
+                        or _cv == ArgConvention.MUT_REF
+                        or _cv == ArgConvention.MUT
+                        or _cv == ArgConvention.OUT
+                    ):
+                        continue
+                    var _apl = arg_metas[_am_i].place_label
+                    if _apl.byte_length() == 0:
+                        continue
+                    var _alidx = self._lookup_local_idx(_apl)
+                    if _alidx >= 0:
+                        if case .some(ref _as_nm_co) = self._local_ref_arg_addr_space_params.find(_alidx):
+                            if not is_addr_space_default_under_assumptions(
+                                _as_nm_co,
+                                self._active_assumptions,
+                                ctx,
+                                self.tables_ptr[].scope,
+                            ):
+                                var _aty_c = arg_metas[_am_i].type_name
+                                if not is_type_trivially_copyable_under_assumptions(
+                                    _aty_c,
+                                    self._active_assumptions,
+                                    self.tables_ptr[].local_struct_field_types,
+                                    self.tables_ptr[].local_struct_params,
+                                ):
+                                    _ = self._emit_error(
+                                        String("E_ADDRESS_SPACE"),
+                                        String(
+                                            "non-implicitly trivially copyable value cannot be copied from a non-default address space"
+                                        ),
+                                        callee.abs_start,
+                                        call_end,
+                                    )
             # Deprecated `@implicit(deprecated=True)` conversion on call args.
             if (
                 len(self.tables_ptr[].deprecated_implicit_inits) > 0
@@ -17731,10 +18214,34 @@ struct _BodyChecker(Deinitable, not Movable):
                                 abs_start=cur.abs_start,
                                 abs_end=sub_end,
                             )
-            # Parameterized type application e.g. `List[Int]`.
+            # Parameterized type application e.g. `List[Int]` or `GatedAlias[-1]`.
             var full_nm = String(
                 t"{cur.type_name}{_node_text(arena, sub_tok.handle)}"
             )
+            var _sub_base = _strip_type_params(cur.type_name)
+            if not self._collect_deferred_type_diags:
+                if case .some(ref _al_sig) = self.tables_ptr[].local_alias_sigs.find(_sub_base):
+                    if len(_al_sig.where_clauses) > 0:
+                        var _al_args = _split_type_args_str(full_nm)
+                        _ = check_specialized_where_clauses(
+                            String("alias"),
+                            _sub_base,
+                            _al_sig.decl_byte_offset,
+                            _al_sig.decl_byte_offset + max(UInt32(1), _al_sig.decl_byte_len),
+                            _al_sig.params,
+                            _al_sig.where_clauses,
+                            _al_args,
+                            cur.abs_start,
+                            sub_end,
+                            self._active_assumptions,
+                            self.tables_ptr[].local_param_alias_params,
+                            self.tables_ptr[].local_param_alias_rhs,
+                            self.tables_ptr[].local_fn_decl_spans,
+                            ctx,
+                            self.line_index_ptr[],
+                            self.body,
+                            scope=self.tables_ptr[].scope,
+                        )
             var ty = _intern_type_for_name(self.body, full_nm, cur.decl_id)
             return _ExprVal(
                 type_id=ty,
@@ -17816,6 +18323,12 @@ struct _BodyChecker(Deinitable, not Movable):
             if vp_lidx >= 0 and vp_lidx in self._local_is_variadic_pack:
                 is_vpack = True
         if cur.is_indeterminate and not is_vpack:
+            if cur_base == "trait_downcast":
+                var _td_nm = String(t"{cur.type_name}{_node_text(arena, sub_tok.handle)}")
+                var _td_out = cur.copy()
+                _td_out.type_name = _td_nm
+                _td_out.abs_end = sub_end
+                return _td_out^
             return _ExprVal.indet_val(
                 cur.indeterminate_reason, cur.abs_start, sub_end
             )
@@ -21621,6 +22134,59 @@ struct _BodyChecker(Deinitable, not Movable):
                     rval.is_transfer or rval.place_field_name.byte_length() == 0
                 ):
                     ops.append(rval.value_id)
+                # Return transfer `Movable` check under enclosing `where` assumptions
+                # (`IREmitter.cpp:1489-1506`, `ASTType.cpp:860-914`, `where_conformance_on_return.mojo`).
+                if (
+                    rval.is_transfer
+                    and not rval.is_error
+                    and rval.type_name.byte_length() > 0
+                    and fn_ctx.has_explicit_return
+                ):
+                    var _rt_base = _strip_type_params(rval.type_name)
+                    var _is_local_non_mov = False
+                    if _rt_base in self.tables_ptr[].local_struct_decl_spans:
+                        var _mc = conforms_by_name(
+                            ctx,
+                            self.tables_ptr[].scope,
+                            _rt_base,
+                            String("Movable"),
+                            InferenceState(),
+                        )
+                        if _mc.is_does_not_conform():
+                            _is_local_non_mov = True
+                    elif (
+                        _rt_base.byte_length() > 0
+                        and self._lookup_local_idx(_rt_base) >= 0
+                    ):
+                        var _tlidx = self._lookup_local_idx(_rt_base)
+                        if (
+                            _tlidx < len(self.body.bindings)
+                            and self.body.bindings[_tlidx].is_param
+                        ):
+                            var _t_bound = self.body.bindings[_tlidx].type_name
+                            if _t_bound == "Deinitable" or _t_bound == "AnyType":
+                                var _mc_p = check_where_clause(
+                                    ctx,
+                                    InferenceState(),
+                                    parse_where_clause(
+                                        String("conforms_to(", _rt_base, ", Movable)")
+                                    ),
+                                    scope=self.tables_ptr[].scope,
+                                    assumptions=self._active_assumptions,
+                                )
+                                if not _mc_p.is_conforms():
+                                    _is_local_non_mov = True
+                    if _is_local_non_mov:
+                        _ = self._emit_error(
+                            String("E_NOT_MOVABLE"),
+                            String(
+                                "cannot transfer value into destination, because '",
+                                _rt_base,
+                                "' doesn't conform to 'Movable'",
+                            ),
+                            toks[start + 1].abs_start,
+                            line_end,
+                        )
             elif (
                 fn_ctx.has_explicit_return
                 and not fn_ctx.has_named_out
@@ -22729,6 +23295,42 @@ struct _BodyChecker(Deinitable, not Movable):
                     ),
                     ops,
                 )
+                # Generic `ref[o, AS] dst = src` copy-in check on simple-assignment fast path
+                # (`trivially_copyable_where_clause.mojo:86`). Skip direct constructor init
+                # (`mem2 = MemType()`, `out_address_space.mojo`).
+                if (
+                    lhs_idx >= 0
+                    and (rhs_val.place_var_name.byte_length() > 0 or rhs_val.is_transfer)
+                    and len(self._local_ref_arg_addr_space_params) > 0
+                ):
+                    if case .some(ref _as_nm_fp) = self._local_ref_arg_addr_space_params.find(lhs_idx):
+                        if not is_addr_space_default_under_assumptions(
+                            _as_nm_fp,
+                            self._active_assumptions,
+                            ctx,
+                            self.tables_ptr[].scope,
+                        ):
+                            var _lhs_ty_fp = (
+                                self.body.bindings[lhs_idx].type_name
+                                if lhs_idx < len(self.body.bindings)
+                                else rhs_val.type_name
+                            )
+                            if not is_type_trivially_copyable_under_assumptions(
+                                _lhs_ty_fp,
+                                self._active_assumptions,
+                                self.tables_ptr[].local_struct_field_types,
+                                self.tables_ptr[].local_struct_params,
+                            ):
+                                _ = self._emit_error(
+                                    String("E_ADDRESS_SPACE"),
+                                    String(
+                                        "value of type '",
+                                        _lhs_ty_fp,
+                                        "' cannot be copied or moved into a non-default address space",
+                                    ),
+                                    s0.abs_start,
+                                    line_end,
+                                )
                 if lhs_idx >= 0:
                     if case .some(ref ra_target) = self._local_ref_aliases.find(lhs_idx):
                         self.body.record_ref_alias(store_oid, ra_target)
@@ -22879,6 +23481,42 @@ struct _BodyChecker(Deinitable, not Movable):
             self._cur_assign_lhs_path = saved_lhs_path
             self._cur_assign_lhs_origin = saved_lhs_orig
             self._cur_assign_lhs_type = saved_lhs_ty
+            # Generic `ref[o, AS] dst = src` copy-in check (`trivially_copyable_where_clause.mojo:86`).
+            if len(self._local_ref_arg_addr_space_params) > 0:
+                var _dst_nm = lhs_val.place_var_name
+                if (
+                    _dst_nm.byte_length() == 0
+                    and lhs_val.place_field_name.byte_length() == 0
+                    and eq_i - start == 1
+                    and _is_ident_token_kind(toks[start].kind)
+                ):
+                    _dst_nm = _strip_backticks(_node_text(arena, toks[start].handle))
+                if _dst_nm.byte_length() > 0 and lhs_val.place_field_name.byte_length() == 0:
+                    var _dst_lidx = self._lookup_local_idx(_dst_nm)
+                    if _dst_lidx >= 0:
+                        if case .some(ref _as_nm_gn) = self._local_ref_arg_addr_space_params.find(_dst_lidx):
+                            if not is_addr_space_default_under_assumptions(
+                                _as_nm_gn,
+                                self._active_assumptions,
+                                ctx,
+                                self.tables_ptr[].scope,
+                            ):
+                                if not is_type_trivially_copyable_under_assumptions(
+                                    lhs_val.type_name,
+                                    self._active_assumptions,
+                                    self.tables_ptr[].local_struct_field_types,
+                                    self.tables_ptr[].local_struct_params,
+                                ):
+                                    _ = self._emit_error(
+                                        String("E_ADDRESS_SPACE"),
+                                        String(
+                                            "value of type '",
+                                            lhs_val.type_name,
+                                            "' cannot be copied or moved into a non-default address space",
+                                        ),
+                                        toks[start].abs_start,
+                                        line_end,
+                                    )
             var store_flags = LIFE_FLAG_CONSUME if rhs_val.is_transfer else UInt8(0)
             if (
                 lhs_val.place_field_name.byte_length() > 0
@@ -23273,6 +23911,7 @@ struct _BodyChecker(Deinitable, not Movable):
         if not blk_handle.is_node():
             return
         var n = arena.node_child_count(blk_handle)
+        var saved_blk_refined = self._local_refined_traits.copy()
         if n == 1:
             var only = arena.node_child_at(blk_handle, 0)
             if arena.child_kind(only) == SyntaxKind.TOK_SKIPPED_BODY:
@@ -23282,8 +23921,10 @@ struct _BodyChecker(Deinitable, not Movable):
                 self._check_node_children(
                     ctx, reparsed.arena[], reparsed.root, blk_abs
                 )
+                self._local_refined_traits = saved_blk_refined^
                 return
         self._check_node_children(ctx, arena, blk_handle, blk_abs)
+        self._local_refined_traits = saved_blk_refined^
 
     def _check_node_children(
         mut self,
@@ -23689,9 +24330,7 @@ struct _BodyChecker(Deinitable, not Movable):
             self._check_node_children(ctx, arena, node, abs_off)
             return
         if k == SyntaxKind.BLOCK:
-            var saved_blk_refined = self._local_refined_traits.copy()
             self._check_node_children(ctx, arena, node, abs_off)
-            self._local_refined_traits = saved_blk_refined^
             return
 
         if case .some(cursor) = self.options.completion_cursor_offset:
@@ -23804,6 +24443,17 @@ struct _BodyChecker(Deinitable, not Movable):
                 var dec_skip = 0
                 while dec_skip < len(toks) and toks[dec_skip].kind == SyntaxKind.DECORATOR:
                     dec_skip += 1
+                if (
+                    (k == SyntaxKind.DECL_ALIAS or k == SyntaxKind.DECL_COMPTIME)
+                    and not self._collect_deferred_type_diags
+                ):
+                    _ = validate_where_header_messages(
+                        _node_text(arena, hp[0]),
+                        abs_off + hp[1],
+                        True,
+                        self.line_index_ptr[],
+                        self.body,
+                    )
                 if (
                     self.options.enable_lints
                     and (k == SyntaxKind.DECL_ALIAS or k == SyntaxKind.DECL_COMPTIME)
@@ -26238,6 +26888,10 @@ struct _BodyChecker(Deinitable, not Movable):
             self.tables_ptr[].top_level_fn_sigs[abs_off] = sig.copy()
         if add_to_local_fn_sigs:
             if self._mutate_tables:
+                self.tables_ptr[].local_fn_decl_spans[sig.name] = (
+                    sig.decl_byte_offset,
+                    sig.decl_byte_offset + max(UInt32(1), sig.decl_byte_len),
+                )
                 self.tables_ptr[].local_decorators[sig.name] = dec^
                 if case .some(ref existing) = self.tables_ptr[].local_fn_sigs.find(
                     sig.name
@@ -26793,8 +27447,51 @@ struct _BodyChecker(Deinitable, not Movable):
             if self._mutate_tables:
                 self.tables_ptr[].local_struct_members[tname] = mem_map^
                 self.tables_ptr[].local_struct_params[tname] = s_param_sigs^
+                if kind == SyntaxKind.DECL_TRAIT:
+                    self.tables_ptr[].local_trait_names.add(tname)
+                if len(field_spans) > 0:
+                    var _ft_list = List[String](capacity=len(field_spans))
+                    for _fli_t in range(len(field_spans)):
+                        _ft_list.append(field_spans[_fli_t][1])
+                    self.tables_ptr[].local_struct_field_types[tname] = _ft_list^
                 if len(init_sigs) > 0:
                     self.tables_ptr[].local_init_sigs[tname] = init_sigs^
+                if kind == SyntaxKind.DECL_STRUCT:
+                    var _st_sym = ctx.intern_sym(tname)
+                    var _st_item = ItemEntry(
+                        DeclKey(self.file_id, List[SymId](), UInt32(0)),
+                        ItemKind.STRUCT,
+                        Visibility.PUBLIC,
+                        _st_sym,
+                        Int32(-1),
+                        decl_handle,
+                        abs_off,
+                        UInt64(0),
+                        True,
+                    )
+                    var _st_sig_r = build_decl_signature_from_cst(
+                        arena, _st_item, self.tables_ptr[].interner, tdecl
+                    )
+                    if _st_sig_r.is_known():
+                        var _st_sig = _st_sig_r.value.value().copy()
+                        _st_sig.decl_byte_offset = abs_off
+                        if case .some(_sh_p) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+                            var _sw_toks = List[_FlatTok]()
+                            _collect_leaf_non_trivia(arena, _sh_p[0], abs_off + _sh_p[1], _sw_toks, True)
+                            var _swc_i = 0
+                            var _swd = 0
+                            for _swi in range(len(_sw_toks)):
+                                var _swk = _sw_toks[_swi].kind
+                                if _swk.is_open_delim():
+                                    _swd += 1
+                                elif _swk.is_close_delim() and _swd > 0:
+                                    _swd -= 1
+                                elif _swd == 0 and _swk == SyntaxKind.KW_WHERE:
+                                    if _swc_i < len(_st_sig.where_clauses):
+                                        _st_sig.where_clauses[_swc_i].span_start = _sw_toks[_swi].abs_start
+                                        _st_sig.where_clauses[_swc_i].span_end = _sw_toks[_swi].abs_end
+                                        _swc_i += 1
+                        self.tables_ptr[].local_struct_sigs[tname] = _st_sig^
             else:
                 self._overlay_struct_members[tname] = mem_map^
                 self._overlay_struct_params[tname] = s_param_sigs^
@@ -27205,6 +27902,49 @@ struct _BodyChecker(Deinitable, not Movable):
                                     raw_rhs_pr,
                                     pr_is_param,
                                 )
+                                if pr_is_param:
+                                    var _al_sym = ctx.intern_sym(nm)
+                                    var _al_item = ItemEntry(
+                                        DeclKey(self.file_id, List[SymId](), UInt32(0)),
+                                        ItemKind.ALIAS,
+                                        Visibility.PUBLIC,
+                                        _al_sym,
+                                        Int32(-1),
+                                        node,
+                                        abs_off,
+                                        UInt64(0),
+                                        False,
+                                    )
+                                    var _al_sig_r = build_decl_signature_from_cst(
+                                        arena, _al_item, self.tables_ptr[].interner
+                                    )
+                                    if _al_sig_r.is_known():
+                                        var _al_sig = _al_sig_r.value.value().copy()
+                                        var _akw = _find_header_kw_off(arena, node, abs_off)
+                                        _al_sig.decl_byte_offset = _akw[0]
+                                        _al_sig.decl_byte_len = _akw[1]
+                                        var _ap_names = List[String]()
+                                        for _api in range(len(_al_sig.params)):
+                                            _ap_names.append(_al_sig.params[_api].name)
+                                        if len(_ap_names) > 0 and raw_rhs_pr.byte_length() > 0:
+                                            self.tables_ptr[].local_param_alias_params[nm] = _ap_names^
+                                            self.tables_ptr[].local_param_alias_rhs[nm] = raw_rhs_pr
+                                        var _aw_toks = List[_FlatTok]()
+                                        _collect_leaf_non_trivia(arena, hp[0], abs_off + hp[1], _aw_toks, True)
+                                        var _awc_i = 0
+                                        var _awd = 0
+                                        for _awi in range(len(_aw_toks)):
+                                            var _awk = _aw_toks[_awi].kind
+                                            if _awk.is_open_delim():
+                                                _awd += 1
+                                            elif _awk.is_close_delim() and _awd > 0:
+                                                _awd -= 1
+                                            elif _awd == 0 and _awk == SyntaxKind.KW_WHERE:
+                                                if _awc_i < len(_al_sig.where_clauses):
+                                                    _al_sig.where_clauses[_awc_i].span_start = _aw_toks[_awi].abs_start
+                                                    _al_sig.where_clauses[_awc_i].span_end = _aw_toks[_awi].abs_end
+                                                    _awc_i += 1
+                                        self.tables_ptr[].local_alias_sigs[nm] = _al_sig^
                             if is_ct and not ann_is_val_ty and not pr_is_param and raw_rhs_pr.byte_length() > 0:
                                 var lit_tn_pr = _parse_literal_value_type_name(raw_rhs_pr)
                                 if (
@@ -27777,6 +28517,48 @@ struct _BodyChecker(Deinitable, not Movable):
                     if ro_lidx >= 0:
                         if a_mut_unknown:
                             self._local_mut_unknown.add(ro_lidx)
+                        if (
+                            (a.convention == ArgConvention.REF or a.convention == ArgConvention.MUT_REF)
+                            and a.name.byte_length() > 0
+                        ):
+                            if case .some(_hdr_as_p) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+                                var _htxt_as = _node_text(arena, _hdr_as_p[0])
+                                var _needle_as = String(" ", a.name)
+                                var _an_pos = _htxt_as.find(_needle_as)
+                                if _an_pos:
+                                    var _lo_as = max(0, _an_pos.value() - 32)
+                                    var _slice_as = String(_htxt_as[byte=_lo_as : _an_pos.value()])
+                                    var _as_pnm = parse_ref_param_addr_space_arg(_slice_as)
+                                    if _as_pnm.byte_length() > 0:
+                                        # Exclude the default address space (`AddressSpace.GENERIC` / `.generic` / `AddressSpace(0)`).
+                                        var _is_default_as = (
+                                            _as_pnm == "AddressSpace.GENERIC"
+                                            or _as_pnm == "AddressSpace.generic"
+                                            or _as_pnm == ".GENERIC"
+                                            or _as_pnm == ".generic"
+                                            or _as_pnm == "AddressSpace(0)"
+                                        )
+                                        # Only track true `AddressSpace` params (never `Origin` params like `ref[O]`).
+                                        var _is_as_param = (
+                                            not _is_default_as
+                                            and (
+                                                _as_pnm.startswith("AddressSpace.")
+                                                or _as_pnm.startswith("AddressSpace(")
+                                                or (
+                                                    _as_pnm.startswith(".")
+                                                    and _as_pnm.byte_length() > 1
+                                                )
+                                            )
+                                        )
+                                        if not _is_as_param and not _is_default_as:
+                                            for _as_pi in range(len(sig.params)):
+                                                if sig.params[_as_pi].name == _as_pnm:
+                                                    var _pt_as = sig.params[_as_pi].type_name
+                                                    if _pt_as == "AddressSpace" or _pt_as.startswith("AddressSpace"):
+                                                        _is_as_param = True
+                                                    break
+                                        if _is_as_param:
+                                            self._local_ref_arg_addr_space_params[ro_lidx] = _as_pnm
                         if a.is_variadic:
                             self._local_is_variadic_pack.add(ro_lidx)
                             if a.name.byte_length() > 0:
@@ -28313,11 +29095,36 @@ struct _BodyChecker(Deinitable, not Movable):
 
         var saved_triv_deinit_w = self._cur_fn_triv_deinit_where
         self._cur_fn_triv_deinit_where = String("")
+        var saved_fn_assumps_len = len(self._active_assumptions)
         if case .some(hp_td) = hdr_opt:
             var _htd = _node_text(arena, hp_td[0])
+            if not self._collect_deferred_type_diags:
+                _ = validate_where_header_messages(
+                    _htd,
+                    abs_off + hp_td[1],
+                    False,
+                    self.line_index_ptr[],
+                    self.body,
+                )
             var _wp_td = _htd.find("where ")
             if _wp_td:
                 self._cur_fn_triv_deinit_where = String(_htd[byte = _wp_td.value() :])
+        # Push enclosing function's `where` clauses (incl. stacked `where` and split `and` conjuncts)
+        # into `self._active_assumptions` for the duration of the body check (`RC-3`).
+        if case .some(ref _fn_sig_w) = sig_opt:
+            for _wi_f in range(len(_fn_sig_w.where_clauses)):
+                var _exp_fw = expand_bool_alias_in_prop(
+                    _fn_sig_w.where_clauses[_wi_f].text,
+                    self.tables_ptr[].local_param_alias_params,
+                    self.tables_ptr[].local_param_alias_rhs,
+                )
+                var _fw_list = List[WhereClause]()
+                _fw_list.append(
+                    parse_where_clause(_exp_fw, _fn_sig_w.where_clauses[_wi_f].message)
+                )
+                var _fw_exp = split_conjunctive_assumptions(_fw_list)
+                for _fwi in range(len(_fw_exp)):
+                    self._active_assumptions.append(_fw_exp[_fwi].copy())
         var blk_opt = _find_child(arena, decl_handle, SyntaxKind.BLOCK)
         var blk_may_fall_through = True
         if case .some(bp) = blk_opt:
@@ -28325,6 +29132,8 @@ struct _BodyChecker(Deinitable, not Movable):
                 arena, bp[0], abs_off + bp[1]
             )
             self._check_block_or_skipped(ctx, arena, bp[0], abs_off + bp[1])
+        while len(self._active_assumptions) > saved_fn_assumps_len:
+            _ = self._active_assumptions.pop()
         self._cur_fn_triv_deinit_where = saved_triv_deinit_w
 
         self._fn_recursively_stable_types = saved_fn_rec^
@@ -28655,6 +29464,37 @@ struct _BodyChecker(Deinitable, not Movable):
                             is_indeterminate=True,
                             is_method=False,
                         )
+
+        # Validate `where` message syntax on struct/trait headers and conformance lists (`RC-1`).
+        if not self._collect_deferred_type_diags:
+            if case .some(thp_w) = _find_child(arena, decl_handle, SyntaxKind.HEADER):
+                var _th_txt = _node_text(arena, thp_w[0])
+                var _th_abs = abs_off + thp_w[1]
+                _ = validate_where_header_messages(
+                    _th_txt, _th_abs, False, self.line_index_ptr[], self.body
+                )
+                var _thtoks = List[_FlatTok]()
+                _collect_leaf_non_trivia(arena, thp_w[0], _th_abs, _thtoks, True)
+                var _thi = 0
+                while _thi < len(_thtoks) and _thtoks[_thi].kind != SyntaxKind.L_PAREN and _thtoks[_thi].kind != SyntaxKind.COLON and _thtoks[_thi].kind != SyntaxKind.KW_WHERE:
+                    if _thtoks[_thi].kind == SyntaxKind.L_BRACKET:
+                        var _tcb = _find_matching_delim(_thtoks, _thi, len(_thtoks))
+                        if _tcb > _thi:
+                            _thi = _tcb + 1
+                            continue
+                    _thi += 1
+                if _thi < len(_thtoks) and _thtoks[_thi].kind == SyntaxKind.L_PAREN:
+                    var _tcp = _find_matching_delim(_thtoks, _thi, len(_thtoks))
+                    if _tcp > _thi + 1:
+                        var _lo_cl = Int(_thtoks[_thi].abs_end - _th_abs)
+                        var _hi_cl = Int(_thtoks[_tcp].abs_start - _th_abs)
+                        if _lo_cl >= 0 and _hi_cl >= _lo_cl and _hi_cl <= _th_txt.byte_length():
+                            _ = validate_conformance_list_where_messages(
+                                String(_th_txt[byte=_lo_cl:_hi_cl]),
+                                _thtoks[_thi].abs_end,
+                                self.line_index_ptr[],
+                                self.body,
+                            )
 
         var blk_opt = _find_child(arena, decl_handle, SyntaxKind.BLOCK)
         if case .some(bp) = blk_opt:

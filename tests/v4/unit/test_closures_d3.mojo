@@ -419,7 +419,13 @@ def caller_mkr():
     _ = t.call(42, v)
 """
     var r_mkr = _check_always_on(String("fix2_mkr.mojo"), String(s_mkr))
-    assert_true(_has_diag(r_mkr, Severity.ERROR, String("Int")), "Animal rejects Int")
+    var saw_animal_mismatch = False
+    var mkr_idxs = r_mkr.diags.ordered_deduplicated_indices()
+    for mi in range(len(mkr_idxs)):
+        ref md = r_mkr.diags.records[mkr_idxs[mi]]
+        if md.severity == Severity.ERROR and md.code == "E_FN_TYPE_MISMATCH" and "Animal" in md.message:
+            saw_animal_mismatch = True
+    assert_true(saw_animal_mismatch, "Animal rejects Int with E_FN_TYPE_MISMATCH")
     assert_true(_has_diag(r_mkr, Severity.ERROR, String("cannot be converted from 'Int' to 'Bool'")), ".call rejects Int for Bool")
 
     # 7a. _local_refined_traits rejects concrete NonCopy, branch leaks, and shadow leaks.
@@ -434,7 +440,7 @@ def ref_concrete():
     def inner() {var a}:
         _ = a
 def ref_branch(flag: Bool):
-    var a = NonCopy(1)
+    var a: Some[SomeTr]
     if flag:
         comptime assert conforms_to(type_of(a), TrivialRegisterPassable)
     def inner() {var a}:

@@ -102,6 +102,9 @@ from mo_v4.sig.printer import (
     normalize_default_value,
     print_type_name,
 )
+from mo_v4.sig.where_parse import (
+    parse_where_constraint_text,
+)
 from mo_v4.syntax import (
     AliasDef,
     EnumDef,
@@ -1685,15 +1688,22 @@ def _parse_header_effects(
     if first_where >= 0:
         before_where = _trim(StringSpan(unsafe_from_utf8=wb[:first_where]))
         for wsi in range(len(w_starts)):
-            var wtext = _norm_where_text(
-                _trim(
-                    StringSpan(
-                        unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]]
-                    )
+            var raw_w = _trim(
+                StringSpan(
+                    unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]]
                 )
             )
+            var pw = parse_where_constraint_text(raw_w)
+            var wtext = _norm_where_text(pw.cond_text)
             if wtext.byte_length() > 0:
-                sig.where_clauses.append(WhereClauseSig(wtext))
+                sig.where_clauses.append(
+                    WhereClauseSig(
+                        text=wtext,
+                        message=pw.message,
+                        has_message=pw.has_message,
+                        orig_text=wtext,
+                    )
+                )
 
     # Extract `-> <return_type>` (Mojo 1.3.0 allows trailing `raises` / `__accesses(...)` after `-> T`).
     var arrow_pos = -1
@@ -2443,11 +2453,18 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
                 else:
                     out.raises_type = String("Error")
             elif kw == "where":
-                var wtxt = _norm_where_text(
-                    _trim(StringSpan(unsafe_from_utf8=b[ei:tail_end]))
-                )
+                var raw_w = _trim(StringSpan(unsafe_from_utf8=b[ei:tail_end]))
+                var pw = parse_where_constraint_text(raw_w)
+                var wtxt = _norm_where_text(pw.cond_text)
                 if wtxt.byte_length() > 0:
-                    out.where_clauses.append(WhereClauseSig(wtxt))
+                    out.where_clauses.append(
+                        WhereClauseSig(
+                            text=wtxt,
+                            message=pw.message,
+                            has_message=pw.has_message,
+                            orig_text=wtxt,
+                        )
+                    )
                 ei = tail_end
             continue
         ei += 1
@@ -2849,6 +2866,105 @@ def _build_decl_signature_from_cst_named(
             ):
                 sig.args[i].is_self = True
                 sig.has_out_self_result = True
+    elif kind == CoreDeclKind.STRUCT:
+        var s_hdr = hdr_text
+        var sb = s_hdr.as_bytes()
+        var s_tail_end = len(sb)
+        var spd = 0
+        var sbd = 0
+        var scd = 0
+        var si = 0
+        while si < len(sb):
+            var sc = sb[si]
+            if sc == UInt8(ord("#")):
+                while si < len(sb) and sb[si] != UInt8(ord("\n")):
+                    si += 1
+                continue
+            if sc == UInt8(ord('"')) or sc == UInt8(ord("'")):
+                si = _skip_quoted_bytes(sb, si)
+                continue
+            if sc == UInt8(ord("(")):
+                spd += 1
+            elif sc == UInt8(ord(")")) and spd > 0:
+                spd -= 1
+            elif sc == UInt8(ord("[")):
+                sbd += 1
+            elif sc == UInt8(ord("]")) and sbd > 0:
+                sbd -= 1
+            elif sc == UInt8(ord("{")):
+                scd += 1
+            elif sc == UInt8(ord("}")) and scd > 0:
+                scd -= 1
+            elif sc == UInt8(ord(":")) and spd == 0 and sbd == 0 and scd == 0:
+                s_tail_end = si
+                break
+            si += 1
+        var sw_starts = List[Int]()
+        var sw_ends = List[Int]()
+        var scur = -1
+        spd = 0
+        sbd = 0
+        scd = 0
+        si = 0
+        while si < s_tail_end:
+            var sc = sb[si]
+            if sc == UInt8(ord("#")):
+                while si < s_tail_end and sb[si] != UInt8(ord("\n")):
+                    si += 1
+                continue
+            if sc == UInt8(ord('"')) or sc == UInt8(ord("'")):
+                si = _skip_quoted_bytes(sb, si)
+                continue
+            if sc == UInt8(ord("(")):
+                spd += 1
+            elif sc == UInt8(ord(")")) and spd > 0:
+                spd -= 1
+            elif sc == UInt8(ord("[")):
+                sbd += 1
+            elif sc == UInt8(ord("]")) and sbd > 0:
+                sbd -= 1
+            elif sc == UInt8(ord("{")):
+                scd += 1
+            elif sc == UInt8(ord("}")) and scd > 0:
+                scd -= 1
+            elif spd == 0 and sbd == 0 and scd == 0 and si + 5 <= s_tail_end:
+                var prev_ok = si == 0 or not _is_ident_byte(sb[si - 1])
+                var next_ok = si + 5 < s_tail_end and (
+                    sb[si + 5] == UInt8(ord(" "))
+                    or sb[si + 5] == UInt8(ord("\t"))
+                    or sb[si + 5] == UInt8(ord("\r"))
+                    or sb[si + 5] == UInt8(ord("\n"))
+                    or sb[si + 5] == UInt8(ord("("))
+                )
+                if (
+                    prev_ok
+                    and next_ok
+                    and StringSpan(unsafe_from_utf8=sb[si : si + 5]) == "where"
+                ):
+                    if scur >= 0:
+                        sw_ends.append(si)
+                    sw_starts.append(si + 5)
+                    scur = si + 5
+                    si += 5
+                    continue
+            si += 1
+        if scur >= 0:
+            sw_ends.append(s_tail_end)
+            for swi in range(len(sw_starts)):
+                var raw_sw = _trim(
+                    StringSpan(unsafe_from_utf8=sb[sw_starts[swi] : sw_ends[swi]])
+                )
+                var pw_s = parse_where_constraint_text(raw_sw)
+                var sw_txt = _norm_where_text(pw_s.cond_text)
+                if sw_txt.byte_length() > 0:
+                    sig.where_clauses.append(
+                        WhereClauseSig(
+                            text=sw_txt,
+                            message=pw_s.message,
+                            has_message=pw_s.has_message,
+                            orig_text=sw_txt,
+                        )
+                    )
     elif kind == CoreDeclKind.ALIAS:
         var alias_off = _skip_leading_decorators_bytes(hdr_text.as_bytes(), 0)
         var alias_hdr = _trim(
@@ -2944,6 +3060,78 @@ def _build_decl_signature_from_cst_named(
                 sig.alias_type = _strip_trailing_top_level_comment(
                     String(StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :]))
                 )
+            # Extract trailing `where` clauses on `comptime Alias[N: Int] where ... = ...`.
+            var al_b = lhs.as_bytes()
+            var al_n = len(al_b)
+            var apd = 0
+            var abd = 0
+            var acd = 0
+            var aw_starts = List[Int]()
+            var aw_ends = List[Int]()
+            var acur = -1
+            var awi = 0
+            while awi < al_n:
+                var ac = al_b[awi]
+                if ac == UInt8(ord("#")):
+                    while awi < al_n and al_b[awi] != UInt8(ord("\n")):
+                        awi += 1
+                    continue
+                if ac == UInt8(ord('"')) or ac == UInt8(ord("'")):
+                    awi = _skip_quoted_bytes(al_b, awi)
+                    continue
+                if ac == UInt8(ord("(")):
+                    apd += 1
+                elif ac == UInt8(ord(")")) and apd > 0:
+                    apd -= 1
+                elif ac == UInt8(ord("[")):
+                    abd += 1
+                elif ac == UInt8(ord("]")) and abd > 0:
+                    abd -= 1
+                elif ac == UInt8(ord("{")):
+                    acd += 1
+                elif ac == UInt8(ord("}")) and acd > 0:
+                    acd -= 1
+                elif apd == 0 and abd == 0 and acd == 0 and awi + 5 <= al_n:
+                    var prev_ok = awi == 0 or not _is_ident_byte(al_b[awi - 1])
+                    var next_ok = awi + 5 < al_n and (
+                        al_b[awi + 5] == UInt8(ord(" "))
+                        or al_b[awi + 5] == UInt8(ord("\t"))
+                        or al_b[awi + 5] == UInt8(ord("\r"))
+                        or al_b[awi + 5] == UInt8(ord("\n"))
+                        or al_b[awi + 5] == UInt8(ord("("))
+                    )
+                    if (
+                        prev_ok
+                        and next_ok
+                        and StringSpan(unsafe_from_utf8=al_b[awi : awi + 5])
+                        == "where"
+                    ):
+                        if acur >= 0:
+                            aw_ends.append(awi)
+                        aw_starts.append(awi + 5)
+                        acur = awi + 5
+                        awi += 5
+                        continue
+                awi += 1
+            if acur >= 0:
+                aw_ends.append(al_n)
+                for aw_i in range(len(aw_starts)):
+                    var raw_aw = _trim(
+                        StringSpan(
+                            unsafe_from_utf8=al_b[aw_starts[aw_i] : aw_ends[aw_i]]
+                        )
+                    )
+                    var pw_a = parse_where_constraint_text(raw_aw)
+                    var aw_txt = _norm_where_text(pw_a.cond_text)
+                    if aw_txt.byte_length() > 0:
+                        sig.where_clauses.append(
+                            WhereClauseSig(
+                                text=aw_txt,
+                                message=pw_a.message,
+                                has_message=pw_a.has_message,
+                                orig_text=aw_txt,
+                            )
+                        )
         else:
             var cp = _find_top_level_char(alias_hdr, UInt8(ord(":")))
             if cp >= 0:

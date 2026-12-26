@@ -17,10 +17,10 @@ Never silently drops unknown symbolic parameters — always returns
 
 from std.collections import List, Optional
 
-from mo_v4.base import DeclId, IndeterminateReason, TypeId
+from mo_v4.base import DeclId, IndeterminateReason, TextSpan, TypeId
 from mo_v4.resolve import ModuleScope, ResolverContext, ScopeKind
 from mo_v4.sema_infer import InferenceState
-from mo_v4.sig import TraitBoundSig, WhereClauseSig
+from mo_v4.sig import TraitBoundSig, WhereClauseSig, parse_where_constraint_text
 
 from .conformance import (
     ConformanceResult,
@@ -53,7 +53,11 @@ struct WhereClause(Copyable, Movable):
     """Structured `where` constraint with optional `else "..."` message."""
 
     var raw_text: String
+    var orig_text: String
     var message: String
+    var has_message: Bool
+    var parse_error: String
+    var decl_span: TextSpan
     var is_negated: Bool
     var is_conforms_to: Bool
     var subject_name: String
@@ -75,9 +79,17 @@ struct WhereClause(Copyable, Movable):
         trait_type_id: TypeId = TypeId.INVALID,
         subject_decl: DeclId = DeclId.INVALID,
         trait_decl: DeclId = DeclId.INVALID,
+        orig_text: String = "",
+        decl_span: TextSpan = TextSpan(),
+        has_message: Bool = False,
+        parse_error: String = "",
     ):
         self.raw_text = raw_text
+        self.orig_text = orig_text if orig_text.byte_length() > 0 else raw_text
         self.message = message
+        self.has_message = has_message or message.byte_length() > 0
+        self.parse_error = parse_error
+        self.decl_span = decl_span.copy()
         self.is_negated = is_negated
         self.is_conforms_to = is_conforms_to
         self.subject_name = subject_name
@@ -89,7 +101,11 @@ struct WhereClause(Copyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self.raw_text = copy.raw_text
+        self.orig_text = copy.orig_text
         self.message = copy.message
+        self.has_message = copy.has_message
+        self.parse_error = copy.parse_error
+        self.decl_span = copy.decl_span.copy()
         self.is_negated = copy.is_negated
         self.is_conforms_to = copy.is_conforms_to
         self.subject_name = copy.subject_name
@@ -102,6 +118,12 @@ struct WhereClause(Copyable, Movable):
     @staticmethod
     def from_sig(sig: WhereClauseSig) -> Self:
         var parsed = parse_where_clause(sig.text, sig.message)
+        if sig.orig_text.byte_length() > 0:
+            parsed.orig_text = sig.orig_text
+        parsed.decl_span = TextSpan(
+            start_byte=sig.span_start, end_byte=sig.span_end
+        )
+        parsed.has_message = sig.has_message or parsed.has_message
         if sig.is_conforms_to and not parsed.is_conforms_to:
             parsed.is_conforms_to = True
             parsed.subject_name = sig.subject_name
@@ -171,16 +193,13 @@ struct TraitBound(Copyable, Movable):
 
 
 def parse_where_clause(raw_text: String, message: String = "") -> WhereClause:
-    """Parse a raw `where` clause text (including optional trailing `else "..."`)."""
-    var s = _trim(raw_text)
+    """Parse a raw `where` clause text (including `(cond, "msg")` and `else "msg"`)."""
+    var pw = parse_where_constraint_text(raw_text)
+    var s = _trim(pw.cond_text)
     var msg = message
-    var else_pos = _find_top_level_keyword(s, "else")
-    if else_pos >= 0:
-        var mraw = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[else_pos + 4 :]))
-        if msg.byte_length() == 0:
-            msg = _unquote_string_literal(mraw)
-        var _t1 = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[:else_pos]))
-        s = _t1^
+    var has_msg = pw.has_message or message.byte_length() > 0
+    if msg.byte_length() == 0 and pw.has_message:
+        msg = pw.message
     var orig = s
     s = _strip_outer_parens(s)
 
@@ -191,11 +210,12 @@ def parse_where_clause(raw_text: String, message: String = "") -> WhereClause:
         inner = _strip_outer_parens(
             String(StringSpan(unsafe_from_utf8=inner.as_bytes()[3:]))
         )
+    inner = _strip_bool_call_suffix(inner)
 
     if _starts_with(inner, "conforms_to"):
         var lp = _find_top_level_char(inner, UInt8(ord("(")))
         var rp = _find_top_level_char(inner, UInt8(ord(")")))
-        if lp >= 0 and rp > lp:
+        if lp >= 0 and rp > lp and rp == len(inner.as_bytes()) - 1:
             var body = _trim(
                 StringSpan(unsafe_from_utf8=inner.as_bytes()[lp + 1 : rp])
             )
@@ -208,13 +228,35 @@ def parse_where_clause(raw_text: String, message: String = "") -> WhereClause:
                     is_conforms_to=True,
                     subject_name=_trim(args[0]),
                     trait_name=_trim(args[1]),
+                    orig_text=orig,
+                    has_message=has_msg,
+                    parse_error=pw.error_msg,
                 )
 
-    return WhereClause(raw_text=orig, message=msg, is_negated=is_neg)
+    return WhereClause(
+        raw_text=orig,
+        message=msg,
+        is_negated=is_neg,
+        orig_text=orig,
+        has_message=has_msg,
+        parse_error=pw.error_msg,
+    )
+
+
+def _strip_bool_call_suffix(raw: String) -> String:
+    var s = _trim(raw)
+    var suf = String(".__bool__()")
+    if s.byte_length() > suf.byte_length() and s.endswith(suf):
+        return _trim(
+            StringSpan(
+                unsafe_from_utf8=s.as_bytes()[: s.byte_length() - suf.byte_length()]
+            )
+        )
+    return s
 
 
 def _looks_like_non_builtin_call(raw: String) -> Bool:
-    """Detect calls like `foo(T)` (excluding `conforms_to` and `cond`)."""
+    """Detect calls like `foo(T)` (excluding `conforms_to`, `cond`, `identical`, `Bool`)."""
     var s = _strip_outer_parens(raw)
     var lp = _find_top_level_char(s, UInt8(ord("(")))
     if lp <= 0:
@@ -224,7 +266,7 @@ def _looks_like_non_builtin_call(raw: String) -> Bool:
     if rp != len(b) - 1:
         return False
     var head = _trim(StringSpan(unsafe_from_utf8=b[:lp]))
-    if head == "conforms_to" or head == "cond":
+    if head == "conforms_to" or head == "cond" or head == "identical" or head == "Bool":
         return False
     var hb = head.as_bytes()
     if len(hb) == 0:
@@ -235,20 +277,90 @@ def _looks_like_non_builtin_call(raw: String) -> Bool:
     return True
 
 
-def _extract_cond_arms(raw: String) -> Optional[Tuple[String, String, String]]:
-    """Recognize `cond(c, then_expr, else_expr)` (`Constraints.cpp:100-122`)."""
+def _extract_ternary_arms(raw: String) -> Optional[Tuple[String, String, String]]:
+    """Recognize Pythonic `then_expr if cond else else_expr` returning `(cond, then, else)`."""
     var s = _strip_outer_parens(raw)
-    if not _starts_with(s, "cond"):
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var if_pos = -1
+    var if_depth = 0
+    var else_pos = -1
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q = c
+            i += 1
+            while i < n:
+                if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                    i += 2
+                    continue
+                if bs[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif pd == 0 and bd == 0 and cd == 0 and _is_ident_char(c):
+            var ks = i
+            while i < n and _is_ident_char(bs[i]):
+                i += 1
+            var prev_dot = ks > 0 and bs[ks - 1] == UInt8(ord("."))
+            if not prev_dot:
+                var kw = StringSpan(unsafe_from_utf8=bs[ks:i])
+                if kw == "if":
+                    if if_pos < 0:
+                        if_pos = ks
+                    else:
+                        if_depth += 1
+                elif kw == "else" and if_pos >= 0:
+                    if if_depth == 0:
+                        else_pos = ks
+                        break
+                    else:
+                        if_depth -= 1
+            continue
+        i += 1
+    if if_pos <= 0 or else_pos <= if_pos + 2:
         return None
-    var lp = _find_top_level_char(s, UInt8(ord("(")))
-    var rp = _find_top_level_char(s, UInt8(ord(")")))
-    if lp != 4 or rp != len(s.as_bytes()) - 1:
+    var then_e = _trim(StringSpan(unsafe_from_utf8=bs[:if_pos]))
+    var cond_e = _trim(StringSpan(unsafe_from_utf8=bs[if_pos + 2 : else_pos]))
+    var else_e = _trim(StringSpan(unsafe_from_utf8=bs[else_pos + 4 :]))
+    if (
+        then_e.byte_length() == 0
+        or cond_e.byte_length() == 0
+        or else_e.byte_length() == 0
+    ):
         return None
-    var inner = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[lp + 1 : rp]))
-    var args = _split_top_level_char(inner, UInt8(ord(",")))
-    if len(args) != 3:
-        return None
-    return Optional((_trim(args[0]), _trim(args[1]), _trim(args[2])))
+    return Optional((cond_e^, then_e^, else_e^))
+
+
+def _extract_cond_arms(raw: String) -> Optional[Tuple[String, String, String]]:
+    """Recognize `cond(c, then_expr, else_expr)` and `then_expr if c else else_expr` (`Constraints.cpp:100-122`)."""
+    var s = _strip_outer_parens(raw)
+    if _starts_with(s, "cond"):
+        var lp = _find_top_level_char(s, UInt8(ord("(")))
+        var rp = _find_top_level_char(s, UInt8(ord(")")))
+        if lp == 4 and rp == len(s.as_bytes()) - 1:
+            var inner = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[lp + 1 : rp]))
+            var args = _split_top_level_char(inner, UInt8(ord(",")))
+            if len(args) == 3:
+                return Optional((_trim(args[0]), _trim(args[1]), _trim(args[2])))
+    return _extract_ternary_arms(s)
 
 
 # upstream: Mojo/lib/MojoParser/Constraints.cpp:deShortCircuitCond
@@ -314,13 +426,12 @@ def attach_constraint_notes(
 # upstream: Mojo/lib/MojoParser/Constraints.cpp:emitConstraintInconclusive
 def emit_constraint_inconclusive_note(clause: WhereClause) -> String:
     """Build the upstream-style inconclusive note explaining what evidence is needed."""
+    var prop = clause.orig_text if clause.orig_text.byte_length() > 0 else clause.raw_text
     var note = String(
-        "constraint needs evidence for ", clause.raw_text
+        "constraint declared here needs evidence for '", prop, "'"
     )
     if clause.message.byte_length() > 0:
         note.write(": ", clause.message)
-    if _looks_like_non_builtin_call(clause.raw_text):
-        note.write(" (cannot evaluate call to non-builtin function)")
     return note^
 
 
@@ -361,35 +472,495 @@ def _assumption_texts(assumptions: List[WhereClause]) -> List[String]:
 # ===-----------------------------------------------------------------------===#
 
 
+# ===-----------------------------------------------------------------------===#
+# Conjunctive splitting, equivalence normalization & diagnostic formatting
+# ===-----------------------------------------------------------------------===#
+
+
+def _split_top_level_and_list(raw: String) -> List[String]:
+    var out = List[String]()
+    var s = _strip_outer_parens(raw)
+    # `or` and ternary `if ... else ...` bind looser than `and`, so never split across them.
+    if (
+        _find_top_level_keyword(s, "or") >= 0
+        or _find_top_level_keyword(s, "if") >= 0
+        or _find_top_level_keyword(s, "else") >= 0
+    ):
+        if s.byte_length() > 0:
+            out.append(s^)
+        return out^
+    var and_pos = _find_top_level_keyword(s, "and")
+    if and_pos >= 0:
+        var lhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[:and_pos]))
+        var rhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[and_pos + 3 :]))
+        var lparts = _split_top_level_and_list(lhs)
+        var rparts = _split_top_level_and_list(rhs)
+        for i in range(len(lparts)):
+            out.append(lparts[i])
+        for i in range(len(rparts)):
+            out.append(rparts[i])
+        return out^
+    if s.byte_length() > 0:
+        out.append(s^)
+    return out^
+
+
+def split_conjunctive_assumptions(
+    clauses: List[WhereClause],
+) -> List[WhereClause]:
+    """Expand conjunctive `a and b` assumptions into conjuncts (NEVER splits `or`!)."""
+    var out = List[WhereClause]()
+    for i in range(len(clauses)):
+        ref c = clauses[i]
+        out.append(c.copy())
+        var parts = _split_top_level_and_list(c.raw_text)
+        if len(parts) > 1:
+            for pi in range(len(parts)):
+                var pc = parse_where_clause(parts[pi])
+                pc.decl_span = c.decl_span.copy()
+                out.append(pc^)
+    return out^
+
+
+def _find_top_level_cmp_op(raw: String) -> Tuple[Int, String]:
+    """Find a top-level comparison operator (`==`, `!=`, `<=`, `>=`, `<`, `>`)."""
+    var s = _strip_outer_parens(raw)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q = c
+            i += 1
+            while i < n:
+                if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                    i += 2
+                    continue
+                if bs[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            pd += 1
+        elif c == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif c == UInt8(ord("[")):
+            bd += 1
+        elif c == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif c == UInt8(ord("{")):
+            cd += 1
+        elif c == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif pd == 0 and bd == 0 and cd == 0:
+            if i + 1 < n:
+                var c2 = bs[i + 1]
+                if c == UInt8(ord("=")) and c2 == UInt8(ord("=")):
+                    return (i, String("=="))
+                if c == UInt8(ord("!")) and c2 == UInt8(ord("=")):
+                    return (i, String("!="))
+                if c == UInt8(ord("<")) and c2 == UInt8(ord("=")):
+                    return (i, String("<="))
+                if c == UInt8(ord(">")) and c2 == UInt8(ord("=")):
+                    return (i, String(">="))
+            if c == UInt8(ord("<")):
+                return (i, String("<"))
+            if c == UInt8(ord(">")):
+                return (i, String(">"))
+        i += 1
+    return (-1, String(""))
+
+
+def _extract_identical_pair(raw: String) -> Optional[Tuple[String, String]]:
+    var s = _strip_outer_parens(raw)
+    if _starts_with(s, "Bool(") and s.endswith(")"):
+        s = _strip_outer_parens(
+            String(StringSpan(unsafe_from_utf8=s.as_bytes()[5 : s.byte_length() - 1]))
+        )
+    if _starts_with(s, "identical(") and s.endswith(")"):
+        var inner = _trim(
+            StringSpan(unsafe_from_utf8=s.as_bytes()[10 : s.byte_length() - 1])
+        )
+        var args = _split_top_level_char(inner, UInt8(ord(",")))
+        if len(args) == 2:
+            return Optional((_trim(args[0]), _trim(args[1])))
+    return None
+
+
+def _normalize_prop_for_equiv(raw: String) -> String:
+    """Canonicalize proposition text for sound assumption/goal equivalence."""
+    var s = _strip_bool_call_suffix(_strip_outer_parens(raw))
+    var id_pair = _extract_identical_pair(s)
+    if id_pair:
+        var a = id_pair.value()[0]
+        var b = id_pair.value()[1]
+        if b < a:
+            return String("eq(", b, ",", a, ")")
+        return String("eq(", a, ",", b, ")")
+    var cmp = _find_top_level_cmp_op(s)
+    if cmp[0] >= 0:
+        var lhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[: cmp[0]]))
+        var rhs = _trim(
+            StringSpan(unsafe_from_utf8=s.as_bytes()[cmp[0] + cmp[1].byte_length() :])
+        )
+        if cmp[1] == "==":
+            if rhs < lhs:
+                return String("eq(", rhs, ",", lhs, ")")
+            return String("eq(", lhs, ",", rhs, ")")
+        if cmp[1] == "!=":
+            if rhs < lhs:
+                return String("ne(", rhs, ",", lhs, ")")
+            return String("ne(", lhs, ",", rhs, ")")
+        return String(lhs, " ", cmp[1], " ", rhs)
+    if _starts_with(s, "conforms_to(") and s.endswith(")"):
+        var inner = _trim(
+            StringSpan(unsafe_from_utf8=s.as_bytes()[12 : s.byte_length() - 1])
+        )
+        var args = _split_top_level_char(inner, UInt8(ord(",")))
+        if len(args) == 2:
+            return String("conforms_to(", _trim(args[0]), ", ", _trim(args[1]), ")")
+    return s
+
+
+def _is_bare_int_lit_text(raw: String) -> Bool:
+    var s = _trim(raw)
+    var bs = s.as_bytes()
+    if len(bs) == 0:
+        return False
+    var i = 1 if (len(bs) > 1 and bs[0] == UInt8(ord("-"))) else 0
+    if i >= len(bs):
+        return False
+    while i < len(bs):
+        if bs[i] < UInt8(ord("0")) or bs[i] > UInt8(ord("9")):
+            return False
+        i += 1
+    return True
+
+
+def _is_in_str_list(items: List[String], target: String) -> Bool:
+    for i in range(len(items)):
+        if items[i] == target:
+            return True
+    return False
+
+
+def format_where_proposition_for_diag(
+    raw_prop: String,
+    type_param_names: List[String] = List[String](),
+) -> String:
+    """Format a `where` proposition to match upstream Modular's `LIT` printer.
+
+    - Wraps bare integer literals in comparisons/calls as `Int(n)`.
+    - Parenthesizes binary comparisons `(lhs op rhs)`.
+    - Formats type-parameter equality `A == B` as `Bool(identical(A, B))`.
+    - Formats conjunctions of comparison/identity predicates as `Y if X else X`
+      while preserving bare `Bool` conjunctions as `a and b`.
+    - Appends `.__bool__()` to negated `conforms_to(...)`.
+
+    # upstream: Mojo/lib/MojoParser/Constraints.cpp:64-90, 207-219
+    """
+    var s = _strip_outer_parens(raw_prop)
+    if s.byte_length() == 0:
+        return s
+
+    # Disjunction binds looser than conjunction (`a or b and c` == `a or (b and c)`).
+    var or_pos = _find_top_level_keyword(s, "or")
+    if or_pos >= 0:
+        var lhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[:or_pos]))
+        var rhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[or_pos + 2 :]))
+        return String(
+            format_where_proposition_for_diag(lhs, type_param_names),
+            " or ",
+            format_where_proposition_for_diag(rhs, type_param_names),
+        )
+
+    # Conjunction: `X and Y`
+    var and_pos = _find_top_level_keyword(s, "and")
+    if and_pos >= 0:
+        var lhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[:and_pos]))
+        var rhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[and_pos + 3 :]))
+        var fl = format_where_proposition_for_diag(lhs, type_param_names)
+        var fr = format_where_proposition_for_diag(rhs, type_param_names)
+        var lhs_is_cmp = _find_top_level_cmp_op(lhs)[0] >= 0 or _starts_with(
+            fl, "Bool(identical("
+        )
+        var rhs_is_cmp = _find_top_level_cmp_op(rhs)[0] >= 0 or _starts_with(
+            fr, "Bool(identical("
+        )
+        if lhs_is_cmp or rhs_is_cmp:
+            return String(fr, " if ", fl, " else ", fl)
+        return String(fl, " and ", fr)
+
+    # Negation: `not conforms_to(T, Tr)` -> `not conforms_to(T, Tr).__bool__()`.
+    if _starts_with(s, "not ") or _starts_with(s, "not\t"):
+        var inner = _strip_outer_parens(
+            String(StringSpan(unsafe_from_utf8=s.as_bytes()[3:]))
+        )
+        var inner_no_bool = _strip_bool_call_suffix(inner)
+        if _starts_with(inner_no_bool, "conforms_to("):
+            return String("not ", inner_no_bool, ".__bool__()")
+        return String("not ", inner)
+
+    # Comparison / type identity.
+    var cmp = _find_top_level_cmp_op(s)
+    if cmp[0] >= 0:
+        var lhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[: cmp[0]]))
+        var rhs = _trim(
+            StringSpan(unsafe_from_utf8=s.as_bytes()[cmp[0] + cmp[1].byte_length() :])
+        )
+        if cmp[1] == "==" and (
+            _is_in_str_list(type_param_names, lhs)
+            and _is_in_str_list(type_param_names, rhs)
+        ):
+            return String("Bool(identical(", lhs, ", ", rhs, "))")
+        var fl = String("Int(", lhs, ")") if _is_bare_int_lit_text(lhs) else lhs
+        var fr = String("Int(", rhs, ")") if _is_bare_int_lit_text(rhs) else rhs
+        return String("(", fl, " ", cmp[1], " ", fr, ")")
+
+    # Non-builtin call: wrap bare integer literal args as `Int(n)`.
+    if _looks_like_non_builtin_call(s):
+        var lp = _find_top_level_char(s, UInt8(ord("(")))
+        var rp = _find_top_level_char(s, UInt8(ord(")")))
+        if lp > 0 and rp == s.byte_length() - 1:
+            var head = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[:lp]))
+            var inner = _trim(
+                StringSpan(unsafe_from_utf8=s.as_bytes()[lp + 1 : rp])
+            )
+            var args = _split_top_level_char(inner, UInt8(ord(",")))
+            var out = String(head, "(")
+            for ai in range(len(args)):
+                if ai > 0:
+                    out.write(", ")
+                var a = _trim(args[ai])
+                if _is_bare_int_lit_text(a):
+                    out.write("Int(", a, ")")
+                else:
+                    out.write(a)
+            out.write(")")
+            return out^
+
+    # Normalize `conforms_to(T, A&B)` -> `conforms_to(T, A & B)`.
+    if _starts_with(s, "conforms_to(") and s.endswith(")"):
+        var inner_c = _trim(
+            StringSpan(unsafe_from_utf8=s.as_bytes()[12 : s.byte_length() - 1])
+        )
+        var cargs = _split_top_level_char(inner_c, UInt8(ord(",")))
+        if len(cargs) == 2:
+            var tr_parts = _split_trait_composition(_trim(cargs[1]))
+            var tr_fmt = String("")
+            for pi in range(len(tr_parts)):
+                if pi > 0:
+                    tr_fmt.write(" & ")
+                tr_fmt.write(_trim(tr_parts[pi]))
+            return String("conforms_to(", _trim(cargs[0]), ", ", tr_fmt, ")")
+
+    return s
+
+
+# upstream: Mojo/lib/MojoParser/InferenceState.cpp:162-223
+def is_constraint_concrete(clause: WhereClause, state: InferenceState) -> Bool:
+    """Return True if all identifiers in `clause` are concrete (or no unresolved placeholders `_`)."""
+    var s = _strip_outer_parens(clause.raw_text)
+    if s.byte_length() == 0:
+        return False
+    if s == "True" or s == "False":
+        return True
+    # Check for standalone `_` placeholder hole.
+    var bs = s.as_bytes()
+    var i = 0
+    while i < len(bs):
+        if _is_ident_char(bs[i]):
+            var st = i
+            while i < len(bs) and _is_ident_char(bs[i]):
+                i += 1
+            if i - st == 1 and bs[st] == UInt8(ord("_")):
+                return False
+            continue
+        i += 1
+    _ = state
+    return True
+
+
+def _is_known_distinct_concrete_atom(s: String) -> Bool:
+    if (
+        s == "Int"
+        or s == "Bool"
+        or s == "String"
+        or s == "StaticString"
+        or s == "Float16"
+        or s == "Float32"
+        or s == "Float64"
+        or s == "BFloat16"
+        or s == "UInt"
+        or s == "UInt8"
+        or s == "UInt16"
+        or s == "UInt32"
+        or s == "UInt64"
+        or s == "Int8"
+        or s == "Int16"
+        or s == "Int32"
+        or s == "Int64"
+        or s == "NoneType"
+        or s == "True"
+        or s == "False"
+    ):
+        return True
+    return _is_bare_int_lit_text(s)
+
+
+def _uf_find(mut parent: List[Int], x: Int) -> Int:
+    var r = x
+    while parent[r] != r:
+        r = parent[r]
+    var c = x
+    while parent[c] != r:
+        var nxt = parent[c]
+        parent[c] = r
+        c = nxt
+    return r
+
+
+def _uf_index_of(mut nodes: List[String], mut parent: List[Int], name: String) -> Int:
+    for i in range(len(nodes)):
+        if nodes[i] == name:
+            return i
+    var idx = len(nodes)
+    nodes.append(name)
+    parent.append(idx)
+    return idx
+
+
 def _is_proposition_implied(
     prop_text: String, assumptions: List[WhereClause]
 ) -> Optional[ConformanceResult]:
-    var p = _strip_outer_parens(prop_text)
-    for i in range(len(assumptions)):
-        var a = _strip_outer_parens(assumptions[i].raw_text)
-        if a == p:
-            return Optional(ConformanceResult.conforms())
-        if _starts_with(a, "not ") or _starts_with(a, "not\t"):
-            var inner = _strip_outer_parens(
-                String(StringSpan(unsafe_from_utf8=a.as_bytes()[3:]))
-            )
-            if inner == p:
-                return Optional(
-                    ConformanceResult.does_not_conform(
-                        String("constraint '", p, "' contradicted by '", a, "'")
-                    )
-                )
-        if _starts_with(p, "not ") or _starts_with(p, "not\t"):
-            var inner_p = _strip_outer_parens(
+    var expanded = split_conjunctive_assumptions(assumptions)
+    # Build equivalence classes over positive `eq(a, b)` assumptions (transitivity + ex-falso).
+    var uf_nodes = List[String]()
+    var uf_parent = List[Int]()
+    for i in range(len(expanded)):
+        var ae = _normalize_prop_for_equiv(expanded[i].raw_text)
+        if _starts_with(ae, "eq(") and ae.endswith(")"):
+            var inner = String(StringSpan(unsafe_from_utf8=ae.as_bytes()[3 : ae.byte_length() - 1]))
+            var comma = _find_top_level_char(inner, UInt8(ord(",")))
+            if comma > 0:
+                var lhs = _trim(StringSpan(unsafe_from_utf8=inner.as_bytes()[:comma]))
+                var rhs = _trim(StringSpan(unsafe_from_utf8=inner.as_bytes()[comma + 1 :]))
+                var li = _uf_index_of(uf_nodes, uf_parent, lhs)
+                var ri = _uf_index_of(uf_nodes, uf_parent, rhs)
+                var rl = _uf_find(uf_parent, li)
+                var rr = _uf_find(uf_parent, ri)
+                if rl != rr:
+                    uf_parent[rr] = rl
+    # Ex-falso: two distinct concrete builtin types or int literals in one class => unsat.
+    for i in range(len(uf_nodes)):
+        if not _is_known_distinct_concrete_atom(uf_nodes[i]):
+            continue
+        var ri = _uf_find(uf_parent, i)
+        for j in range(i + 1, len(uf_nodes)):
+            if not _is_known_distinct_concrete_atom(uf_nodes[j]):
+                continue
+            if uf_nodes[i] != uf_nodes[j] and _uf_find(uf_parent, j) == ri:
+                return Optional(ConformanceResult.conforms())
+
+    var p = _strip_bool_call_suffix(_strip_outer_parens(prop_text))
+    var p_norm = _normalize_prop_for_equiv(p)
+    # Transitive equality goal `eq(a, b)`.
+    if _starts_with(p_norm, "eq(") and p_norm.endswith(")"):
+        var inner_p = String(StringSpan(unsafe_from_utf8=p_norm.as_bytes()[3 : p_norm.byte_length() - 1]))
+        var cp = _find_top_level_char(inner_p, UInt8(ord(",")))
+        if cp > 0:
+            var pl = _trim(StringSpan(unsafe_from_utf8=inner_p.as_bytes()[:cp]))
+            var pr = _trim(StringSpan(unsafe_from_utf8=inner_p.as_bytes()[cp + 1 :]))
+            var pli = -1
+            var pri = -1
+            for ni in range(len(uf_nodes)):
+                if uf_nodes[ni] == pl:
+                    pli = ni
+                if uf_nodes[ni] == pr:
+                    pri = ni
+            if pli >= 0 and pri >= 0 and _uf_find(uf_parent, pli) == _uf_find(uf_parent, pri):
+                return Optional(ConformanceResult.conforms())
+
+    var p_is_neg = _starts_with(p, "not ") or _starts_with(p, "not\t")
+    var p_inner = (
+        _strip_bool_call_suffix(
+            _strip_outer_parens(
                 String(StringSpan(unsafe_from_utf8=p.as_bytes()[3:]))
             )
-            if a == inner_p:
+        )
+        if p_is_neg
+        else String("")
+    )
+    var p_inner_norm = _normalize_prop_for_equiv(p_inner) if p_is_neg else String("")
+    for i in range(len(expanded)):
+        var a = _strip_bool_call_suffix(_strip_outer_parens(expanded[i].raw_text))
+        var a_norm = _normalize_prop_for_equiv(a)
+        if a == p or a_norm == p_norm:
+            return Optional(ConformanceResult.conforms())
+        var a_is_neg = _starts_with(a, "not ") or _starts_with(a, "not\t")
+        if a_is_neg:
+            var a_inner = _strip_bool_call_suffix(
+                _strip_outer_parens(
+                    String(StringSpan(unsafe_from_utf8=a.as_bytes()[3:]))
+                )
+            )
+            var a_inner_norm = _normalize_prop_for_equiv(a_inner)
+            if p_is_neg and (a_inner == p_inner or a_inner_norm == p_inner_norm):
+                return Optional(ConformanceResult.conforms())
+            if a_inner == p or a_inner_norm == p_norm:
                 return Optional(
                     ConformanceResult.does_not_conform(
                         String("constraint '", p, "' contradicted by '", a, "'")
                     )
                 )
+            # `not (a == b)` implies `a != b`
+            if _starts_with(a_inner_norm, "eq(") and _starts_with(p_norm, "ne("):
+                if StringSpan(unsafe_from_utf8=a_inner_norm.as_bytes()[3:]) == StringSpan(unsafe_from_utf8=p_norm.as_bytes()[3:]):
+                    return Optional(ConformanceResult.conforms())
+        if p_is_neg:
+            if a == p_inner or a_norm == p_inner_norm:
+                return Optional(
+                    ConformanceResult.does_not_conform(
+                        String("constraint '", p, "' contradicted by '", a, "'")
+                    )
+                )
+            if _starts_with(a_norm, "ne(") and _starts_with(p_inner_norm, "eq("):
+                if StringSpan(unsafe_from_utf8=a_norm.as_bytes()[3:]) == StringSpan(unsafe_from_utf8=p_inner_norm.as_bytes()[3:]):
+                    return Optional(ConformanceResult.conforms())
+        # `a != b` contradicts `a == b` and vice versa
+        if (
+            _starts_with(a_norm, "ne(") and _starts_with(p_norm, "eq(")
+            and StringSpan(unsafe_from_utf8=a_norm.as_bytes()[3:]) == StringSpan(unsafe_from_utf8=p_norm.as_bytes()[3:])
+        ) or (
+            _starts_with(a_norm, "eq(") and _starts_with(p_norm, "ne(")
+            and StringSpan(unsafe_from_utf8=a_norm.as_bytes()[3:]) == StringSpan(unsafe_from_utf8=p_norm.as_bytes()[3:])
+        ):
+            return Optional(
+                ConformanceResult.does_not_conform(
+                    String("constraint '", p, "' contradicted by '", a, "'")
+                )
+            )
     return None
+
+
+# upstream: Mojo/lib/MojoParser/Constraints.cpp:proveConstraint
+def is_implication_proven(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    state: InferenceState,
+    ancestor: WhereClause,
+    derived: WhereClause,
+) -> Bool:
+    """Return True iff assumption `derived` proves constraint `ancestor` (never splits `or`)."""
+    var assumptions = List[WhereClause]()
+    assumptions.append(derived.copy())
+    var res = check_where_clause(ctx, state, ancestor, scope, assumptions)
+    return res.is_conforms()
 
 
 # upstream: Mojo/lib/MojoParser/Constraints.cpp:proveConstraint
@@ -402,7 +973,9 @@ def _prove_proposition(
     assumptions: List[WhereClause],
     mut visited: List[String],
 ) -> ConformanceResult:
-    var s = _strip_outer_parens(de_short_circuit_cond(raw_prop))
+    var s = _strip_bool_call_suffix(
+        _strip_outer_parens(de_short_circuit_cond(raw_prop))
+    )
     if s.byte_length() == 0 or s == "True":
         return ConformanceResult.conforms()
     if s == "False":
@@ -411,7 +984,7 @@ def _prove_proposition(
         )
         return ConformanceResult.does_not_conform(msg)
 
-    # 1. Direct implication / contradiction from scope assumptions.
+    # 1. Direct implication / contradiction from (conjunction-expanded) scope assumptions.
     var implied = _is_proposition_implied(s, assumptions)
     if implied:
         var r = implied.value().copy()
@@ -419,7 +992,7 @@ def _prove_proposition(
             return ConformanceResult.does_not_conform(message).with_note(r.reason)
         return r^
 
-    # 2. Conditional arm selection (`Constraints.cpp:131-137`).
+    # 2. Conditional arm selection (`Constraints.cpp:131-137`, incl. Pythonic ternary).
     var cond_arms = _extract_cond_arms(s)
     if cond_arms:
         var arms = cond_arms.value()
@@ -478,7 +1051,11 @@ def _prove_proposition(
 
     # 5. Logical negation `not <expr>`.
     if _starts_with(s, "not ") or _starts_with(s, "not\t"):
-        var inner = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[3:]))
+        var inner = _strip_bool_call_suffix(
+            _strip_outer_parens(
+                String(StringSpan(unsafe_from_utf8=s.as_bytes()[3:]))
+            )
+        )
         var ir = _prove_proposition(
             ctx, scope, state, inner, "", assumptions, visited
         )
@@ -491,15 +1068,23 @@ def _prove_proposition(
             return ConformanceResult.conforms()
         return ir^
 
-    # 6. `conforms_to(T, Trait)`.
+    # 6. `conforms_to(T, Trait)` (decomposes `A & B` compositions).
     var parsed = parse_where_clause(s, message)
     if parsed.is_conforms_to:
-        var atexts = _assumption_texts(assumptions)
+        var expanded = split_conjunctive_assumptions(assumptions)
+        var atexts = _assumption_texts(expanded)
         var subj = _substitute_param_name(ctx, state, parsed.subject_name)
         var tr = _substitute_param_name(ctx, state, parsed.trait_name)
-        var cr = _conforms_by_name_impl(
-            ctx, scope, subj, tr, state, atexts, visited
-        )
+        var tr_parts = _split_trait_composition(tr)
+        var cr = ConformanceResult.conforms()
+        for pi in range(len(tr_parts)):
+            var part_r = _conforms_by_name_impl(
+                ctx, scope, subj, _trim(tr_parts[pi]), state, atexts, visited
+            )
+            if part_r.is_does_not_conform():
+                cr = part_r^
+                break
+            cr = cr.conjoin(part_r)
         if cr.is_does_not_conform() and message.byte_length() > 0:
             return ConformanceResult.does_not_conform(message).with_note(cr.reason)
         if cr.is_indeterminate() and message.byte_length() > 0:
@@ -536,6 +1121,16 @@ def _prove_proposition(
             "constraint '", s, "' evaluated to False"
         )
         return ConformanceResult.does_not_conform(msg)
+
+    # Reflexive `.equals[...]` predicate (e.g. `ImmStaticOrigin.equals[ImmStaticOrigin]`).
+    var eq_pos = s.find(".equals[")
+    if eq_pos and eq_pos.value() > 0 and s.endswith("]"):
+        var eq_lhs = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[: eq_pos.value()]))
+        var eq_rhs = _trim(
+            StringSpan(unsafe_from_utf8=s.as_bytes()[eq_pos.value() + 8 : s.byte_length() - 1])
+        )
+        if eq_lhs.byte_length() > 0 and eq_lhs == eq_rhs:
+            return ConformanceResult.conforms()
 
     # Never silently pass or fail unknown symbolic parameters.
     return ConformanceResult.indeterminate(

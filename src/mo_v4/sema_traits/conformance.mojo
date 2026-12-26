@@ -41,6 +41,7 @@ from mo_v4.query_db import (
     QueryKey,
     QueryPayload,
 )
+from mo_v4.sig import parse_where_constraint_text
 from mo_v4.resolve import (
     ModuleScope,
     ResolverContext,
@@ -923,26 +924,31 @@ def _parse_single_conformance_entry(
     if s.byte_length() == 0:
         return out^
 
-    # Extract trailing `else "..."` / `else ("..."\n"...")` message first.
+    # Extract trailing `where <cond>` (supporting both `(cond, "msg")` and `else "msg"`).
+    var cond = String("")
     var else_msg = String("")
     var has_else_msg = False
-    var else_pos = _find_top_level_keyword(s, "else")
-    if else_pos >= 0:
-        var sb = s.as_bytes()
-        var msg_raw = _trim(StringSpan(unsafe_from_utf8=sb[else_pos + 4 :]))
-        else_msg = _unquote_string_literal(msg_raw)
-        has_else_msg = True
-        var _t2 = _trim(StringSpan(unsafe_from_utf8=sb[:else_pos]))
-        s = _t2^
-
-    # Extract trailing `where <cond>`.
-    var cond = String("")
     var where_pos = _find_top_level_keyword(s, "where")
     if where_pos >= 0:
         var sb = s.as_bytes()
-        cond = _trim(StringSpan(unsafe_from_utf8=sb[where_pos + 5 :]))
+        var raw_where = _trim(StringSpan(unsafe_from_utf8=sb[where_pos + 5 :]))
+        var pw = parse_where_constraint_text(raw_where)
+        cond = _trim(pw.cond_text)
+        if pw.has_message:
+            else_msg = pw.message
+            has_else_msg = True
         var _t3 = _trim(StringSpan(unsafe_from_utf8=sb[:where_pos]))
         s = _t3^
+    else:
+        # Extract trailing `else "..."` / `else ("..."\n"...")` message on `not Trait else "..."`.
+        var else_pos = _find_top_level_keyword(s, "else")
+        if else_pos >= 0:
+            var sb = s.as_bytes()
+            var msg_raw = _trim(StringSpan(unsafe_from_utf8=sb[else_pos + 4 :]))
+            else_msg = _unquote_string_literal(msg_raw)
+            has_else_msg = True
+            var _t2 = _trim(StringSpan(unsafe_from_utf8=sb[:else_pos]))
+            s = _t2^
 
     # Detect leading `not <Trait>`.
     var is_neg = False
@@ -1130,15 +1136,10 @@ def _extract_header_where(raw_hdr: String, mut info: ParsedNominalInfo):
     var wpos = _find_top_level_keyword(s, "where")
     if wpos < 0:
         return
-    var tail = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[wpos + 5 :]))
-    var msg = String("")
-    var epos = _find_top_level_keyword(tail, "else")
-    if epos >= 0:
-        msg = _unquote_string_literal(
-            String(StringSpan(unsafe_from_utf8=tail.as_bytes()[epos + 4 :]))
-        )
-        var _t17 = _trim(StringSpan(unsafe_from_utf8=tail.as_bytes()[:epos]))
-        tail = _t17^
+    var raw_tail = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[wpos + 5 :]))
+    var pw = parse_where_constraint_text(raw_tail)
+    var tail = _trim(pw.cond_text)
+    var msg = pw.message
     if tail.byte_length() > 0:
         info.header_where_clauses.append(tail^)
         info.header_where_messages.append(msg^)
@@ -2112,6 +2113,74 @@ def _find_top_level_op(raw: String, op: StaticString) -> Int:
     return -1
 
 
+# upstream: Mojo/stdlib/std/memory/address_space.mojo:45-69, 114-129
+def _as_disc_for_cmp(raw: String) -> Int:
+    var t = _strip_outer_parens(raw)
+    if (
+        t == "0"
+        or t == "AddressSpace(0)"
+        or t == ".generic"
+        or t == "AddressSpace.generic"
+        or t == "AddressSpace.GENERIC"
+        or t == ".GENERIC"
+    ):
+        return 0
+    if (
+        t == "1"
+        or t == "AddressSpace(1)"
+        or t == ".global"
+        or t == "AddressSpace.global"
+        or t == "AddressSpace.GLOBAL"
+        or t == ".GLOBAL"
+        or t == "AddressSpace.`global`"
+    ):
+        return 1
+    if (
+        t == "3"
+        or t == "AddressSpace(3)"
+        or t == ".shared"
+        or t == "AddressSpace.shared"
+        or t == "AddressSpace.SHARED"
+        or t == ".SHARED"
+    ):
+        return 2
+    if (
+        t == "4"
+        or t == "AddressSpace(4)"
+        or t == ".constant"
+        or t == "AddressSpace.constant"
+        or t == "AddressSpace.CONSTANT"
+        or t == ".CONSTANT"
+    ):
+        return 3
+    if (
+        t == "5"
+        or t == "AddressSpace(5)"
+        or t == ".local"
+        or t == "AddressSpace.local"
+        or t == "AddressSpace.LOCAL"
+        or t == ".LOCAL"
+    ):
+        return 4
+    if (
+        t == "7"
+        or t == "AddressSpace(7)"
+        or t == ".shared_cluster"
+        or t == "AddressSpace.shared_cluster"
+        or t == "AddressSpace.SHARED_CLUSTER"
+    ):
+        return 5
+    if (
+        t == "8"
+        or t == "AddressSpace(8)"
+        or t == ".buffer_resource"
+        or t == "AddressSpace.buffer_resource"
+        or t == "AddressSpace.BUFFER_RESOURCE"
+    ):
+        return 6
+    return -1
+
+
 def _eval_simple_comparison(
     ctx: ResolverContext,
     state: InferenceState,
@@ -2170,6 +2239,19 @@ def _eval_simple_comparison(
                 "constraint '", lhs, " ", op, " ", rhs, "' evaluated to False"
             )
             return Optional(ConformanceResult.does_not_conform(msg))
+        if op == "==" and lhs == rhs and lhs.byte_length() > 0:
+            return Optional(ConformanceResult.conforms())
+        if op == "==" or op == "!=":
+            var as_l = _as_disc_for_cmp(lhs)
+            var as_r = _as_disc_for_cmp(rhs)
+            if as_l >= 0 and as_r >= 0:
+                var ok = (as_l == as_r) if op == "==" else (as_l != as_r)
+                if ok:
+                    return Optional(ConformanceResult.conforms())
+                var msg = else_msg if else_msg.byte_length() > 0 else String(
+                    "constraint '", lhs, " ", op, " ", rhs, "' evaluated to False"
+                )
+                return Optional(ConformanceResult.does_not_conform(msg))
         # Symbolic comparison cannot be folded statically -> INDETERMINATE.
         return Optional(
             ConformanceResult.indeterminate(
@@ -2497,6 +2579,23 @@ def _conforms_by_name_impl(
             return ConformanceResult.does_not_conform(
                 String("'", t_str, "' violates negated assumption for '", tr_leaf, "'")
             )
+        # Support trait-hierarchy upcast from assumed `conforms_to(T, Derived)` to `Base`.
+        # Ensure the matching `)` closes the entire assumption (reject trailing `or ...`, `== False`, `!= True`, ternaries).
+        if _starts_with(a, "conforms_to("):
+            var alp = _find_top_level_char(a, UInt8(ord("(")))
+            var arp = _find_top_level_char(a, UInt8(ord(")")))
+            if alp == 11 and arp == len(a.as_bytes()) - 1 and arp > alp:
+                var abody = _trim(
+                    StringSpan(unsafe_from_utf8=a.as_bytes()[alp + 1 : arp])
+                )
+                var aargs = _split_top_level_char(abody, UInt8(ord(",")))
+                if len(aargs) == 2 and _trim(aargs[0]) == t_str:
+                    var ap_parts = _split_trait_composition(_trim(aargs[1]))
+                    for api in range(len(ap_parts)):
+                        var atr = _trim(ap_parts[api])
+                        if atr == tr_str or atr == tr_leaf or is_subtrait_by_name(ctx, scope, atr, tr_str):
+                            _ = visited.pop()
+                            return ConformanceResult.conforms()
 
     # Existential `Some[TraitExpr]` on subject side (`Traits.cpp:1209-1228`).
     if _is_existential_some(t_str):

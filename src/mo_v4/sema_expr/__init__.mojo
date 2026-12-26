@@ -216,3 +216,13 @@ from mo_v4.sema_expr.typed_body import (
     TypedBody,
     TypedExprInfo,
 )
+from mo_v4.sema_expr.where_checks import (
+    check_specialized_where_clauses,
+    collect_type_param_names_from_sig,
+    expand_bool_alias_in_prop,
+    is_addr_space_default_under_assumptions,
+    is_type_trivially_copyable_under_assumptions,
+    parse_ref_param_addr_space_arg,
+    validate_conformance_list_where_messages,
+    validate_where_header_messages,
+)

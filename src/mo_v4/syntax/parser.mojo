@@ -266,8 +266,8 @@ def _starts_with_kw(
 
 def _scan_header_line_tail(
     bytes: Span[UInt8, _], start: Int, end: Int
-) -> Tuple[Bool, Bool, Bool, UInt8]:
-    """Scan a logical header line returning `(has_block_colon, has_inline_suite, has_d0_eq, last_sig_byte)`."""
+) -> Tuple[Bool, Bool, Bool, UInt8, Bool]:
+    """Scan a logical header line returning `(has_block_colon, has_inline_suite, has_d0_eq, last_sig_byte, ends_with_arrow)`."""
     var p = start
     var depth = 0
     var in_quote: UInt8 = 0
@@ -275,6 +275,7 @@ def _scan_header_line_tail(
     var saw_d0_colon = False
     var saw_tok_after_colon = False
     var has_d0_eq = False
+    var prev_sig: UInt8 = 0
     var last_sig: UInt8 = 0
     while p < end:
         var b = bytes[p]
@@ -314,12 +315,14 @@ def _scan_header_line_tail(
             else:
                 triple = False
                 p += 1
+            prev_sig = last_sig
             last_sig = b
             if saw_d0_colon:
                 saw_tok_after_colon = True
             continue
         if b == UInt8(ord("(")) or b == UInt8(ord("[")) or b == UInt8(ord("{")):
             depth += 1
+            prev_sig = last_sig
             last_sig = b
             if saw_d0_colon:
                 saw_tok_after_colon = True
@@ -328,6 +331,7 @@ def _scan_header_line_tail(
         if b == UInt8(ord(")")) or b == UInt8(ord("]")) or b == UInt8(ord("}")):
             if depth > 0:
                 depth -= 1
+            prev_sig = last_sig
             last_sig = b
             if saw_d0_colon:
                 saw_tok_after_colon = True
@@ -335,6 +339,7 @@ def _scan_header_line_tail(
             continue
         if depth == 0 and b == UInt8(ord(":")):
             if p + 1 < end and bytes[p + 1] == UInt8(ord("=")):
+                prev_sig = b
                 last_sig = UInt8(ord("="))
                 if saw_d0_colon:
                     saw_tok_after_colon = True
@@ -342,6 +347,7 @@ def _scan_header_line_tail(
                 continue
             if not saw_d0_colon:
                 saw_d0_colon = True
+                prev_sig = last_sig
                 last_sig = b
                 p += 1
                 continue
@@ -355,6 +361,7 @@ def _scan_header_line_tail(
             var next_eq = p + 1 < end and bytes[p + 1] == UInt8(ord("="))
             if not prev_cmp and not next_eq:
                 has_d0_eq = True
+        prev_sig = last_sig
         last_sig = b
         if saw_d0_colon:
             saw_tok_after_colon = True
@@ -363,7 +370,10 @@ def _scan_header_line_tail(
         saw_d0_colon and not saw_tok_after_colon and last_sig == UInt8(ord(":"))
     )
     var has_inline_suite = saw_d0_colon and saw_tok_after_colon
-    return (has_block_colon, has_inline_suite, has_d0_eq, last_sig)
+    var ends_with_arrow = (
+        prev_sig == UInt8(ord("-")) and last_sig == UInt8(ord(">"))
+    )
+    return (has_block_colon, has_inline_suite, has_d0_eq, last_sig, ends_with_arrow)
 
 
 def _is_decl_header_continuation(
@@ -375,6 +385,7 @@ def _is_decl_header_continuation(
     hdr_kind: UInt8,
     last_sig_byte: UInt8,
     has_d0_eq: Bool,
+    prev_ends_arrow: Bool = False,
 ) -> Bool:
     var p = _line_first_code_pos(bytes, nxt_start, nxt_end)
     if p >= nxt_end:
@@ -386,6 +397,8 @@ def _is_decl_header_continuation(
     if _starts_with_kw(bytes, p, nxt_end, "where"):
         return True
     if nxt_indent > hdr_indent:
+        if prev_ends_arrow:
+            return True
         if (
             bytes[p] == UInt8(ord("("))
             and last_sig_byte == UInt8(ord("]"))
@@ -450,6 +463,7 @@ def _structure_header_tokens(
     mut diags: List[SyntaxDiagnostic],
     structure_inline_fn_body: Bool = False,
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+    suppress_missing_colon: Bool = False,
 ):
     """Wrap decl header `[...]`/`(...)` into `PARAM_LIST` with missing-delim/colon recovery."""
     var i = start_idx
@@ -580,25 +594,37 @@ def _structure_header_tokens(
         i += 1
 
     # Missing colon recovery on declarations requiring `:`.
+    # upstream: Mojo/lib/MojoParser/DeclResolution.cpp:2513
     if (
         _is_decl_with_param_lists(hdr_kind)
         and not has_colon_or_inline
+        and not suppress_missing_colon
     ):
         var miss_col = arena.intern_empty_token(
             SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
         )
-        # Insert missing colon right before trailing newline/ws/comment if present.
+        # Insert missing colon right before trailing newline/ws/comment if present,
+        # and anchor the diagnostic before trailing newline so it stays on the header line.
         var insert_pos = len(out)
+        var diag_off = off
+        var diag_line = line
         while insert_pos > 0 and arena.child_kind(out[insert_pos - 1]).is_trivia():
             insert_pos -= 1
+            diag_off -= arena.child_text_len(out[insert_pos])
+            diag_line -= arena.child_nl_count(out[insert_pos])
         out.insert(insert_pos, miss_col)
+        var miss_msg = (
+            String("expected ':' in function definition")
+            if hdr_kind == HDR_DECL_FUNC
+            else String("expected ':' after declaration header")
+        )
         diags.append(
             SyntaxDiagnostic(
                 "E-PARSE-EXPECTED-COLON",
-                "expected ':' after declaration header",
-                off,
-                off,
-                line,
+                miss_msg,
+                diag_off,
+                diag_off,
+                diag_line,
                 0,
             )
         )
@@ -966,6 +992,7 @@ def _build_header_node(
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+    suppress_missing_colon: Bool = False,
 ) -> GreenHandle:
     var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
     var kids = List[GreenHandle]()
@@ -1007,6 +1034,7 @@ def _build_header_node(
             diags,
             structure_inline_fn_body=(mode == PARSE_FULL and hdr_kind == HDR_DECL_FUNC),
             max_expr_nesting_depth=eff_max,
+            suppress_missing_colon=suppress_missing_colon,
         )
     elif mode == PARSE_FULL and hdr_kind != HDR_IMPORT:
         var expr_too_deep = False
@@ -1468,6 +1496,7 @@ def _parse_block_contents(
     mode: UInt8,
     mut diags: List[SyntaxDiagnostic],
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
+    parent_hdr_kind: UInt8 = HDR_NONE,
 ) -> GreenHandle:
     var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
     var children = List[GreenHandle]()
@@ -1576,6 +1605,7 @@ def _parse_block_contents(
                 var tail = _scan_header_line_tail(bytes, cur.start, hdr_end)
                 var has_d0_eq = tail[2]
                 var last_sig = tail[3]
+                var prev_ends_arrow = tail[4]
                 var cont_pos = hdr_end
                 var cont_flags = hdr_flags
                 var saw_cont = False
@@ -1611,6 +1641,7 @@ def _parse_block_contents(
                             eff_hdr_kind,
                             last_sig,
                             has_d0_eq,
+                            prev_ends_arrow,
                         ):
                             pending_flags |= nxt.flags
                             hdr_end = nxt.end
@@ -1627,12 +1658,79 @@ def _parse_block_contents(
                                 has_d0_eq = True
                             if nt[3] != 0:
                                 last_sig = nt[3]
+                            prev_ends_arrow = nt[4]
                             matched = True
                         break
                     if not matched:
                         break
                 if saw_cont:
                     hdr_flags = cont_flags
+
+            # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:6005-6015
+            var suppress_missing_colon = False
+            if parent_hdr_kind == HDR_DECL_TRAIT and (
+                eff_hdr_kind == HDR_DECL_STRUCT
+                or eff_hdr_kind == HDR_DECL_ENUM
+                or eff_hdr_kind == HDR_DECL_UNION
+            ):
+                var n_kind_str = (
+                    String("union")
+                    if eff_hdr_kind == HDR_DECL_UNION
+                    else (
+                        String("enum")
+                        if eff_hdr_kind == HDR_DECL_ENUM
+                        else String("struct")
+                    )
+                )
+                var kw_pos = _line_first_code_pos(bytes, cur.start, cur.end)
+                diags.append(
+                    SyntaxDiagnostic(
+                        "E-PARSE-NESTED-IN-TRAIT",
+                        String("nested ", n_kind_str, " in a trait not supported here"),
+                        UInt32(kw_pos),
+                        UInt32(kw_pos + n_kind_str.byte_length()),
+                        0,
+                        0,
+                    )
+                )
+                suppress_missing_colon = True
+
+            # upstream: Mojo/lib/MojoParser/ParserExprs.cpp:716
+            # Diagnose stray `else <expr>:` (e.g. dedented `else "":` after `where`).
+            if eff_hdr_kind == HDR_COMPOUND:
+                var ep = _line_first_code_pos(bytes, cur.start, cur.end)
+                if _starts_with_kw(bytes, ep, cur.end, "else"):
+                    var ap = ep + 4
+                    while ap < cur.end:
+                        var ab = bytes[ap]
+                        if (
+                            ab == UInt8(ord(" "))
+                            or ab == UInt8(ord("\t"))
+                            or ab == UInt8(ord("\r"))
+                            or ab == UInt8(ord("\n"))
+                        ):
+                            ap += 1
+                            continue
+                        if ab == UInt8(ord("#")):
+                            while (
+                                ap < cur.end
+                                and bytes[ap] != UInt8(ord("\n"))
+                                and bytes[ap] != UInt8(ord("\r"))
+                            ):
+                                ap += 1
+                            continue
+                        break
+                    if ap < cur.end and bytes[ap] != UInt8(ord(":")):
+                        diags.append(
+                            SyntaxDiagnostic(
+                                "E-PARSE-UNEXPECTED-TOKEN",
+                                "unexpected token in expression",
+                                UInt32(ep),
+                                UInt32(ep + 4),
+                                0,
+                                0,
+                            )
+                        )
 
             var node_kind = _hdr_to_node_kind(eff_hdr_kind)
             var item_kids = List[GreenHandle]()
@@ -1650,6 +1748,7 @@ def _parse_block_contents(
                     mode,
                     diags,
                     eff_max,
+                    suppress_missing_colon,
                 )
             )
             pos = hdr_end
@@ -1694,6 +1793,7 @@ def _parse_block_contents(
                                 mode,
                                 diags,
                                 eff_max,
+                                eff_hdr_kind,
                             )
                             item_kids.append(blk)
                             pos = body_end

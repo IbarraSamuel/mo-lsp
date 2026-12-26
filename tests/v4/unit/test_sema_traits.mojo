@@ -500,7 +500,12 @@ def test_where_clauses_constraints_and_symbolic_indeterminate() raises:
     var r_call = check_where_clause(ctx, st, "is_valid(T)", sc)
     assert_true(r_call.is_indeterminate())
     assert_equal(r_call.indeterminate_reason, IndeterminateReason.UNSUPPORTED_OP)
-    assert_true(_contains(emit_constraint_inconclusive_note(parse_where_clause("is_valid(T)")), "non-builtin"))
+    assert_true(
+        _contains(
+            emit_constraint_inconclusive_note(parse_where_clause("is_valid(T)")),
+            "constraint declared here needs evidence for 'is_valid(T)'",
+        )
+    )
 
     # Assumption proving & branch assumption.
     var assumes = List[WhereClause]()

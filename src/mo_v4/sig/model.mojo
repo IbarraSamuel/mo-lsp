@@ -448,7 +448,7 @@ struct FieldSig(Copyable, Movable):
 
 # upstream: Mojo/lib/MojoParser/Signatures.h:ParsedConstraint
 struct WhereClauseSig(Copyable, Movable):
-    """Trailing `where` constraint clause with optional `else "message"`."""
+    """Trailing `where` constraint clause with optional `else "message"` or `(cond, "message")`."""
 
     var text: String
     var message: String
@@ -457,6 +457,8 @@ struct WhereClauseSig(Copyable, Movable):
     var trait_name: String
     var span_start: UInt32
     var span_end: UInt32
+    var has_message: Bool
+    var orig_text: String
 
     def __init__(
         out self,
@@ -467,6 +469,8 @@ struct WhereClauseSig(Copyable, Movable):
         trait_name: String = "",
         span_start: UInt32 = UInt32(0),
         span_end: UInt32 = UInt32(0),
+        has_message: Bool = False,
+        orig_text: String = "",
     ):
         self.text = text
         self.message = message
@@ -475,6 +479,8 @@ struct WhereClauseSig(Copyable, Movable):
         self.trait_name = trait_name
         self.span_start = span_start
         self.span_end = span_end
+        self.has_message = has_message or message.byte_length() > 0
+        self.orig_text = orig_text if orig_text.byte_length() > 0 else text
 
     def __init__(out self, *, copy: Self):
         self.text = copy.text
@@ -484,6 +490,8 @@ struct WhereClauseSig(Copyable, Movable):
         self.trait_name = copy.trait_name
         self.span_start = copy.span_start
         self.span_end = copy.span_end
+        self.has_message = copy.has_message
+        self.orig_text = copy.orig_text
 
 
 # upstream: Mojo/lib/MojoParser/Signatures.h:ParsedOriginAccess

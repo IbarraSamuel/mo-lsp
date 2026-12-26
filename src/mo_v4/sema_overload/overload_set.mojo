@@ -36,7 +36,7 @@ from mo_v4.core_ir import (
     ParamExprId,
     ParamExprStore,
 )
-from mo_v4.resolve import ResolverContext
+from mo_v4.resolve import ModuleScope, ResolverContext, ScopeKind
 from mo_v4.sema_infer import (
     InferenceState,
     MatchOutcome,
@@ -52,6 +52,7 @@ from mo_v4.sema_traits import (
     TraitBound,
     WhereClause,
     check_where_clause,
+    format_where_proposition_for_diag,
     satisfies_trait_bound,
 )
 from mo_v4.sig import DeclSignature, ParamSig, PassingKind, VariadicKind
@@ -114,6 +115,10 @@ struct OverloadCandidate(Copyable, Movable):
     var param_sym_ids: List[SymId]
     var implicit_convertible_from: List[TypeId]
     var arg_implicit_from: List[Tuple[Int, TypeId]]
+    var decl_span: TextSpan
+    # Extra convention penalty for stripped `self` (e.g. +2 for copying out of a
+    # non-default address space, `ParamInf.cpp:1769-1774`).
+    var extra_convention_penalty: Int
 
     def __init__(
         out self,
@@ -129,6 +134,8 @@ struct OverloadCandidate(Copyable, Movable):
         param_sym_ids: List[SymId] = List[SymId](),
         implicit_convertible_from: List[TypeId] = List[TypeId](),
         arg_implicit_from: List[Tuple[Int, TypeId]] = List[Tuple[Int, TypeId]](),
+        decl_span: TextSpan = TextSpan(),
+        extra_convention_penalty: Int = 0,
     ):
         var eff_decl = decl_id if decl_id.is_valid() else signature.decl_id
         self.decl_id = eff_decl
@@ -142,6 +149,8 @@ struct OverloadCandidate(Copyable, Movable):
         self.param_sym_ids = param_sym_ids.copy()
         self.implicit_convertible_from = implicit_convertible_from.copy()
         self.arg_implicit_from = arg_implicit_from.copy()
+        self.decl_span = decl_span.copy()
+        self.extra_convention_penalty = extra_convention_penalty
         self.signature = signature^
 
     def __init__(out self, *, copy: Self):
@@ -157,6 +166,8 @@ struct OverloadCandidate(Copyable, Movable):
         self.param_sym_ids = copy.param_sym_ids.copy()
         self.implicit_convertible_from = copy.implicit_convertible_from.copy()
         self.arg_implicit_from = copy.arg_implicit_from.copy()
+        self.decl_span = copy.decl_span.copy()
+        self.extra_convention_penalty = copy.extra_convention_penalty
 
 
 # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:isNeverCallableSynthesizedCandidate
@@ -188,6 +199,8 @@ struct CandidateResult(Copyable, Movable):
     var is_static: Bool
     var is_implicit: Bool
     var return_type_id: TypeId
+    var candidate_decl_span: TextSpan
+    var unprovable_clauses: List[WhereClause]
 
     def __init__(
         out self,
@@ -202,6 +215,8 @@ struct CandidateResult(Copyable, Movable):
         is_implicit: Bool = False,
         return_type_id: TypeId = TypeId.INVALID,
         callee_name: String = "",
+        candidate_decl_span: TextSpan = TextSpan(),
+        unprovable_clauses: List[WhereClause] = List[WhereClause](),
     ):
         self.decl_id = decl_id
         self.callee_name = callee_name
@@ -214,6 +229,8 @@ struct CandidateResult(Copyable, Movable):
         self.is_static = is_static
         self.is_implicit = is_implicit
         self.return_type_id = return_type_id
+        self.candidate_decl_span = candidate_decl_span.copy()
+        self.unprovable_clauses = unprovable_clauses.copy()
 
     def __init__(out self, *, copy: Self):
         self.decl_id = copy.decl_id
@@ -227,6 +244,8 @@ struct CandidateResult(Copyable, Movable):
         self.is_static = copy.is_static
         self.is_implicit = copy.is_implicit
         self.return_type_id = copy.return_type_id
+        self.candidate_decl_span = copy.candidate_decl_span.copy()
+        self.unprovable_clauses = copy.unprovable_clauses.copy()
 
     @always_inline
     def is_viable(self) -> Bool:
@@ -716,7 +735,7 @@ def _evaluate_candidate_impl(
     var allow_implicit = syntax.allows_implicit_conversions()
     var num_implicit_conversions = 0
     var passes_var_arg = False
-    var num_mismatched_conventions = 0
+    var num_mismatched_conventions = candidate.extra_convention_penalty
     var is_inconclusive = False
     var inc_reason = IndeterminateReason.NONE
     var inc_desc = String("")
@@ -1121,6 +1140,7 @@ def _apply_trait_and_where_checks(
     mut strings: StringInterner,
     call_span: TextSpan,
     assumptions: List[WhereClause] = List[WhereClause](),
+    scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
 ):
     """Evaluate parameter trait bounds and trailing `where` clauses via `mo_v4.sema_traits`."""
     if res.is_failed():
@@ -1141,7 +1161,12 @@ def _apply_trait_and_where_checks(
             for t_idx in range(len(p.traits)):
                 var tb = TraitBound.from_sig(p.traits[t_idx])
                 var conf = satisfies_trait_bound(
-                    ctx, res.state, binding.type_id, tb, assumptions=assumptions
+                    ctx,
+                    res.state,
+                    binding.type_id,
+                    tb,
+                    scope=scope,
+                    assumptions=assumptions,
                 )
                 if conf.is_indeterminate():
                     is_inc = True
@@ -1163,30 +1188,64 @@ def _apply_trait_and_where_checks(
                     return
 
     # Check trailing `where` clauses.
+    var cand_span = (
+        candidate.decl_span.copy()
+        if candidate.decl_span.end_byte > candidate.decl_span.start_byte
+        else call_span.copy()
+    )
+    res.candidate_decl_span = cand_span.copy()
+    var type_param_names = List[String]()
+    for p_i in range(len(candidate.signature.params)):
+        ref tp = candidate.signature.params[p_i]
+        var tpn = tp.type_name
+        if tpn == "AnyType" or tpn == "type_of(AnyType)" or len(tp.traits) > 0:
+            type_param_names.append(tp.name)
     for w_idx in range(len(candidate.signature.where_clauses)):
         var wc = WhereClause.from_sig(
             candidate.signature.where_clauses[w_idx]
         )
         var conf = check_where_clause(
-            ctx, res.state, wc, assumptions=assumptions
+            ctx, res.state, wc, scope=scope, assumptions=assumptions
+        )
+        var wc_span = (
+            wc.decl_span.copy()
+            if wc.decl_span.end_byte > wc.decl_span.start_byte
+            else cand_span.copy()
         )
         if conf.is_indeterminate():
             is_inc = True
             inc_reason = conf.indeterminate_reason
+            var wc_inc = wc.copy()
+            wc_inc.orig_text = format_where_proposition_for_diag(
+                wc.orig_text, type_param_names
+            )
+            wc_inc.decl_span = wc_span.copy()
+            res.unprovable_clauses.append(wc_inc^)
         elif conf.is_does_not_conform():
+            var fmt_orig = format_where_proposition_for_diag(
+                wc.orig_text, type_param_names
+            )
+            var wmsg = candidate.signature.where_clauses[w_idx].message
+            var note_msg = String(
+                "constraint declared here evaluated to False, expected '",
+                fmt_orig,
+                "'",
+            )
+            if wmsg.byte_length() > 0:
+                note_msg.write(": ", wmsg)
+            var notes = List[DiagNote]()
+            notes.append(DiagNote(String("function declared here"), cand_span))
+            notes.append(DiagNote(note_msg, wc_span))
             var diag = Diagnostic(
                 DiagId.INVALID,
                 Severity.ERROR,
                 String("E_WHERE_CLAUSE"),
-                conf.reason,
+                String("violated constraint"),
                 call_span,
+                notes,
                 custom_else_message=(
-                    Optional[String](
-                        candidate.signature.where_clauses[w_idx].message
-                    )
-                    if candidate.signature.where_clauses[w_idx]
-                    .message.byte_length()
-                    > 0
+                    Optional[String](wmsg)
+                    if wmsg.byte_length() > 0
                     else None
                 ),
             )
@@ -1223,6 +1282,7 @@ def evaluate_candidate_with_ctx(
     explicit_type_args: List[TypeId] = List[TypeId](),
     has_self_operand: Bool = False,
     assumptions: List[WhereClause] = List[WhereClause](),
+    scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
 ) -> CandidateResult:
     """Evaluate a candidate with `ResolverContext`-backed trait/where checking."""
     var res = evaluate_candidate(
@@ -1245,6 +1305,7 @@ def evaluate_candidate_with_ctx(
         strings,
         call_span,
         assumptions=assumptions,
+        scope=scope,
     )
     return res^
 
@@ -1350,6 +1411,11 @@ def _build_inconclusive_diag(
     var notes = List[DiagNote]()
     for i in range(len(best)):
         ref c = best[i]
+        var c_span = (
+            c.candidate_decl_span.copy()
+            if c.candidate_decl_span.end_byte > c.candidate_decl_span.start_byte
+            else call_span.copy()
+        )
         if c.fitness.is_valid():
             notes.append(
                 DiagNote(
@@ -1357,9 +1423,34 @@ def _build_inconclusive_diag(
                         "candidate is valid but cannot be selected until other"
                         " candidates are disproved"
                     ),
-                    call_span,
+                    c_span,
                 )
             )
+        elif len(c.unprovable_clauses) > 0:
+            var hdr_note = (
+                String("cannot prove constraint for candidate")
+                if len(c.unprovable_clauses) == 1
+                else String("cannot prove or disprove constraints for candidate")
+            )
+            notes.append(DiagNote(hdr_note, c_span))
+            for ui in range(len(c.unprovable_clauses)):
+                ref uc = c.unprovable_clauses[ui]
+                var u_span = (
+                    uc.decl_span.copy()
+                    if uc.decl_span.end_byte > uc.decl_span.start_byte
+                    else c_span.copy()
+                )
+                var prop = (
+                    uc.orig_text
+                    if uc.orig_text.byte_length() > 0
+                    else uc.raw_text
+                )
+                var unote = String(
+                    "constraint declared here needs evidence for '", prop, "'"
+                )
+                if uc.message.byte_length() > 0:
+                    unote.write(": ", uc.message)
+                notes.append(DiagNote(unote, u_span))
         else:
             var desc = (
                 c.fitness.unprovable_descriptions[0]
@@ -1372,9 +1463,21 @@ def _build_inconclusive_diag(
                         t"cannot prove or disprove constraint for candidate"
                         t" ({desc})"
                     ),
-                    call_span,
+                    c_span,
                 )
             )
+    var action_note = (
+        String(
+            "provide evidence for the constraint here to aid in candidate"
+            " selection"
+        )
+        if num_remaining == 1
+        else String(
+            "provide evidence for or against the constraints here to aid in"
+            " candidate selection"
+        )
+    )
+    notes.append(DiagNote(action_note, call_span))
     return Diagnostic(
         DiagId.INVALID,
         Severity.ERROR,
@@ -1746,6 +1849,7 @@ def resolve_overload_set_with_ctx(
     explicit_type_args: List[TypeId] = List[TypeId](),
     has_self_operand: Bool = False,
     assumptions: List[WhereClause] = List[WhereClause](),
+    scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
 ) -> OverloadResolution:
     """Resolve an overload set with `ResolverContext`-backed trait/where checking."""
     var dedup = _deduplicate_candidates(candidates)
@@ -1765,6 +1869,7 @@ def resolve_overload_set_with_ctx(
                 explicit_type_args=explicit_type_args,
                 has_self_operand=has_self_operand,
                 assumptions=assumptions,
+                scope=scope,
             )
         )
     return _finalize_overload_resolution(
