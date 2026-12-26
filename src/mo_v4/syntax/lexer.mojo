@@ -632,7 +632,12 @@ def _classify_header_start(
         var k = j
         while k < end and _is_ident_cont(bytes[k]):
             k += 1
-        if _span_eq_kw(bytes, j, k, "if") or _span_eq_kw(bytes, j, k, "for"):
+        if (
+            _span_eq_kw(bytes, j, k, "if")
+            or _span_eq_kw(bytes, j, k, "for")
+            or _span_eq_kw(bytes, j, k, "guard")
+            or _span_eq_kw(bytes, j, k, "__guard")
+        ):
             return HDR_COMPOUND
         return HDR_DECL_COMPTIME
     if _span_eq_kw(bytes, start, i, "var"):
@@ -654,6 +659,8 @@ def _classify_header_start(
         or _span_eq_kw(bytes, start, i, "match")
         or _span_eq_kw(bytes, start, i, "case")
         or _span_eq_kw(bytes, start, i, "__match")
+        or _span_eq_kw(bytes, start, i, "guard")
+        or _span_eq_kw(bytes, start, i, "__guard")
     ):
         return HDR_COMPOUND
     return HDR_NONE
@@ -1020,14 +1027,15 @@ def find_body_end(
         if _is_eol(b):
             p = _consume_eol(bytes, q, end)
             continue
-        if ind[1] < body_indent:
-            break
         if b == UInt8(ord("#")):
             while q < end and not _is_eol(bytes[q]):
                 q += 1
             p = _consume_eol(bytes, q, end)
-            last_in_block = p
+            if ind[1] >= body_indent:
+                last_in_block = p
             continue
+        if ind[1] < body_indent:
+            break
         var line = scan_logical_line(bytes, p, end)
         last_in_block = line.end
         p = line.end

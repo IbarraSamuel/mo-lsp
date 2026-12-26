@@ -1167,7 +1167,8 @@ def test_multiline_return_continuation() raises:
     var s_cmt_sib = "def f():\n    return\n# col0 comment\n    foo()\n"
     var t_cmt_sib = parse_source(s_cmt_sib, PARSE_FULL)
     assert_true(t_cmt_sib.render_bytes_eq(s_cmt_sib), "return + cmt + sib lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_cmt_sib), 1, "sibling foo() at same indent stays outside")
+    # Per Mojo 1.3.0 indentation rules, comment-only lines do not terminate blocks.
+    assert_equal(_count_stmt_lines_in_first_fn(t_cmt_sib), 2, "col0 comment does not terminate block")
 
     # 3. Incremental reparse parity on edit changing `17` -> `42`.
     var p17 = _find_sub(s_val, "17")

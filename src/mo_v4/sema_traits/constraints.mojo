@@ -205,12 +205,20 @@ def parse_where_clause(raw_text: String, message: String = "") -> WhereClause:
 
     var is_neg = False
     var inner = s
-    if _starts_with(inner, "not ") or _starts_with(inner, "not\t"):
-        is_neg = True
-        inner = _strip_outer_parens(
-            String(StringSpan(unsafe_from_utf8=inner.as_bytes()[3:]))
-        )
+    while _starts_with(inner, "not ") or _starts_with(inner, "not\t"):
+        var after_not = _trim(StringSpan(unsafe_from_utf8=inner.as_bytes()[3:]))
+        if (
+            _find_top_level_keyword(after_not, "and") >= 0
+            or _find_top_level_keyword(after_not, "or") >= 0
+            or _find_top_level_keyword(after_not, "if") >= 0
+            or _find_top_level_keyword(after_not, "else") >= 0
+        ):
+            break
+        is_neg = not is_neg
+        inner = _strip_outer_parens(after_not)
     inner = _strip_bool_call_suffix(inner)
+    if not is_neg and (_starts_with(s, "not ") or _starts_with(s, "not\t")):
+        orig = inner
 
     if _starts_with(inner, "conforms_to"):
         var lp = _find_top_level_char(inner, UInt8(ord("(")))
@@ -384,15 +392,231 @@ def de_short_circuit_cond(raw: String) -> String:
     return raw
 
 
+def _unwrap_double_negation(raw: String) -> String:
+    """Eliminate leading `not (not X)` pairs when `not` scopes over the whole expression."""
+    var cur = _strip_outer_parens(raw)
+    while _starts_with(cur, "not ") or _starts_with(cur, "not\t"):
+        var after1 = _trim(StringSpan(unsafe_from_utf8=cur.as_bytes()[3:]))
+        if (
+            _find_top_level_keyword(after1, "and") >= 0
+            or _find_top_level_keyword(after1, "or") >= 0
+            or _find_top_level_keyword(after1, "if") >= 0
+            or _find_top_level_keyword(after1, "else") >= 0
+        ):
+            break
+        var inner1 = _strip_outer_parens(after1)
+        if not (_starts_with(inner1, "not ") or _starts_with(inner1, "not\t")):
+            break
+        var after2 = _trim(StringSpan(unsafe_from_utf8=inner1.as_bytes()[3:]))
+        if (
+            _find_top_level_keyword(after2, "and") >= 0
+            or _find_top_level_keyword(after2, "or") >= 0
+            or _find_top_level_keyword(after2, "if") >= 0
+            or _find_top_level_keyword(after2, "else") >= 0
+        ):
+            break
+        cur = _strip_outer_parens(after2)
+    return cur^
+
+
 # upstream: Mojo/lib/MojoParser/Constraints.cpp:buildBranchAssumption
 def build_branch_assumption(
     cond_text: String, invert_condition: Bool, message: String = ""
 ) -> WhereClause:
     """Build a scope assumption from a branch condition (`comptime if` / `if`)."""
-    var rewritten = de_short_circuit_cond(cond_text)
+    var rewritten = _unwrap_double_negation(de_short_circuit_cond(cond_text))
     if invert_condition:
-        rewritten = String("not (", rewritten, ")")
+        rewritten = _unwrap_double_negation(String("not (", rewritten, ")"))
     return parse_where_clause(rewritten, message)
+
+
+def _parse_const_int64(raw: String) -> Optional[Int64]:
+    var s = _trim(raw)
+    var b = s.as_bytes()
+    if len(b) == 0:
+        return None
+    var neg = False
+    var i = 0
+    if b[0] == UInt8(ord("-")):
+        neg = True
+        i = 1
+    elif b[0] == UInt8(ord("+")):
+        i = 1
+    if i >= len(b):
+        return None
+    var acc: Int64 = 0
+    var max_div10: Int64 = Int64.max // 10
+    var saw_digit = False
+    while i < len(b):
+        var ch = b[i]
+        if ch == UInt8(ord("_")):
+            i += 1
+            continue
+        if ch < UInt8(ord("0")) or ch > UInt8(ord("9")):
+            return None
+        var d = Int64(ch - UInt8(ord("0")))
+        if acc > max_div10 or (acc == max_div10 and d > Int64(7)):
+            return None
+        acc = acc * 10 + d
+        saw_digit = True
+        i += 1
+    if not saw_digit:
+        return None
+    return Optional(-acc if neg else acc)
+
+
+def _eval_const_int_cmp(raw: String) -> Optional[Bool]:
+    """Evaluate a constant integer comparison (e.g. `1 > 0`, `not (0 == 1)`)."""
+    var s = _strip_outer_parens(raw)
+    var neg = False
+    while _starts_with(s, "not ") or _starts_with(s, "not\t"):
+        var rest = _trim(StringSpan(unsafe_from_utf8=s.as_bytes()[3:]))
+        if (
+            _find_top_level_keyword(rest, "and") >= 0
+            or _find_top_level_keyword(rest, "or") >= 0
+        ):
+            return None
+        neg = not neg
+        s = _strip_outer_parens(rest)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var depth = 0
+    var op_pos = -1
+    var op_len = 0
+    var op_code = 0  # 1:==, 2:!=, 3:<=, 4:>=, 5:<, 6:>
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("(")) or c == UInt8(ord("[")) or c == UInt8(ord("{")):
+            depth += 1
+        elif (c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))) and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            if i + 1 < n and c == UInt8(ord("=")) and bs[i + 1] == UInt8(ord("=")):
+                if op_pos >= 0:
+                    return None
+                op_pos = i
+                op_len = 2
+                op_code = 1
+                i += 2
+                continue
+            elif i + 1 < n and c == UInt8(ord("!")) and bs[i + 1] == UInt8(ord("=")):
+                if op_pos >= 0:
+                    return None
+                op_pos = i
+                op_len = 2
+                op_code = 2
+                i += 2
+                continue
+            elif i + 1 < n and c == UInt8(ord("<")) and bs[i + 1] == UInt8(ord("=")):
+                if op_pos >= 0:
+                    return None
+                op_pos = i
+                op_len = 2
+                op_code = 3
+                i += 2
+                continue
+            elif i + 1 < n and c == UInt8(ord(">")) and bs[i + 1] == UInt8(ord("=")):
+                if op_pos >= 0:
+                    return None
+                op_pos = i
+                op_len = 2
+                op_code = 4
+                i += 2
+                continue
+            elif c == UInt8(ord("<")):
+                if op_pos >= 0:
+                    return None
+                op_pos = i
+                op_len = 1
+                op_code = 5
+            elif c == UInt8(ord(">")):
+                if op_pos >= 0:
+                    return None
+                op_pos = i
+                op_len = 1
+                op_code = 6
+        i += 1
+    if op_pos <= 0:
+        return None
+    var lhs_s = _strip_outer_parens(String(StringSpan(unsafe_from_utf8=bs[:op_pos])))
+    var rhs_s = _strip_outer_parens(String(StringSpan(unsafe_from_utf8=bs[op_pos + op_len :])))
+    var lhs_opt = _parse_const_int64(lhs_s)
+    var rhs_opt = _parse_const_int64(rhs_s)
+    if not lhs_opt or not rhs_opt:
+        return None
+    var lv = lhs_opt.value()
+    var rv = rhs_opt.value()
+    var res = False
+    if op_code == 1:
+        res = lv == rv
+    elif op_code == 2:
+        res = lv != rv
+    elif op_code == 3:
+        res = lv <= rv
+    elif op_code == 4:
+        res = lv >= rv
+    elif op_code == 5:
+        res = lv < rv
+    elif op_code == 6:
+        res = lv > rv
+    return Optional(not res if neg else res)
+
+
+# upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1107-1138
+def select_cond_type_arm(
+    ty_text: String, assumptions: List[WhereClause]
+) -> Tuple[String, Bool]:
+    """Select an arm of a conditional type `A if c else B` when `c` is implied.
+
+    Returns `(selected_or_original_type, was_refined)`.
+    """
+    var cur = _strip_outer_parens(ty_text)
+    var refined = False
+    for _ in range(16):
+        var arms_opt = _extract_cond_arms(cur)
+        if not arms_opt:
+            break
+        var arms = arms_opt.value()
+        var cond_txt = _trim(arms[0])
+        var then_ty = _trim(arms[1])
+        var else_ty = _trim(arms[2])
+        if cond_txt == "True":
+            cur = _strip_outer_parens(then_ty)
+            refined = True
+            continue
+        if cond_txt == "False":
+            cur = _strip_outer_parens(else_ty)
+            refined = True
+            continue
+        var cmp_val = _eval_const_int_cmp(cond_txt)
+        if cmp_val:
+            cur = _strip_outer_parens(then_ty if cmp_val.value() else else_ty)
+            refined = True
+            continue
+        var imp = _is_proposition_implied(cond_txt, assumptions)
+        if imp:
+            if imp.value().is_conforms():
+                cur = _strip_outer_parens(then_ty)
+                refined = True
+                continue
+            if imp.value().is_does_not_conform():
+                cur = _strip_outer_parens(else_ty)
+                refined = True
+                continue
+        break
+    if refined:
+        return (cur^, True)
+    return (ty_text, False)
+
+
+# upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1107-1138
+# upstream: Mojo/lib/MojoParser/ExprConversions.cpp:1275-1285
+def maybe_refine_cond_type_with_assumptions(
+    ty_text: String, assumptions: List[WhereClause]
+) -> String:
+    """Refine conditional type `A if c else B` using in-scope assumptions."""
+    return select_cond_type_arm(ty_text, assumptions)[0]
 
 
 # ===-----------------------------------------------------------------------===#
@@ -825,7 +1049,18 @@ def _same_distinct_enum_domain(a: String, b: String) -> Bool:
     if _starts_with(a, "AddressSpace.") and _starts_with(b, "AddressSpace."):
         return a != b
     if _starts_with(a, "DType.") and _starts_with(b, "DType."):
-        return a != b
+        if a == b:
+            return False
+        # Platform-dependent aliases (`DType.int` / `DType.uint`) may equal int32/int64.
+        if (a == "DType.int" and (b == "DType.int64" or b == "DType.int32")) or (
+            b == "DType.int" and (a == "DType.int64" or a == "DType.int32")
+        ):
+            return False
+        if (a == "DType.uint" and (b == "DType.uint64" or b == "DType.uint32")) or (
+            b == "DType.uint" and (a == "DType.uint64" or a == "DType.uint32")
+        ):
+            return False
+        return True
     return False
 
 
@@ -954,7 +1189,9 @@ def _is_proposition_implied(
     )
     var p_inner_norm = _normalize_prop_for_equiv(p_inner) if p_is_neg else String("")
     for i in range(len(expanded)):
-        var a = _strip_bool_call_suffix(_strip_outer_parens(expanded[i].raw_text))
+        var a = _unwrap_double_negation(
+            _strip_bool_call_suffix(_strip_outer_parens(expanded[i].raw_text))
+        )
         var a_norm = _normalize_prop_for_equiv(a)
         if a == p or a_norm == p_norm:
             return Optional(ConformanceResult.conforms())

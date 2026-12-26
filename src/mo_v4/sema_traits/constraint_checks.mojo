@@ -2267,7 +2267,25 @@ def _cc_alias_rhs_self_cycles_member(
                     break
             if has_self_arg and self_pname.byte_length() > 0:
                 var target_pat = String(self_pname, ".", member_name)
-                if target_pat in tmpl:
+                var _tp_hit = False
+                var _tb = tmpl.as_bytes()
+                var _pb = target_pat.as_bytes()
+                var _tn = len(_tb)
+                var _pn = len(_pb)
+                if _pn > 0 and _tn >= _pn:
+                    for _ti in range(_tn - _pn + 1):
+                        var _l_ok = _ti == 0 or (not _is_ident_char(_tb[_ti - 1]) and _tb[_ti - 1] != UInt8(ord(".")))
+                        var _r_ok = _ti + _pn == _tn or not _is_ident_char(_tb[_ti + _pn])
+                        if _l_ok and _r_ok:
+                            var _eq_p = True
+                            for _tj in range(_pn):
+                                if _tb[_ti + _tj] != _pb[_tj]:
+                                    _eq_p = False
+                                    break
+                            if _eq_p:
+                                _tp_hit = True
+                                break
+                if _tp_hit:
                     return True
                 var t_sub = _trim(tmpl)
                 if _cc_alias_rhs_self_cycles_member(

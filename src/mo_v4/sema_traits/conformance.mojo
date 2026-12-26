@@ -3122,12 +3122,43 @@ def _is_subtrait_by_name_impl(
 
     if s_found[1]:
         var info = s_found[1].value().copy()
+        var sub_scope = scope.copy()
+        if s_found[0]:
+            var s_sym = s_found[0].value().copy()
+            if s_sym.file_id.is_valid() and s_sym.file_id != scope.file_id:
+                var switched = False
+                if case .some(ref sbind) = ctx.state._decl_bindings.find(s_sym.decl_id):
+                    if sbind.module_name.byte_length() > 0:
+                        var sms = module_scope(ctx, sbind.module_name)
+                        if sms.is_known():
+                            sub_scope = sms.value.value().copy()
+                            switched = True
+                    if not switched:
+                        sub_scope = ModuleScope(
+                            ScopeKind.SOURCE_MODULE,
+                            name=sbind.module_name,
+                            file_id=s_sym.file_id,
+                            has_prelude_fallback=True,
+                        )
+                        switched = True
+                if not switched and s_sym.target_module.byte_length() > 0:
+                    var sms2 = module_scope(ctx, s_sym.target_module)
+                    if sms2.is_known():
+                        sub_scope = sms2.value.value().copy()
+                        switched = True
+                if not switched:
+                    sub_scope = ModuleScope(
+                        ScopeKind.SOURCE_MODULE,
+                        name=String(""),
+                        file_id=s_sym.file_id,
+                        has_prelude_fallback=True,
+                    )
         for i in range(len(info.conformances)):
             var p = _base_trait_leaf(info.conformances[i].trait_name)
             if p == sup_leaf:
                 _ = visited.pop()
                 return True
-            if _is_subtrait_by_name_impl(ctx, scope, p, sup_leaf, visited):
+            if _is_subtrait_by_name_impl(ctx, sub_scope, p, sup_leaf, visited):
                 _ = visited.pop()
                 return True
         _ = visited.pop()
@@ -3540,6 +3571,140 @@ def is_subtrait_by_name(
     """Return `True` if trait expression `sub_name` refines or entails `super_name`."""
     var visited = List[String]()
     return _is_subtrait_by_name_impl(ctx, scope, sub_name, super_name, visited)
+
+
+def _is_non_trait_literal_text(s: String) -> Bool:
+    var bs = s.as_bytes()
+    if len(bs) == 0:
+        return False
+    var b0 = bs[0]
+    return (
+        (b0 >= UInt8(ord("0")) and b0 <= UInt8(ord("9")))
+        or b0 == UInt8(ord("'"))
+        or b0 == UInt8(ord('"'))
+        or b0 == UInt8(ord("-"))
+    )
+
+
+def _is_trait_name_in_scope_impl(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    raw_name: String,
+    mut visited: List[String],
+) -> Int:
+    var s = _strip_outer_parens(raw_name)
+    if _is_existential_some(s):
+        s = _unwrap_existential_some(s)
+    if _is_any_type_name(s):
+        return 1
+    if _is_non_trait_literal_text(s):
+        return 2
+    var parts = _split_trait_composition(s)
+    if len(parts) > 1:
+        var saw_trait = False
+        var all_non_trait = True
+        for i in range(len(parts)):
+            var r = _is_trait_name_in_scope_impl(ctx, scope, parts[i], visited)
+            if r == 1:
+                saw_trait = True
+                all_non_trait = False
+            elif r == 0:
+                all_non_trait = False
+        if saw_trait:
+            return 1
+        if all_non_trait:
+            return 2
+        return 0
+    var leaf = _base_trait_leaf(s)
+    if leaf.byte_length() == 0:
+        return 0
+    if _is_non_trait_literal_text(leaf):
+        return 2
+    var vkey = String(scope.name, ":", leaf)
+    if vkey in visited:
+        return 0
+    var rp = resolve_path(ctx, scope, leaf)
+    if not rp.is_known():
+        return 0
+    var syms = rp.value.value().copy()
+    if len(syms) == 0:
+        return 0
+    var sym = syms[0].copy()
+    var dk = sym.decl_kind
+    if dk == CoreDeclKind.TRAIT.code:
+        return 1
+    if (
+        dk == CoreDeclKind.STRUCT.code
+        or dk == CoreDeclKind.ENUM.code
+        or dk == CoreDeclKind.UNION.code
+        or dk == CoreDeclKind.FN.code
+        or dk == CoreDeclKind.GLOBAL.code
+    ):
+        return 2
+    if dk == CoreDeclKind.ALIAS.code:
+        if sym.source_kind == SYMBOL_ORIGIN_BASE and ctx.state.base_image:
+            var img = ctx.state.base_image.value()
+            var un = _resolve_base_decl_idx_unwrap_alias(img, sym.base_decl_idx)
+            if un[0] != INVALID_RAW_ID:
+                if case .some(ud) = img.decl_record(un[0]):
+                    if ud.kind == CoreDeclKind.TRAIT.code:
+                        return 1
+                    if (
+                        ud.kind == CoreDeclKind.STRUCT.code
+                        or ud.kind == CoreDeclKind.ENUM.code
+                        or ud.kind == CoreDeclKind.UNION.code
+                        or ud.kind == CoreDeclKind.FN.code
+                        or ud.kind == CoreDeclKind.GLOBAL.code
+                    ):
+                        return 2
+            return 0
+        var ex = _extract_source_alias_rhs_and_params(ctx, scope, leaf)
+        if ex[0] and ex[1].byte_length() == 0 and ex[2].byte_length() > 0:
+            var alias_scope = scope.copy()
+            if sym.file_id.is_valid() and sym.file_id != scope.file_id:
+                var switched = False
+                if case .some(ref abind) = ctx.state._decl_bindings.find(sym.decl_id):
+                    if abind.module_name.byte_length() > 0:
+                        var ams = module_scope(ctx, abind.module_name)
+                        if ams.is_known():
+                            alias_scope = ams.value.value().copy()
+                            switched = True
+                    if not switched:
+                        alias_scope = ModuleScope(
+                            ScopeKind.SOURCE_MODULE,
+                            name=abind.module_name,
+                            file_id=sym.file_id,
+                            has_prelude_fallback=True,
+                        )
+                        switched = True
+                if not switched and sym.target_module.byte_length() > 0:
+                    var ams2 = module_scope(ctx, sym.target_module)
+                    if ams2.is_known():
+                        alias_scope = ams2.value.value().copy()
+                        switched = True
+                if not switched:
+                    alias_scope = ModuleScope(
+                        ScopeKind.SOURCE_MODULE,
+                        name=String(""),
+                        file_id=sym.file_id,
+                        has_prelude_fallback=True,
+                    )
+            visited.append(vkey)
+            var res = _is_trait_name_in_scope_impl(ctx, alias_scope, ex[2], visited)
+            _ = visited.pop()
+            return res
+    return 0
+
+
+# upstream: Mojo/lib/MojoParser/Traits.cpp
+def is_trait_name_in_scope(
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    raw_name: String,
+) -> Int:
+    """Classify whether `raw_name` resolves to a trait (`1`), non-trait decl (`2`), or unknown (`0`)."""
+    var visited = List[String]()
+    return _is_trait_name_in_scope_impl(ctx, scope, raw_name, visited)
 
 
 # ===-----------------------------------------------------------------------===#

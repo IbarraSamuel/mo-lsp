@@ -47,9 +47,13 @@ from mo_v4.sema_traits import (
     conforms_by_name,
     extract_fn_type_trailing_where,
     format_where_proposition_for_diag,
+    get_trait_bound_from_assumptions,
     is_constraint_concrete,
+    is_subtrait_by_name,
+    is_trait_name_in_scope,
     parse_where_clause,
     resolve_source_trait_alias_info,
+    select_cond_type_arm,
     split_conjunctive_assumptions,
     validate_fn_type_inline_where,
 )
@@ -601,6 +605,27 @@ def _wc_lookup_param_map(
 
 
 # upstream: Mojo/lib/MojoParser/Constraints.cpp:157-234
+# upstream: Mojo/lib/MojoParser/Traits.cpp
+def substitute_cond_with_type_args(
+    cond: String,
+    owner_name: String,
+    full_type_name: String,
+    local_struct_params: Dict[String, List[ParamSig]],
+) -> String:
+    """Substitute receiver type arguments from `full_type_name` into conditional-conformance `cond`."""
+    if cond.byte_length() == 0 or full_type_name.byte_length() == 0:
+        return cond
+    var ha = _wc_split_generic_head_and_args(_wc_strip_type_prefix_mods(full_type_name))
+    if len(ha[1]) == 0:
+        return cond
+    if case .some(ref sps) = local_struct_params.find(owner_name):
+        var pmap = _wc_lookup_param_map(sps, ha[1])
+        if len(pmap) > 0:
+            return _wc_substitute_idents(cond, pmap)
+    return cond
+
+
+# upstream: Mojo/lib/MojoParser/Constraints.cpp:157-234
 # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:380-461
 def check_specialized_where_clauses(
     decl_kind: String,
@@ -659,7 +684,7 @@ def check_specialized_where_clauses(
         if len(explicit_args) < len(params):
             var _has_unbound_p = False
             for _upi in range(len(explicit_args), len(params)):
-                if _wc_has_ident_in_text(sub_cond, params[_upi].name):
+                if _wc_has_ident_in_text(raw_cond, params[_upi].name):
                     _has_unbound_p = True
                     break
             if _has_unbound_p:
@@ -1169,6 +1194,72 @@ def _wc_find_top_level_char_pos(raw: String, target: UInt8) -> Int:
         elif c == UInt8(ord("}")) and dc > 0:
             dc -= 1
     return -1
+
+
+def _wc_find_top_level_assign_eq(raw: String) -> Int:
+    """Find top-level assignment `=` skipping `==`, `<=`, `>=`, `!=`, strings, backticks, comments."""
+    var b = raw.as_bytes()
+    var n = len(b)
+    var dp = 0
+    var db = 0
+    var dc = 0
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _wc_skip_quoted(b, i, n)
+            continue
+        if c == UInt8(ord("`")):
+            i += 1
+            while i < n and b[i] != UInt8(ord("`")) and b[i] != UInt8(ord("\n")) and b[i] != UInt8(ord("\r")):
+                i += 1
+            if i < n and b[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            dp += 1
+        elif c == UInt8(ord(")")) and dp > 0:
+            dp -= 1
+        elif c == UInt8(ord("[")):
+            db += 1
+        elif c == UInt8(ord("]")) and db > 0:
+            db -= 1
+        elif c == UInt8(ord("{")):
+            dc += 1
+        elif c == UInt8(ord("}")) and dc > 0:
+            dc -= 1
+        elif c == UInt8(ord("=")) and dp == 0 and db == 0 and dc == 0:
+            var prev = b[i - 1] if i > 0 else UInt8(0)
+            var next = b[i + 1] if i + 1 < n else UInt8(0)
+            if (
+                prev == UInt8(ord("<"))
+                or prev == UInt8(ord(">"))
+                or prev == UInt8(ord("!"))
+                or prev == UInt8(ord("="))
+                or next == UInt8(ord("="))
+            ):
+                i += 1
+                continue
+            return i
+        i += 1
+    return -1
+
+
+def _wc_is_fn_type_prefix(s: String) -> Bool:
+    """True if `s` begins with a function-type keyword (`def`/`fn`) followed by `(`, `[`, or space."""
+    var bs = s.as_bytes()
+    var n = len(bs)
+    if n >= 4 and s.startswith("def"):
+        var b3 = bs[3]
+        return b3 == UInt8(ord("(")) or b3 == UInt8(ord("[")) or _wc_is_ws_byte(b3)
+    if n >= 3 and s.startswith("fn"):
+        var b2 = bs[2]
+        return b2 == UInt8(ord("(")) or b2 == UInt8(ord("[")) or _wc_is_ws_byte(b2)
+    return False
 
 
 def _wc_find_top_level_kw(raw: String, kw: StaticString) -> Int:
@@ -1777,7 +1868,7 @@ def build_trait_conformance_record(
                         atxt = _wc_trim(String(atxt[byte=9:]))
                     elif atxt.startswith("alias "):
                         atxt = _wc_trim(String(atxt[byte=6:]))
-                    var eqp = _wc_find_top_level_char_pos(atxt, UInt8(ord("=")))
+                    var eqp = _wc_find_top_level_assign_eq(atxt)
                     var has_def = eqp >= 0
                     var lhs = _wc_trim(String(atxt[byte=0:eqp])) if has_def else atxt
                     var rhs = _wc_trim(String(atxt[byte=eqp + 1 :])) if has_def else String("")
@@ -1890,6 +1981,8 @@ def check_call_param_trait_bounds(
     mut body: TypedBody,
     nonmaterializable_types: Set[String] = Set[String](),
     local_trait_names: Set[String] = Set[String](),
+    in_scope_param_bounds: Dict[String, String] = Dict[String, String](),
+    arg_names: List[String] = List[String](),
 ) -> Bool:
     """Check call argument types against local generic trait bounds & surface `ConformanceNote`s."""
     if len(fn_sig.params) == 0 or len(arg_types) == 0:
@@ -1927,11 +2020,18 @@ def check_call_param_trait_bounds(
         assumption_texts.append(assumptions[ai].raw_text)
 
     for ai in range(len(arg_types)):
-        if ai >= len(fn_sig.args):
+        var fa_idx = ai
+        if ai < len(arg_names) and arg_names[ai].byte_length() > 0:
+            fa_idx = -1
+            for _fi in range(len(fn_sig.args)):
+                if fn_sig.args[_fi].name == arg_names[ai]:
+                    fa_idx = _fi
+                    break
+            if fa_idx < 0:
+                continue
+        elif ai >= len(fn_sig.args):
             break
-        if ai < len(arg_indets) and arg_indets[ai]:
-            continue
-        ref fa = fn_sig.args[ai]
+        ref fa = fn_sig.args[fa_idx]
         var arg_ty = _wc_trim(arg_types[ai])
         if arg_ty.byte_length() == 0 or arg_ty.startswith("ref ") or arg_ty.startswith("ref["):
             continue
@@ -1939,6 +2039,83 @@ def check_call_param_trait_bounds(
         var lb_a = at_head.find("[")
         if lb_a:
             at_head = _wc_trim(String(at_head[byte=0 : lb_a.value()]))
+        var expected_p = _wc_trim(fa.type_name)
+        if expected_p.startswith("*"):
+            expected_p = _wc_trim(String(expected_p[byte=1:]))
+
+        # Handle generic type-param argument `val: T` where `T: OrigBound` (`ExprNodes.cpp:1150-1268`).
+        if at_head in in_scope_param_bounds and not ("[" in arg_ty):
+            if case .some(bound_str) = param_bounds.find(expected_p):
+                var orig_b = _wc_trim(in_scope_param_bounds.find(at_head).or_else(String("")))
+                if orig_b.byte_length() > 0 and not _wc_is_non_trait_param_type(orig_b):
+                    var merged_ts = _wc_split_trait_comp_parts(orig_b)
+                    var extra_ts = get_trait_bound_from_assumptions(at_head, assumptions)
+                    for ei in range(len(extra_ts)):
+                        var et = _wc_trim(extra_ts[ei])
+                        if et.byte_length() > 0 and not (et in merged_ts):
+                            merged_ts.append(et)
+                    var req_ts = _wc_split_trait_comp_parts(bound_str)
+                    var satisfied = len(req_ts) > 0
+                    for rqi in range(len(req_ts)):
+                        var rqt = _wc_trim(req_ts[rqi])
+                        if rqt.byte_length() == 0:
+                            continue
+                        var rq_ok = False
+                        for mi in range(len(merged_ts)):
+                            var mt = _wc_trim(merged_ts[mi])
+                            if mt == rqt or is_subtrait_by_name(ctx, scope, mt, rqt):
+                                rq_ok = True
+                                break
+                        if not rq_ok:
+                            satisfied = False
+                            break
+                    if not satisfied:
+                        var disp_arg = String("")
+                        for mi in range(len(merged_ts)):
+                            var mt = _wc_trim(merged_ts[mi])
+                            if mt == "AnyType" and len(merged_ts) > 1:
+                                continue
+                            if disp_arg.byte_length() > 0:
+                                disp_arg.write(" & ")
+                            disp_arg.write(mt)
+                        if disp_arg.byte_length() == 0:
+                            disp_arg = orig_b
+                        var disp_bound_g = _wc_canonical_trait_display(bound_str)
+                        var notes_g = List[DiagNote]()
+                        var flc_g = line_index.line_col(fn_decl_start)
+                        notes_g.append(
+                            DiagNote(
+                                String("function declared here"),
+                                TextSpan(body.file_path, fn_decl_start, fn_decl_end, flc_g[0], flc_g[1]),
+                            )
+                        )
+                        _ = body.emit_error(
+                            String("E_TRAIT_CONFORMANCE"),
+                            String(
+                                "invalid call to '",
+                                fn_sig.name,
+                                "': value passed to '",
+                                fa.name,
+                                "' cannot be converted from '",
+                                disp_arg,
+                                "' to '",
+                                expected_p,
+                                "', value has type '",
+                                disp_arg,
+                                "' which does not conform to trait '",
+                                disp_bound_g,
+                                "'",
+                            ),
+                            call_start,
+                            call_end,
+                            line_index,
+                            notes_g,
+                        )
+                        return True
+            continue
+
+        if ai < len(arg_indets) and arg_indets[ai]:
+            continue
         if (
             at_head not in local_type_names
             or at_head in nonmaterializable_types
@@ -1946,9 +2123,6 @@ def check_call_param_trait_bounds(
         ):
             continue
 
-        var expected_p = _wc_trim(fa.type_name)
-        if expected_p.startswith("*"):
-            expected_p = _wc_trim(String(expected_p[byte=1:]))
         if case .some(bound_str) = param_bounds.find(expected_p):
             var cr = conforms_by_name(ctx, scope, arg_ty, bound_str, st, assumption_texts)
             var should_emit = cr.is_does_not_conform() or (
@@ -2016,6 +2190,516 @@ def check_call_param_trait_bounds(
             )
             return True
     return False
+
+
+# upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1150-1268
+def check_explicit_type_param_bounds(
+    fn_sig: DeclSignature,
+    fn_decl_start: UInt32,
+    fn_decl_end: UInt32,
+    explicit_args: List[String],
+    call_start: UInt32,
+    call_end: UInt32,
+    assumptions: List[WhereClause],
+    in_scope_param_bounds: Dict[String, String],
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+) -> Bool:
+    """Check explicit type-param args (`needs_needed_trait[T]()`) against merged refined trait bounds."""
+    if len(fn_sig.params) == 0 or len(explicit_args) == 0 or len(in_scope_param_bounds) == 0:
+        return False
+    var pmap = _wc_lookup_param_map(fn_sig.params, explicit_args)
+    if len(pmap) == 0:
+        return False
+    for i in range(len(fn_sig.params)):
+        var pname = fn_sig.params[i].name
+        var bound_str = _wc_trim(fn_sig.params[i].type_name)
+        var is_sibling_param = False
+        for _spi in range(len(fn_sig.params)):
+            if _spi != i and fn_sig.params[_spi].name == bound_str:
+                is_sibling_param = True
+                break
+        if (
+            bound_str.byte_length() == 0
+            or _wc_is_non_trait_param_type(bound_str)
+            or "[" in bound_str
+            or is_sibling_param
+        ):
+            continue
+        var arg_opt = pmap.find(pname)
+        if not arg_opt:
+            continue
+        var arg_nm = _wc_trim(arg_opt.value())
+        if arg_nm.byte_length() == 0 or "[" in arg_nm:
+            continue
+        if case .some(orig_b) = in_scope_param_bounds.find(arg_nm):
+            var extra_ts = get_trait_bound_from_assumptions(arg_nm, assumptions)
+            var merged_ts = List[String]()
+            var ob_clean = _wc_trim(orig_b)
+            if ob_clean.byte_length() > 0:
+                var ob_parts = _wc_split_trait_comp_parts(ob_clean)
+                for oi in range(len(ob_parts)):
+                    var op = _wc_trim(ob_parts[oi])
+                    if op.byte_length() > 0 and not (op in merged_ts):
+                        merged_ts.append(op)
+            for ei in range(len(extra_ts)):
+                var et = _wc_trim(extra_ts[ei])
+                if et.byte_length() > 0 and not (et in merged_ts):
+                    merged_ts.append(et)
+            if len(merged_ts) == 0:
+                continue
+            var req_ts = _wc_split_trait_comp_parts(bound_str)
+            var satisfied = len(req_ts) > 0
+            for rqi in range(len(req_ts)):
+                var rqt = _wc_trim(req_ts[rqi])
+                if rqt.byte_length() == 0:
+                    continue
+                var rqt_is_tr = is_trait_name_in_scope(ctx, scope, rqt)
+                if rqt_is_tr == 2:
+                    continue
+                var rq_ok = False
+                for mi in range(len(merged_ts)):
+                    var mt = _wc_trim(merged_ts[mi])
+                    if mt == rqt or is_subtrait_by_name(ctx, scope, mt, rqt):
+                        rq_ok = True
+                        break
+                if not rq_ok:
+                    satisfied = False
+                    break
+            if not satisfied:
+                var disp_refined = String("")
+                for mi in range(len(merged_ts)):
+                    var mt = _wc_trim(merged_ts[mi])
+                    if mt == "AnyType" and len(merged_ts) > 1:
+                        continue
+                    if disp_refined.byte_length() > 0:
+                        disp_refined.write(" & ")
+                    disp_refined.write(mt)
+                if disp_refined.byte_length() == 0:
+                    disp_refined = ob_clean
+                var notes = List[DiagNote]()
+                var flc = line_index.line_col(fn_decl_start)
+                notes.append(
+                    DiagNote(
+                        String("function declared here"),
+                        TextSpan(body.file_path, fn_decl_start, fn_decl_end, flc[0], flc[1]),
+                    )
+                )
+                _ = body.emit_error(
+                    String("E_TRAIT_CONFORMANCE"),
+                    String(
+                        "invalid call to '",
+                        fn_sig.name,
+                        "': parameter '",
+                        pname,
+                        "' expects '",
+                        _wc_canonical_trait_display(bound_str),
+                        "', but value has type '",
+                        disp_refined,
+                        "'",
+                    ),
+                    call_start,
+                    call_end,
+                    line_index,
+                    notes,
+                )
+                return True
+    return False
+
+
+# upstream: Mojo/lib/MojoParser/ExprConversions.cpp:1275-1285
+def check_cond_type_call_args(
+    fn_sig: DeclSignature,
+    fn_decl_start: UInt32,
+    fn_decl_end: UInt32,
+    explicit_param_texts: List[String],
+    arg_types: List[String],
+    arg_indets: List[Bool],
+    call_start: UInt32,
+    call_end: UInt32,
+    assumptions: List[WhereClause],
+    local_type_names: Dict[String, Tuple[UInt32, UInt32]],
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+    arg_names: List[String] = List[String](),
+) -> Bool:
+    """Check call args passed into conditional parameter types `A if c else B`."""
+    if len(arg_types) == 0 or len(fn_sig.args) == 0:
+        return False
+    var pmap = (
+        _wc_lookup_param_map(fn_sig.params, explicit_param_texts)
+        if len(explicit_param_texts) > 0
+        else Dict[String, String]()
+    )
+    for ai in range(len(arg_types)):
+        var fa_idx = ai
+        if ai < len(arg_names) and arg_names[ai].byte_length() > 0:
+            fa_idx = -1
+            for _fi in range(len(fn_sig.args)):
+                if fn_sig.args[_fi].name == arg_names[ai]:
+                    fa_idx = _fi
+                    break
+            if fa_idx < 0:
+                continue
+        elif ai >= len(fn_sig.args):
+            break
+        if ai < len(arg_indets) and arg_indets[ai]:
+            continue
+        var raw_dst = _wc_trim(fn_sig.args[fa_idx].type_name)
+        if not (" if " in raw_dst and " else " in raw_dst):
+            continue
+        var arg_ty = _wc_trim(arg_types[ai])
+        if arg_ty.byte_length() == 0:
+            continue
+        var arg_head = arg_ty
+        var lb_a = arg_head.find("[")
+        if lb_a:
+            arg_head = _wc_trim(String(arg_head[byte=0 : lb_a.value()]))
+        if arg_head not in local_type_names:
+            continue
+        var sub_dst = _wc_substitute_idents(raw_dst, pmap) if len(pmap) > 0 else raw_dst
+        var sel = select_cond_type_arm(sub_dst, assumptions)
+        var ok = sel[1] and sel[0] == arg_ty
+        if not ok:
+            var notes = List[DiagNote]()
+            var flc = line_index.line_col(fn_decl_start)
+            notes.append(
+                DiagNote(
+                    String("function declared here"),
+                    TextSpan(body.file_path, fn_decl_start, fn_decl_end, flc[0], flc[1]),
+                )
+            )
+            _ = body.emit_error(
+                String("E_IMPLICIT_CONVERT"),
+                String(
+                    "invalid call to '",
+                    fn_sig.name,
+                    "': value passed to '",
+                    fn_sig.args[fa_idx].name,
+                    "' cannot be converted from '",
+                    arg_ty,
+                    "' to '",
+                    sel[0],
+                    "'",
+                ),
+                call_start,
+                call_end,
+                line_index,
+                notes,
+            )
+            return True
+    return False
+
+
+# upstream: Mojo/lib/MojoParser/DeclResolution.cpp
+# upstream: Mojo/lib/MojoParser/Signatures.cpp
+def validate_autoparam_deps(
+    params: List[ParamSig],
+    local_struct_params: Dict[String, List[ParamSig]],
+    decl_start: UInt32,
+    decl_end: UInt32,
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+):
+    """Diagnose hole-synthesized inferred parameters depending on non-inferred sibling parameters."""
+    if len(params) == 0 or len(local_struct_params) == 0:
+        return
+    var non_inf_names = List[String]()
+    for pi in range(len(params)):
+        ref p = params[pi]
+        if p.name.byte_length() == 0:
+            continue
+        var pty = _wc_trim(p.type_name)
+        var ha = _wc_split_generic_head_and_args(pty)
+        var has_hole = False
+        for ai in range(len(ha[1])):
+            if _wc_trim(ha[1][ai]) == "_":
+                has_hole = True
+                break
+        if has_hole and ha[0].byte_length() > 0:
+            if case .some(ref sps) = local_struct_params.find(ha[0]):
+                var pmap = Dict[String, String]()
+                var n_bind = min(len(sps), len(ha[1]))
+                for bi in range(n_bind):
+                    var bv = _wc_trim(ha[1][bi])
+                    if bv != "_" and bv.byte_length() > 0 and sps[bi].name.byte_length() > 0:
+                        pmap[sps[bi].name] = bv
+                var emitted_deps = Set[String]()
+                var emitted_variadic = False
+                for hi in range(n_bind):
+                    if _wc_trim(ha[1][hi]) != "_":
+                        continue
+                    var raw_h_ty = _wc_trim(sps[hi].type_name)
+                    if raw_h_ty.byte_length() == 0:
+                        continue
+                    var subst_ty = _wc_substitute_idents(raw_h_ty, pmap) if len(pmap) > 0 else raw_h_ty
+                    for ni in range(len(non_inf_names)):
+                        var dep_nm = non_inf_names[ni]
+                        if dep_nm in emitted_deps:
+                            continue
+                        if _wc_has_ident_in_text(subst_ty, dep_nm):
+                            emitted_deps.add(dep_nm)
+                            if p.is_variadic:
+                                if not emitted_variadic:
+                                    emitted_variadic = True
+                                    _ = body.emit_error(
+                                        String("E_AUTOPARAM_DEP"),
+                                        String(
+                                            "element type parameter '",
+                                            ha[0],
+                                            "[",
+                                            _wc_join_param_names(sps),
+                                            "]' must be an 'inferred' parameter",
+                                        ),
+                                        decl_start,
+                                        decl_end,
+                                        line_index,
+                                    )
+                            else:
+                                _ = body.emit_error(
+                                    String("E_AUTOPARAM_DEP"),
+                                    String(
+                                        "inferred parameter of type '",
+                                        subst_ty,
+                                        "' cannot depend on non-inferred parameter '",
+                                        dep_nm,
+                                        "'",
+                                    ),
+                                    decl_start,
+                                    decl_end,
+                                    line_index,
+                                )
+        if not p.is_inferred and p.passing_kind != PassingKind.INFERRED:
+            non_inf_names.append(p.name)
+
+
+def _wc_join_param_names(params: List[ParamSig]) -> String:
+    var out = String("")
+    for i in range(len(params)):
+        if i > 0:
+            out.write(", ")
+        out.write(params[i].name)
+    return out^
+
+
+def _wc_extract_call_names_in_expr(expr: String) -> List[Tuple[String, String]]:
+    """Extract `(callee_name, arg_text)` pairs for direct calls in a `where` expression."""
+    var out = List[Tuple[String, String]]()
+    var bs = expr.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        if _wc_is_ident_byte(bs[i]):
+            var st = i
+            while i < n and _wc_is_ident_byte(bs[i]):
+                i += 1
+            var nm = String(StringSpan(unsafe_from_utf8=bs[st:i]))
+            var prev_dot = st > 0 and bs[st - 1] == UInt8(ord("."))
+            var j = i
+            while j < n and _wc_is_ws_byte(bs[j]):
+                j += 1
+            if not prev_dot and j < n and bs[j] == UInt8(ord("(")):
+                var depth = 1
+                var k = j + 1
+                while k < n and depth > 0:
+                    if bs[k] == UInt8(ord('"')) or bs[k] == UInt8(ord("'")):
+                        k = _wc_skip_quoted(bs, k, n)
+                        continue
+                    if bs[k] == UInt8(ord("(")):
+                        depth += 1
+                    elif bs[k] == UInt8(ord(")")):
+                        depth -= 1
+                    k += 1
+                if depth == 0:
+                    var args = _wc_trim(String(StringSpan(unsafe_from_utf8=bs[j + 1 : k - 1])))
+                    out.append((nm, args))
+            continue
+        i += 1
+    return out^
+
+
+# upstream: Mojo/lib/MojoParser/DeclResolver.cpp
+def check_where_call_cycles(
+    local_fn_sigs: Dict[String, List[DeclSignature]],
+    local_struct_method_sigs: Dict[String, List[Tuple[DeclSignature, UInt32, UInt32]]],
+    local_fn_decl_spans: Dict[String, Tuple[UInt32, UInt32]],
+    local_struct_decl_spans: Dict[String, Tuple[UInt32, UInt32]],
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+):
+    """Detect recursive declaration cycles through `where` clauses (including `@implicit` ctors)."""
+    var node_names = List[String]()
+    var node_spans = List[Tuple[UInt32, UInt32]]()
+    var node_idx = Dict[String, Int]()
+    var implicit_ctors = Dict[String, List[Tuple[String, String]]]()
+    var edges = List[List[Tuple[Int, UInt32, UInt32]]]()
+
+    for kv in local_fn_sigs.items():
+        var fnm = kv.key
+        if fnm in node_idx:
+            continue
+        var sp = local_fn_decl_spans.find(fnm).or_else((UInt32(0), UInt32(0)))
+        if len(kv.value) > 0 and kv.value[0].decl_byte_offset > UInt32(0):
+            sp = (
+                kv.value[0].decl_byte_offset,
+                kv.value[0].decl_byte_offset + max(UInt32(1), kv.value[0].decl_byte_len),
+            )
+        node_idx[fnm] = len(node_names)
+        node_names.append(fnm)
+        node_spans.append(sp)
+        edges.append(List[Tuple[Int, UInt32, UInt32]]())
+
+    for kv in local_struct_method_sigs.items():
+        var snm = kv.key
+        for mi in range(len(kv.value)):
+            ref msig = kv.value[mi][0]
+            if msig.name != "__init__":
+                continue
+            if len(msig.where_clauses) == 0 and not msig.is_implicit_conversion:
+                continue
+            var key = String(snm, ".__init__")
+            var sp = (kv.value[mi][1], kv.value[mi][2])
+            if key not in node_idx:
+                node_idx[key] = len(node_names)
+                node_names.append(key)
+                node_spans.append(sp)
+                edges.append(List[Tuple[Int, UInt32, UInt32]]())
+            if msig.is_implicit_conversion:
+                for ai in range(len(msig.args)):
+                    if msig.args[ai].is_self or msig.args[ai].name == "self":
+                        continue
+                    var at = _wc_trim(msig.args[ai].type_name)
+                    if at.byte_length() > 0:
+                        if case .some(ref existing) = implicit_ctors.find(snm):
+                            var upd = existing.copy()
+                            upd.append((at, key))
+                            implicit_ctors[snm] = upd^
+                        else:
+                            var lst = List[Tuple[String, String]]()
+                            lst.append((at, key))
+                            implicit_ctors[snm] = lst^
+                    break
+
+    if len(node_names) == 0:
+        return
+
+    for kv in local_fn_sigs.items():
+        if kv.key not in node_idx:
+            continue
+        var src_i = node_idx.find(kv.key).value()
+        for si in range(len(kv.value)):
+            ref fsig = kv.value[si]
+            for wi in range(len(fsig.where_clauses)):
+                var wtxt = fsig.where_clauses[wi].text
+                var ws = fsig.decl_byte_offset
+                var we = ws + max(UInt32(1), fsig.decl_byte_len)
+                var calls = _wc_extract_call_names_in_expr(wtxt)
+                for ci in range(len(calls)):
+                    var cnm = calls[ci][0]
+                    if cnm == "conforms_to" or cnm == "identical" or cnm == "type_of":
+                        continue
+                    if case .some(dst_i) = node_idx.find(cnm):
+                        edges[src_i].append((dst_i, ws, we))
+                    if case .some(ref cal_sigs) = local_fn_sigs.find(cnm):
+                        var inner_calls = _wc_extract_call_names_in_expr(calls[ci][1])
+                        if len(cal_sigs) > 0 and len(inner_calls) > 0:
+                            for ai in range(len(cal_sigs[0].args)):
+                                var dst_ty = _wc_trim(cal_sigs[0].args[ai].type_name)
+                                if case .some(ref ictors) = implicit_ctors.find(dst_ty):
+                                    for ici in range(len(ictors)):
+                                        for ici2 in range(len(inner_calls)):
+                                            if inner_calls[ici2][0] == ictors[ici][0]:
+                                                if case .some(cd_i) = node_idx.find(ictors[ici][1]):
+                                                    edges[src_i].append((cd_i, ws, we))
+
+    for kv in local_struct_method_sigs.items():
+        var key = String(kv.key, ".__init__")
+        if key not in node_idx:
+            continue
+        var src_i = node_idx.find(key).value()
+        for mi in range(len(kv.value)):
+            ref msig = kv.value[mi][0]
+            if msig.name != "__init__":
+                continue
+            var ws = kv.value[mi][1]
+            var we = kv.value[mi][2]
+            for wi in range(len(msig.where_clauses)):
+                var calls = _wc_extract_call_names_in_expr(msig.where_clauses[wi].text)
+                for ci in range(len(calls)):
+                    var cnm = calls[ci][0]
+                    if cnm == "conforms_to" or cnm == "identical" or cnm == "type_of":
+                        continue
+                    if case .some(dst_i) = node_idx.find(cnm):
+                        edges[src_i].append((dst_i, ws, we))
+
+    var color = List[Int](capacity=len(node_names))
+    for _ in range(len(node_names)):
+        color.append(0)
+    var reported = Set[Int]()
+    for start_i in range(len(node_names)):
+        if len(edges[start_i]) == 0 or start_i in reported:
+            continue
+        var stack = List[Tuple[Int, Int]]()
+        stack.append((start_i, 0))
+        color[start_i] = 1
+        while len(stack) > 0:
+            var top_idx = len(stack) - 1
+            var u = stack[top_idx][0]
+            var ei = stack[top_idx][1]
+            if ei >= len(edges[u]):
+                color[u] = 2
+                _ = stack.pop()
+                continue
+            stack[top_idx] = (u, ei + 1)
+            var v = edges[u][ei][0]
+            var e_s = edges[u][ei][1]
+            var e_e = edges[u][ei][2]
+            if color[v] == 1 and v not in reported:
+                var report_v = v
+                var report_u = u
+                if not (".__init__" in node_names[report_v]) and (".__init__" in node_names[report_u]):
+                    var tmp_r = report_v
+                    report_v = report_u
+                    report_u = tmp_r
+                reported.add(report_v)
+                reported.add(report_u)
+                var nm = node_names[report_v]
+                var vsp = node_spans[report_v]
+                var notes = List[DiagNote]()
+                var elc = line_index.line_col(e_s)
+                var vlc = line_index.line_col(vsp[0])
+                var ulc = line_index.line_col(node_spans[report_u][0])
+                notes.append(
+                    DiagNote(
+                        String("referenced from here"),
+                        TextSpan(body.file_path, e_s, e_e, elc[0], elc[1]),
+                    )
+                )
+                notes.append(
+                    DiagNote(
+                        String("referenced through this use"),
+                        TextSpan(body.file_path, node_spans[report_u][0], node_spans[report_u][1], ulc[0], ulc[1]),
+                    )
+                )
+                notes.append(
+                    DiagNote(
+                        String("by declaration '", nm, "'"),
+                        TextSpan(body.file_path, vsp[0], vsp[1], vlc[0], vlc[1]),
+                    )
+                )
+                _ = body.emit_error(
+                    String("E_RECURSIVE_DECL"),
+                    String("attempt to resolve a recursive reference to declaration '", nm, "'"),
+                    vsp[0],
+                    vsp[1],
+                    line_index,
+                    notes,
+                )
+            elif color[v] == 0:
+                color[v] = 1
+                stack.append((v, 0))
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2380,7 +3064,7 @@ def _wc_collect_deferred_for_type_ref(
 ):
     """Collect unprovable body constraints and trait-slot obligations from a type expression in a signature."""
     var clean = _wc_strip_type_prefix_mods(ty_text)
-    if clean.byte_length() == 0 or clean.startswith("def") or clean.startswith("fn"):
+    if clean.byte_length() == 0 or _wc_is_fn_type_prefix(clean):
         return
     var ha = _wc_split_generic_head_and_args(clean)
     var head = ha[0]
@@ -2414,7 +3098,7 @@ def _wc_collect_deferred_for_type_ref(
                     if (
                         (_up.is_inferred or _up.passing_kind == PassingKind.INFERRED)
                         and _up.name not in pmap
-                        and _wc_has_ident_in_text(sub_c, _up.name)
+                        and _wc_has_ident_in_text(raw_c, _up.name)
                     ):
                         _unbound_inf = True
                         break
@@ -2960,7 +3644,7 @@ def check_generator_conversion_where_shed(
                             pdisp.write(": ", ds_al.params[dpi].type_name)
                     pdisp.write("] AnyType")
                     resolved_p_ty = pdisp
-        elif p_ty.startswith("def") or p_ty.startswith("fn"):
+        elif _wc_is_fn_type_prefix(p_ty):
             dst_wheres = extract_fn_type_trailing_where(p_ty)
         else:
             continue

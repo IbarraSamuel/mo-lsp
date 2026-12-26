@@ -111,6 +111,11 @@ struct ModuleSpec(Copyable, Movable):
             return fire_init^
         return mojo_init^
 
+    # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:75-79 (canonicalPath)
+    def canonical_path(self, vfs: VfsStore) -> String:
+        """Return canonical realpath for dual-mount detection across symlinks and overlays."""
+        return vfs.normalize_path(self.path)
+
 
 def _is_mojo_source_ext(filename: String) -> Bool:
     return filename.endswith(".mojo") or filename.endswith(".🔥")

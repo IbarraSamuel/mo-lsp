@@ -913,6 +913,64 @@ def _find_top_level_char(text: String, target: UInt8) -> Int:
     return -1
 
 
+def _find_top_level_assign_eq(text: String) -> Int:
+    """Find top-level assignment `=` skipping `==`, `<=`, `>=`, `!=`."""
+    var b = text.as_bytes()
+    var n = len(b)
+    var paren = 0
+    var bracket = 0
+    var brace = 0
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted_bytes(b, i)
+            continue
+        if c == UInt8(ord("`")):
+            i += 1
+            while (
+                i < n
+                and b[i] != UInt8(ord("`"))
+                and b[i] != UInt8(ord("\n"))
+                and b[i] != UInt8(ord("\r"))
+            ):
+                i += 1
+            if i < n and b[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            paren += 1
+        elif c == UInt8(ord(")")) and paren > 0:
+            paren -= 1
+        elif c == UInt8(ord("[")):
+            bracket += 1
+        elif c == UInt8(ord("]")) and bracket > 0:
+            bracket -= 1
+        elif c == UInt8(ord("{")):
+            brace += 1
+        elif c == UInt8(ord("}")) and brace > 0:
+            brace -= 1
+        elif c == UInt8(ord("=")) and paren == 0 and bracket == 0 and brace == 0:
+            var prev = b[i - 1] if i > 0 else UInt8(0)
+            var next = b[i + 1] if i + 1 < n else UInt8(0)
+            if (
+                prev == UInt8(ord("<"))
+                or prev == UInt8(ord(">"))
+                or prev == UInt8(ord("!"))
+                or prev == UInt8(ord("="))
+                or next == UInt8(ord("="))
+            ):
+                i += 1
+                continue
+            return i
+        i += 1
+    return -1
+
+
 def _strip_outer_delims(text: String, open_b: UInt8, close_b: UInt8) -> String:
     var t = _trim(text)
     var b = t.as_bytes()
@@ -1035,7 +1093,7 @@ def _parse_single_entry(
         rest = tmp^
 
     var def_expr = String("")
-    var eq_pos = _find_top_level_char(rest, UInt8(ord("=")))
+    var eq_pos = _find_top_level_assign_eq(rest)
     if eq_pos >= 0:
         def_expr = _strip_trailing_top_level_comment(
             String(StringSpan(unsafe_from_utf8=rest.as_bytes()[eq_pos + 1 :]))
@@ -3003,7 +3061,7 @@ def _build_decl_signature_from_cst_named(
         var alias_hdr = _trim(
             StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[alias_off:])
         )
-        var eq_pos = _find_top_level_char(alias_hdr, UInt8(ord("=")))
+        var eq_pos = _find_top_level_assign_eq(alias_hdr)
         if eq_pos >= 0:
             sig.alias_value = _strip_trailing_top_level_comment(
                 String(

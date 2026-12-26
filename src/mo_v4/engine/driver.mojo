@@ -5,7 +5,7 @@ Layer: `mo_v4.engine` (depends on `base`, `syntax`, `vfs`, `query_db`, `core_ir`
 """
 
 from std.atomic import Atomic, Ordering
-from std.collections import Dict, ImmSpan, List, Optional
+from std.collections import Dict, ImmSpan, List, Optional, Set
 from std.memory import Pointer
 from std.os.path import dirname, isfile
 from std.sys.info import num_logical_cores
@@ -321,6 +321,30 @@ def _parse_defines_map(defines: List[String]) -> Dict[String, String]:
         else:
             out[raw.copy()] = String("1")
     return out^
+
+
+# upstream: Mojo/lib/KGENDialect/KGENAttrs.cpp:2448,2458,2464
+def _check_duplicate_defines(
+    defines: List[String], file_path: String, mut out: FileDiagnostics
+):
+    var seen = Set[String]()
+    for i in range(len(defines)):
+        ref raw = defines[i]
+        if raw.byte_length() == 0:
+            continue
+        var key = raw
+        if case .some(idx) = raw.find("="):
+            if idx == 0:
+                continue
+            key = String(raw[byte=:idx])
+        if key in seen:
+            _ = out.diags.emit_error(
+                String("E_DUPLICATE_DEFINE"),
+                String("'", raw, "' was defined more than once"),
+                TextSpan(file_path, UInt32(0), UInt32(0), UInt32(1), UInt32(1)),
+            )
+        else:
+            seen.add(key^)
 
 
 struct BaseImageLoadInfo(Copyable, Movable):
@@ -685,10 +709,40 @@ def _reset_resolver_for_file(mut ctx: ResolverContext, cancel: CancelToken):
     ctx.set_cancel_token(cancel)
 
 
-def _drain_resolver_diags(mut ctx: ResolverContext, mut out: FileDiagnostics):
+def _drain_resolver_diags(
+    mut ctx: ResolverContext,
+    mut out: FileDiagnostics,
+    file_path: String = "",
+    line_idx_opt: Optional[FileLineIndex] = None,
+):
     """Copy diagnostics emitted for the current file and clear the resolver buffer."""
     for di in range(len(ctx.db.diagnostics.records)):
-        _ = out.diags.emit(ctx.db.diagnostics.records[di].copy())
+        var d = ctx.db.diagnostics.records[di].copy()
+        if (
+            line_idx_opt
+            and d.span.file_path == file_path
+            and d.span.line <= UInt32(1)
+            and d.span.col <= UInt32(1)
+            and d.span.start_byte > UInt32(0)
+        ):
+            var lc = line_idx_opt.value().line_col(d.span.start_byte)
+            d.span.line = lc[0]
+            d.span.col = lc[1]
+        if d.code == "E_UNRESOLVED_IMPORT":
+            var replaced = False
+            for ei in range(len(out.diags.records)):
+                ref prev = out.diags.records[ei]
+                if (
+                    prev.code == "unresolved-import"
+                    and prev.span.file_path == d.span.file_path
+                    and prev.span.start_byte == d.span.start_byte
+                ):
+                    out.diags.records[ei] = d.copy()
+                    replaced = True
+                    break
+            if replaced:
+                continue
+        _ = out.diags.emit(d^)
     ctx.db.diagnostics.records.clear()
 
 
@@ -1010,15 +1064,39 @@ def _check_imports_with_context(
             continue
         out.imports_checked += 1
         var scope_res = module_scope(ctx, mod_name)
+        if scope_res.is_known():
+            var lc_m = line_idx.line_col(imp.byte_offset)
+            ctx.record_and_check_import_mount(
+                mod_name, file_path, imp.byte_offset, lc_m[0], lc_m[1]
+            )
         if scope_res.is_indeterminate():
             if scope_res.reason == IndeterminateReason.CANCELLED:
                 out.cancelled = True
                 break
             elif scope_res.reason == IndeterminateReason.UNRESOLVED_IMPORT:
                 var lc = line_idx.line_col(imp.byte_offset)
+                var missing_seg = mod_name
+                var mb = mod_name.as_bytes()
+                var s0 = 0
+                var p_ok = False
+                for mi in range(len(mb) + 1):
+                    if mi == len(mb) or mb[mi] == UInt8(ord(".")):
+                        var pfx = String(mod_name[byte=:mi])
+                        var seg = String(mod_name[byte=s0:mi])
+                        var ps = ctx.state._resolve_module_spec_cached(pfx)
+                        var pb = (
+                            not ctx.state.disable_prebuilt
+                            and ctx.state._has_base_module(pfx)
+                        )
+                        if not ps and not pb:
+                            if p_ok:
+                                missing_seg = seg
+                            break
+                        p_ok = True
+                        s0 = mi + 1
                 _ = out.diags.emit_error(
                     String("unresolved-import"),
-                    String("cannot resolve module '", mod_name, "'"),
+                    String("unable to locate module '", missing_seg, "'"),
                     TextSpan(
                         file_path,
                         imp.byte_offset,
@@ -1299,6 +1377,7 @@ def _check_parsed_file_with_context(
         return out^
 
     _reset_resolver_for_file(ctx, cancel)
+    _check_duplicate_defines(config.defines, file_path, out)
 
     var effective_max_depth = (
         config.max_expr_nesting_depth
@@ -1311,7 +1390,7 @@ def _check_parsed_file_with_context(
 
     if cancel.is_cancelled():
         out.cancelled = True
-        _drain_resolver_diags(ctx, out)
+        _drain_resolver_diags(ctx, out, file_path, Optional(line_idx.copy()))
         out.refresh_counts()
         if len(out.diags.records) > 0:
             out.source_text = source_text.copy()
@@ -1374,7 +1453,7 @@ def _check_parsed_file_with_context(
 
     # Propagate and clear any diagnostics recorded by `query_db` / `resolve`
     # so subsequent files or edits never inherit stale diagnostics.
-    _drain_resolver_diags(ctx, out)
+    _drain_resolver_diags(ctx, out, file_path, Optional(line_idx.copy()))
 
     _ = config.strict_target_asserts
 
@@ -2129,7 +2208,9 @@ struct CheckerEngine(Deinitable, not Movable):
 
         if cancel.is_cancelled():
             out.cancelled = True
-            _drain_resolver_diags(self.resolver, out)
+            _drain_resolver_diags(
+                self.resolver, out, resolved_path, Optional(line_index.copy())
+            )
             self.resolver.set_cancel_token(CancelToken.none())
             out.refresh_counts()
             if len(out.diags.records) > 0:
@@ -2187,12 +2268,15 @@ struct CheckerEngine(Deinitable, not Movable):
             self.resolver.set_working_dir(prev_wd)
 
         if not is_filtered:
+            _check_duplicate_defines(self.config.defines, resolved_path, out)
             if case .some(ref p1_diags) = self._pass1_resolve_diags.find(
                 file_id
             ):
                 for p1i in range(len(p1_diags)):
                     _ = out.diags.emit(p1_diags[p1i].copy())
-        _drain_resolver_diags(self.resolver, out)
+        _drain_resolver_diags(
+            self.resolver, out, resolved_path, Optional(line_index.copy())
+        )
         self.resolver.set_cancel_token(CancelToken.none())
 
         out.refresh_counts()

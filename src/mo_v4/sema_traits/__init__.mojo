@@ -17,6 +17,7 @@ from mo_v4.sema_traits.conformance import (
     conforms_in_store,
     is_subtrait,
     is_subtrait_by_name,
+    is_trait_name_in_scope,
     merge_meta_type_bounds,
     parse_nominal_info_from_cst,
     reduce_trait_composition,
@@ -55,9 +56,11 @@ from mo_v4.sema_traits.constraints import (
     get_trait_bound_from_assumptions,
     is_constraint_concrete,
     is_implication_proven,
+    maybe_refine_cond_type_with_assumptions,
     parse_where_clause,
     satisfies_trait_bound,
     satisfies_trait_bound_by_name,
+    select_cond_type_arm,
     split_conjunctive_assumptions,
 )
 from mo_v4.sema_traits.deferral import (

@@ -213,8 +213,6 @@ union RecBadImp(ImplicitlyCopyable):
     case bad(ExplicitOnlyCopy)
 """
     var res = _check_src(String("d4b_union.mojo"), src)
-    # TODO(D4c): assert `case 'bad' has non-'Deinitable'` and `non-'ImplicitlyCopyable'`
-    # once `self_containing_conformances.mojo:119,129` union payload diagnostic path lands.
     assert_true(
         not _has_diag(res, Severity.ERROR, String("RecOk")),
         "recursive RecOk produces no false error",

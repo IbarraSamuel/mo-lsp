@@ -1738,8 +1738,37 @@ def _parse_block_contents(
                 var _pd_d = 0
                 var _bd_d = 0
                 var _cd_d = 0
-                for _i_d in range(cur.start, hdr_end):
+                var _i_d = cur.start
+                while _i_d < hdr_end:
                     var _b_d = bytes[_i_d]
+                    if _b_d == UInt8(ord("#")):
+                        while _i_d < hdr_end and bytes[_i_d] != UInt8(ord("\n")) and bytes[_i_d] != UInt8(ord("\r")):
+                            _i_d += 1
+                        continue
+                    if _b_d == UInt8(ord('"')) or _b_d == UInt8(ord("'")):
+                        var _q_d = _b_d
+                        var _tri_d = _i_d + 2 < hdr_end and bytes[_i_d + 1] == _q_d and bytes[_i_d + 2] == _q_d
+                        _i_d += 3 if _tri_d else 1
+                        while _i_d < hdr_end:
+                            if bytes[_i_d] == UInt8(ord("\\")) and _i_d + 1 < hdr_end:
+                                _i_d += 2
+                                continue
+                            if _tri_d:
+                                if _i_d + 2 < hdr_end and bytes[_i_d] == _q_d and bytes[_i_d + 1] == _q_d and bytes[_i_d + 2] == _q_d:
+                                    _i_d += 3
+                                    break
+                            elif bytes[_i_d] == _q_d:
+                                _i_d += 1
+                                break
+                            _i_d += 1
+                        continue
+                    if _b_d == UInt8(ord("`")):
+                        _i_d += 1
+                        while _i_d < hdr_end and bytes[_i_d] != UInt8(ord("`")) and bytes[_i_d] != UInt8(ord("\n")) and bytes[_i_d] != UInt8(ord("\r")):
+                            _i_d += 1
+                        if _i_d < hdr_end and bytes[_i_d] == UInt8(ord("`")):
+                            _i_d += 1
+                        continue
                     if _b_d == UInt8(ord("(")):
                         _pd_d += 1
                     elif _b_d == UInt8(ord(")")) and _pd_d > 0:
@@ -1755,6 +1784,7 @@ def _parse_block_contents(
                     elif _b_d == UInt8(ord(":")) and _pd_d == 0 and _bd_d == 0 and _cd_d == 0:
                         _cp_d = _i_d
                         break
+                    _i_d += 1
                 if _cp_d >= 0:
                     var _af_d = _line_first_code_pos(bytes, _cp_d + 1, hdr_end)
                     if _starts_with_kw(bytes, _af_d, hdr_end, "def"):

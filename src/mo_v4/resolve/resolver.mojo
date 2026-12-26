@@ -94,6 +94,45 @@ from .scope import (
 )
 
 
+struct _ModuleOrigin(Copyable, Movable):
+    """First-bound canonical origin for dual-mount import shadowing checks."""
+
+    var canonical_path: String
+    var canonical_mount: String
+    var is_module: Bool
+    var first_file_path: String
+    var first_byte_offset: UInt32
+    var first_line: UInt32
+    var first_col: UInt32
+
+    def __init__(
+        out self,
+        canonical_path: String,
+        canonical_mount: String,
+        is_module: Bool,
+        first_file_path: String,
+        first_byte_offset: UInt32,
+        first_line: UInt32,
+        first_col: UInt32,
+    ):
+        self.canonical_path = canonical_path
+        self.canonical_mount = canonical_mount
+        self.is_module = is_module
+        self.first_file_path = first_file_path
+        self.first_byte_offset = first_byte_offset
+        self.first_line = first_line
+        self.first_col = first_col
+
+    def __init__(out self, *, copy: Self):
+        self.canonical_path = copy.canonical_path
+        self.canonical_mount = copy.canonical_mount
+        self.is_module = copy.is_module
+        self.first_file_path = copy.first_file_path
+        self.first_byte_offset = copy.first_byte_offset
+        self.first_line = copy.first_line
+        self.first_col = copy.first_col
+
+
 # Query kinds assigned above `QUERY_KIND_USER_BASE` (100).
 comptime QUERY_KIND_MODULE_SCOPE: UInt16 = QUERY_KIND_USER_BASE + UInt16(1)
 comptime QUERY_KIND_RESOLVE_PATH: UInt16 = QUERY_KIND_USER_BASE + UInt16(2)
@@ -394,6 +433,11 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     var _spec_cache_epoch: UInt64
     var _spec_cache_wd: String
 
+    # Dual-mount realpath tracking (`ModuleLoader.cpp:370-454`).
+    var _origins_by_canonical_path: Dict[String, _ModuleOrigin]
+    var _mount_alias_of: Dict[String, String]
+    var _warned_alias_sites: Set[String]
+
     # Unified declaration table keyed by `DeclId`.
     var _decl_bindings: Dict[DeclId, _DeclBinding]
     var _base_decl_to_id: Dict[UInt32, DeclId]
@@ -442,9 +486,17 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         self._module_spec_cache = Dict[String, Optional[ModuleSpec]]()
         self._spec_cache_epoch = UInt64(0xFFFF_FFFF_FFFF_FFFF)
         self._spec_cache_wd = String("")
+        self._origins_by_canonical_path = Dict[String, _ModuleOrigin]()
+        self._mount_alias_of = Dict[String, String]()
+        self._warned_alias_sites = Set[String]()
         self._decl_bindings = Dict[DeclId, _DeclBinding]()
         self._base_decl_to_id = Dict[UInt32, DeclId]()
         self._next_diag_id = UInt32(100_000)
+
+    def _clear_mount_tracking(mut self):
+        self._origins_by_canonical_path.clear()
+        self._mount_alias_of.clear()
+        self._warned_alias_sites.clear()
 
     def _emit_diag(
         mut self,
@@ -454,17 +506,20 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         message: String,
         file_path: String = "<resolve>",
         byte_off: UInt32 = UInt32(0),
+        line: UInt32 = UInt32(1),
+        col: UInt32 = UInt32(1),
+        var notes: List[DiagNote] = List[DiagNote](),
     ) -> DiagId:
         var id = DiagId(self._next_diag_id)
         self._next_diag_id += UInt32(1)
-        var span = TextSpan(file_path, byte_off, byte_off, UInt32(1), UInt32(1))
+        var span = TextSpan(file_path, byte_off, byte_off, line, col)
         var d = Diagnostic(
             id=id,
             severity=severity,
             code=code,
             message=message,
             span=span,
-            notes=List[DiagNote](),
+            notes=notes,
             depends_on_indeterminate=False,
         )
         return db.diagnostics.emit(d^)
@@ -1228,7 +1283,13 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             or self.working_dir != self._spec_cache_wd
             or len(self._module_spec_cache) > 4096
         ):
+            var real_change = (
+                ep != self._spec_cache_epoch
+                or self.working_dir != self._spec_cache_wd
+            )
             self._module_spec_cache.clear()
+            if real_change:
+                self._clear_mount_tracking()
             self._spec_cache_epoch = ep
             self._spec_cache_wd = self.working_dir.copy()
         if case .some(cached) = self._module_spec_cache.find(mod_name):
@@ -2092,11 +2153,32 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         return AnalysisResult[QueryPayload].indeterminate(
                             t_res.reason
                         )
+                    # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:723-734
+                    # Walk dotted prefixes to report the first missing segment.
+                    var missing_seg = target_mod
+                    var t_bytes = target_mod.as_bytes()
+                    var seg_start = 0
+                    var parent_ok = False
+                    for si in range(len(t_bytes) + 1):
+                        if si == len(t_bytes) or t_bytes[si] == UInt8(ord(".")):
+                            var prefix = String(target_mod[byte=:si])
+                            var seg_nm = String(target_mod[byte=seg_start:si])
+                            var p_spec = self._resolve_module_spec_cached(prefix)
+                            var p_base = (
+                                not self.disable_prebuilt
+                                and self._has_base_module(prefix)
+                            )
+                            if not p_spec and not p_base:
+                                if parent_ok:
+                                    missing_seg = seg_nm
+                                break
+                            parent_ok = True
+                            seg_start = si + 1
                     _ = self._emit_diag(
                         db,
                         Severity.ERROR,
                         String("E_UNRESOLVED_IMPORT"),
-                        String(t"unable to resolve module '{target_mod}'"),
+                        String(t"unable to locate module '{missing_seg}'"),
                         file_path,
                         imp.byte_offset,
                     )
@@ -2563,9 +2645,106 @@ struct ResolverContext(Deinitable, not Movable):
         if root.byte_length() > 0:
             self.state.include_roots.append(root)
             self.state._module_spec_cache.clear()
+            self.state._clear_mount_tracking()
 
     def set_working_dir(mut self, dir_path: String):
-        self.state.working_dir = dir_path
+        if self.state.working_dir != dir_path:
+            self.state.working_dir = dir_path
+            self.state._clear_mount_tracking()
+
+    def record_and_check_import_mount(
+        mut self,
+        mod_name: String,
+        file_path: String,
+        byte_offset: UInt32,
+        line: UInt32,
+        col: UInt32,
+    ):
+        """Record canonical realpath for imported segments and warn on dual mounts.
+
+        # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:370-454
+        # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:1049-1054,1108-1111
+        """
+        if mod_name.byte_length() == 0:
+            return
+        # Ensure spec cache epoch/wd sync happens before checking origins.
+        var _ = self.state._resolve_module_spec_cached(mod_name)
+        var bs = mod_name.as_bytes()
+        var n = len(bs)
+        for i in range(n + 1):
+            if i != n and bs[i] != UInt8(ord(".")):
+                continue
+            if i == 0:
+                continue
+            var prefix = String(mod_name[byte=:i])
+            var spec_opt = self.state._resolve_module_spec_cached(prefix)
+            if not spec_opt:
+                continue
+            ref spec = spec_opt.value()
+            if spec.is_namespace() or spec.is_precompiled():
+                continue
+            var canon = spec.canonical_path(self.state.vfs)
+            if canon.byte_length() == 0:
+                continue
+            if case .some(ref origin) = self.state._origins_by_canonical_path.find(canon):
+                if origin.canonical_mount != prefix:
+                    self.state._mount_alias_of[prefix] = origin.canonical_mount
+                    var site_key = String(file_path, ":", String(byte_offset), ":", prefix)
+                    if site_key not in self.state._warned_alias_sites:
+                        self.state._warned_alias_sites.add(site_key^)
+                        var kind_word = (
+                            String("module")
+                            if spec.is_source_module()
+                            else String("package")
+                        )
+                        var notes = List[DiagNote]()
+                        notes.append(
+                            DiagNote(
+                                String(
+                                    "'",
+                                    origin.canonical_mount,
+                                    "' is the name used in error messages and debug info",
+                                ),
+                                TextSpan(
+                                    origin.first_file_path,
+                                    origin.first_byte_offset,
+                                    origin.first_byte_offset,
+                                    origin.first_line,
+                                    origin.first_col,
+                                ),
+                            )
+                        )
+                        _ = self.state._emit_diag(
+                            self.db,
+                            Severity.WARNING,
+                            String("W_DUAL_MOUNT_IMPORT"),
+                            String(
+                                "'",
+                                prefix,
+                                "' and '",
+                                origin.canonical_mount,
+                                "' name the same ",
+                                kind_word,
+                                "; remove the duplicate import root or file that reaches it twice",
+                            ),
+                            file_path,
+                            byte_offset,
+                            line,
+                            col,
+                            notes^,
+                        )
+                    # First aliased segment wins; do not descend into child segments.
+                    break
+            else:
+                self.state._origins_by_canonical_path[canon] = _ModuleOrigin(
+                    canon,
+                    prefix,
+                    spec.is_source_module(),
+                    file_path,
+                    byte_offset,
+                    line,
+                    col,
+                )
 
     def set_base_image(mut self, image: FrozenBaseImage):
         self.state.base_image = Optional(image)
@@ -2576,6 +2755,7 @@ struct ResolverContext(Deinitable, not Movable):
         self.state._module_imports.clear()
         self.state._export_cache.clear()
         self.state._module_spec_cache.clear()
+        self.state._clear_mount_tracking()
         var bkey = _base_image_input_key()
         var bh = ValueHash.from_pair(
             image.header().payload_checksum, image.header().source_checksum
