@@ -61,6 +61,7 @@ from mo_v4.mojoc_base import (
 from mo_v4.resolve import (
     ParsedImport,
     ResolverContext,
+    diagnose_module_lookup,
     module_scope,
     parse_imports_from_cst,
 )
@@ -1065,6 +1066,27 @@ def _check_imports_with_context(
         if mod_name.byte_length() == 0:
             continue
         out.imports_checked += 1
+        var _amb_msg = diagnose_module_lookup(
+            ctx.state.vfs,
+            mod_name,
+            ctx.state.include_roots,
+            ctx.state.working_dir,
+            ctx.state.disable_prebuilt,
+        )
+        if _amb_msg.byte_length() > 0:
+            var lc_a = line_idx.line_col(imp.byte_offset)
+            _ = out.diags.emit_error(
+                String("unresolved-import"),
+                _amb_msg,
+                TextSpan(
+                    file_path,
+                    imp.byte_offset,
+                    imp.byte_offset,
+                    lc_a[0],
+                    lc_a[1],
+                ),
+            )
+            continue
         var scope_res = module_scope(ctx, mod_name)
         if scope_res.is_known():
             var lc_m = line_idx.line_col(imp.byte_offset)

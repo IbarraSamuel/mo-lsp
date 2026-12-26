@@ -10,6 +10,7 @@ from mo_v4.resolve.module_loader import (
     classify_module_path,
     collect_namespace_portions,
     collect_search_dirs,
+    diagnose_module_lookup,
     is_base_image_module_sentinel,
     list_module_files_impl,
     list_package_children,

@@ -400,6 +400,104 @@ def resolve_module_spec(
     return cur_spec^
 
 
+# upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:756-767, 882-910
+def diagnose_module_lookup(
+    vfs: VfsStore,
+    mod_name: String,
+    include_roots: List[String],
+    working_dir: String = "",
+    disable_prebuilt: Bool = False,
+) -> String:
+    """Return an exact diagnostic for ambiguous namespace imports or descending below a file module."""
+    var parts = _split_dotted(mod_name)
+    if len(parts) == 0:
+        return String("")
+    var search_dirs = collect_search_dirs(vfs, include_roots, working_dir)
+    var cur_spec: Optional[ModuleSpec] = None
+    var first_dir: Optional[ModuleSpec] = None
+    for i in range(len(search_dirs)):
+        if case .some(cand) = resolve_child_in_dir(
+            vfs, parts[0], search_dirs[i], disable_prebuilt, False
+        ):
+            if cand.kind == ModuleKind.SOURCE_DIR:
+                if not first_dir:
+                    var nc = List[String]()
+                    nc.append(parts[0])
+                    first_dir = Optional(
+                        ModuleSpec(cand.name, cand.path, cand.kind, nc^)
+                    )
+            elif not cur_spec:
+                cur_spec = Optional(cand.copy())
+    if not cur_spec:
+        cur_spec = first_dir^
+    if not cur_spec:
+        return String("")
+    for idx in range(1, len(parts)):
+        var seg = parts[idx]
+        var parent = cur_spec.value().copy()
+        if idx >= 2 and parent.kind == ModuleKind.SOURCE_MODULE:
+            return String(
+                "'",
+                parts[idx - 1],
+                "' is a module, not a package; it has no nested module or package '",
+                seg,
+                "'",
+            )
+        if parent.kind == ModuleKind.PRECOMPILED:
+            return String("")
+        if parent.kind == ModuleKind.SOURCE_PACKAGE:
+            var child = resolve_child_in_dir(
+                vfs, seg, parent.path, disable_prebuilt, True
+            )
+            if not child:
+                return String("")
+            cur_spec = child^
+            continue
+        var portions = collect_namespace_portions(
+            vfs, parent.namespace_components, search_dirs
+        )
+        var best_closed: Optional[ModuleSpec] = None
+        var next_dir: Optional[ModuleSpec] = None
+        var closed_paths = List[String]()
+        for p in range(len(portions)):
+            if case .some(cand) = resolve_child_in_dir(
+                vfs, seg, portions[p], disable_prebuilt, False
+            ):
+                if cand.kind == ModuleKind.SOURCE_DIR:
+                    if not next_dir:
+                        var nc = parent.namespace_components.copy()
+                        nc.append(seg)
+                        next_dir = Optional(
+                            ModuleSpec(cand.name, cand.path, cand.kind, nc^)
+                        )
+                else:
+                    if not best_closed:
+                        best_closed = Optional(cand.copy())
+                    var dup_c = False
+                    for ci in range(len(closed_paths)):
+                        if closed_paths[ci] == cand.path:
+                            dup_c = True
+                            break
+                    if not dup_c:
+                        closed_paths.append(cand.path)
+        if len(closed_paths) > 1:
+            return String(
+                "ambiguous import '",
+                seg,
+                "': found ",
+                closed_paths[0],
+                " and ",
+                closed_paths[1],
+            )
+        if best_closed:
+            cur_spec = best_closed^
+        elif next_dir:
+            cur_spec = next_dir^
+        else:
+            return String("")
+    return String("")
+
+
 # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:961 (registerSourcePackageChildren)
 def list_package_children(
     vfs: VfsStore,

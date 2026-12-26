@@ -1700,9 +1700,14 @@ def _trim_ascii(text: String) -> String:
 
 def _strip_leading_dot(text: String) -> String:
     var b = text.as_bytes()
-    if len(b) > 0 and b[0] == Byte(ord(".")):
-        return _slice_str(b, 1, len(b))
-    return text
+    var lo = 1 if (len(b) > 0 and b[0] == Byte(ord("."))) else 0
+    var hi = len(b)
+    if hi - lo >= 2 and b[lo] == Byte(ord("`")) and b[hi - 1] == Byte(ord("`")):
+        lo += 1
+        hi -= 1
+    if lo == 0 and hi == len(b):
+        return text
+    return _slice_str(b, lo, hi)
 
 
 def _find_str(items: List[String], target: String) -> Int:

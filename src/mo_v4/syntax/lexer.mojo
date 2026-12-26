@@ -407,9 +407,11 @@ def _skip_interp_expr(
     end: Int,
     is_triple: Bool,
     depth: Int,
+    mut unclosed_interp: Bool,
 ) -> UInt16:
     if depth > 20:
         pos += 1
+        unclosed_interp = True
         return FLAG_UNCLOSED_STR
     pos += 1
     var brace_depth = 1
@@ -454,6 +456,7 @@ def _skip_interp_expr(
                 pos += 1
         elif _is_eol(b):
             if not is_triple:
+                unclosed_interp = True
                 return FLAG_UNCLOSED_STR
             pos = _consume_eol(bytes, pos, end)
         elif _is_ident_start(b):
@@ -461,7 +464,8 @@ def _skip_interp_expr(
             if pfx.matched:
                 pos += pfx.prefix_len + (3 if pfx.is_triple else 1)
                 if pfx.is_interp():
-                    var fl = _skip_interp_str(
+                    var _nested_ui = False
+                    var fl = _skip_interp_str_checked(
                         bytes,
                         pos,
                         end,
@@ -469,14 +473,17 @@ def _skip_interp_expr(
                         pfx.is_triple,
                         pfx.is_raw,
                         depth + 1,
+                        _nested_ui,
                     )
                     if fl != 0:
+                        unclosed_interp = True
                         return fl
                 else:
                     var fl = _skip_plain_str(
                         bytes, pos, end, pfx.quote, pfx.is_triple, pfx.is_raw
                     )
                     if fl != 0:
+                        unclosed_interp = True
                         return fl
             else:
                 pos += 1
@@ -487,9 +494,11 @@ def _skip_interp_expr(
             pos += 3 if tr else 1
             var fl = _skip_plain_str(bytes, pos, end, b, tr, False)
             if fl != 0:
+                unclosed_interp = True
                 return fl
         else:
             pos += 1
+    unclosed_interp = True
     if is_triple:
         return FLAG_UNCLOSED_TRIPLE
     return FLAG_UNCLOSED_STR
@@ -504,13 +513,31 @@ def _skip_interp_str(
     is_raw: Bool,
     depth: Int,
 ) -> UInt16:
+    var _ui = False
+    return _skip_interp_str_checked(
+        bytes, pos, end, quote, is_triple, is_raw, depth, _ui
+    )
+
+
+def _skip_interp_str_checked(
+    bytes: Span[UInt8, _],
+    mut pos: Int,
+    end: Int,
+    quote: UInt8,
+    is_triple: Bool,
+    is_raw: Bool,
+    depth: Int,
+    mut unclosed_interp: Bool,
+) -> UInt16:
     while pos < end:
         var b = bytes[pos]
         if b == UInt8(ord("{")):
             if pos + 1 < end and bytes[pos + 1] == UInt8(ord("{")):
                 pos += 2
                 continue
-            var fl = _skip_interp_expr(bytes, pos, end, is_triple, depth)
+            var fl = _skip_interp_expr(
+                bytes, pos, end, is_triple, depth, unclosed_interp
+            )
             if fl != 0:
                 return fl
             continue
@@ -1383,9 +1410,17 @@ def tokenize_range(
                 var s = pos
                 pos += pfx.prefix_len + (3 if pfx.is_triple else 1)
                 var fl: UInt16
+                var _unclosed_interp = False
                 if pfx.is_interp():
-                    fl = _skip_interp_str(
-                        bytes, pos, end, pfx.quote, pfx.is_triple, pfx.is_raw, 0
+                    fl = _skip_interp_str_checked(
+                        bytes,
+                        pos,
+                        end,
+                        pfx.quote,
+                        pfx.is_triple,
+                        pfx.is_raw,
+                        0,
+                        _unclosed_interp,
                     )
                 else:
                     fl = _skip_plain_str(
@@ -1397,10 +1432,25 @@ def tokenize_range(
                     fl |= FLAG_STR_RAW
                 if (fl & FLAG_HAS_LEX_ERROR) != 0:
                     fl |= FLAG_HAS_ERROR
+                    var _str_err_msg = String("unterminated string literal")
+                    if pfx.is_tstring:
+                        # upstream: Mojo/lib/MojoParser/Lexer.cpp:928-931
+                        if (
+                            not _unclosed_interp
+                            and pos < end
+                            and _is_eol(bytes[pos])
+                        ):
+                            _str_err_msg = String(
+                                "t-string cannot contain unescaped newline (use triple quotes or escape as \\n)"
+                            )
+                        else:
+                            _str_err_msg = String(
+                                "unterminated t-string (missing closing quote)"
+                            )
                     diags.append(
                         SyntaxDiagnostic(
                             "E-LEX-UNCLOSED-STR",
-                            "unterminated string literal",
+                            _str_err_msg,
                             UInt32(s),
                             UInt32(pos),
                             line,

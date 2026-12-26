@@ -1133,7 +1133,7 @@ def test_wave7_fp_regressions() raises:
     )
     var dumped_n = _dump_diags(res_n[1])
     assert_true(
-        "enum case 'A' cannot have a payload" in dumped_n,
+        "enum case 'A' must not have a payload; declare" in dumped_n,
         String(t"missing enum payload diag: {dumped_n}"),
     )
     assert_true(
@@ -2019,9 +2019,13 @@ def test_m2_1_valid_and_negative_regressions() raises:
     )
     var d_amb = _check_depth_snippet(ctx, "/ws/m21_amb.mojo", amb_src)
     assert_equal(
-        _count_diag_code(d_amb, String("E_AMBIGUOUS_CALL")),
+        _count_diag_code(d_amb, String("E_OVERLOAD_INDETERMINATE")),
         1,
-        String(t"expected E_AMBIGUOUS_CALL without comptime assert, got: {_dump_diags(d_amb)}"),
+        String(t"expected E_OVERLOAD_INDETERMINATE without comptime assert, got: {_dump_diags(d_amb)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_amb, "ambiguous call to 'ov_prime': lacking evidence to select candidate"),
+        String(t"expected Mojo 1.3.0 ambiguous call message: {_dump_diags(d_amb)}"),
     )
 
     # 3. `outer_close` fixes: `tup_next_pos` and `hit_paren_limit`.
@@ -2124,9 +2128,13 @@ def test_m2_1_iter2_regressions() raises:
     )
     var d_try = _check_depth_snippet(ctx, "/ws/it2_try.mojo", try_src)
     assert_equal(
-        _count_diag_code(d_try, String("E_AMBIGUOUS_CALL")),
+        _count_diag_code(d_try, String("E_OVERLOAD_INDETERMINATE")),
         3,
-        String(t"expected 3 E_AMBIGUOUS_CALL (try/else/finally), got: {_dump_diags(d_try)}"),
+        String(t"expected 3 E_OVERLOAD_INDETERMINATE (try/else/finally), got: {_dump_diags(d_try)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_try, "ambiguous call to 'ov': lacking evidence to select candidate"),
+        String(t"expected Mojo 1.3.0 ambiguous call message: {_dump_diags(d_try)}"),
     )
 
     # 2. Single-line `def ... where P: return ...` + whitespace normalization.
@@ -2184,9 +2192,13 @@ def test_m2_1_iter2_regressions() raises:
     )
     var d_unrel = _check_depth_snippet(ctx, "/ws/it2_unrel.mojo", unrel_src)
     assert_equal(
-        _count_diag_code(d_unrel, String("E_AMBIGUOUS_CALL")),
+        _count_diag_code(d_unrel, String("E_OVERLOAD_INDETERMINATE")),
         3,
-        String(t"expected 3 E_AMBIGUOUS_CALL on unrelated asserts, got: {_dump_diags(d_unrel)}"),
+        String(t"expected 3 E_OVERLOAD_INDETERMINATE on unrelated asserts, got: {_dump_diags(d_unrel)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_unrel, "ambiguous call to 'ov': lacking evidence to select candidate"),
+        String(t"expected Mojo 1.3.0 ambiguous call message: {_dump_diags(d_unrel)}"),
     )
 
     # 4. `_base_alias_declared_type` line-1 non-contamination (FP & FN).
@@ -2471,9 +2483,13 @@ def test_m2_1_iter3_regressions() raises:
     )
     var d_le = _check_depth_snippet(ctx, "/ws/it3_loop_else.mojo", loop_else_src)
     assert_equal(
-        _count_diag_code(d_le, String("E_AMBIGUOUS_CALL")),
+        _count_diag_code(d_le, String("E_OVERLOAD_INDETERMINATE")),
         4,
-        String(t"expected 4 E_AMBIGUOUS_CALL outside for/while else, got: {_dump_diags(d_le)}"),
+        String(t"expected 4 E_OVERLOAD_INDETERMINATE outside for/while else, got: {_dump_diags(d_le)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_le, "ambiguous call to 'ov': lacking evidence to select candidate"),
+        String(t"expected Mojo 1.3.0 ambiguous call message: {_dump_diags(d_le)}"),
     )
 
     # 4. Valid non-literal comptime expressions in parenthesized/unparenthesized/var tuples,
@@ -4347,7 +4363,11 @@ def test_m2_2_group_b_and_list_destructure() raises:
         "    _ = int_abs[N]()\n"
     )
     var d_wa = _check_depth_snippet(ctx, "/ws/m22_wa.mojo", wa_src)
-    assert_equal(_count_diag_code(d_wa, String("E_AMBIGUOUS_CALL")), 1, _dump_diags(d_wa))
+    assert_equal(_count_diag_code(d_wa, String("E_OVERLOAD_INDETERMINATE")), 1, _dump_diags(d_wa))
+    assert_true(
+        _has_diag_substr(d_wa, "ambiguous call to 'int_abs': lacking evidence to select candidate"),
+        _dump_diags(d_wa),
+    )
     assert_equal(_count_errors(d_wa), 1, _dump_diags(d_wa))
 
     # 9. [(var a), b] = x emits LIT_STORE for both `a` and `b`.

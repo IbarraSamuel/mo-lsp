@@ -612,15 +612,34 @@ def _structure_header_tokens(
             insert_pos -= 1
             diag_off -= arena.child_text_len(out[insert_pos])
             diag_line -= arena.child_nl_count(out[insert_pos])
-        out.insert(insert_pos, miss_col)
-        var miss_msg = (
-            String("expected ':' in function definition")
-            if hdr_kind == HDR_DECL_FUNC
-            else String("expected ':' after declaration header")
-        )
+        var miss_msg = String("expected ':' after declaration header")
+        var miss_code = String("E-PARSE-EXPECTED-COLON")
+        if hdr_kind == HDR_DECL_FUNC:
+            miss_msg = String("expected ':' in function definition")
+        elif hdr_kind == HDR_DECL_UNION or hdr_kind == HDR_DECL_ENUM:
+            var _nt_cnt = 0
+            for _ti in range(start_idx, end_idx):
+                var _tk = arena.child_kind(tokens[_ti])
+                if not _tk.is_trivia() and _tk != SyntaxKind.TOK_EOF:
+                    _nt_cnt += 1
+            if _nt_cnt <= 1:
+                miss_code = String("E-PARSE-EXPECTED-NAME")
+                miss_msg = (
+                    String("expected union name")
+                    if hdr_kind == HDR_DECL_UNION
+                    else String("expected enum name")
+                )
+            else:
+                miss_msg = (
+                    String("expected ':' in union definition")
+                    if hdr_kind == HDR_DECL_UNION
+                    else String("expected ':' in enum definition")
+                )
+        if miss_code == "E-PARSE-EXPECTED-COLON":
+            out.insert(insert_pos, miss_col)
         diags.append(
             SyntaxDiagnostic(
-                "E-PARSE-EXPECTED-COLON",
+                miss_code,
                 miss_msg,
                 diag_off,
                 diag_off,
@@ -1668,10 +1687,13 @@ def _parse_block_contents(
 
             # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:6005-6015
             var suppress_missing_colon = False
-            if parent_hdr_kind == HDR_DECL_TRAIT and (
-                eff_hdr_kind == HDR_DECL_STRUCT
-                or eff_hdr_kind == HDR_DECL_ENUM
-                or eff_hdr_kind == HDR_DECL_UNION
+            if (
+                parent_hdr_kind == HDR_DECL_TRAIT
+                and (
+                    eff_hdr_kind == HDR_DECL_STRUCT
+                    or eff_hdr_kind == HDR_DECL_ENUM
+                    or eff_hdr_kind == HDR_DECL_UNION
+                )
             ):
                 var n_kind_str = (
                     String("union")
@@ -1687,6 +1709,37 @@ def _parse_block_contents(
                     SyntaxDiagnostic(
                         "E-PARSE-NESTED-IN-TRAIT",
                         String("nested ", n_kind_str, " in a trait not supported here"),
+                        UInt32(kw_pos),
+                        UInt32(kw_pos + n_kind_str.byte_length()),
+                        0,
+                        0,
+                    )
+                )
+                suppress_missing_colon = True
+            elif (
+                (
+                    parent_hdr_kind == HDR_DECL_STRUCT
+                    or parent_hdr_kind == HDR_DECL_ENUM
+                    or parent_hdr_kind == HDR_DECL_UNION
+                    or parent_hdr_kind == HDR_DECL_FUNC
+                )
+                and (eff_hdr_kind == HDR_DECL_ENUM or eff_hdr_kind == HDR_DECL_UNION)
+            ):
+                var n_kind_str = (
+                    String("union")
+                    if eff_hdr_kind == HDR_DECL_UNION
+                    else String("enum")
+                )
+                var kw_pos = _line_first_code_pos(bytes, cur.start, cur.end)
+                var n_msg = (
+                    String(n_kind_str, " inside a function not supported here")
+                    if parent_hdr_kind == HDR_DECL_FUNC
+                    else String("nested ", n_kind_str, " not supported here")
+                )
+                diags.append(
+                    SyntaxDiagnostic(
+                        "E-PARSE-NESTED-TYPE",
+                        n_msg,
                         UInt32(kw_pos),
                         UInt32(kw_pos + n_kind_str.byte_length()),
                         0,

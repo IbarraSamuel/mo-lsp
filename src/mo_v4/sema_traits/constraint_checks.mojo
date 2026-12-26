@@ -54,6 +54,7 @@ from .conformance import (
     _trim,
     conforms_by_name,
     is_subtrait_by_name,
+    is_trait_name_in_scope,
     resolve_source_trait_alias_info,
 )
 from .constraints import (
@@ -1430,6 +1431,8 @@ def check_union_payload_conformances(
         for pi in range(len(uc.payload_types)):
             var pty = _trim(uc.payload_types[pi])
             if pty.byte_length() == 0 or pty.startswith("__mlir_type."):
+                continue
+            if is_trait_name_in_scope(ctx, scope, pty) == 1:
                 continue
             for ti in range(len(required_traits)):
                 var req = required_traits[ti]

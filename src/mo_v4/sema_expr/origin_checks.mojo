@@ -489,7 +489,52 @@ def check_origin_arg_subtype(
     var d = _trim_str(dst_orig)
     if s.byte_length() == 0 or d.byte_length() == 0:
         return 0
-    if _norm_ws_compact(s) == _norm_ws_compact(d):
+    var sc = _norm_ws_compact(s)
+    var dc = _norm_ws_compact(d)
+    if sc == dc:
+        return 1
+    var s_def_imm = (
+        sc == "ImmOrigin"
+        or sc == "ImmStaticOrigin"
+        or sc == "ImmAnyOrigin"
+        or sc == "ImmExternalOrigin"
+        or sc == "ImmUnsafeOrigin"
+        or sc == "ImmutOrigin"
+        or sc == "ImmutAnyOrigin"
+        or sc == "ImmutExternalOrigin"
+        or sc == "ImmutUnsafeOrigin"
+        or sc == "StaticConstantOrigin"
+        or sc == "StaticOrigin"
+        or sc == "Origin[False]"
+        or sc == "Origin[mut=False]"
+    )
+    var d_def_mut = (
+        dc == "MutOrigin"
+        or dc == "MutStaticOrigin"
+        or dc == "MutAnyOrigin"
+        or dc == "MutExternalOrigin"
+        or dc == "MutUnsafeOrigin"
+        or dc == "Origin[True]"
+        or dc == "Origin[mut=True]"
+    )
+    if s_def_imm and d_def_mut:
+        return -1
+    var s_def_imm_static = (
+        sc == "ImmStaticOrigin"
+        or sc == "StaticConstantOrigin"
+        or sc == "StaticOrigin"
+    )
+    var d_def_imm_any = (
+        dc == "ImmAnyOrigin"
+        or dc == "ImmUnsafeAnyOrigin"
+        or dc == "ImmutAnyOrigin"
+    )
+    if (
+        s_def_imm_static
+        and d_def_imm_any
+        and not (sc in known_origin_params)
+        and not (dc in known_origin_params)
+    ):
         return 1
     if _is_opaque_origin_expr(s) or _is_opaque_origin_expr(d):
         return 0

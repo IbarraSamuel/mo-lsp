@@ -680,12 +680,15 @@ def get_trait_bound_from_assumptions(
 ) -> List[String]:
     """Collect all trait names implied for `type_name` by `conforms_to(...)` assumptions."""
     var target = _trim(type_name)
+    var target_values = String(target, ".values")
     var out = List[String]()
     for i in range(len(assumptions)):
         var a = assumptions[i].copy()
         if a.is_negated or not a.is_conforms_to:
             continue
-        if a.subject_name == target and a.trait_name.byte_length() > 0:
+        if (
+            a.subject_name == target or a.subject_name == target_values
+        ) and a.trait_name.byte_length() > 0:
             var parts = _split_trait_composition(a.trait_name)
             for j in range(len(parts)):
                 _append_unique(out, _trim(parts[j]))

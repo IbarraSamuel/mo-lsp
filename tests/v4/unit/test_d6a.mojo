@@ -302,6 +302,8 @@ def invoke_ret():
     var res = _check_src(String("d6a_fnw.mojo"), src)
     assert_true(_has_diag_line(res, Severity.ERROR, 5, String("violated constraint")), "param fn where err")
     assert_true(_has_note_line(res, 3, String("k positive")), "param fn where note line 3")
+    assert_true(_has_diag_line(res, Severity.ERROR, 13, String("invalid indirect call: violated constraint")), "ret fn where err line 13")
+    assert_true(_has_note_line(res, 7, String("constraint declared here evaluated to False")), "ret fn where note line 7")
 
 
 def test_enumlike_tuple_payload_arity() raises:

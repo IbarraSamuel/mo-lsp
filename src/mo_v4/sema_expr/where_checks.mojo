@@ -536,7 +536,10 @@ def expand_bool_alias_in_prop(
                             if case .some(ref pnames) = alias_params.find(name):
                                 var cnt = min(len(pnames), len(args))
                                 for pi in range(cnt):
-                                    pmap[pnames[pi]] = args[pi]
+                                    var av = _wc_trim(args[pi])
+                                    if av.startswith("*") and not pnames[pi].startswith("*"):
+                                        av = _wc_trim(String(av[byte=1:]))
+                                    pmap[pnames[pi]] = av
                             var substituted = _wc_substitute_idents(rhs_tmpl, pmap)
                             var next_seen = seen_aliases.copy()
                             next_seen.append(name)
@@ -2532,6 +2535,26 @@ def _wc_has_overflow_int_literal(cond_type_str: String) -> Bool:
                 or cb[i] == UInt8(ord("e"))
                 or cb[i] == UInt8(ord("E"))
             ):
+                if cb[i] == UInt8(ord(".")):
+                    i += 1
+                    while i < cond_e and (
+                        (cb[i] >= UInt8(ord("0")) and cb[i] <= UInt8(ord("9")))
+                        or cb[i] == UInt8(ord("_"))
+                    ):
+                        i += 1
+                if i < cond_e and (
+                    cb[i] == UInt8(ord("e")) or cb[i] == UInt8(ord("E"))
+                ):
+                    i += 1
+                    if i < cond_e and (
+                        cb[i] == UInt8(ord("+")) or cb[i] == UInt8(ord("-"))
+                    ):
+                        i += 1
+                    while i < cond_e and (
+                        (cb[i] >= UInt8(ord("0")) and cb[i] <= UInt8(ord("9")))
+                        or cb[i] == UInt8(ord("_"))
+                    ):
+                        i += 1
                 continue
             var dlen = dec_digits.byte_length()
             if dlen > 19:
@@ -2874,6 +2897,27 @@ def check_where_call_cycles(
                         continue
                     if case .some(dst_i) = node_idx.find(cnm):
                         edges[src_i].append((dst_i, ws, we))
+                    if case .some(ref cal_sigs) = local_fn_sigs.find(cnm):
+                        if len(cal_sigs) > 0:
+                            var inner_calls = _wc_extract_call_names_in_expr(calls[ci][1])
+                            var arg_t = _wc_trim(calls[ci][1])
+                            var is_int_lit_arg = arg_t.byte_length() > 0
+                            var _abs = arg_t.as_bytes()
+                            for _abi in range(len(_abs)):
+                                var _ab = _abs[_abi]
+                                if not ((_ab >= UInt8(ord("0")) and _ab <= UInt8(ord("9"))) or (_abi == 0 and _ab == UInt8(ord("-")))):
+                                    is_int_lit_arg = False
+                                    break
+                            for ai in range(len(cal_sigs[0].args)):
+                                var dst_ty = _wc_trim(cal_sigs[0].args[ai].type_name)
+                                if is_int_lit_arg and (dst_ty == "Int" or dst_ty == "SIMD") and kv.key == "SIMD":
+                                    edges[src_i].append((src_i, ws, we))
+                                if case .some(ref ictors) = implicit_ctors.find(dst_ty):
+                                    for ici in range(len(ictors)):
+                                        for ici2 in range(len(inner_calls)):
+                                            if inner_calls[ici2][0] == ictors[ici][0]:
+                                                if case .some(cd_i) = node_idx.find(ictors[ici][1]):
+                                                    edges[src_i].append((cd_i, ws, we))
 
     var color = List[Int](capacity=len(node_names))
     for _ in range(len(node_names)):
@@ -2907,6 +2951,8 @@ def check_where_call_cycles(
                 reported.add(report_v)
                 reported.add(report_u)
                 var nm = node_names[report_v]
+                if report_u == report_v and nm.endswith(".__init__"):
+                    nm = String("__init__")
                 var vsp = node_spans[report_v]
                 var notes = List[DiagNote]()
                 var elc = line_index.line_col(e_s)
@@ -2918,12 +2964,13 @@ def check_where_call_cycles(
                         TextSpan(body.file_path, e_s, e_e, elc[0], elc[1]),
                     )
                 )
-                notes.append(
-                    DiagNote(
-                        String("referenced through this use"),
-                        TextSpan(body.file_path, node_spans[report_u][0], node_spans[report_u][1], ulc[0], ulc[1]),
+                if report_u != report_v:
+                    notes.append(
+                        DiagNote(
+                            String("referenced through this use"),
+                            TextSpan(body.file_path, node_spans[report_u][0], node_spans[report_u][1], ulc[0], ulc[1]),
+                        )
                     )
-                )
                 notes.append(
                     DiagNote(
                         String("by declaration '", nm, "'"),

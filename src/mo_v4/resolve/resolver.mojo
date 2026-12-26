@@ -74,6 +74,7 @@ from .module_loader import (
     ParsedImport,
     ParsedImportItem,
     base_module_synthetic_file_id,
+    diagnose_module_lookup,
     list_module_files_impl,
     list_package_children,
     parse_imports_from_cst,
@@ -2168,6 +2169,23 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
 
             if not imp.is_from:
                 scope.add_import_edge(target_mod)
+                var _amb_msg = diagnose_module_lookup(
+                    self.vfs,
+                    target_mod,
+                    self.include_roots,
+                    self.working_dir,
+                    self.disable_prebuilt,
+                )
+                if _amb_msg.byte_length() > 0:
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        _amb_msg,
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
                 var target_id = self._intern_mod_name(target_mod)
                 var t_res = db.fetch(_module_decls_key(target_id), self)
                 if t_res.is_indeterminate():
@@ -2205,6 +2223,23 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 if target_mod == mod_name:
                     continue
                 scope.add_import_edge(target_mod)
+                var _amb_w = diagnose_module_lookup(
+                    self.vfs,
+                    target_mod,
+                    self.include_roots,
+                    self.working_dir,
+                    self.disable_prebuilt,
+                )
+                if _amb_w.byte_length() > 0:
+                    _ = self._emit_diag(
+                        db,
+                        Severity.ERROR,
+                        String("E_UNRESOLVED_IMPORT"),
+                        _amb_w,
+                        file_path,
+                        imp.byte_offset,
+                    )
+                    continue
                 var visited = Set[String]()
                 visited.add(mod_name)
                 var w_syms = List[ResolvedSymbol]()
@@ -2218,11 +2253,14 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 ):
                     return AnalysisResult[QueryPayload].indeterminate(wr)
                 if wr != IndeterminateReason.NONE:
+                    var missing_seg = self.first_missing_module_segment(
+                        target_mod
+                    )
                     _ = self._emit_diag(
                         db,
                         Severity.ERROR,
                         String("E_UNRESOLVED_IMPORT"),
-                        String(t"unable to resolve module '{target_mod}'"),
+                        String(t"unable to locate module '{missing_seg}'"),
                         file_path,
                         imp.byte_offset,
                     )
@@ -2265,6 +2303,24 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 if not checked_target:
                     checked_target = True
                     scope.add_import_edge(target_mod)
+                    var _amb_f = diagnose_module_lookup(
+                        self.vfs,
+                        target_mod,
+                        self.include_roots,
+                        self.working_dir,
+                        self.disable_prebuilt,
+                    )
+                    if _amb_f.byte_length() > 0:
+                        _ = self._emit_diag(
+                            db,
+                            Severity.ERROR,
+                            String("E_UNRESOLVED_IMPORT"),
+                            _amb_f,
+                            file_path,
+                            imp.byte_offset,
+                        )
+                        target_missing = True
+                        break
                     var td_res = db.fetch(_module_decls_key(target_id), self)
                     if td_res.is_indeterminate():
                         if (
@@ -2274,11 +2330,14 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                             return AnalysisResult[QueryPayload].indeterminate(
                                 td_res.reason
                             )
+                        var missing_seg = self.first_missing_module_segment(
+                            target_mod
+                        )
                         _ = self._emit_diag(
                             db,
                             Severity.ERROR,
                             String("E_UNRESOLVED_IMPORT"),
-                            String(t"unable to resolve module '{target_mod}'"),
+                            String(t"unable to locate module '{missing_seg}'"),
                             file_path,
                             imp.byte_offset,
                         )
