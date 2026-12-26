@@ -31,6 +31,8 @@ from mo_v4.resolve import ModuleScope, ResolverContext, ScopeKind
 from mo_v4.sema_infer import InferenceState
 from mo_v4.sema_traits import (
     ConformanceNote,
+    DeferredConstraint,
+    DeferredTypingContext,
     LocalConformanceItem,
     TraitAliasDeclInfo,
     TraitConformanceRecord,
@@ -39,14 +41,17 @@ from mo_v4.sema_traits import (
     TraitMethodDeclInfo,
     UnionCasePayloadInfo,
     WhereClause,
+    can_shed_generator_body_constraints,
     canonicalize_trait_composition,
     check_where_clause,
     conforms_by_name,
+    extract_fn_type_trailing_where,
     format_where_proposition_for_diag,
     is_constraint_concrete,
     parse_where_clause,
     resolve_source_trait_alias_info,
     split_conjunctive_assumptions,
+    validate_fn_type_inline_where,
 )
 from mo_v4.sig import (
     ArgSig,
@@ -95,6 +100,22 @@ def _wc_trim(s: String) -> String:
     while hi > lo and _wc_is_ws_byte(bs[hi - 1]):
         hi -= 1
     return String(StringSpan(unsafe_from_utf8=bs[lo:hi]))
+
+
+def _wc_has_ident_in_text(text: String, ident: String) -> Bool:
+    if ident.byte_length() == 0:
+        return False
+    var sb = text.as_bytes()
+    var sn = len(sb)
+    var un = ident.byte_length()
+    var k = 0
+    while k + un <= sn:
+        var p_ok = k == 0 or not _wc_is_ident_byte(sb[k - 1])
+        var n_ok = k + un == sn or not _wc_is_ident_byte(sb[k + un])
+        if p_ok and n_ok and String(StringSpan(unsafe_from_utf8=sb[k : k + un])) == ident:
+            return True
+        k += 1
+    return False
 
 
 def _wc_skip_quoted(bs: Span[UInt8, _], pos: Int, end: Int) -> Int:
@@ -536,11 +557,46 @@ def expand_bool_alias_in_prop(
 def _wc_lookup_param_map(
     params: List[ParamSig], explicit_args: List[String]
 ) -> Dict[String, String]:
+    """Bind comptime parameters supporting `name=value` keyword args and omitted leading `//` inferred params."""
     var pmap = Dict[String, String]()
-    var cnt = min(len(params), len(explicit_args))
-    for i in range(cnt):
-        if params[i].name.byte_length() > 0 and explicit_args[i].byte_length() > 0:
-            pmap[params[i].name] = _wc_trim(explicit_args[i])
+    var pos_args = List[String]()
+    for i in range(len(explicit_args)):
+        var a = _wc_trim(explicit_args[i])
+        if a.byte_length() == 0:
+            continue
+        var eqp = _wc_find_top_level_char_pos(a, UInt8(ord("=")))
+        if eqp > 0:
+            var k = _wc_trim(String(a[byte=0:eqp]))
+            var v = _wc_trim(String(a[byte=eqp + 1 :]))
+            var is_ident_k = True
+            var kb = k.as_bytes()
+            for ki in range(len(kb)):
+                if not _wc_is_ident_byte(kb[ki]):
+                    is_ident_k = False
+                    break
+            if is_ident_k and k.byte_length() > 0:
+                pmap[k] = v
+                continue
+        pos_args.append(a)
+    var non_inf_idxs = List[Int]()
+    for i in range(len(params)):
+        if (
+            not params[i].is_inferred
+            and params[i].passing_kind != PassingKind.INFERRED
+            and params[i].name not in pmap
+        ):
+            non_inf_idxs.append(i)
+    if len(pos_args) <= len(non_inf_idxs) and len(non_inf_idxs) > 0 and len(non_inf_idxs) < len(params):
+        for i in range(len(pos_args)):
+            var pi = non_inf_idxs[i]
+            if params[pi].name.byte_length() > 0 and pos_args[i].byte_length() > 0:
+                pmap[params[pi].name] = pos_args[i]
+    else:
+        var cnt = min(len(params), len(pos_args))
+        for i in range(cnt):
+            if params[i].name.byte_length() > 0 and pos_args[i].byte_length() > 0:
+                if params[i].name not in pmap:
+                    pmap[params[i].name] = pos_args[i]
     return pmap^
 
 
@@ -596,9 +652,18 @@ def check_specialized_where_clauses(
         var wc_eval = parse_where_clause(sub_cond, wcs.message)
         wc_eval.orig_text = wcs.orig_text if wcs.orig_text.byte_length() > 0 else wcs.text
         wc_eval.decl_span = wc_span.copy()
-        # Skip partial-binding clauses that still depend on `_` hole arguments.
+        # Skip partial-binding clauses that still depend on `_` hole arguments
+        # or on unbound parameters of a curried alias (`curried_x3[5]`).
         if not is_constraint_concrete(wc_eval, base_state):
             continue
+        if len(explicit_args) < len(params):
+            var _has_unbound_p = False
+            for _upi in range(len(explicit_args), len(params)):
+                if _wc_has_ident_in_text(sub_cond, params[_upi].name):
+                    _has_unbound_p = True
+                    break
+            if _has_unbound_p:
+                continue
         var res = check_where_clause(
             ctx, base_state, wc_eval, scope=scope, assumptions=assumptions
         )
@@ -678,18 +743,20 @@ def check_specialized_where_clauses(
         var notes = List[DiagNote]()
         for ni in range(len(non_builtin_notes)):
             notes.append(non_builtin_notes[ni].copy())
-        notes.append(DiagNote(String("cannot prove constraint for candidate"), d_span))
+        if decl_kind != "alias":
+            notes.append(DiagNote(String("cannot prove constraint for candidate"), d_span))
         for ni in range(len(inc_notes)):
             notes.append(inc_notes[ni].copy())
-        notes.append(
-            DiagNote(
-                String(
-                    "provide evidence for the constraint here to aid in candidate"
-                    " selection"
-                ),
-                TextSpan(start_byte=call_start, end_byte=call_end),
+        if decl_kind == "fn":
+            notes.append(
+                DiagNote(
+                    String(
+                        "provide evidence for the constraint here to aid in candidate"
+                        " selection"
+                    ),
+                    TextSpan(start_byte=call_start, end_byte=call_end),
+                )
             )
-        )
         var err_msg = (
             String(
                 "invalid call to '",
@@ -1087,6 +1154,8 @@ def _wc_find_top_level_char_pos(raw: String, target: UInt8) -> Int:
             continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
             in_q = c
+        elif c == target and dp == 0 and db == 0 and dc == 0:
+            return i
         elif c == UInt8(ord("(")):
             dp += 1
         elif c == UInt8(ord(")")) and dp > 0:
@@ -1099,8 +1168,6 @@ def _wc_find_top_level_char_pos(raw: String, target: UInt8) -> Int:
             dc += 1
         elif c == UInt8(ord("}")) and dc > 0:
             dc -= 1
-        elif c == target and dp == 0 and db == 0 and dc == 0:
-            return i
     return -1
 
 
@@ -1407,6 +1474,11 @@ def _wc_parse_method_decl_info(
         if close_b > 0:
             var p_inner = String(StringSpan(unsafe_from_utf8=rb[1:close_b]))
             var p_segs = _wc_split_arg_list(p_inner)
+            var infer_sep_idx = -1
+            for pi_s in range(len(p_segs)):
+                if _wc_trim(p_segs[pi_s]) == "//":
+                    infer_sep_idx = pi_s
+                    break
             for pi in range(len(p_segs)):
                 var p = _wc_trim(p_segs[pi])
                 if p.byte_length() == 0 or p == "/" or p == "//" or p == "*":
@@ -1433,7 +1505,14 @@ def _wc_parse_method_decl_info(
                     pname = _wc_trim(String(pname[byte=1:]))
                 if pname.byte_length() > 0:
                     param_names.append(pname)
-                    sig.params.append(ParamSig(pname, ptype, default_expr=pdefault))
+                    sig.params.append(
+                        ParamSig(
+                            pname,
+                            ptype,
+                            default_expr=pdefault,
+                            is_inferred=(infer_sep_idx >= 0 and pi < infer_sep_idx),
+                        )
+                    )
             rest = _wc_trim(String(StringSpan(unsafe_from_utf8=rb[close_b + 1 :])))
 
     # Parse `(...)` argument list.
@@ -1713,6 +1792,11 @@ def build_trait_conformance_record(
                     if wpos >= 0:
                         wcond = _wc_trim(String(req_ty[byte=wpos + 5 :]))
                         req_ty = _wc_trim(String(req_ty[byte=0:wpos]))
+                    else:
+                        var wpos_n = _wc_find_top_level_kw(anm, "where")
+                        if wpos_n >= 0:
+                            wcond = _wc_trim(String(anm[byte=wpos_n + 5 :]))
+                            anm = _wc_trim(String(anm[byte=0:wpos_n]))
                     var asp = _wc_find_first_non_trivia_span(arena, ah_pair[0], boff + running + ah_pair[1])
                     if anm.byte_length() > 0:
                         rec.aliases.append(
@@ -1932,3 +2016,1057 @@ def check_call_param_trait_bounds(
             )
             return True
     return False
+
+
+# ===-----------------------------------------------------------------------===#
+# D4c Shared Helpers: Bracket Param Assumptions, Signature Deferral & Shedding
+# ===-----------------------------------------------------------------------===#
+
+
+def _wc_is_non_trait_param_type(tname: String) -> Bool:
+    var b = _wc_trim(tname)
+    if b.byte_length() == 0 or b == "AnyType" or b == "type_of(AnyType)":
+        return True
+    if b == "Int" or b == "Bool" or b == "UInt" or b == "String" or b == "StaticString":
+        return True
+    if b == "DType" or b == "AddressSpace" or b == "Float64" or b == "Float32" or b == "Float16":
+        return True
+    if b.startswith("Int") or b.startswith("UInt") or b.startswith("SIMD[") or b.startswith("Scalar["):
+        return True
+    if b.startswith("Origin") or b == "MutOrigin" or b == "ImmOrigin" or b == "AnyOrigin":
+        return True
+    if b.startswith("type_of(") or b.startswith("def(") or b.startswith("def[") or b.startswith("fn(") or b.startswith("fn["):
+        return True
+    return False
+
+
+def _wc_append_transitive_trait_bounds(
+    subj: String,
+    tr: String,
+    local_struct_raw_traits: Dict[String, List[String]],
+    mut seen: Set[String],
+    mut out: List[WhereClause],
+):
+    var key = String(subj, "::", tr)
+    if key in seen:
+        return
+    seen.add(key)
+    out.append(parse_where_clause(String("conforms_to(", subj, ", ", tr, ")")))
+    if case .some(ref raw_ts) = local_struct_raw_traits.find(tr):
+        for i in range(len(raw_ts)):
+            var rt = _wc_trim(raw_ts[i])
+            if " where " in rt or rt.startswith("not "):
+                continue
+            var parts = _wc_split_trait_comp_parts(rt)
+            for pi in range(len(parts)):
+                var pt = _wc_trim(parts[pi])
+                if pt.byte_length() > 0 and not _wc_is_non_trait_param_type(pt):
+                    _wc_append_transitive_trait_bounds(
+                        subj, pt, local_struct_raw_traits, seen, out
+                    )
+
+
+# upstream: Mojo/lib/MojoParser/DeclResolution.cpp
+# upstream: Mojo/lib/MojoParser/Constraints.cpp:100-155
+def extract_param_trait_bound_assumptions(
+    params: List[ParamSig],
+    local_struct_names: Dict[String, Tuple[UInt32, UInt32]],
+    prefix: String = "",
+    local_struct_raw_traits: Dict[String, List[String]] = Dict[String, List[String]](),
+    local_struct_sigs: Dict[String, DeclSignature] = Dict[String, DeclSignature](),
+) -> List[WhereClause]:
+    """Turn bracket parameter trait bounds (`[T: Copyable & Movable]`) into `conforms_to(...)` assumptions."""
+    var out = List[WhereClause]()
+    var seen = Set[String]()
+    for i in range(len(params)):
+        ref p = params[i]
+        var pname = p.name
+        if pname.byte_length() == 0:
+            continue
+        var subj = String(prefix, pname) if prefix.byte_length() > 0 else pname
+        var raw_ty = _wc_trim(p.type_name)
+        if raw_ty.byte_length() == 0:
+            continue
+        # Non-`thin` closure parameter types refine `Copyable` & `Movable` (`iter/__init__.mojo:835`).
+        if (
+            raw_ty.startswith("def(")
+            or raw_ty.startswith("def[")
+            or raw_ty.startswith("fn(")
+            or raw_ty.startswith("fn[")
+        ) and not (" thin " in raw_ty or " thin->" in raw_ty):
+            _wc_append_transitive_trait_bounds(
+                subj, String("Copyable"), local_struct_raw_traits, seen, out
+            )
+            _wc_append_transitive_trait_bounds(
+                subj, String("Movable"), local_struct_raw_traits, seen, out
+            )
+            continue
+        var parts = _wc_split_trait_comp_parts(raw_ty)
+        for pi in range(len(parts)):
+            var tr = _wc_trim(parts[pi])
+            if tr.byte_length() == 0 or _wc_is_non_trait_param_type(tr):
+                continue
+            var lp = _wc_find_top_level_char_pos(tr, UInt8(ord("[")))
+            var tr_head = _wc_trim(String(tr[byte=0:lp])) if lp > 0 else tr
+            # Do not treat a concrete local struct param (`[F: MyStruct]`) as a trait bound;
+            # local traits live in `local_struct_names` (decl spans) but NOT in `local_struct_sigs`.
+            if len(local_struct_sigs) > 0:
+                if tr_head in local_struct_sigs:
+                    continue
+            elif tr_head in local_struct_names and tr_head not in local_struct_raw_traits:
+                continue
+            _wc_append_transitive_trait_bounds(
+                subj, tr, local_struct_raw_traits, seen, out
+            )
+    return out^
+
+
+def _wc_split_generic_head_and_args(raw: String) -> Tuple[String, List[String]]:
+    var s = _wc_trim(raw)
+    var lp = _wc_find_top_level_char_pos(s, UInt8(ord("[")))
+    if lp <= 0:
+        return (s, List[String]())
+    var sb = s.as_bytes()
+    var d = 0
+    var rp = -1
+    for i in range(lp, len(sb)):
+        if sb[i] == UInt8(ord("[")):
+            d += 1
+        elif sb[i] == UInt8(ord("]")):
+            d -= 1
+            if d == 0:
+                rp = i
+                break
+    if rp <= lp:
+        return (s, List[String]())
+    var head = _wc_trim(String(StringSpan(unsafe_from_utf8=sb[:lp])))
+    var inner = String(StringSpan(unsafe_from_utf8=sb[lp + 1 : rp]))
+    var args = _wc_split_arg_list(inner)
+    return (head, args^)
+
+
+def _wc_strip_type_prefix_mods(raw: String) -> String:
+    var s = _wc_trim(raw)
+    if s.startswith("ref["):
+        var sb = s.as_bytes()
+        var d = 0
+        for i in range(3, len(sb)):
+            if sb[i] == UInt8(ord("[")):
+                d += 1
+            elif sb[i] == UInt8(ord("]")):
+                d -= 1
+                if d == 0:
+                    s = _wc_trim(String(StringSpan(unsafe_from_utf8=sb[i + 1 :])))
+                    break
+    for _ in range(3):
+        if s.startswith("var "):
+            s = _wc_trim(String(s[byte=4:]))
+        elif s.startswith("read "):
+            s = _wc_trim(String(s[byte=5:]))
+        elif s.startswith("mut "):
+            s = _wc_trim(String(s[byte=4:]))
+        elif s.startswith("out "):
+            s = _wc_trim(String(s[byte=4:]))
+        elif s.startswith("deinit "):
+            s = _wc_trim(String(s[byte=7:]))
+        elif s.startswith("owned "):
+            s = _wc_trim(String(s[byte=6:]))
+        elif s.startswith("borrowed "):
+            s = _wc_trim(String(s[byte=9:]))
+        elif s.startswith("ref "):
+            s = _wc_trim(String(s[byte=4:]))
+        else:
+            break
+    return s
+
+
+def _wc_strip_self_dot(raw: String) -> String:
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    while i < n:
+        if i + 5 <= n and StringSpan(unsafe_from_utf8=bs[i : i + 5]) == "Self.":
+            var prev_ok = i == 0 or not _wc_is_ident_byte(bs[i - 1])
+            if prev_ok:
+                i += 5
+                continue
+        out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+        i += 1
+    return out^
+
+
+def _wc_is_type_param_name(name: String, params: List[ParamSig], owner_params: List[ParamSig]) -> Bool:
+    var nm = _wc_trim(name)
+    if nm.startswith("Self."):
+        nm = _wc_trim(String(nm[byte=5:]))
+    for i in range(len(params)):
+        if params[i].name == nm:
+            return not _wc_is_non_trait_param_type_strict(params[i].type_name)
+    for i in range(len(owner_params)):
+        if owner_params[i].name == nm:
+            return not _wc_is_non_trait_param_type_strict(owner_params[i].type_name)
+    return False
+
+
+def _wc_is_non_trait_param_type_strict(tname: String) -> Bool:
+    var b = _wc_trim(tname)
+    if b == "Int" or b == "Bool" or b == "UInt" or b == "String" or b == "StaticString":
+        return True
+    if b == "DType" or b == "AddressSpace" or b == "Float64" or b == "Float32" or b == "Float16":
+        return True
+    if b.startswith("Int") or b.startswith("UInt") or b.startswith("Origin") or b == "MutOrigin" or b == "ImmOrigin":
+        return True
+    return False
+
+
+def _wc_find_local_struct_cond_for_trait(
+    arena: GreenArena,
+    head: String,
+    args: List[String],
+    trait_name: String,
+    local_struct_sigs: Dict[String, DeclSignature],
+    local_struct_raw_traits: Dict[String, List[String]],
+) -> Optional[String]:
+    _ = arena
+    if case .some(ref raw_ts) = local_struct_raw_traits.find(head):
+        for i in range(len(raw_ts)):
+            var rt = _wc_trim(raw_ts[i])
+            var wp = _wc_find_top_level_kw(rt, "where")
+            if wp > 0:
+                var tr_part = _wc_trim(String(rt[byte=0:wp]))
+                if tr_part == trait_name:
+                    var cond_raw = _wc_trim(String(rt[byte=wp + 5 :]))
+                    var pw = parse_where_constraint_text(cond_raw)
+                    var cond = _wc_strip_self_dot(_wc_trim(pw.cond_text))
+                    if cond.byte_length() > 0:
+                        if case .some(ref ssig) = local_struct_sigs.find(head):
+                            var pm = _wc_lookup_param_map(ssig.params, args)
+                            if len(pm) > 0:
+                                cond = _wc_substitute_idents(cond, pm)
+                        return Optional(cond)
+    return None
+
+
+def _wc_collect_hole_assumptions(
+    ty_text: String,
+    access_prefix: String,
+    local_struct_sigs: Dict[String, DeclSignature],
+    local_struct_raw_traits: Dict[String, List[String]],
+    mut dctx: DeferredTypingContext,
+):
+    """Propagate constraints on auto-parameterized `_` holes (`PositiveOnly[_]`, `WantsCopyable[CondCopyable[_]]`)."""
+    var clean = _wc_strip_type_prefix_mods(ty_text)
+    var ha = _wc_split_generic_head_and_args(clean)
+    var head = ha[0]
+    ref args = ha[1]
+    if head.byte_length() == 0:
+        return
+    if case .some(ref ssig) = local_struct_sigs.find(head):
+        if len(ssig.params) == 0:
+            return
+        var eff_args = args.copy()
+        if len(eff_args) == 0 and len(ssig.params) > 0:
+            # Bare `x: PositiveOnly` treats all params as `_` holes.
+            for _ in range(len(ssig.params)):
+                eff_args.append(String("_"))
+        var pmap = Dict[String, String]()
+        var has_hole = False
+        for pi in range(min(len(ssig.params), len(eff_args))):
+            var av = _wc_trim(eff_args[pi])
+            var pn = ssig.params[pi].name
+            if av == "_":
+                has_hole = True
+                pmap[pn] = String(access_prefix, ".", pn)
+            elif "[" in av and "_" in av:
+                has_hole = True
+                var inner_acc = String(access_prefix, ".", pn)
+                pmap[pn] = inner_acc
+                var iha = _wc_split_generic_head_and_args(av)
+                # If the outer struct's body/param requires `pn: Trait` and `iha` conditionally conforms,
+                # propagate the reduced condition onto the nested hole.
+                var tr_req = _wc_trim(ssig.params[pi].type_name)
+                if tr_req.byte_length() > 0 and tr_req != "AnyType":
+                    var tr_parts = _wc_split_trait_comp_parts(tr_req)
+                    for tpi in range(len(tr_parts)):
+                        var cond_opt = _wc_find_local_struct_cond_for_trait(
+                            GreenArena(),
+                            iha[0],
+                            iha[1],
+                            _wc_trim(tr_parts[tpi]),
+                            local_struct_sigs,
+                            local_struct_raw_traits,
+                        )
+                        if case .some(c_red) = cond_opt:
+                            if case .some(ref isig) = local_struct_sigs.find(iha[0]):
+                                var ipm = Dict[String, String]()
+                                for ipi in range(min(len(isig.params), len(iha[1]))):
+                                    if _wc_trim(iha[1][ipi]) == "_":
+                                        ipm[isig.params[ipi].name] = String(
+                                            inner_acc, ".", isig.params[ipi].name
+                                        )
+                                    else:
+                                        ipm[isig.params[ipi].name] = _wc_trim(iha[1][ipi])
+                                dctx.add_auto_param_assumption(
+                                    _wc_substitute_idents(c_red, ipm)
+                                )
+                for wi in range(len(ssig.where_clauses)):
+                    var wsub = _wc_substitute_idents(
+                        _wc_strip_self_dot(ssig.where_clauses[wi].text), pmap
+                    )
+                    if wsub.startswith("conforms_to("):
+                        var lp_c = wsub.find("(")
+                        var cm_c = _wc_find_top_level_char_pos(wsub, UInt8(ord(",")))
+                        var rp_c = wsub.rfind(")")
+                        if lp_c and rp_c and cm_c > lp_c.value():
+                            var c_tr = _wc_trim(String(wsub[byte=cm_c + 1 : rp_c.value()]))
+                            var cond_opt = _wc_find_local_struct_cond_for_trait(
+                                GreenArena(),
+                                iha[0],
+                                iha[1],
+                                c_tr,
+                                local_struct_sigs,
+                                local_struct_raw_traits,
+                            )
+                            if case .some(c_red) = cond_opt:
+                                if case .some(ref isig) = local_struct_sigs.find(iha[0]):
+                                    var ipm = Dict[String, String]()
+                                    for ipi in range(min(len(isig.params), len(iha[1]))):
+                                        if _wc_trim(iha[1][ipi]) == "_":
+                                            ipm[isig.params[ipi].name] = String(
+                                                inner_acc, ".", isig.params[ipi].name
+                                            )
+                                        else:
+                                            ipm[isig.params[ipi].name] = _wc_trim(iha[1][ipi])
+                                    dctx.add_auto_param_assumption(
+                                        _wc_substitute_idents(c_red, ipm)
+                                    )
+                _wc_collect_hole_assumptions(
+                    av, inner_acc, local_struct_sigs, local_struct_raw_traits, dctx
+                )
+            else:
+                pmap[pn] = av
+        if has_hole:
+            for wi in range(len(ssig.where_clauses)):
+                var wraw = _wc_strip_self_dot(ssig.where_clauses[wi].text)
+                var wsub = _wc_substitute_idents(wraw, pmap)
+                var any_hole_in_clause = False
+                for pi in range(min(len(ssig.params), len(eff_args))):
+                    if _wc_trim(eff_args[pi]) == "_":
+                        var tok_acc = String(access_prefix, ".", ssig.params[pi].name)
+                        if tok_acc in wsub:
+                            any_hole_in_clause = True
+                            break
+                if any_hole_in_clause:
+                    dctx.add_auto_param_assumption(wsub)
+
+
+def _wc_collect_deferred_for_type_ref(
+    ty_text: String,
+    site_start: UInt32,
+    site_end: UInt32,
+    decl_params: List[ParamSig],
+    owner_params: List[ParamSig],
+    local_struct_sigs: Dict[String, DeclSignature],
+    local_struct_decl_spans: Dict[String, Tuple[UInt32, UInt32]],
+    local_struct_raw_traits: Dict[String, List[String]],
+    alias_params: Dict[String, List[String]],
+    alias_rhs: Dict[String, String],
+    base_assumptions: List[WhereClause],
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    mut dctx: DeferredTypingContext,
+    skip_owner_where_check: Bool = False,
+):
+    """Collect unprovable body constraints and trait-slot obligations from a type expression in a signature."""
+    var clean = _wc_strip_type_prefix_mods(ty_text)
+    if clean.byte_length() == 0 or clean.startswith("def") or clean.startswith("fn"):
+        return
+    var ha = _wc_split_generic_head_and_args(clean)
+    var head = ha[0]
+    ref args = ha[1]
+    if head.byte_length() == 0 or len(args) == 0:
+        return
+    if case .some(ref ssig) = local_struct_sigs.find(head):
+        var sd_s = ssig.decl_byte_offset
+        var sd_e = sd_s + max(UInt32(1), ssig.decl_byte_len)
+        if case .some(ref sp) = local_struct_decl_spans.find(head):
+            sd_s = sp[0]
+            sd_e = sp[1]
+        var pmap = _wc_lookup_param_map(ssig.params, args)
+        var base_state = InferenceState(fuel_limit=UInt32(256))
+        var expanded_base = split_conjunctive_assumptions(base_assumptions)
+        # 1. Body `where` clauses on the referenced struct.
+        if not skip_owner_where_check:
+            for wi in range(len(ssig.where_clauses)):
+                ref wcs = ssig.where_clauses[wi]
+                var raw_c = expand_bool_alias_in_prop(
+                    _wc_strip_self_dot(wcs.text), alias_params, alias_rhs
+                )
+                var sub_c = _wc_strip_star_pack_prefix(
+                    _wc_substitute_idents(raw_c, pmap)
+                )
+                # Skip clauses referencing an unbound `//` inferred parameter not supplied
+                # explicitly (e.g. `_FilterIterator[Function]` omitting `InnerIteratorType`).
+                var _unbound_inf = False
+                for _upi in range(len(ssig.params)):
+                    ref _up = ssig.params[_upi]
+                    if (
+                        (_up.is_inferred or _up.passing_kind == PassingKind.INFERRED)
+                        and _up.name not in pmap
+                        and _wc_has_ident_in_text(sub_c, _up.name)
+                    ):
+                        _unbound_inf = True
+                        break
+                if _unbound_inf:
+                    continue
+                var wc_eval = parse_where_clause(sub_c, wcs.message)
+                # Partial-bind with `_` hole: defer only concrete clauses that don't reference `_`.
+                if not is_constraint_concrete(wc_eval, base_state):
+                    continue
+                var cr = check_where_clause(
+                    ctx, base_state, wc_eval, scope=scope, assumptions=expanded_base
+                )
+                if cr.is_conforms():
+                    continue
+                var ws = wcs.span_start if wcs.span_end > wcs.span_start else sd_s
+                var we = wcs.span_end if wcs.span_end > wcs.span_start else sd_e
+                dctx.add_constraint(
+                    DeferredConstraint(
+                        prop_text=sub_c,
+                        orig_text=wcs.orig_text if wcs.orig_text.byte_length() > 0 else wcs.text,
+                        decl_start=ws,
+                        decl_end=we,
+                        site_start=site_start,
+                        site_end=site_end,
+                        message=wcs.message,
+                    )
+                )
+        # 2. Trait-bounded parameter slot obligations (`NeedsCopyable[T]`, `NeedsCopyable[CondCopyable[U]]`).
+        var atexts = List[String]()
+        for ai in range(len(expanded_base)):
+            atexts.append(expanded_base[ai].raw_text)
+        for pi in range(len(ssig.params)):
+            var _av_opt = pmap.find(ssig.params[pi].name)
+            if not _av_opt:
+                continue
+            var av = _wc_trim(_av_opt.value())
+            if av.byte_length() == 0 or av == "_":
+                continue
+            var pbound = _wc_trim(ssig.params[pi].type_name)
+            if pbound.byte_length() == 0 or _wc_is_non_trait_param_type(pbound):
+                continue
+            var pbound_head = _wc_split_generic_head_and_args(pbound)[0]
+            if pbound in local_struct_decl_spans or pbound_head in local_struct_decl_spans:
+                continue
+            # Skip dependent value-type bounds where the bound itself is a param (`accum_layout: accum_layout_t`).
+            if _wc_is_type_param_name(pbound_head, ssig.params, owner_params):
+                continue
+            var aha = _wc_split_generic_head_and_args(av)
+            var is_tparam = len(aha[1]) == 0 and _wc_is_type_param_name(av, decl_params, owner_params)
+            var is_cond_local = len(aha[1]) > 0 and aha[0] in local_struct_sigs
+            if not is_tparam and not is_cond_local:
+                # Concrete non-generic local struct failing a trait-bounded slot (`body_constraint_deferral.mojo:421`).
+                if len(aha[1]) == 0:
+                    if case .some(ref _av_sig) = local_struct_sigs.find(av):
+                        if len(_av_sig.params) == 0:
+                            var _ctr_parts = _wc_split_trait_comp_parts(pbound)
+                            for _cpi in range(len(_ctr_parts)):
+                                var _ctr = _wc_trim(_ctr_parts[_cpi])
+                                if _ctr.byte_length() == 0 or _wc_is_non_trait_param_type(_ctr):
+                                    continue
+                                var _ccr = conforms_by_name(
+                                    ctx, scope, av, _ctr, base_state
+                                )
+                                if _ccr.is_does_not_conform():
+                                    dctx.add_constraint(
+                                        DeferredConstraint(
+                                            prop_text=String("conforms_to(", av, ", ", _ctr, ")"),
+                                            orig_text=String("conforms_to(", av, ", ", _ctr, ")"),
+                                            decl_start=sd_s,
+                                            decl_end=sd_e,
+                                            site_start=site_start,
+                                            site_end=site_end,
+                                            message=String(
+                                                "__SLOT_CONCRETE__:",
+                                                head,
+                                                ":",
+                                                ssig.params[pi].name,
+                                                ":",
+                                                pbound,
+                                                ":",
+                                                av,
+                                            ),
+                                            is_slot_obligation=True,
+                                        )
+                                    )
+                                    break
+                continue
+            var tr_parts = _wc_split_trait_comp_parts(pbound)
+            for tpi in range(len(tr_parts)):
+                var tr = _wc_trim(tr_parts[tpi])
+                if tr.byte_length() == 0 or _wc_is_non_trait_param_type(tr):
+                    continue
+                if is_tparam:
+                    var cprop = String("conforms_to(", av, ", ", tr, ")")
+                    var wc_t = parse_where_clause(cprop)
+                    var cr_t = check_where_clause(
+                        ctx, base_state, wc_t, scope=scope, assumptions=expanded_base
+                    )
+                    if cr_t.is_indeterminate():
+                        dctx.add_constraint(
+                            DeferredConstraint(
+                                prop_text=cprop,
+                                orig_text=cprop,
+                                decl_start=site_start,
+                                decl_end=site_end,
+                                site_start=site_start,
+                                site_end=site_end,
+                                is_slot_obligation=True,
+                            )
+                        )
+                elif is_cond_local:
+                    var cond_opt = _wc_find_local_struct_cond_for_trait(
+                        GreenArena(),
+                        aha[0],
+                        aha[1],
+                        tr,
+                        local_struct_sigs,
+                        local_struct_raw_traits,
+                    )
+                    if case .some(c_red) = cond_opt:
+                        var cr_c = check_where_clause(
+                            ctx,
+                            base_state,
+                            parse_where_clause(c_red),
+                            scope=scope,
+                            assumptions=expanded_base,
+                        )
+                        if cr_c.is_indeterminate():
+                            var alt_prop = String("conforms_to(", av, ", ", tr, ")")
+                            dctx.add_constraint(
+                                DeferredConstraint(
+                                    prop_text=c_red,
+                                    orig_text=c_red,
+                                    decl_start=site_start,
+                                    decl_end=site_end,
+                                    site_start=site_start,
+                                    site_end=site_end,
+                                    alt_prop_text=alt_prop,
+                                    is_slot_obligation=True,
+                                )
+                            )
+
+
+def _wc_strip_star_pack_prefix(raw: String) -> String:
+    """Strip leading `*` from variadic pack refs (`*Ts.length` -> `Ts.length`) for syntactic equivalence."""
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    while i < n:
+        if bs[i] == UInt8(ord("*")) and i + 1 < n and _wc_is_ident_byte(bs[i + 1]):
+            var prev_ident = i > 0 and _wc_is_ident_byte(bs[i - 1])
+            if not prev_ident:
+                i += 1
+                continue
+        out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+        i += 1
+    return out^
+
+
+def _wc_find_tok_slice_span(
+    arena: GreenArena,
+    hdr: GreenHandle,
+    hdr_abs: UInt32,
+    needle: String,
+) -> Tuple[UInt32, UInt32]:
+    """Find `needle` in `hdr` text while skipping `# ...` comments so annotations never match comment text."""
+    var htxt = _wc_node_text(arena, hdr)
+    var hb = htxt.as_bytes()
+    var nb = needle.as_bytes()
+    var hn = len(hb)
+    var nn = len(nb)
+    if nn > 0 and nn <= hn:
+        var i = 0
+        while i + nn <= hn:
+            if hb[i] == UInt8(ord("#")):
+                while i < hn and hb[i] != UInt8(ord("\n")):
+                    i += 1
+                continue
+            if StringSpan(unsafe_from_utf8=hb[i : i + nn]) == needle:
+                var s = hdr_abs + UInt32(i)
+                return (s, s + UInt32(nn))
+            i += 1
+    return _wc_find_first_non_trivia_span(arena, hdr, hdr_abs)
+
+
+# upstream: Mojo/lib/MojoParser/DeferredTypingContext.h:39-127
+# upstream: Mojo/lib/MojoParser/Signatures.cpp:1360-1419
+def check_decl_signature_deferral(
+    arena: GreenArena,
+    decl_handle: GreenHandle,
+    abs_off: UInt32,
+    sig: DeclSignature,
+    is_struct: Bool,
+    owner_name: String,
+    owner_params: List[ParamSig],
+    owner_header_wheres: List[WhereClauseSig],
+    local_struct_sigs: Dict[String, DeclSignature],
+    local_struct_decl_spans: Dict[String, Tuple[UInt32, UInt32]],
+    local_struct_raw_traits: Dict[String, List[String]],
+    local_struct_alias_wheres: Dict[String, List[Tuple[String, String, UInt32, UInt32]]],
+    alias_params: Dict[String, List[String]],
+    alias_rhs: Dict[String, String],
+    local_fn_sigs: Dict[String, List[DeclSignature]],
+    local_fn_decl_spans: Dict[String, Tuple[UInt32, UInt32]],
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+) -> Bool:
+    """Collect and discharge deferred body constraints across all signature positions of a `def` or `struct`."""
+    var hdr_pair = _wc_find_child(arena, decl_handle, SyntaxKind.HEADER)
+    if not hdr_pair[0].is_valid():
+        return False
+    var hdr = hdr_pair[0]
+    var hdr_abs = abs_off + hdr_pair[1]
+    var hdr_span = _wc_find_first_non_trivia_span(arena, hdr, hdr_abs)
+    var hdr_s = hdr_span[0]
+    var hdr_e = hdr_span[1]
+
+    var base_assumps = extract_param_trait_bound_assumptions(
+        sig.params,
+        local_struct_decl_spans,
+        local_struct_raw_traits=local_struct_raw_traits,
+        local_struct_sigs=local_struct_sigs,
+    )
+    if len(owner_params) > 0:
+        var ow_ass = extract_param_trait_bound_assumptions(
+            owner_params,
+            local_struct_decl_spans,
+            prefix=String("Self."),
+            local_struct_raw_traits=local_struct_raw_traits,
+            local_struct_sigs=local_struct_sigs,
+        )
+        for oi in range(len(ow_ass)):
+            base_assumps.append(ow_ass[oi].copy())
+        var ow_bare = extract_param_trait_bound_assumptions(
+            owner_params,
+            local_struct_decl_spans,
+            local_struct_raw_traits=local_struct_raw_traits,
+            local_struct_sigs=local_struct_sigs,
+        )
+        for oi in range(len(ow_bare)):
+            base_assumps.append(ow_bare[oi].copy())
+    for ohi in range(len(owner_header_wheres)):
+        var oc = _wc_strip_star_pack_prefix(
+            _wc_strip_self_dot(_wc_trim(owner_header_wheres[ohi].text))
+        )
+        if oc.byte_length() > 0:
+            base_assumps.append(parse_where_clause(oc))
+
+    var trailing = List[WhereClause]()
+    for wi in range(len(sig.where_clauses)):
+        var raw_w = _wc_strip_star_pack_prefix(
+            expand_bool_alias_in_prop(
+                _wc_strip_self_dot(_wc_trim(sig.where_clauses[wi].text)),
+                alias_params,
+                alias_rhs,
+            )
+        )
+        if raw_w.byte_length() > 0:
+            trailing.append(parse_where_clause(raw_w, sig.where_clauses[wi].message))
+            var orig_w = _wc_trim(sig.where_clauses[wi].text)
+            if orig_w != raw_w:
+                trailing.append(parse_where_clause(orig_w, sig.where_clauses[wi].message))
+
+    var dctx = DeferredTypingContext()
+
+    # Collect auto-parameterized `_` hole assumptions first so subsequent positions see them.
+    for pi in range(len(sig.params)):
+        var pty = _wc_trim(sig.params[pi].type_name)
+        if "_" in pty and "[" in pty:
+            _wc_collect_hole_assumptions(
+                pty, sig.params[pi].name, local_struct_sigs, local_struct_raw_traits, dctx
+            )
+    if not is_struct:
+        for ai in range(len(sig.args)):
+            var aty = _wc_trim(sig.args[ai].type_name)
+            var anm = sig.args[ai].name
+            if sig.args[ai].is_variadic and "_" in aty and "[" in aty:
+                _wc_collect_hole_assumptions(
+                    aty,
+                    String("type_of(", anm, ").element_type"),
+                    local_struct_sigs,
+                    local_struct_raw_traits,
+                    dctx,
+                )
+            elif "_" in aty and "[" in aty:
+                _wc_collect_hole_assumptions(
+                    aty,
+                    String("type_of(", anm, ")"),
+                    local_struct_sigs,
+                    local_struct_raw_traits,
+                    dctx,
+                )
+                _wc_collect_hole_assumptions(
+                    aty, anm, local_struct_sigs, local_struct_raw_traits, dctx
+                )
+            elif case .some(ref _bsig) = local_struct_sigs.find(aty):
+                if len(_bsig.params) > 0:
+                    _wc_collect_hole_assumptions(
+                        aty,
+                        String("type_of(", anm, ")"),
+                        local_struct_sigs,
+                        local_struct_raw_traits,
+                        dctx,
+                    )
+                    _wc_collect_hole_assumptions(
+                        aty, anm, local_struct_sigs, local_struct_raw_traits, dctx
+                    )
+
+    var all_base_plus_holes = base_assumps.copy()
+    for hi in range(len(dctx.auto_param_assumptions)):
+        all_base_plus_holes.append(dctx.auto_param_assumptions[hi].copy())
+
+    # 1. Parameter declaration types (`[K: Int, X: PosForParam[K]]`).
+    for pi in range(len(sig.params)):
+        var pty = _wc_trim(sig.params[pi].type_name)
+        if "[" in pty:
+            var ps = _wc_find_tok_slice_span(
+                arena, hdr, hdr_abs, String(sig.params[pi].name, ": ", pty)
+            )
+            if ps[0] == hdr_s:
+                ps = _wc_find_tok_slice_span(arena, hdr, hdr_abs, pty)
+            _wc_collect_deferred_for_type_ref(
+                pty,
+                ps[0],
+                ps[1],
+                sig.params,
+                owner_params,
+                local_struct_sigs,
+                local_struct_decl_spans,
+                local_struct_raw_traits,
+                alias_params,
+                alias_rhs,
+                all_base_plus_holes,
+                ctx,
+                scope,
+                dctx,
+            )
+
+    if not is_struct:
+        # 2. Argument types (`x: PosForArg[K]`, `x: AutoParamExplicitPair[K, _]`, `MCReceiver[mc_target[K](0)]`).
+        for ai in range(len(sig.args)):
+            var aty = _wc_trim(sig.args[ai].type_name)
+            if "[" in aty:
+                var asp = _wc_find_tok_slice_span(
+                    arena, hdr, hdr_abs, String(sig.args[ai].name, ": ", aty)
+                )
+                if asp[0] == hdr_s:
+                    asp = _wc_find_tok_slice_span(arena, hdr, hdr_abs, aty)
+                # Multi-candidate deferral rejection (`body_constraint_deferral.mojo:328`).
+                var _aha = _wc_split_generic_head_and_args(_wc_strip_type_prefix_mods(aty))
+                for _aai in range(len(_aha[1])):
+                    var _aa = _wc_trim(_aha[1][_aai])
+                    if "[" in _aa and "(" in _aa:
+                        var _cha = _wc_split_generic_head_and_args(_aa)
+                        var _cname = _cha[0]
+                        if case .some(ref _cands_f) = local_fn_sigs.find(_cname):
+                            if len(_cands_f) > 1:
+                                var _inc_cands = List[Int]()
+                                var _mc_notes = List[DiagNote]()
+                                var _mc_st = InferenceState(fuel_limit=UInt32(256))
+                                for _fi in range(len(_cands_f)):
+                                    if len(_cands_f[_fi].where_clauses) > 0:
+                                        var _fpm = _wc_lookup_param_map(_cands_f[_fi].params, _cha[1])
+                                        var _f_unprov = False
+                                        var _f_w_notes = List[DiagNote]()
+                                        for _wi in range(len(_cands_f[_fi].where_clauses)):
+                                            ref _fwc = _cands_f[_fi].where_clauses[_wi]
+                                            var _fsub = _wc_substitute_idents(_fwc.text, _fpm)
+                                            var _fcr = check_where_clause(ctx, _mc_st, parse_where_clause(_fsub), scope=scope, assumptions=all_base_plus_holes)
+                                            if _fcr.is_indeterminate():
+                                                _f_unprov = True
+                                                var _flc_w = line_index.line_col(_fwc.span_start)
+                                                _f_w_notes.append(DiagNote(String("constraint declared here"), TextSpan(body.file_path, _fwc.span_start, _fwc.span_end, _flc_w[0], _flc_w[1])))
+                                        if _f_unprov:
+                                            _inc_cands.append(_fi)
+                                            var _fcs = _cands_f[_fi].decl_byte_offset
+                                            var _fce = _fcs + max(UInt32(1), _cands_f[_fi].decl_byte_len)
+                                            if case .some(ref _dsp) = local_fn_decl_spans.find(_cname):
+                                                if _dsp[0] <= _fcs and _fcs <= _dsp[1]:
+                                                    _fcs = _dsp[0]
+                                                    _fce = _dsp[1]
+                                            var _flc_c = line_index.line_col(_fcs)
+                                            _mc_notes.append(DiagNote(String("cannot prove constraint for candidate"), TextSpan(body.file_path, _fcs, _fce, _flc_c[0], _flc_c[1])))
+                                            for _ni_w in range(len(_f_w_notes)):
+                                                _mc_notes.append(_f_w_notes[_ni_w].copy())
+                                if len(_inc_cands) > 1:
+                                    var _alc_mc = line_index.line_col(asp[0])
+                                    _mc_notes.append(DiagNote(String("provide evidence for or against the constraints here to aid in candidate selection"), TextSpan(body.file_path, asp[0], asp[1], _alc_mc[0], _alc_mc[1])))
+                                    _mc_notes.append(DiagNote(String("body constraints cannot be deferred because more than one candidate is inconclusive"), TextSpan(body.file_path, asp[0], asp[1], _alc_mc[0], _alc_mc[1])))
+                                    _ = body.emit_error(
+                                        String("E_OVERLOAD_INDETERMINATE"),
+                                        String("ambiguous call to '", _cname, "': lacking evidence to select candidate"),
+                                        asp[0],
+                                        asp[1],
+                                        line_index,
+                                        _mc_notes,
+                                    )
+                var _skip_own = (
+                    sig.args[ai].name == "self"
+                    and owner_name.byte_length() > 0
+                    and _aha[0] == owner_name
+                )
+                _wc_collect_deferred_for_type_ref(
+                    aty,
+                    asp[0],
+                    asp[1],
+                    sig.params,
+                    owner_params,
+                    local_struct_sigs,
+                    local_struct_decl_spans,
+                    local_struct_raw_traits,
+                    alias_params,
+                    alias_rhs,
+                    all_base_plus_holes,
+                    ctx,
+                    scope,
+                    dctx,
+                    skip_owner_where_check=_skip_own,
+                )
+        # 3. Return type (`-> PosForRet[K]`, `-> NeedsCopyable[T]`, `-> Self.Output`).
+        var ret_t = _wc_trim(sig.return_type)
+        if sig.has_explicit_return and ret_t.byte_length() > 0:
+            if "[" in ret_t:
+                _wc_collect_deferred_for_type_ref(
+                    ret_t,
+                    hdr_s,
+                    hdr_e,
+                    sig.params,
+                    owner_params,
+                    local_struct_sigs,
+                    local_struct_decl_spans,
+                    local_struct_raw_traits,
+                    alias_params,
+                    alias_rhs,
+                    all_base_plus_holes,
+                    ctx,
+                    scope,
+                    dctx,
+                )
+            elif ret_t.startswith("Self.") and owner_name.byte_length() > 0:
+                var member_nm = _wc_trim(String(ret_t[byte=5:]))
+                if case .some(ref al_list) = local_struct_alias_wheres.find(owner_name):
+                    for ali in range(len(al_list)):
+                        if al_list[ali][0] == member_nm:
+                            var w_cond = _wc_strip_self_dot(al_list[ali][1])
+                            dctx.add_constraint(
+                                DeferredConstraint(
+                                    prop_text=w_cond,
+                                    orig_text=al_list[ali][1],
+                                    decl_start=al_list[ali][2],
+                                    decl_end=al_list[ali][3],
+                                    site_start=hdr_s,
+                                    site_end=hdr_e,
+                                )
+                            )
+        # 4. Thrown type (`raises PosForThrows[K]`).
+        var exc_t = _wc_trim(sig.raises_type)
+        if sig.raises and exc_t.byte_length() > 0 and "[" in exc_t:
+            _wc_collect_deferred_for_type_ref(
+                exc_t,
+                hdr_s,
+                hdr_e,
+                sig.params,
+                owner_params,
+                local_struct_sigs,
+                local_struct_decl_spans,
+                local_struct_raw_traits,
+                alias_params,
+                alias_rhs,
+                all_base_plus_holes,
+                ctx,
+                scope,
+                dctx,
+            )
+
+    if len(dctx.constraints) == 0:
+        return False
+
+    var all_discharge_assumps = base_assumps.copy()
+    for ti in range(len(trailing)):
+        all_discharge_assumps.append(trailing[ti].copy())
+    var type_pnames = collect_type_param_names_from_sig(sig.params)
+    for opi in range(len(owner_params)):
+        if not _wc_is_non_trait_param_type_strict(owner_params[opi].type_name):
+            type_pnames.append(owner_params[opi].name)
+    var diags = dctx.discharge(
+        ctx, scope, all_discharge_assumps, type_pnames, hdr_s, hdr_e
+    )
+    if len(diags) > 0:
+        emit_trait_diag_items(diags, line_index, body)
+        return True
+    return False
+
+
+# upstream: Mojo/lib/MojoParser/ExprConversions.cpp:137-195
+def check_generator_conversion_where_shed(
+    callee_sig: DeclSignature,
+    callee_decl_start: UInt32,
+    callee_decl_end: UInt32,
+    explicit_param_texts: List[String],
+    local_fn_sigs: Dict[String, List[DeclSignature]],
+    local_alias_sigs: Dict[String, DeclSignature],
+    file_alias_rhs_names: Dict[String, String],
+    assumptions: List[WhereClause],
+    call_start: UInt32,
+    call_end: UInt32,
+    mut ctx: ResolverContext,
+    scope: ModuleScope,
+    line_index: FileLineIndex,
+    mut body: TypedBody,
+) -> Bool:
+    """Refuse binding a `where`-constrained fn or `comptime` generator to an unconstrained param type."""
+    if len(explicit_param_texts) == 0 or len(callee_sig.params) == 0:
+        return False
+    for pi in range(min(len(callee_sig.params), len(explicit_param_texts))):
+        ref fp = callee_sig.params[pi]
+        var arg_nm = _wc_trim(explicit_param_texts[pi])
+        if arg_nm.byte_length() == 0 or "[" in arg_nm:
+            continue
+        var p_ty = _wc_trim(fp.type_name)
+        if p_ty.byte_length() == 0:
+            continue
+        # Resolve target parameter type (unwrapping `comptime PlainGenType = type_of(plain_gen)`).
+        var is_alias_type_of = False
+        var resolved_p_ty = p_ty
+        var dst_wheres = List[WhereClauseSig]()
+        if case .some(ref rhs_nm) = file_alias_rhs_names.find(p_ty):
+            if _wc_trim(rhs_nm).startswith("type_of("):
+                is_alias_type_of = True
+                var inner_nm = _wc_trim(rhs_nm)
+                inner_nm = _wc_trim(String(inner_nm[byte=8 : inner_nm.byte_length() - 1]))
+                if case .some(ref ds_al) = local_alias_sigs.find(inner_nm):
+                    dst_wheres = ds_al.where_clauses.copy()
+                    var pdisp = String("__generator_type[")
+                    for dpi in range(len(ds_al.params)):
+                        if dpi > 0:
+                            pdisp.write(", ")
+                        pdisp.write(ds_al.params[dpi].name)
+                        if ds_al.params[dpi].type_name.byte_length() > 0:
+                            pdisp.write(": ", ds_al.params[dpi].type_name)
+                    pdisp.write("] AnyType")
+                    resolved_p_ty = pdisp
+        elif p_ty.startswith("def") or p_ty.startswith("fn"):
+            dst_wheres = extract_fn_type_trailing_where(p_ty)
+        else:
+            continue
+
+        # Check fn value (`marked_impl`).
+        if case .some(ref f_cands) = local_fn_sigs.find(arg_nm):
+            if len(f_cands) == 1 and len(f_cands[0].where_clauses) > 0:
+                ref src_fn = f_cands[0]
+                var shed = can_shed_generator_body_constraints(
+                    ctx, scope, src_fn.where_clauses, dst_wheres, assumptions
+                )
+                if not shed[0]:
+                    var val_disp = String("def ", src_fn.name, "[")
+                    for spi in range(len(src_fn.params)):
+                        if spi > 0:
+                            val_disp.write(", ")
+                        val_disp.write(src_fn.params[spi].name)
+                        if src_fn.params[spi].type_name.byte_length() > 0:
+                            val_disp.write(": ", src_fn.params[spi].type_name)
+                    val_disp.write("](")
+                    for sai in range(len(src_fn.args)):
+                        if sai > 0:
+                            val_disp.write(", ")
+                        if src_fn.args[sai].name.byte_length() > 0:
+                            val_disp.write(src_fn.args[sai].name, ": ")
+                        val_disp.write(src_fn.args[sai].type_name)
+                    val_disp.write(") thin -> ")
+                    val_disp.write(
+                        src_fn.return_type if src_fn.return_type.byte_length() > 0 else String("None")
+                    )
+                    for swi in range(len(src_fn.where_clauses)):
+                        val_disp.write(" where ", src_fn.where_clauses[swi].text)
+                    var notes = List[DiagNote]()
+                    var flc = line_index.line_col(callee_decl_start)
+                    notes.append(
+                        DiagNote(
+                            String("function declared here"),
+                            TextSpan(body.file_path, callee_decl_start, callee_decl_end, flc[0], flc[1]),
+                        )
+                    )
+                    _ = body.emit_error(
+                        String("E_TYPE_MISMATCH"),
+                        String(
+                            "parameter '",
+                            fp.name,
+                            "' has '",
+                            p_ty,
+                            "' type, but value has type '",
+                            val_disp,
+                            "'",
+                        ),
+                        call_start,
+                        call_end,
+                        line_index,
+                        notes,
+                    )
+                    return True
+        # Check non-function `comptime` generator alias value (`marked_gen`).
+        elif case .some(ref src_al) = local_alias_sigs.find(arg_nm):
+            if len(src_al.where_clauses) > 0:
+                var shed = can_shed_generator_body_constraints(
+                    ctx, scope, src_al.where_clauses, dst_wheres, assumptions
+                )
+                if not shed[0]:
+                    var val_disp = String("__generator_type[")
+                    for spi in range(len(src_al.params)):
+                        if spi > 0:
+                            val_disp.write(", ")
+                        val_disp.write(src_al.params[spi].name)
+                        if src_al.params[spi].type_name.byte_length() > 0:
+                            val_disp.write(": ", src_al.params[spi].type_name)
+                    val_disp.write("] AnyType")
+                    for swi in range(len(src_al.where_clauses)):
+                        val_disp.write(" where ", src_al.where_clauses[swi].text)
+                    var notes = List[DiagNote]()
+                    var flc = line_index.line_col(callee_decl_start)
+                    notes.append(
+                        DiagNote(
+                            String("function declared here"),
+                            TextSpan(body.file_path, callee_decl_start, callee_decl_end, flc[0], flc[1]),
+                        )
+                    )
+                    if is_alias_type_of:
+                        var clc = line_index.line_col(call_start)
+                        notes.append(
+                            DiagNote(
+                                String("'", p_ty, "' is aka '", resolved_p_ty, "'"),
+                                TextSpan(body.file_path, call_start, call_end, clc[0], clc[1]),
+                            )
+                        )
+                    _ = body.emit_error(
+                        String("E_TYPE_MISMATCH"),
+                        String(
+                            "parameter '",
+                            fp.name,
+                            "' has '",
+                            p_ty,
+                            "' type, but value has type '",
+                            val_disp,
+                            "'",
+                        ),
+                        call_start,
+                        call_end,
+                        line_index,
+                        notes,
+                    )
+                    return True
+    return False
+

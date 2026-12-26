@@ -1907,13 +1907,7 @@ def _cc_scalar_dtype_name(ty: String) -> String:
 
 def _cc_are_corresponding_implicit_origins(lhs: String, rhs: String) -> Bool:
     """Mirror `ASTType.cpp:124-129` (`areCorrespondingImplicitOrigins`)."""
-    var l = _trim(lhs)
-    var r = _trim(rhs)
-    if l == r:
-        return True
-    if _starts_with(l, "*[") and _starts_with(r, "*[") and l == r:
-        return True
-    return False
+    return _trim(lhs) == _trim(rhs)
 
 
 # upstream: Mojo/lib/MojoParser/ASTType.cpp:124-148
@@ -2060,6 +2054,8 @@ def _cc_sigs_match_ignoring_where(
     var cand_has_self = False
     var ra = List[Tuple[String, String, Bool]]()
     var ca = List[Tuple[String, String, Bool]]()
+    var req_outs = List[String]()
+    var cand_outs = List[String]()
     for i in range(len(req_sig.args)):
         ref a = req_sig.args[i]
         if a.is_self or a.name == "self":
@@ -2067,7 +2063,10 @@ def _cc_sigs_match_ignoring_where(
             if a.convention == ArgConvention.OWNED or a.convention == ArgConvention.DEINIT:
                 req_self_owned = True
             continue
-        if a.convention == ArgConvention.OUT or a.default_expr.byte_length() > 0:
+        if a.convention == ArgConvention.OUT:
+            req_outs.append(_trim(a.type_name))
+            continue
+        if a.default_expr.byte_length() > 0:
             continue
         ra.append((_trim(a.type_name), a.name, a.passing_kind == PassingKind.KW_ONLY))
     for i in range(len(cand_sig.args)):
@@ -2077,29 +2076,41 @@ def _cc_sigs_match_ignoring_where(
             if a.convention == ArgConvention.OWNED or a.convention == ArgConvention.DEINIT:
                 cand_self_owned = True
             continue
-        if a.convention == ArgConvention.OUT or a.default_expr.byte_length() > 0:
+        if a.convention == ArgConvention.OUT:
+            cand_outs.append(_trim(a.type_name))
+            continue
+        if a.default_expr.byte_length() > 0:
             continue
         ca.append((_trim(a.type_name), a.name, a.passing_kind == PassingKind.KW_ONLY))
+    if len(req_outs) > 0 and len(cand_outs) > 0:
+        if len(req_outs) != len(cand_outs):
+            return False
+        for oi in range(len(req_outs)):
+            var lo = req_outs[oi]
+            var ro = cand_outs[oi]
+            if lo.byte_length() > 0 and ro.byte_length() > 0 and lo != ro:
+                if lo != "Self" and ro != "Self" and not ("Self." in lo) and not ("Self." in ro):
+                    var lod = _cc_scalar_dtype_name(lo)
+                    var rod = _cc_scalar_dtype_name(ro)
+                    var lo_p = lo == "Bool" or lo == "String" or lo == "StringLiteral" or lod.byte_length() > 0
+                    var ro_p = ro == "Bool" or ro == "String" or ro == "StringLiteral" or rod.byte_length() > 0
+                    if lo_p and ro_p:
+                        return False
     if req_has_self != cand_has_self:
         return False
     if req_has_self and cand_has_self and req_self_owned != cand_self_owned:
         return False
-    # Match required (non-defaulted, non-inferred) comptime parameter arity (`Traits.cpp:583-611`).
+    # Match required (non-defaulted) comptime parameter arity containment (`Traits.cpp:583-611`).
+    # Witnesses may omit `//` when matching a trait method's inferred parameter list (`mha_mask.mojo`).
     var req_min_params = 0
     for i in range(len(req_sig.params)):
-        if (
-            req_sig.params[i].default_expr.byte_length() == 0
-            and not req_sig.params[i].is_inferred
-        ):
+        if req_sig.params[i].default_expr.byte_length() == 0:
             req_min_params += 1
     var cand_min_params = 0
     for i in range(len(cand_sig.params)):
-        if (
-            cand_sig.params[i].default_expr.byte_length() == 0
-            and not cand_sig.params[i].is_inferred
-        ):
+        if cand_sig.params[i].default_expr.byte_length() == 0:
             cand_min_params += 1
-    if len(req_sig.params) < cand_min_params or req_min_params > len(cand_sig.params):
+    if cand_min_params > req_min_params or len(cand_sig.params) < len(req_sig.params):
         return False
     if len(ra) != len(ca):
         return False
@@ -2148,6 +2159,124 @@ def _cc_collect_trait_chain_for_struct(
             )
 
 
+def _cc_expand_struct_bool_aliases(
+    raw: String, struct_aliases: List[TraitAliasDeclInfo]
+) -> String:
+    """Expand same-struct `comptime` boolean aliases anywhere inside `raw` (incl. `not`, `and`, `or`)."""
+    if len(struct_aliases) == 0:
+        return raw
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    var in_q: UInt8 = 0
+    var esc = False
+    while i < n:
+        var c = bs[i]
+        if in_q != 0:
+            out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+            if esc:
+                esc = False
+            elif c == UInt8(ord("\\")):
+                esc = True
+            elif c == in_q:
+                in_q = 0
+            i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            in_q = c
+            out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+            i += 1
+            continue
+        if _is_ident_char(c):
+            var st = i
+            while i < n and _is_ident_char(bs[i]):
+                i += 1
+            var prev_dot = st > 0 and bs[st - 1] == UInt8(ord("."))
+            var tok = String(StringSpan(unsafe_from_utf8=bs[st:i]))
+            var replaced = False
+            if not prev_dot and not (i < n and bs[i] == UInt8(ord("["))):
+                for ai in range(len(struct_aliases)):
+                    if struct_aliases[ai].has_default and struct_aliases[ai].name == tok:
+                        var rhs = _cc_strip_self_prefix(struct_aliases[ai].rhs_text)
+                        if rhs.byte_length() > 0 and rhs != tok:
+                            out.write("(", rhs, ")")
+                            replaced = True
+                            break
+            if not replaced:
+                out.write(tok)
+            continue
+        out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+        i += 1
+    return out^
+
+
+def _cc_infer_literal_type_for_diag(raw_rhs: String) -> String:
+    """Return upstream literal type display name (e.g. `StringLiteral["x"]`, `Bool`, `Int`) or empty."""
+    var s = _trim(raw_rhs)
+    if s.byte_length() == 0:
+        return String("")
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        var inner = String(s[byte=1 : s.byte_length() - 1]) if s.byte_length() >= 2 else String("")
+        return String('StringLiteral["', inner, '"]')
+    if s == "True" or s == "False":
+        return String("Bool")
+    var bs = s.as_bytes()
+    var k = 1 if (bs[0] == UInt8(ord("-")) or bs[0] == UInt8(ord("+"))) else 0
+    if k < len(bs):
+        var all_dig = True
+        var saw_dot = False
+        for j in range(k, len(bs)):
+            if bs[j] >= UInt8(ord("0")) and bs[j] <= UInt8(ord("9")):
+                continue
+            if bs[j] == UInt8(ord(".")) and not saw_dot:
+                saw_dot = True
+                continue
+            all_dig = False
+            break
+        if all_dig:
+            return String("FloatLiteral") if saw_dot else String("Int")
+    return String("")
+
+
+def _cc_alias_rhs_self_cycles_member(
+    rhs_expr: String,
+    member_name: String,
+    alias_params: Dict[String, List[String]],
+    alias_rhs: Dict[String, String],
+    mut visited: Set[String],
+) -> Bool:
+    """Detect direct/indirect witness self-cycles like `comptime m = get_m[Self]` where `get_m[P] = P.m`."""
+    var s = _trim(rhs_expr)
+    if s == String("Self.", member_name):
+        return True
+    var p = _split_generic_head_args(s)
+    var head = _trim(p[0])
+    if len(p[1]) == 0 or head in visited:
+        return False
+    visited.add(head)
+    if case .some(ref pnames) = alias_params.find(head):
+        if case .some(ref tmpl) = alias_rhs.find(head):
+            var has_self_arg = False
+            var self_pname = String("")
+            for i in range(min(len(pnames), len(p[1]))):
+                var av = _trim(p[1][i])
+                if av == "Self" or _starts_with(av, "Self["):
+                    has_self_arg = True
+                    self_pname = pnames[i]
+                    break
+            if has_self_arg and self_pname.byte_length() > 0:
+                var target_pat = String(self_pname, ".", member_name)
+                if target_pat in tmpl:
+                    return True
+                var t_sub = _trim(tmpl)
+                if _cc_alias_rhs_self_cycles_member(
+                    t_sub, member_name, alias_params, alias_rhs, visited
+                ):
+                    return True
+    return False
+
+
 def _cc_eval_witness_where_clauses(
     mut ctx: ResolverContext,
     scope: ModuleScope,
@@ -2164,12 +2293,8 @@ def _cc_eval_witness_where_clauses(
     var saw_fail = False
     for wi in range(len(cand_where)):
         var wraw = _cc_strip_self_prefix(cand_where[wi])
-        # Expand same-struct `comptime` boolean aliases (`Span._is_generic_as = Self.address_space == .generic`).
-        var wtrim = _trim(wraw)
-        for ai in range(len(struct_aliases)):
-            if struct_aliases[ai].has_default and struct_aliases[ai].name == wtrim:
-                wraw = _cc_strip_self_prefix(struct_aliases[ai].rhs_text)
-                break
+        # Expand same-struct `comptime` boolean aliases (`Span._is_generic_as = Self.address_space == .generic`, incl. `not`/`and`/`or`).
+        wraw = _cc_expand_struct_bool_aliases(wraw, struct_aliases)
         var wc = parse_where_clause(wraw)
         var cr = check_where_clause(ctx, st, wc, scope=scope, assumptions=assumptions)
         if cr.is_conforms():
@@ -2299,9 +2424,47 @@ def check_struct_trait_requirements(
                             eff_alias_cond = hw_c
                 for ai in range(len(trec.aliases)):
                     ref req_al = trec.aliases[ai]
+                    var found_st_al = False
                     for sai in range(len(struct_rec.aliases)):
                         ref st_al = struct_rec.aliases[sai]
                         if st_al.name != req_al.name:
+                            continue
+                        found_st_al = True
+                        # Lazy demand-order recursive witness self-cycle check (`DeclResolver.cpp:1591-1625`).
+                        var _cyc_visited = Set[String]()
+                        if st_al.has_default and _cc_alias_rhs_self_cycles_member(
+                            st_al.rhs_text, req_al.name, alias_params, alias_rhs, _cyc_visited
+                        ):
+                            var cyc_notes = List[TraitDiagNote]()
+                            cyc_notes.append(
+                                TraitDiagNote(
+                                    String(
+                                        "by declaration '",
+                                        struct_rec.name,
+                                        ".",
+                                        req_al.name,
+                                        "'",
+                                    ),
+                                    st_al.start_byte,
+                                    st_al.end_byte,
+                                )
+                            )
+                            out.append(
+                                TraitDiagItem(
+                                    Severity.ERROR,
+                                    String("E_RECURSIVE_REF"),
+                                    String(
+                                        "attempt to resolve a recursive reference to declaration '",
+                                        struct_rec.name,
+                                        ".",
+                                        req_al.name,
+                                        "'",
+                                    ),
+                                    st_al.start_byte,
+                                    st_al.end_byte,
+                                    cyc_notes,
+                                )
+                            )
                             continue
                         if st_al.where_cond.byte_length() > 0:
                             var req_w = _cc_strip_self_prefix(st_al.where_cond)
@@ -2336,6 +2499,63 @@ def check_struct_trait_requirements(
                                         req_al.end_byte,
                                     )
                                 )
+                        elif st_al.has_default and req_al.required_type.byte_length() > 0:
+                            var req_ty_s = _trim(req_al.required_type)
+                            var lit_ty = _cc_infer_literal_type_for_diag(st_al.rhs_text)
+                            var is_concrete_mismatch = False
+                            if lit_ty.byte_length() > 0 and req_ty_s != "AnyType" and req_ty_s != "type_of(AnyType)":
+                                if req_ty_s == "Int" and (
+                                    _starts_with(lit_ty, "StringLiteral")
+                                    or lit_ty == "Bool"
+                                    or lit_ty == "FloatLiteral"
+                                ):
+                                    is_concrete_mismatch = True
+                                elif req_ty_s == "Bool" and lit_ty != "Bool":
+                                    is_concrete_mismatch = True
+                                elif (req_ty_s == "String" or req_ty_s == "StaticString") and not _starts_with(lit_ty, "StringLiteral"):
+                                    is_concrete_mismatch = True
+                            if is_concrete_mismatch:
+                                failed_any = True
+                                notes.append(
+                                    TraitDiagNote(
+                                        String(
+                                            "comptime member '",
+                                            req_al.name,
+                                            "' type '",
+                                            lit_ty,
+                                            "' does not conform to trait's required type '",
+                                            req_ty_s,
+                                            "'",
+                                        ),
+                                        st_al.start_byte,
+                                        st_al.end_byte,
+                                    )
+                                )
+                    if not found_st_al and not req_al.has_default:
+                        var has_chain_default = False
+                        for o_chi in range(len(chain)):
+                            if o_chi == chi:
+                                continue
+                            if case .some(ref o_trec) = trait_records.find(chain[o_chi][0]):
+                                for o_ai in range(len(o_trec.aliases)):
+                                    if o_trec.aliases[o_ai].name == req_al.name and o_trec.aliases[o_ai].has_default:
+                                        has_chain_default = True
+                                        break
+                            if has_chain_default:
+                                break
+                        if not has_chain_default:
+                            failed_any = True
+                            notes.append(
+                                TraitDiagNote(
+                                    String(
+                                        "required member '",
+                                        req_al.name,
+                                        "' is not specified",
+                                    ),
+                                    req_al.start_byte,
+                                    req_al.end_byte,
+                                )
+                            )
 
                 # Check required methods (those without a default body).
                 for mi in range(len(trec.methods)):
@@ -2343,7 +2563,37 @@ def check_struct_trait_requirements(
                     if req_m.has_default_body and not req_m.is_ellipsis_only:
                         continue
                     if req_m.name == "__init__" and struct_rec.has_fieldwise_init:
-                        continue
+                        var req_non_self = 0
+                        var fwi_ok = True
+                        for rpi in range(len(req_m.signature.args)):
+                            ref ra_i = req_m.signature.args[rpi]
+                            if ra_i.is_self or ra_i.name == "self":
+                                continue
+                            req_non_self += 1
+                        if len(struct_rec.fields) > 0 and req_non_self > 0:
+                            if len(struct_rec.fields) != req_non_self:
+                                fwi_ok = False
+                            else:
+                                var fi_idx = 0
+                                for rpi in range(len(req_m.signature.args)):
+                                    ref ra_i = req_m.signature.args[rpi]
+                                    if ra_i.is_self or ra_i.name == "self":
+                                        continue
+                                    var rt_f = _trim(ra_i.type_name)
+                                    var ft_f = _trim(struct_rec.fields[fi_idx][1])
+                                    var rdt_f = _cc_scalar_dtype_name(rt_f)
+                                    var fdt_f = _cc_scalar_dtype_name(ft_f)
+                                    if rdt_f.byte_length() > 0 and fdt_f.byte_length() > 0 and rdt_f != fdt_f:
+                                        fwi_ok = False
+                                        break
+                                    if (rt_f == "Bool" or rt_f == "String" or rdt_f.byte_length() > 0) and (
+                                        ft_f == "Bool" or ft_f == "String" or fdt_f.byte_length() > 0
+                                    ) and rt_f != ft_f:
+                                        fwi_ok = False
+                                        break
+                                    fi_idx += 1
+                        if fwi_ok:
+                            continue
                     var cands = List[TraitMethodDeclInfo]()
                     for smi in range(len(struct_rec.methods)):
                         if struct_rec.methods[smi].name == req_m.name:
@@ -2354,13 +2604,6 @@ def check_struct_trait_requirements(
                                 cands.append(ems[emi].copy())
                     if len(cands) == 0:
                         failed_any = True
-                        notes.append(
-                            TraitDiagNote(
-                                String("trait '", tname, "' declared here"),
-                                trec.start_byte,
-                                trec.end_byte,
-                            )
-                        )
                         if via_child.byte_length() > 0:
                             if case .some(ref vrec) = trait_records.find(via_child):
                                 notes.append(
@@ -2591,6 +2834,18 @@ def check_struct_trait_requirements(
                                 )
 
                 if failed_any:
+                    var trait_decl_note = String("trait '", tname, "' declared here")
+                    var has_tr_decl = False
+                    for ni_t in range(len(notes)):
+                        if notes[ni_t].message == trait_decl_note:
+                            has_tr_decl = True
+                            break
+                    if not has_tr_decl:
+                        notes.append(
+                            TraitDiagNote(
+                                trait_decl_note, trec.start_byte, trec.end_byte
+                            )
+                        )
                     if saw_unprov_note:
                         var ev_msg = (
                             String(

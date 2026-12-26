@@ -814,7 +814,19 @@ def _is_known_distinct_concrete_atom(s: String) -> Bool:
         or s == "False"
     ):
         return True
+    if _starts_with(s, "AddressSpace.") and s.byte_length() > 13:
+        return True
+    if _starts_with(s, "DType.") and s.byte_length() > 6:
+        return True
     return _is_bare_int_lit_text(s)
+
+
+def _same_distinct_enum_domain(a: String, b: String) -> Bool:
+    if _starts_with(a, "AddressSpace.") and _starts_with(b, "AddressSpace."):
+        return a != b
+    if _starts_with(a, "DType.") and _starts_with(b, "DType."):
+        return a != b
+    return False
 
 
 def _uf_find(mut parent: List[Int], x: Int) -> Int:
@@ -889,6 +901,46 @@ def _is_proposition_implied(
                     pri = ni
             if pli >= 0 and pri >= 0 and _uf_find(uf_parent, pli) == _uf_find(uf_parent, pri):
                 return Optional(ConformanceResult.conforms())
+            # Refute `eq(pl, pr)` when `pl` and `pr` (or members of their equivalence classes)
+            # are distinct concrete literals, builtin types, or `AddressSpace.*`/`DType.*` constants.
+            var pl_root = _uf_find(uf_parent, pli) if pli >= 0 else -1
+            var pr_root = _uf_find(uf_parent, pri) if pri >= 0 else -1
+            var l_atoms = List[String]()
+            var r_atoms = List[String]()
+            if _is_known_distinct_concrete_atom(pl):
+                l_atoms.append(pl)
+            if pl_root >= 0:
+                for ni in range(len(uf_nodes)):
+                    if _uf_find(uf_parent, ni) == pl_root and _is_known_distinct_concrete_atom(uf_nodes[ni]):
+                        l_atoms.append(uf_nodes[ni])
+            if _is_known_distinct_concrete_atom(pr):
+                r_atoms.append(pr)
+            if pr_root >= 0:
+                for ni in range(len(uf_nodes)):
+                    if _uf_find(uf_parent, ni) == pr_root and _is_known_distinct_concrete_atom(uf_nodes[ni]):
+                        r_atoms.append(uf_nodes[ni])
+            for lai in range(len(l_atoms)):
+                for rai in range(len(r_atoms)):
+                    if l_atoms[lai] != r_atoms[rai] and (
+                        _same_distinct_enum_domain(l_atoms[lai], r_atoms[rai])
+                        or (
+                            _is_bare_int_lit_text(l_atoms[lai])
+                            and _is_bare_int_lit_text(r_atoms[rai])
+                        )
+                    ):
+                        return Optional(
+                            ConformanceResult.does_not_conform(
+                                String(
+                                    "constraint '",
+                                    p,
+                                    "' contradicted by '",
+                                    l_atoms[lai],
+                                    " != ",
+                                    r_atoms[rai],
+                                    "'",
+                                )
+                            )
+                        )
 
     var p_is_neg = _starts_with(p, "not ") or _starts_with(p, "not\t")
     var p_inner = (

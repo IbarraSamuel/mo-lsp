@@ -1386,6 +1386,7 @@ def _build_inconclusive_diag(
     best: List[CandidateResult],
     call_span: TextSpan,
     is_call: Bool = True,
+    deferral_attempted: Bool = False,
 ) -> Diagnostic:
     var num_remaining = len(best)
     var msg = String()
@@ -1482,6 +1483,17 @@ def _build_inconclusive_diag(
         )
     )
     notes.append(DiagNote(action_note, call_span))
+    if deferral_attempted and num_remaining > 1:
+        # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:454-460
+        notes.append(
+            DiagNote(
+                String(
+                    "body constraints cannot be deferred because more than one"
+                    " candidate is inconclusive"
+                ),
+                call_span,
+            )
+        )
     return Diagnostic(
         DiagId.INVALID,
         Severity.ERROR,
@@ -1643,6 +1655,7 @@ def _finalize_overload_resolution(
     call_span: TextSpan,
     syntax: CallSyntax,
     explicit_type_args_len: Int = 0,
+    deferral_attempted: Bool = False,
 ) -> OverloadResolution:
     """Shared final selection, ambiguity, no-viable, and indeterminate logic."""
     var all_invalid = True
@@ -1747,7 +1760,14 @@ def _finalize_overload_resolution(
                 inc_reason = best[i].fitness.primary_indeterminate_reason()
                 break
         var diags = List[Diagnostic]()
-        diags.append(_build_inconclusive_diag(base_name, best, call_span))
+        diags.append(
+            _build_inconclusive_diag(
+                base_name,
+                best,
+                call_span,
+                deferral_attempted=deferral_attempted,
+            )
+        )
         return OverloadResolution.make_indeterminate(
             inc_reason, best^, diags^
         )
@@ -1854,6 +1874,7 @@ def resolve_overload_set_with_ctx(
     has_self_operand: Bool = False,
     assumptions: List[WhereClause] = List[WhereClause](),
     scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
+    deferral_attempted: Bool = False,
 ) -> OverloadResolution:
     """Resolve an overload set with `ResolverContext`-backed trait/where checking."""
     var dedup = _deduplicate_candidates(candidates)
@@ -1883,4 +1904,5 @@ def resolve_overload_set_with_ctx(
         call_span,
         syntax,
         explicit_type_args_len=len(explicit_type_args),
+        deferral_attempted=deferral_attempted,
     )

@@ -60,3 +60,10 @@ from mo_v4.sema_traits.constraints import (
     satisfies_trait_bound_by_name,
     split_conjunctive_assumptions,
 )
+from mo_v4.sema_traits.deferral import (
+    DeferredConstraint,
+    DeferredTypingContext,
+    can_shed_generator_body_constraints,
+    extract_fn_type_trailing_where,
+    validate_fn_type_inline_where,
+)

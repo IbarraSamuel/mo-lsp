@@ -1732,6 +1732,43 @@ def _parse_block_contents(
                             )
                         )
 
+            # upstream: Mojo/lib/MojoParser/ParserStmts.cpp
+            if hdr_has_inline_suite:
+                var _cp_d = -1
+                var _pd_d = 0
+                var _bd_d = 0
+                var _cd_d = 0
+                for _i_d in range(cur.start, hdr_end):
+                    var _b_d = bytes[_i_d]
+                    if _b_d == UInt8(ord("(")):
+                        _pd_d += 1
+                    elif _b_d == UInt8(ord(")")) and _pd_d > 0:
+                        _pd_d -= 1
+                    elif _b_d == UInt8(ord("[")):
+                        _bd_d += 1
+                    elif _b_d == UInt8(ord("]")) and _bd_d > 0:
+                        _bd_d -= 1
+                    elif _b_d == UInt8(ord("{")):
+                        _cd_d += 1
+                    elif _b_d == UInt8(ord("}")) and _cd_d > 0:
+                        _cd_d -= 1
+                    elif _b_d == UInt8(ord(":")) and _pd_d == 0 and _bd_d == 0 and _cd_d == 0:
+                        _cp_d = _i_d
+                        break
+                if _cp_d >= 0:
+                    var _af_d = _line_first_code_pos(bytes, _cp_d + 1, hdr_end)
+                    if _starts_with_kw(bytes, _af_d, hdr_end, "def"):
+                        diags.append(
+                            SyntaxDiagnostic(
+                                "E-PARSE-INLINE-DEF",
+                                "'def' statement must be on its own line",
+                                UInt32(_af_d),
+                                UInt32(_af_d + 3),
+                                0,
+                                0,
+                            )
+                        )
+
             var node_kind = _hdr_to_node_kind(eff_hdr_kind)
             var item_kids = List[GreenHandle]()
             item_kids.append(

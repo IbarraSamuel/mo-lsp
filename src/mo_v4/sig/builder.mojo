@@ -1686,24 +1686,57 @@ def _parse_header_effects(
         w_ends.append(wn)
     var before_where = tail
     if first_where >= 0:
-        before_where = _trim(StringSpan(unsafe_from_utf8=wb[:first_where]))
-        for wsi in range(len(w_starts)):
-            var raw_w = _trim(
-                StringSpan(
-                    unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]]
-                )
-            )
-            var pw = parse_where_constraint_text(raw_w)
-            var wtext = _norm_where_text(pw.cond_text)
-            if wtext.byte_length() > 0:
-                sig.where_clauses.append(
-                    WhereClauseSig(
-                        text=wtext,
-                        message=pw.message,
-                        has_message=pw.has_message,
-                        orig_text=wtext,
+        var cand_before = _trim(StringSpan(unsafe_from_utf8=wb[:first_where]))
+        var attach_where_to_ret = False
+        var cb_b = cand_before.as_bytes()
+        var cb_n = len(cb_b)
+        var cb_pd = 0
+        var cb_bd = 0
+        var cb_cd = 0
+        for cb_i in range(cb_n - 1):
+            var cc = cb_b[cb_i]
+            if cc == UInt8(ord("(")):
+                cb_pd += 1
+            elif cc == UInt8(ord(")")) and cb_pd > 0:
+                cb_pd -= 1
+            elif cc == UInt8(ord("[")):
+                cb_bd += 1
+            elif cc == UInt8(ord("]")) and cb_bd > 0:
+                cb_bd -= 1
+            elif cc == UInt8(ord("{")):
+                cb_cd += 1
+            elif cc == UInt8(ord("}")) and cb_cd > 0:
+                cb_cd -= 1
+            elif (
+                cb_pd == 0
+                and cb_bd == 0
+                and cb_cd == 0
+                and cc == UInt8(ord("-"))
+                and cb_b[cb_i + 1] == UInt8(ord(">"))
+            ):
+                var r_s = _skip_ws_and_comments_bytes(cb_b, cb_i + 2)
+                if r_s < cb_n and _starts_with_fn_type_head(cb_b, r_s, cb_n):
+                    attach_where_to_ret = True
+                break
+        if not attach_where_to_ret:
+            before_where = cand_before
+            for wsi in range(len(w_starts)):
+                var raw_w = _trim(
+                    StringSpan(
+                        unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]]
                     )
                 )
+                var pw = parse_where_constraint_text(raw_w)
+                var wtext = _norm_where_text(pw.cond_text)
+                if wtext.byte_length() > 0:
+                    sig.where_clauses.append(
+                        WhereClauseSig(
+                            text=wtext,
+                            message=pw.message,
+                            has_message=pw.has_message,
+                            orig_text=wtext,
+                        )
+                    )
 
     # Extract `-> <return_type>` (Mojo 1.3.0 allows trailing `raises` / `__accesses(...)` after `-> T`).
     var arrow_pos = -1
