@@ -11,6 +11,8 @@
   - **Now passing**: `#1` cold start, `#3` body keystroke, `#4` transient syntax-error keystroke, `#5` interactive requests under load, `#7` long-session RSS, and `#8` kernels corpus (`6.52 s`, `172.60 MiB`, `0` errors on 4 cores).
   - **Single-threaded `#6` also clears ≥ 40K LOC/s/core**: **`-j 1` hits `40,492 LOC/s/core` (`8.95 s`, `117.6 MiB`)**; `-j default (4)` hits **`3.48 s` (`104,243 LOC/s`, `26,061 LOC/s/core`, `10c~1.39 s`)**, so the combined `-j 1` + `default` per-core check in `run_benchmarks.py` reports `MISS`.
 
+> **Update (2026-12-27 — M7 Final `-O3` Delivery):** The sections immediately below preserve the historical `2026-12-24` Post-P4 (`a08f090`) baseline. See [Final M7 `-O3` Release Benchmarks (2026-12-27)](#final-m7--o3-release-benchmarks-2026-12-27) at the bottom of this file for the final `2afbc9a + M7 Fix 1` measurements (**6/6 guard budgets PASS** uncontended).
+
 ---
 
 ## Executive Summary Table — Pre-Polish → Wave 8 → Perf Follow-Up (`-O3`, `nproc=4`)
@@ -127,3 +129,53 @@
 ## Remaining Headroom (Honest Accounting for `#2` and `#6`)
 - **`#2` (`didOpen→visPub 235 ms` vs `≤ 100 ms`, `didOpen→full 642 ms` vs `≤ 300 ms`)**: Phase A (`235 ms`) is dominated by cold transitive parsing/loading of `mo_check` imports on disk on a fresh server (`50 ms` `parse_source` + cold import graph; warm `prepare_file_tables + L0..120` is `~10 ms`), and Phase B (`642 ms`) is single-core `check_body.mojo` across 13,504 LOC. Closing both gaps further requires either persistent on-disk module/AST caching (`.moimg`-style workspace cache) or lazy Pass-1 import resolution + further `check_body.mojo` inner-loop tightening (and shared read-only `FileSemaTables` if parallelizing Pass 2 across cores).
 - **`#6` (`-j 1` `40,492 LOC/s/core` PASS, `default(4)` `26,061 LOC/s/core` MISS, `2.64×` scaling)**: Per-worker `ResolverContext` isolation duplicates transitive import parsing/module scopes across 4 threads (also raising `-j 4` RSS from `117.6 MiB` to `245.8 MiB`), keeping parallel per-core efficiency at `66%` (`2.64× / 4`). Sharing an immutable parsed/resolved module cache across workers would lift `default(4)` toward the `-j 1` per-core rate (`> 40K LOC/s/core`) while cutting parallel RSS below `180 MiB`.
+
+---
+
+## Final M7 `-O3` Release Benchmarks (2026-12-27)
+
+- **Date (UTC)**: `2026-12-27T00:41:08Z` (final uncontended run `/tmp/m7_fix1_bench.json`); pre-fix contended run `2026-12-27T00:02:33Z` (`/tmp/m7_bench.json`)
+- **Commit / State**: `2afbc9a` + M7 Fix 1 (`src/mo_v4/lsp/{completion,semantic_features,syntax_features,server}.mojo`; pending M7 commit)
+- **Toolchain & Hardware**: `Mojo 1.3.0 (421b1046)`, Linux `x86_64`, `nproc = 4`
+- **Binaries (`-O3 --Werror`, serialized via `tools/v4_build.py --release`, 0 warnings)**:
+  - `bin/mo-check-v4`: **`10,353,896` B** (`10.35 MB` / `9.87 MiB`), sha256 `b1335b44b5f6c6cb04c1662901fe78e42458a123122a7e21295fef46cb0de17d` *(unchanged by M7 Fix 1; grew from Post-P4 `5.2M` across M1–M6c)*
+  - `bin/mo-lsp-v4`: **`12,422,648` B** (`12.42 MB` / `11.85 MiB`), sha256 `25affe140a1daa60c053cfb3ed9834f989403c7527995801af366dfdd048001d` *(pre-Fix-1 M7 build was `12,378,208` B; grew from Post-P4 `6.8M` across M1–M6c)*
+- **Contention Context**:
+  - The initial M7 pre-fix benchmark (`2afbc9a`, `/tmp/m7_bench.json`) ran while an orphaned external process (PID `2817199`, `python3 -`, `91.7%` CPU) occupied ~1 of 4 vCPUs (`loadavg 2.70`) **and** hit a real M6b regression on cross-file `cursor.` completion after `didChange`, failing guard budget `#5` (`p99 = 21.767 ms`).
+  - After PID `2817199` was terminated externally and **M7 Fix 1** landed (bounded `CompletionCache` cross-file imported-member cache, zero-copy borrowed `LspSemanticSnapshot`, cached `extra_locals`, and VFS `close_overlay`/`reload_from_disk` fixes), the final benchmark ran completely alone (`PRE_LOAD: 0.91 1.56 1.80`, `POST_LOAD: 1.88 1.68 1.80`).
+- **Overall Result (Final M7 `-O3`, uncontended)**: **`6 PASS, 2 MISS, 0 SKIP` — ALL 6 guard budgets (`#1, #3, #4, #5, #7, #8`) `PASS`**.
+- **Correctness Summary**: See [`correctness_delivery.md`](./correctness_delivery.md) for the full M1–M7 before/after table, milestone commit log, and remaining skew notes.
+
+### Opus §5 Comparison: Post-P4 (`a08f090`) → M7 Pre-Fix Contended (`2afbc9a`) → M7 Final Uncontended (`2afbc9a + M7 Fix 1`)
+
+| # | Budget Metric | §5 Target / Guard | Post-P4 `-O3` (`a08f090`) | M7 Pre-Fix `-O3` (`2afbc9a`, contended) | M7 Final `-O3` (`+ Fix 1`, uncontended) | Final Status |
+|---:|---|---|---|---|---|---|
+| **1** | Cold start (`hello.mojo` / `hello_diag.mojo`, n=15) | **Guard:** `p50 ≤ 50 ms` | `17.81 ms` / `18.00 ms` (`15/15`, `18.57 MiB`) | `29.132 ms` / `28.912 ms` (`15/15`, `22.965 MiB`) | **`29.237 ms` / `29.179 ms`** (`p95=33.913`, `p99=34.029`, `max=34.058`, `15/15`, `rss_p50=22.957 MiB`) | **PASS** |
+| 2 | Open 10K-line (`infer_stmt.mojo`, 13,504 LOC, n=5) | Non-guard: `vis ≤ 100 ms, full ≤ 300 ms` | `vis=235.04 ms`, `full=642.17 ms` (`77.48 MiB`) | `vis=427.579 ms`, `full=1,180.568 ms` (`90.223 MiB`) | `vis=405.333 ms` (`p99=450.786`), `full=979.346 ms` (`p99=1,084.885`), `diags=0`, `semTok/r=14.672 ms`, `semTok/f=43.280 ms`, `pull=562.392 ms`, `unch=0.320 ms`, `rss_p50=90.473 MiB` | `MISS` (non-guard) |
+| **3** | Body keystroke (`infer_stmt.mojo`, n=24) | **Guard:** `p50 ≤ 15 ms, p99 ≤ 50 ms` | `p50=11.40 ms / p99=12.47 ms` (`80.23 MiB`) | `p50=13.206 ms / p99=16.578 ms` (`92.65 MiB`) | **`p50=13.358 ms / p99=14.655 ms`** (`p95=14.260`, `max=14.763`, `ws=13.252`, `stmt=13.358`, `rtt=0.184`, `pub=24`, `peak_rss=90.20 MiB`) | **PASS** |
+| **4** | Transient syntax-error keystroke (`infer_stmt.mojo`, n=24) | **Guard:** `p50 ≤ 15 ms, p99 ≤ 50 ms` | `p50=11.19 ms / p99=17.04 ms` (`err=[2,2,2,2,2]`) | `p50=12.695 ms / p99=14.779 ms` (`err=[2,2,2,2,2]`) | **`p50=14.099 ms / p99=17.947 ms`** (`p95=15.408`, `max=18.688`, `intro=13.937`, `fix=14.222`, `pub=24/24`, `err=[2,2,2,2,2]`) | **PASS** |
+| **5** | Completion / hover / sigHelp under load (n=45) | **Guard:** `p99 ≤ 10.0 ms, errs=0` | `p50=2.08 ms / p99=3.27 ms` (`errs=0`) | `p50=11.322 ms / p99=21.767 ms` (`max=21.934`, `errs=0`) **[MISS]** | **`p50=2.664 ms / p95=6.416 ms / p99=7.003 ms`** (`max=7.003`, `mean=3.049`, `errs=0`) | **PASS** |
+| 6 | Batch throughput (`src/mo_check`, 135 files, 362,226 LOC, reps=3) | Non-guard: `≥ 40K LOC/s/core` | `-j1: 8.946 s (40,492/c)`, `-j4: 3.387 s`, `def: 3.475 s (26,061/c)` | `-j1: 17.259 s (20,988/c)`, `-j4: 6.170 s`, `def: 5.202 s (17,407/c)` | `-j1: 16.792 s (21,571/c, 10c~1.679 s, 140.88 MiB)`, `-j4: 6.009 s (60,282/s, 15,071/c, 294.40 MiB)`, `def(4): 6.078 s (59,595/s, 14,899/c, 293.18 MiB)`, `2.79×` scaling, `0e/0w` | `MISS` (non-guard) |
+| **7** | Long edit session memory (220 edits, 3 files) | **Guard:** `abs(drift) ≤ 10%, spread ≤ 10%` | `135.62→142.77 MiB (+5.27%, spread=5.27%)` | `215.55→217.21 MiB (+0.77%, spread=0.77%)` | **`218.22→219.33 MiB`** (`drift=+0.51%`, `spread=0.51%`, `slope=+5.68 KiB/edit`, `wall=64.825 s`, `wait4_peak=239.45 MiB`) | **PASS** |
+| **8** | Kernels corpus (611 files, 642,587 LOC, `nproc=4`) | **Guard:** `0e, ≤ 250 MiB, ≤ 15 s` | `6.52 s`, `172.60 MiB`, `0e/0w` | `11.084 s`, `221.40 MiB`, `0e/0w` | **`9.464 s`**, **`223.96 MiB`**, **`0e/0w`**, `67,897 LOC/s` (`16,974/core`) | **PASS** |
+
+### Final M7 `#5` Per-Method Breakdown (`/tmp/m7_fix1_bench.json`)
+
+| Method | Load min | Load p50 | Load p95 | Load p99 | Load max | Load mean | Idle p50 | Idle p99 | Idle max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `completion` | 2.343 ms | 2.680 ms | 4.874 ms | **6.565 ms** | 6.988 ms | 3.179 ms | 0.582 ms | 161.877 ms* | 168.595 ms* |
+| `hover` | 2.025 ms | 2.632 ms | 4.993 ms | **6.601 ms** | 7.003 ms | 3.046 ms | 0.366 ms | 0.475 ms | 0.478 ms |
+| `signatureHelp` | 2.037 ms | 2.622 ms | 4.595 ms | **6.520 ms** | 7.002 ms | 2.922 ms | 0.290 ms | 0.339 ms | 0.341 ms |
+
+*\*Cold first cross-file `cursor.` completion in a fresh LSP session runs `module_scope(infer_stmt)` once on the main thread (`168.595 ms` max / `161.877 ms` p99 across `n=5`), after which warm idle `completion` drops to `0.522–0.582 ms` and load `completion` hits `p50=2.680 ms / p99=6.565 ms` (down from `12.008 / 21.288 ms` pre-Fix-1). Eager full-workspace indexing in `didOpen` was intentionally avoided so `#2` is not penalized.*
+
+### Final M7 `#7` Memory Trace (`220` edits, `64.825 s`, `wait4_peak=239.45 MiB`)
+
+| Edit | 0 | 20 | 40 | 60 | 80 | 100 | 120 | 140 | 160 | 180 | 200 | 220 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `VmRSS` (MiB) | 216.06 | 218.22 | 218.54 | 218.75 | 218.76 | 218.81 | 218.88 | 218.88 | 219.05 | 219.27 | 219.30 | 219.33 |
+
+### Honest Assessment of Non-Guard `#2` and `#6` Deltas vs Post-P4
+- **`#2` (`vis=405.333 ms`, `full=979.346 ms` vs Post-P4 `235.04 / 642.17 ms`)**: Non-guard `MISS`. Reflects substantially expanded semantic checking added across M1–M6c (linear/origin/exclusivity/match/decorators/closures/`where`/body deferral/`interp`/LSP semantic snapshots) plus larger binaries (`10.35M/12.42M` vs `5.2M/6.8M`), while still returning `0` diagnostics and fast incremental pulls (`unch=0.320 ms`, `semTok/r=14.672 ms`).
+- **`#6` (`-j 1: 16.792 s / 21,571 LOC/s/core`, `-j 4: 6.009 s / 60,282 LOC/s`, `default(4): 6.078 s / 14,899 LOC/s/core` vs Post-P4 `-j 1: 8.946 s / 40,492 LOC/s/core`)**: Non-guard `MISS`. Because `bin/mo-check-v4` was untouched by M7 Fix 1 and the uncontended `-j 1` run (`16.792 s`, reps `16.7922 / 17.649 / 16.4514 s`) closely matched the contended `-j 1` run (`17.259 s`), this delta reflects genuine frontend feature and binary growth (`5.2M/6.8M` → `10.35M/12.42M` decimal MB) across M1–M6c rather than just host contention. Parallel scaling improved slightly (`2.64×` → `2.79×`), and `#8` `kernels` remains comfortably inside all 3 guard limits (`9.464 s ≤ 15 s`, `223.96 MiB ≤ 250 MiB`, `0e/0w`).
+- **Note on `bench/v4/run_benchmarks.py` metadata**: `check_opt`/`lsp_opt` report `"unknown"` in JSON metadata because the harness does not inspect custom build flags from the binary; both binaries were built with `-O3 --Werror` via `tools/v4_build.py --release`.

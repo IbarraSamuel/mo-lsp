@@ -39,11 +39,14 @@ from std.sys import stderr
 
 from mo_v4.base import (
     DeclId,
+    FNV1A_64_OFFSET_BASIS,
     FileId,
     FileLineIndex,
     INVALID_RAW_ID,
     LspPosition,
     StringInterner,
+    fnv1a_64_extend,
+    fnv1a_64_u64,
 )
 from mo_v4.core_ir import (
     ARG_SPEC_IMPLICIT,
@@ -102,6 +105,7 @@ from mo_v4.vfs import OsFileSystem, VfsStore
 
 comptime DEFAULT_COMPLETION_LIMIT: Int = 200
 comptime MAX_ALIAS_UNWRAP_HOPS: Int = 8
+comptime MAX_IMPORTED_MEMBER_CACHE: Int = 128
 
 
 # ---------------------------------------------------------------------------
@@ -229,8 +233,69 @@ struct CompletionCursorContext(Copyable, Movable):
         self.in_comment_or_string = copy.in_comment_or_string
 
 
+struct _ImportedMemberEntry(Copyable, Movable):
+    var name: String
+    var kind: LspCompletionKind
+    var detail: String
+    var prio: UInt8
+
+    def __init__(
+        out self,
+        name: String,
+        kind: LspCompletionKind,
+        detail: String,
+        prio: UInt8,
+    ):
+        self.name = name.copy()
+        self.kind = kind
+        self.detail = detail.copy()
+        self.prio = prio
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.kind = copy.kind
+        self.detail = copy.detail.copy()
+        self.prio = copy.prio
+
+
+struct _CachedImportedTypeMembers(Copyable, Movable):
+    var valid: Bool
+    var owner_file_id: FileId
+    var import_sig: UInt64
+    var base_checksum: UInt64
+    var source_file_ids: List[FileId]
+    var source_file_vers: List[UInt64]
+    var base_decl_ids: List[UInt32]
+    var members: List[_ImportedMemberEntry]
+
+    def __init__(
+        out self,
+        owner_file_id: FileId = FileId.INVALID,
+        import_sig: UInt64 = UInt64(0),
+        base_checksum: UInt64 = UInt64(0),
+    ):
+        self.valid = True
+        self.owner_file_id = owner_file_id
+        self.import_sig = import_sig
+        self.base_checksum = base_checksum
+        self.source_file_ids = List[FileId]()
+        self.source_file_vers = List[UInt64]()
+        self.base_decl_ids = List[UInt32]()
+        self.members = List[_ImportedMemberEntry]()
+
+    def __init__(out self, *, copy: Self):
+        self.valid = copy.valid
+        self.owner_file_id = copy.owner_file_id
+        self.import_sig = copy.import_sig
+        self.base_checksum = copy.base_checksum
+        self.source_file_ids = copy.source_file_ids.copy()
+        self.source_file_vers = copy.source_file_vers.copy()
+        self.base_decl_ids = copy.base_decl_ids.copy()
+        self.members = copy.members.copy()
+
+
 struct CompletionCache(Copyable, Movable):
-    """Lightweight reusable BaseImage caches for sub-millisecond completion queries."""
+    """Lightweight reusable BaseImage & imported-member caches for sub-ms completion queries."""
 
     var _indexed_checksum: UInt64
     var _base_ready: Bool
@@ -241,6 +306,7 @@ struct CompletionCache(Copyable, Movable):
     var _child_modules: Dict[String, List[String]]
     var _decls_by_parent: Dict[UInt32, List[UInt32]]
     var _decls_by_module: Dict[UInt32, List[UInt32]]
+    var _imported_members: Dict[String, _CachedImportedTypeMembers]
 
     def __init__(out self):
         self._indexed_checksum = UInt64(0)
@@ -252,6 +318,7 @@ struct CompletionCache(Copyable, Movable):
         self._child_modules = Dict[String, List[String]]()
         self._decls_by_parent = Dict[UInt32, List[UInt32]]()
         self._decls_by_module = Dict[UInt32, List[UInt32]]()
+        self._imported_members = Dict[String, _CachedImportedTypeMembers]()
 
     def __init__(out self, *, copy: Self):
         self._indexed_checksum = copy._indexed_checksum
@@ -263,6 +330,38 @@ struct CompletionCache(Copyable, Movable):
         self._child_modules = copy._child_modules.copy()
         self._decls_by_parent = copy._decls_by_parent.copy()
         self._decls_by_module = copy._decls_by_module.copy()
+        self._imported_members = copy._imported_members.copy()
+
+    def clear_imported_members(mut self):
+        self._imported_members.clear()
+
+    def invalidate_imported_for_file(mut self, file_id: FileId):
+        if len(self._imported_members) == 0:
+            return
+        var has_match = False
+        for kv in self._imported_members.items():
+            ref entry = kv.value
+            if entry.owner_file_id == file_id:
+                continue
+            for si in range(len(entry.source_file_ids)):
+                if entry.source_file_ids[si] == file_id:
+                    has_match = True
+                    break
+            if has_match:
+                break
+        if not has_match:
+            return
+        var kept = Dict[String, _CachedImportedTypeMembers]()
+        for kv in self._imported_members.items():
+            ref entry = kv.value
+            var drop = False
+            for si in range(len(entry.source_file_ids)):
+                if entry.source_file_ids[si] == file_id:
+                    drop = True
+                    break
+            if not drop:
+                kept[kv.key] = entry.copy()
+        self._imported_members = kept^
 
     def ensure_base_modules(mut self, img: FrozenBaseImage):
         var csum = img.header().payload_checksum
@@ -2054,12 +2153,11 @@ def _follow_base_alias_chain(
 
 
 def _unwrap_completion_alias(
-    raw_name: String, sem_snapshot: Optional[LspSemanticSnapshot]
+    raw_name: String, sem_snapshot: LspSemanticSnapshot
 ) -> String:
     var clean = _strip_generic_args(raw_name)
-    if case .some(ref snap) = sem_snapshot:
-        if snap.valid:
-            return _strip_generic_args(snap.unwrap_alias(clean))
+    if sem_snapshot.valid:
+        return _strip_generic_args(sem_snapshot.unwrap_alias(clean))
     return clean^
 
 
@@ -2071,7 +2169,7 @@ def _resolve_receiver_type_name(
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
     hooks: CompletionHooks,
-    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    sem_snapshot: LspSemanticSnapshot,
 ) -> String:
     if hooks.receiver_type_override.byte_length() > 0:
         return _unwrap_completion_alias(hooks.receiver_type_override, sem_snapshot)
@@ -2088,11 +2186,9 @@ def _resolve_receiver_type_name(
             var next_type = _lookup_field_type_on_type(
                 cur_type, field_nm, tree, item_tree, interner, base_image
             )
-            if next_type.byte_length() == 0:
-                if case .some(ref snap) = sem_snapshot:
-                    if snap.valid:
-                        if case .some(ms) = snap.lookup_member(cur_type, field_nm):
-                            next_type = ms.type_name.copy()
+            if next_type.byte_length() == 0 and sem_snapshot.valid:
+                if case .some(ms) = sem_snapshot.lookup_member(cur_type, field_nm):
+                    next_type = ms.type_name.copy()
             if next_type.byte_length() == 0:
                 return ctx.receiver_name.copy()
             cur_type = _unwrap_completion_alias(next_type, sem_snapshot)
@@ -2102,16 +2198,15 @@ def _resolve_receiver_type_name(
     if lt.byte_length() > 0:
         return _unwrap_completion_alias(lt, sem_snapshot)
 
-    if case .some(ref snap) = sem_snapshot:
-        if snap.valid:
-            var st = snap.lookup_symbol_type(rname)
-            if st.byte_length() > 0:
-                return _unwrap_completion_alias(st, sem_snapshot)
-            if case .some(fsigs) = snap.local_fn_sigs.find(rname):
-                if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
-                    return _unwrap_completion_alias(
-                        fsigs[0].return_type, sem_snapshot
-                    )
+    if sem_snapshot.valid:
+        var st = sem_snapshot.lookup_symbol_type(rname)
+        if st.byte_length() > 0:
+            return _unwrap_completion_alias(st, sem_snapshot)
+        if case .some(fsigs) = sem_snapshot.local_fn_sigs.find(rname):
+            if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
+                return _unwrap_completion_alias(
+                    fsigs[0].return_type, sem_snapshot
+                )
 
     # Check if receiver is a function call result (`make_pair().`).
     var ret = _lookup_fn_return_type(rname, tree, item_tree, interner, base_image)
@@ -2456,7 +2551,7 @@ def _complete_member_access(
     hooks: CompletionHooks,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
-    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    sem_snapshot: LspSemanticSnapshot,
     module_name: String = "",
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
 ):
@@ -2487,54 +2582,53 @@ def _complete_member_access(
         seen,
     )
 
-    if case .some(ref snap) = sem_snapshot:
-        if snap.valid:
-            if case .some(members) = snap.local_struct_members.find(target_type):
-                for kv in members.items():
-                    var mname = kv.key
-                    ref ms = kv.value
-                    var kind = (
-                        LspCompletionKind.method
-                        if ms.is_method
-                        else LspCompletionKind.field
+    if sem_snapshot.valid:
+        if case .some(members) = sem_snapshot.local_struct_members.find(target_type):
+            for kv in members.items():
+                var mname = kv.key
+                ref ms = kv.value
+                var kind = (
+                    LspCompletionKind.method
+                    if ms.is_method
+                    else LspCompletionKind.field
+                )
+                var prio: UInt8 = UInt8(1) if ms.is_method else UInt8(0)
+                var detail = (
+                    String("method")
+                    if ms.is_method
+                    else (
+                        ms.type_name
+                        if ms.type_name.byte_length() > 0
+                        else String("field")
                     )
-                    var prio: UInt8 = UInt8(1) if ms.is_method else UInt8(0)
-                    var detail = (
-                        String("method")
-                        if ms.is_method
-                        else (
-                            ms.type_name
-                            if ms.type_name.byte_length() > 0
-                            else String("field")
-                        )
-                    )
-                    _add_candidate(
+                )
+                _add_candidate(
+                    out,
+                    seen,
+                    mname,
+                    kind,
+                    detail,
+                    ctx.prefix,
+                    prio,
+                    allow_private=True,
+                    hide_dunder_unless_prefixed=True,
+                )
+        if case .some(traits) = sem_snapshot.local_struct_traits.find(target_type):
+            for ti in range(len(traits)):
+                var tr_name = _strip_generic_args(traits[ti])
+                if tr_name.byte_length() > 0:
+                    _collect_local_type_members(
+                        tree,
+                        item_tree,
+                        interner,
+                        tr_name,
+                        ctx.prefix,
+                        False,
+                        base_image,
+                        cache,
                         out,
                         seen,
-                        mname,
-                        kind,
-                        detail,
-                        ctx.prefix,
-                        prio,
-                        allow_private=True,
-                        hide_dunder_unless_prefixed=True,
                     )
-            if case .some(traits) = snap.local_struct_traits.find(target_type):
-                for ti in range(len(traits)):
-                    var tr_name = _strip_generic_args(traits[ti])
-                    if tr_name.byte_length() > 0:
-                        _collect_local_type_members(
-                            tree,
-                            item_tree,
-                            interner,
-                            tr_name,
-                            ctx.prefix,
-                            False,
-                            base_image,
-                            cache,
-                            out,
-                            seen,
-                        )
 
     if case .some(img) = base_image:
         var matches = img.lookup_decls_by_name_global(target_type)
@@ -2578,7 +2672,8 @@ def _complete_member_access(
                 )
 
     # Cross-file fallback via `ResolverContext` for imported workspace types (e.g. `from pkg import Point`).
-    # Guard against calling `module_scope()` on `self` or unimported field names in large files.
+    # Guard against calling `module_scope()` on `self` or unimported field names in large files,
+    # and reuse cached cross-file member summaries across body-only edits to the active file.
     if len(out) == 0 and target_type != "self":
         if case .some(rcp) = rctx_opt:
             var root_recv = (
@@ -2586,17 +2681,28 @@ def _complete_member_access(
                 if len(ctx.receiver_chain) > 0
                 else target_type
             )
+            var base_checksum = UInt64(0)
+            if case .some(img) = base_image:
+                base_checksum = img.header().payload_checksum
+            var import_sig = fnv1a_64_u64(FNV1A_64_OFFSET_BASIS, base_checksum)
+            var sep_nl = String("\n")
             var maybe_imported = False
             for ii in range(len(item_tree.items)):
                 ref imp = item_tree.items[ii]
                 if imp.kind != ItemKind.IMPORT:
                     continue
                 var ihdr = tree.arena[].render(imp.node_handle)
-                if "*" in ihdr or _ident_token_in_text(ihdr, target_type) or (
-                    root_recv != target_type and _ident_token_in_text(ihdr, root_recv)
+                import_sig = fnv1a_64_extend(import_sig, ihdr.as_bytes())
+                import_sig = fnv1a_64_extend(import_sig, sep_nl.as_bytes())
+                if not maybe_imported and (
+                    "*" in ihdr
+                    or _ident_token_in_text(ihdr, target_type)
+                    or (
+                        root_recv != target_type
+                        and _ident_token_in_text(ihdr, root_recv)
+                    )
                 ):
                     maybe_imported = True
-                    break
             if not maybe_imported:
                 return
             var mname = (
@@ -2604,16 +2710,76 @@ def _complete_member_access(
                 if module_name.byte_length() > 0
                 else String(PRELUDE_MODULE_NAME)
             )
+            var cache_key = String(mname, "\x00", target_type)
+            if case .some(cached) = cache._imported_members.find(cache_key):
+                var fresh = (
+                    cached.valid
+                    and cached.import_sig == import_sig
+                    and cached.base_checksum == base_checksum
+                    and cached.owner_file_id == item_tree.file_id
+                )
+                if fresh:
+                    for si in range(len(cached.source_file_ids)):
+                        var sfid = cached.source_file_ids[si]
+                        if (
+                            sfid == item_tree.file_id
+                            or rcp[].state.vfs.version(sfid)
+                            != cached.source_file_vers[si]
+                        ):
+                            fresh = False
+                            break
+                if fresh:
+                    for mi in range(len(cached.members)):
+                        ref ent = cached.members[mi]
+                        _add_candidate(
+                            out,
+                            seen,
+                            ent.name,
+                            ent.kind,
+                            ent.detail,
+                            ctx.prefix,
+                            ent.prio,
+                            allow_private=True,
+                            hide_dunder_unless_prefixed=True,
+                        )
+                    if case .some(img) = base_image:
+                        for bi in range(len(cached.base_decl_ids)):
+                            _collect_base_type_members(
+                                img,
+                                cached.base_decl_ids[bi],
+                                ctx.prefix,
+                                False,
+                                cache,
+                                out,
+                                seen,
+                            )
+                    return
+
             var sc_res = module_scope(rcp[], mname)
             if sc_res.is_known():
                 var rres = resolve_path(rcp[], sc_res.value.value(), target_type)
                 if rres.is_known():
                     var syms = rres.value.value().copy()
+                    var entry = _CachedImportedTypeMembers(
+                        item_tree.file_id, import_sig, base_checksum
+                    )
+                    var can_cache = True
                     for si in range(len(syms)):
                         ref sym = syms[si]
                         if sym.source_kind == SYMBOL_ORIGIN_SOURCE and sym.item_index >= 0:
+                            if sym.file_id == item_tree.file_id:
+                                can_cache = False
                             var tres = load_module_item_tree(rcp[], sym.file_id)
                             if tres.is_known():
+                                var src_ver = rcp[].state.vfs.version(sym.file_id)
+                                var seen_fid = False
+                                for fi in range(len(entry.source_file_ids)):
+                                    if entry.source_file_ids[fi] == sym.file_id:
+                                        seen_fid = True
+                                        break
+                                if not seen_fid:
+                                    entry.source_file_ids.append(sym.file_id)
+                                    entry.source_file_vers.append(src_ver)
                                 var tit = tres.value.value().copy()
                                 var idx = Int(sym.item_index)
                                 if idx < len(tit.items):
@@ -2635,23 +2801,40 @@ def _complete_member_access(
                                                 else String("member")
                                             )
                                         )
+                                        var ckind = _item_kind_to_completion_kind(
+                                            kit.kind, True
+                                        )
+                                        entry.members.append(
+                                            _ImportedMemberEntry(
+                                                kname, ckind, detail, prio
+                                            )
+                                        )
                                         _add_candidate(
                                             out,
                                             seen,
                                             kname,
-                                            _item_kind_to_completion_kind(kit.kind, True),
+                                            ckind,
                                             detail,
                                             ctx.prefix,
                                             prio,
                                             allow_private=True,
                                             hide_dunder_unless_prefixed=True,
                                         )
+                            else:
+                                can_cache = False
                         elif sym.source_kind == SYMBOL_ORIGIN_BASE and sym.base_decl_idx != INVALID_RAW_ID:
                             if case .some(img) = base_image:
                                 var target = _follow_base_alias_chain(img, sym.base_decl_idx)
+                                entry.base_decl_ids.append(target)
                                 _collect_base_type_members(
                                     img, target, ctx.prefix, False, cache, out, seen
                                 )
+                    if can_cache and (
+                        len(entry.members) > 0 or len(entry.base_decl_ids) > 0
+                    ):
+                        if len(cache._imported_members) >= MAX_IMPORTED_MEMBER_CACHE:
+                            cache._imported_members.clear()
+                        cache._imported_members[cache_key] = entry^
 
 
 # ---------------------------------------------------------------------------
@@ -3261,7 +3444,7 @@ def _compute_completions_impl(
     vfs: Optional[VfsStore],
     hooks: CompletionHooks,
     limit: Int,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
     module_name: String,
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
 ) -> LspCompletionList:
@@ -3359,6 +3542,25 @@ def compute_completions(
     Uses incremental enclosing-block prefix scanning and emits lightweight
     items carrying compact `data_json` for lazy `completionItem/resolve`.
     """
+    if case .some(ref snap) = sem_snapshot:
+        return _compute_completions_impl(
+            file_path,
+            src,
+            line_index,
+            pos,
+            tree,
+            item_tree,
+            interner,
+            cache,
+            base_image,
+            vfs,
+            hooks,
+            limit,
+            snap,
+            String(""),
+            None,
+        )
+    var empty_snap = LspSemanticSnapshot()
     return _compute_completions_impl(
         file_path,
         src,
@@ -3372,7 +3574,7 @@ def compute_completions(
         vfs,
         hooks,
         limit,
-        sem_snapshot,
+        empty_snap,
         String(""),
         None,
     )
@@ -3396,6 +3598,63 @@ def compute_completions_with_ctx(
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> LspCompletionList:
     """5-way completion with cross-file `ResolverContext` member fallback."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    if case .some(ref snap) = sem_snapshot:
+        return _compute_completions_impl(
+            file_path,
+            src,
+            line_index,
+            pos,
+            tree,
+            item_tree,
+            interner,
+            cache,
+            base_image,
+            vfs,
+            hooks,
+            limit,
+            snap,
+            module_name,
+            Optional(rctx_ptr),
+        )
+    var empty_snap = LspSemanticSnapshot()
+    return _compute_completions_impl(
+        file_path,
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        cache,
+        base_image,
+        vfs,
+        hooks,
+        limit,
+        empty_snap,
+        module_name,
+        Optional(rctx_ptr),
+    )
+
+
+def compute_completions_with_ctx_snap(
+    file_path: String,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut cache: CompletionCache,
+    mut rctx: ResolverContext,
+    sem_snapshot: LspSemanticSnapshot,
+    module_name: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    vfs: Optional[VfsStore] = None,
+    hooks: CompletionHooks = CompletionHooks(),
+    limit: Int = DEFAULT_COMPLETION_LIMIT,
+) -> LspCompletionList:
+    """Zero-copy variant of `compute_completions_with_ctx` borrowing `sem_snapshot`."""
     var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     return _compute_completions_impl(
         file_path,

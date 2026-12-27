@@ -1456,12 +1456,11 @@ def _strip_generic_type_args(raw: String) -> String:
 
 
 def _unwrap_snap_alias(
-    raw_name: String, sem_snapshot: Optional[LspSemanticSnapshot]
+    raw_name: String, sem_snapshot: LspSemanticSnapshot
 ) -> String:
     var base = _strip_generic_type_args(raw_name)
-    if case .some(ref snap) = sem_snapshot:
-        if snap.valid:
-            return _strip_generic_type_args(snap.unwrap_alias(base))
+    if sem_snapshot.valid:
+        return _strip_generic_type_args(sem_snapshot.unwrap_alias(base))
     return base^
 
 
@@ -1557,7 +1556,7 @@ def _infer_rhs_type_fast(
     rhs_raw: String,
     item_tree: ItemTree,
     interner: StringInterner,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> String:
     var rhs = _trim_ascii_ws(rhs_raw)
     var n = rhs.byte_length()
@@ -1592,18 +1591,17 @@ def _infer_rhs_type_fast(
     if after < n and (
         bs[after] == UInt8(ord("[")) or bs[after] == UInt8(ord("("))
     ):
-        if case .some(ref snap) = sem_snapshot:
-            if snap.valid:
-                if case .some(fsigs) = snap.local_fn_sigs.find(head):
-                    if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
-                        return fsigs[0].return_type.copy()
-                if head in snap.local_init_sigs or head in snap.local_struct_members:
-                    return head^
-                var un = snap.unwrap_alias(head)
-                if un != head and (
-                    un in snap.local_init_sigs or un in snap.local_struct_members
-                ):
-                    return head^
+        if sem_snapshot.valid:
+            if case .some(fsigs) = sem_snapshot.local_fn_sigs.find(head):
+                if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
+                    return fsigs[0].return_type.copy()
+            if head in sem_snapshot.local_init_sigs or head in sem_snapshot.local_struct_members:
+                return head^
+            var un = sem_snapshot.unwrap_alias(head)
+            if un != head and (
+                un in sem_snapshot.local_init_sigs or un in sem_snapshot.local_struct_members
+            ):
+                return head^
         var h0 = head.as_bytes()[0]
         if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
             return head^
@@ -1616,7 +1614,7 @@ def _scan_local_binding_at_cursor(
     target_name: String,
     item_tree: ItemTree,
     interner: StringInterner,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> Tuple[Bool, String, String, UInt32, UInt32]:
     """Return `(found, kind_label, type_name, decl_start_b, decl_end_b)` in enclosing fn."""
     var fn_info = _find_enclosing_fn_and_type(src, byte_off)
@@ -1771,7 +1769,7 @@ def _find_local_var_type_fast(
     name: String,
     item_tree: ItemTree,
     interner: StringInterner,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> String:
     var b = _scan_local_binding_at_cursor(
         src, byte_off, name, item_tree, interner, sem_snapshot
@@ -1782,11 +1780,10 @@ def _find_local_var_type_fast(
         var fn_info = _find_enclosing_fn_and_type(src, byte_off)
         if fn_info[2].byte_length() > 0:
             return fn_info[2].copy()
-    if case .some(ref snap) = sem_snapshot:
-        if snap.valid:
-            var st = snap.lookup_symbol_type(name)
-            if st.byte_length() > 0:
-                return st^
+    if sem_snapshot.valid:
+        var st = sem_snapshot.lookup_symbol_type(name)
+        if st.byte_length() > 0:
+            return st^
     return String("")
 
 
@@ -1897,7 +1894,7 @@ def _intern_type_for_overload(
     raw_type: String,
     mut types: CoreTypeStore,
     mut strings: StringInterner,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> TypeId:
     var ty = _unwrap_snap_alias(raw_type, sem_snapshot)
     if ty.byte_length() == 0:
@@ -1924,7 +1921,7 @@ def _infer_arg_type_for_overload(
     byte_off: Int,
     item_tree: ItemTree,
     interner: StringInterner,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
     mut types: CoreTypeStore,
     mut strings: StringInterner,
 ) -> TypeId:
@@ -1974,7 +1971,7 @@ def _select_best_overload_idx(
     is_method: Bool,
     item_tree: ItemTree,
     interner: StringInterner,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> Int:
     """Select active overload index via `mo_v4.sema_overload.resolve_overload_set`."""
     if len(sigs) <= 1:
@@ -2162,7 +2159,7 @@ def _pick_resolved_symbol_for_call(
     item_tree: ItemTree,
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> ResolvedSymbol:
     if len(syms) <= 1:
         return syms[0].copy()
@@ -2238,7 +2235,7 @@ def _pick_local_item_idx(
     byte_off: Int,
     ident_end_byte: Int,
     is_method: Bool,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
 ) -> Int:
     if len(idxs) <= 1:
         return idxs[0]
@@ -2423,7 +2420,7 @@ def _hover_for_resolved_symbol(
     return None
 
 
-def compute_hover_l1(
+def _compute_hover_l1_impl(
     uri: String,
     file_path: String,
     tree: GreenTree,
@@ -2434,8 +2431,8 @@ def compute_hover_l1(
     pos: LspPosition,
     base_image: Optional[FrozenBaseImage],
     mut rctx: ResolverContext,
-    module_name: String = "",
-    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    module_name: String,
+    sem_snapshot: LspSemanticSnapshot,
 ) -> Optional[LspHover]:
     """L1 hover resolving qualifier/local/snapshot/rctx/overloads via `mo_v4.resolve`, `sema_overload`, and `sig`."""
     var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
@@ -2514,30 +2511,29 @@ def compute_hover_l1(
                 return hov^
 
         # 3. `LspSemanticSnapshot` member fallback (covers inferred cross-file/extension members).
-        if case .some(ref snap) = sem_snapshot:
-            if snap.valid:
-                if case .some(ms) = snap.lookup_member(lookup_owner, name):
-                    var m_sig = (
-                        String("def ", lookup_owner, ".", name, "(...)")
-                        if ms.is_method
-                        else String("var ", name, ": ", ms.type_name)
-                    )
-                    if ms.is_method:
-                        var fn_key = String(lookup_owner, ".", name)
-                        if case .some(fsigs) = snap.local_fn_sigs.find(fn_key):
-                            if len(fsigs) > 0 and fsigs[0].signature_text.byte_length() > 0:
-                                m_sig = fsigs[0].signature_text.copy()
-                        elif case .some(fsigs2) = snap.local_fn_sigs.find(name):
-                            for fi in range(len(fsigs2)):
-                                if fsigs2[fi].owner_name == lookup_owner and fsigs2[fi].signature_text.byte_length() > 0:
-                                    m_sig = fsigs2[fi].signature_text.copy()
-                                    break
-                    var md = String(
-                        "```mojo\n", m_sig, "\n```\nMember of `", lookup_owner, "`"
-                    )
-                    return Optional(
-                        LspHover(m_sig, None, None, md^, Optional(tok_range), DeclId.INVALID)
-                    )
+        if sem_snapshot.valid:
+            if case .some(ms) = sem_snapshot.lookup_member(lookup_owner, name):
+                var m_sig = (
+                    String("def ", lookup_owner, ".", name, "(...)")
+                    if ms.is_method
+                    else String("var ", name, ": ", ms.type_name)
+                )
+                if ms.is_method:
+                    var fn_key = String(lookup_owner, ".", name)
+                    if case .some(fsigs) = sem_snapshot.local_fn_sigs.find(fn_key):
+                        if len(fsigs) > 0 and fsigs[0].signature_text.byte_length() > 0:
+                            m_sig = fsigs[0].signature_text.copy()
+                    elif case .some(fsigs2) = sem_snapshot.local_fn_sigs.find(name):
+                        for fi in range(len(fsigs2)):
+                            if fsigs2[fi].owner_name == lookup_owner and fsigs2[fi].signature_text.byte_length() > 0:
+                                m_sig = fsigs2[fi].signature_text.copy()
+                                break
+                var md = String(
+                    "```mojo\n", m_sig, "\n```\nMember of `", lookup_owner, "`"
+                )
+                return Optional(
+                    LspHover(m_sig, None, None, md^, Optional(tok_range), DeclId.INVALID)
+                )
 
         # 4. If receiver was resolved to a known type, do NOT fall back to an unrelated bare top-level symbol.
         if recv_type.byte_length() > 0:
@@ -2625,11 +2621,10 @@ def compute_hover_l1(
         )
         var sig = _print_cst_item_signature(tree, item_tree, interner, idx)
         if item_tree.items[idx].kind == ItemKind.ALIAS:
-            if case .some(ref snap) = sem_snapshot:
-                if snap.valid:
-                    if case .some(rhs) = snap.local_alias_targets.find(name):
-                        if rhs.byte_length() > 0 and not (rhs in sig):
-                            sig = String(sig, " # -> ", rhs)
+            if sem_snapshot.valid:
+                if case .some(rhs) = sem_snapshot.local_alias_targets.find(name):
+                    if rhs.byte_length() > 0 and not (rhs in sig):
+                        sig = String(sig, " # -> ", rhs)
         var md = String("```mojo\n", sig, "\n```\nDeclared in `", uri, "`")
         return Optional(
             LspHover(
@@ -2660,19 +2655,18 @@ def compute_hover_l1(
             return hov^
 
     # Bare identifier: `LspSemanticSnapshot` file-scope symbol (e.g. inferred global/alias).
-    if case .some(ref snap) = sem_snapshot:
-        if snap.valid:
-            if case .some(fs) = snap.file_scope_symbols.find(name):
-                var sig_txt = String(
-                    "comptime " if fs.is_comptime else "var ",
-                    name,
-                    ": ",
-                    fs.type_name,
-                )
-                var md = String("```mojo\n", sig_txt, "\n```")
-                return Optional(
-                    LspHover(sig_txt, None, None, md^, Optional(tok_range), DeclId.INVALID)
-                )
+    if sem_snapshot.valid:
+        if case .some(fs) = sem_snapshot.file_scope_symbols.find(name):
+            var sig_txt = String(
+                "comptime " if fs.is_comptime else "var ",
+                name,
+                ": ",
+                fs.type_name,
+            )
+            var md = String("```mojo\n", sig_txt, "\n```")
+            return Optional(
+                LspHover(sig_txt, None, None, md^, Optional(tok_range), DeclId.INVALID)
+            )
 
     # Bare identifier: `base_image` global lookup (overload-aware).
     if case .some(img) = base_image:
@@ -2842,6 +2836,51 @@ def _definition_for_resolved_symbol(
     return None
 
 
+def compute_hover_l1(
+    uri: String,
+    file_path: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    base_image: Optional[FrozenBaseImage],
+    mut rctx: ResolverContext,
+    module_name: String = "",
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Optional[LspHover]:
+    """L1 hover resolving qualifier/local/snapshot/rctx/overloads via `mo_v4.resolve`, `sema_overload`, and `sig`."""
+    if case .some(ref snap) = sem_snapshot:
+        return _compute_hover_l1_impl(
+            uri, file_path, tree, item_tree, interner, src, line_index, pos, base_image, rctx, module_name, snap
+        )
+    var empty_snap = LspSemanticSnapshot()
+    return _compute_hover_l1_impl(
+        uri, file_path, tree, item_tree, interner, src, line_index, pos, base_image, rctx, module_name, empty_snap
+    )
+
+
+def compute_hover_l1_snap(
+    uri: String,
+    file_path: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    base_image: Optional[FrozenBaseImage],
+    mut rctx: ResolverContext,
+    sem_snapshot: LspSemanticSnapshot,
+    module_name: String = "",
+) -> Optional[LspHover]:
+    """Zero-copy variant of `compute_hover_l1` borrowing `sem_snapshot`."""
+    return _compute_hover_l1_impl(
+        uri, file_path, tree, item_tree, interner, src, line_index, pos, base_image, rctx, module_name, sem_snapshot
+    )
+
+
 def compute_definition_l1(
     uri: String,
     tree: GreenTree,
@@ -2854,6 +2893,49 @@ def compute_definition_l1(
     mut rctx: ResolverContext,
     module_name: String = "",
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Optional[LspDefinitionTarget]:
+    """L1 goto-definition resolving qualifier/local/snapshot/rctx/overloads to `.mojo` or `mojoc://`."""
+    if case .some(ref snap) = sem_snapshot:
+        return _compute_definition_l1_impl(
+            uri, tree, item_tree, interner, src, line_index, pos, base_image, rctx, module_name, snap
+        )
+    var empty_snap = LspSemanticSnapshot()
+    return _compute_definition_l1_impl(
+        uri, tree, item_tree, interner, src, line_index, pos, base_image, rctx, module_name, empty_snap
+    )
+
+
+def compute_definition_l1_snap(
+    uri: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    base_image: Optional[FrozenBaseImage],
+    mut rctx: ResolverContext,
+    sem_snapshot: LspSemanticSnapshot,
+    module_name: String = "",
+) -> Optional[LspDefinitionTarget]:
+    """Zero-copy variant of `compute_definition_l1` borrowing `sem_snapshot`."""
+    return _compute_definition_l1_impl(
+        uri, tree, item_tree, interner, src, line_index, pos, base_image, rctx, module_name, sem_snapshot
+    )
+
+
+def _compute_definition_l1_impl(
+    uri: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    base_image: Optional[FrozenBaseImage],
+    mut rctx: ResolverContext,
+    module_name: String,
+    sem_snapshot: LspSemanticSnapshot,
 ) -> Optional[LspDefinitionTarget]:
     """L1 goto-definition resolving qualifier/local/snapshot/rctx/overloads to `.mojo` or `mojoc://`."""
     var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))

@@ -571,6 +571,15 @@ def _unwrap_snap_alias_sem(
     return clean^
 
 
+def _unwrap_snap_alias_sem_ref(
+    raw_name: String, sem_snapshot: LspSemanticSnapshot
+) -> String:
+    var clean = _strip_generic_args(raw_name)
+    if sem_snapshot.valid:
+        return _strip_generic_args(sem_snapshot.unwrap_alias(clean))
+    return clean^
+
+
 def _intern_sem_type(
     raw_type: String,
     mut types: CoreTypeStore,
@@ -651,6 +660,87 @@ def _infer_sem_arg_type(
         var h0 = head.as_bytes()[0]
         if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
             return _intern_sem_type(head, types, strings, sem_snapshot)
+    return TypeId.INVALID
+
+
+def _intern_sem_type_ref(
+    raw_type: String,
+    mut types: CoreTypeStore,
+    mut strings: StringInterner,
+    sem_snapshot: LspSemanticSnapshot,
+) -> TypeId:
+    var ty = _unwrap_snap_alias_sem_ref(raw_type, sem_snapshot)
+    if ty.byte_length() == 0:
+        return TypeId.INVALID
+    if ty == "Bool":
+        return types.bool_type()
+    if ty == "Int" or ty == "Int64":
+        return types.int_type(UInt32(64), False)
+    if ty == "Int32":
+        return types.int_type(UInt32(32), False)
+    if ty == "UInt64":
+        return types.int_type(UInt32(64), True)
+    if ty == "Float64":
+        return types.float_type(UInt32(64))
+    if ty == "Float32":
+        return types.float_type(UInt32(32))
+    var sym = strings.intern(ty)
+    return types.struct_type(DeclId.INVALID, sym)
+
+
+def _infer_sem_arg_type_ref(
+    arg_expr: String,
+    locals_list: List[CompletionLocalBinding],
+    sem_snapshot: LspSemanticSnapshot,
+    mut types: CoreTypeStore,
+    mut strings: StringInterner,
+) -> TypeId:
+    var ex = _trim_ws(arg_expr)
+    var n = ex.byte_length()
+    if n == 0:
+        return TypeId.INVALID
+    var bs = ex.as_bytes()
+    if bs[0] == UInt8(ord('"')) or bs[0] == UInt8(ord("'")):
+        return types.struct_type(DeclId.INVALID, strings.intern(String("String")))
+    if ex == "True" or ex == "False":
+        return types.bool_type()
+    if (bs[0] >= UInt8(ord("0")) and bs[0] <= UInt8(ord("9"))) or (
+        bs[0] == UInt8(ord("-"))
+        and n > 1
+        and bs[1] >= UInt8(ord("0"))
+        and bs[1] <= UInt8(ord("9"))
+    ):
+        for i in range(n):
+            if bs[i] == UInt8(ord(".")):
+                return types.float_type(UInt32(64))
+        return types.int_type(UInt32(64), False)
+    var is_ident = _is_ident_start(bs[0])
+    for i in range(1, n):
+        if not _is_ident_char(bs[i]):
+            is_ident = False
+            break
+    if is_ident:
+        var lt = _lookup_local_type(locals_list, ex)
+        if lt.byte_length() > 0:
+            return _intern_sem_type_ref(lt, types, strings, sem_snapshot)
+        if sem_snapshot.valid:
+            var st = sem_snapshot.lookup_symbol_type(ex)
+            if st.byte_length() > 0:
+                return _intern_sem_type_ref(st, types, strings, sem_snapshot)
+    var head_end = 0
+    while head_end < n and _is_ident_char(bs[head_end]):
+        head_end += 1
+    if head_end > 0 and head_end < n and (bs[head_end] == UInt8(ord("(")) or bs[head_end] == UInt8(ord("["))):
+        var head = String(ex[byte = 0 : head_end])
+        if sem_snapshot.valid:
+            if case .some(fsigs) = sem_snapshot.local_fn_sigs.find(head):
+                if len(fsigs) > 0 and fsigs[0].return_type.byte_length() > 0:
+                    return _intern_sem_type_ref(
+                        fsigs[0].return_type, types, strings, sem_snapshot
+                    )
+        var h0 = head.as_bytes()[0]
+        if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
+            return _intern_sem_type_ref(head, types, strings, sem_snapshot)
     return TypeId.INVALID
 
 
@@ -763,7 +853,7 @@ def _compute_signature_help_impl(
     base_image: Optional[FrozenBaseImage],
     extra_locals: List[CompletionLocalBinding],
     receiver_type_override: String,
-    sem_snapshot: Optional[LspSemanticSnapshot],
+    sem_snapshot: LspSemanticSnapshot,
     module_name: String,
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
 ) -> Optional[LspSignatureHelp]:
@@ -795,15 +885,15 @@ def _compute_signature_help_impl(
     var recv_type = String("")
     if is_method:
         if receiver_type_override.byte_length() > 0:
-            recv_type = _unwrap_snap_alias_sem(receiver_type_override, sem_snapshot)
+            recv_type = _unwrap_snap_alias_sem_ref(receiver_type_override, sem_snapshot)
         elif callee_recv == "self" and binfo[3].byte_length() > 0:
-            recv_type = _unwrap_snap_alias_sem(binfo[3], sem_snapshot)
+            recv_type = _unwrap_snap_alias_sem_ref(binfo[3], sem_snapshot)
         else:
-            recv_type = _unwrap_snap_alias_sem(
+            recv_type = _unwrap_snap_alias_sem_ref(
                 _lookup_local_type(locals_list, callee_recv), sem_snapshot
             )
             if recv_type.byte_length() == 0:
-                recv_type = _unwrap_snap_alias_sem(callee_recv, sem_snapshot)
+                recv_type = _unwrap_snap_alias_sem_ref(callee_recv, sem_snapshot)
 
     var sigs = List[LspSignatureInfo]()
     var decl_sigs = List[DeclSignature]()
@@ -829,13 +919,11 @@ def _compute_signature_help_impl(
                         if sres.is_known():
                             decl_sigs.append(sres.value.value().copy())
                             sigs.append(_sig_to_lsp_sig_info(sres.value.value(), True))
-        if len(sigs) == 0:
-            if case .some(ref snap) = sem_snapshot:
-                if snap.valid:
-                    var mkey = String(recv_type, ".", callee_name)
-                    if case .some(sn_sigs) = snap.local_fn_sigs.find(mkey):
-                        for si in range(len(sn_sigs)):
-                            sigs.append(_snap_sig_to_lsp_sig_info(sn_sigs[si], True))
+        if len(sigs) == 0 and sem_snapshot.valid:
+            var mkey = String(recv_type, ".", callee_name)
+            if case .some(sn_sigs) = sem_snapshot.local_fn_sigs.find(mkey):
+                for si in range(len(sn_sigs)):
+                    sigs.append(_snap_sig_to_lsp_sig_info(sn_sigs[si], True))
         if case .some(img) = base_image:
             var rmatches = img.lookup_decls_by_name_global(recv_type)
             for ri in range(len(rmatches)):
@@ -895,17 +983,15 @@ def _compute_signature_help_impl(
                             decl_sigs.append(sres.value.value().copy())
                             sigs.append(_sig_to_lsp_sig_info(sres.value.value(), True))
 
-        if len(sigs) == 0:
-            if case .some(ref snap) = sem_snapshot:
-                if snap.valid:
-                    if case .some(sn_sigs) = snap.local_fn_sigs.find(callee_name):
-                        for si in range(len(sn_sigs)):
-                            sigs.append(_snap_sig_to_lsp_sig_info(sn_sigs[si], False))
-                    if len(sigs) == 0:
-                        var un = _unwrap_snap_alias_sem(callee_name, sem_snapshot)
-                        if case .some(inits) = snap.local_init_sigs.find(un):
-                            for si in range(len(inits)):
-                                sigs.append(_snap_sig_to_lsp_sig_info(inits[si], True))
+        if len(sigs) == 0 and sem_snapshot.valid:
+            if case .some(sn_sigs) = sem_snapshot.local_fn_sigs.find(callee_name):
+                for si in range(len(sn_sigs)):
+                    sigs.append(_snap_sig_to_lsp_sig_info(sn_sigs[si], False))
+            if len(sigs) == 0:
+                var un = _unwrap_snap_alias_sem_ref(callee_name, sem_snapshot)
+                if case .some(inits) = sem_snapshot.local_init_sigs.find(un):
+                    for si in range(len(inits)):
+                        sigs.append(_snap_sig_to_lsp_sig_info(inits[si], True))
 
         if len(sigs) == 0:
             if case .some(rcp) = rctx_opt:
@@ -999,13 +1085,13 @@ def _compute_signature_help_impl(
                 var sc = decl_sigs[di].copy()
                 for ai in range(len(sc.args)):
                     if not sc.args[ai].is_self and sc.args[ai].type_name.byte_length() > 0:
-                        sc.args[ai].type_id = _intern_sem_type(
+                        sc.args[ai].type_id = _intern_sem_type_ref(
                             sc.args[ai].type_name, types, strings, sem_snapshot
                         )
                 cands.append(OverloadCandidate(sc^, DeclId(UInt32(di))))
             var operands = List[CallOperand](capacity=len(c_exprs))
             for oi in range(len(c_exprs)):
-                var ty = _infer_sem_arg_type(
+                var ty = _infer_sem_arg_type_ref(
                     c_exprs[oi], locals_list, sem_snapshot, types, strings
                 )
                 operands.append(CallOperand(type_id=ty, name_str=c_kws[oi]))
@@ -1076,6 +1162,22 @@ def compute_signature_help(
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> Optional[LspSignatureHelp]:
     """Compute LSP `SignatureHelp` with overload selection and `activeParameter`."""
+    if case .some(ref snap) = sem_snapshot:
+        return _compute_signature_help_impl(
+            src,
+            line_index,
+            pos,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            extra_locals,
+            receiver_type_override,
+            snap,
+            String(""),
+            None,
+        )
+    var empty_snap = LspSemanticSnapshot()
     return _compute_signature_help_impl(
         src,
         line_index,
@@ -1086,7 +1188,7 @@ def compute_signature_help(
         base_image,
         extra_locals,
         receiver_type_override,
-        sem_snapshot,
+        empty_snap,
         String(""),
         None,
     )
@@ -1107,6 +1209,54 @@ def compute_signature_help_with_ctx(
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> Optional[LspSignatureHelp]:
     """Compute LSP `SignatureHelp` with cross-file `ResolverContext` fallback for imports/aliases."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    if case .some(ref snap) = sem_snapshot:
+        return _compute_signature_help_impl(
+            src,
+            line_index,
+            pos,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            extra_locals,
+            receiver_type_override,
+            snap,
+            module_name,
+            Optional(rctx_ptr),
+        )
+    var empty_snap = LspSemanticSnapshot()
+    return _compute_signature_help_impl(
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        extra_locals,
+        receiver_type_override,
+        empty_snap,
+        module_name,
+        Optional(rctx_ptr),
+    )
+
+
+def compute_signature_help_with_ctx_snap(
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut rctx: ResolverContext,
+    sem_snapshot: LspSemanticSnapshot,
+    module_name: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
+    receiver_type_override: String = "",
+) -> Optional[LspSignatureHelp]:
+    """Zero-copy variant of `compute_signature_help_with_ctx` borrowing `sem_snapshot`."""
     var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     return _compute_signature_help_impl(
         src,
