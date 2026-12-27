@@ -47,6 +47,7 @@ from mo_v4.core_ir import (
     FlatConformanceIndexEntry,
     FlatConformanceRecord,
     FlatConstraintRecord,
+    FlatDeclMetaRecord,
     FlatDeclRecord,
     FlatFieldRecord,
     FlatImportRecord,
@@ -74,6 +75,7 @@ from mo_v4.core_ir import (
     SEC_CONFORMANCE_INDEX,
     SEC_CONSTRAINTS,
     SEC_DECLS,
+    SEC_DECL_META,
     SEC_FIELDS,
     SEC_IMPORTS,
     SEC_MODULES,
@@ -120,7 +122,7 @@ from mo_v4.mojoc_base.mmap import (
 comptime BASE_IMAGE_DURABILITY_HIGH: UInt8 = UInt8(2)
 
 # Total canonical section directory entries emitted by `BaseImageBuilder`.
-comptime BASE_IMAGE_SECTION_COUNT: Int = 30
+comptime BASE_IMAGE_SECTION_COUNT: Int = 31
 
 # Error categories for `BaseImageError`.
 comptime BASE_ERR_NONE: Int32 = Int32(0)
@@ -379,6 +381,38 @@ def _sort_imports(mut items: List[FlatImportRecord]):
         items[0] = items[end]
         items[end] = tmp
         _sift_down_import(items, 0, end)
+
+
+def _sift_down_decl_meta(
+    mut items: List[FlatDeclMetaRecord], start: Int, end: Int
+):
+    var root = start
+    while True:
+        var child = root * 2 + 1
+        if child >= end:
+            break
+        if child + 1 < end and items[child].decl_id < items[child + 1].decl_id:
+            child += 1
+        if items[root].decl_id < items[child].decl_id:
+            var tmp = items[root]
+            items[root] = items[child]
+            items[child] = tmp
+            root = child
+        else:
+            break
+
+
+def _sort_decl_metas(mut items: List[FlatDeclMetaRecord]):
+    var n = len(items)
+    if n <= 1:
+        return
+    for start in range((n - 2) // 2, -1, -1):
+        _sift_down_decl_meta(items, start, n)
+    for end in range(n - 1, 0, -1):
+        var tmp = items[0]
+        items[0] = items[end]
+        items[end] = tmp
+        _sift_down_decl_meta(items, 0, end)
 
 
 @inline(.always)
@@ -795,6 +829,22 @@ struct BaseImageBuilder:
             )
         _sort_imports(import_records)
 
+        # 7c. Sparse declaration metadata (deprecated/replacement/since_version), sorted by decl_id.
+        var decl_meta_records = List[FlatDeclMetaRecord](
+            capacity=len(module.decl_metas)
+        )
+        for i in range(len(module.decl_metas)):
+            var dm = module.decl_metas[i]
+            decl_meta_records.append(
+                FlatDeclMetaRecord(
+                    decl_id=dm.decl_id.raw,
+                    deprecated_sym=dm.deprecated_sym.raw,
+                    replacement_sym=dm.replacement_sym.raw,
+                    since_version_sym=dm.since_version_sym.raw,
+                )
+            )
+        _sort_decl_metas(decl_meta_records)
+
         # 8. Lay out 64B-aligned sections right after the directory.
         var dir_end = (
             FLAT_HEADER_SIZE
@@ -939,6 +989,13 @@ struct BaseImageBuilder:
             size_of[FlatImportRecord](),
             len(import_records),
         )
+        push_sec(
+            descs,
+            cursor,
+            SEC_DECL_META,
+            size_of[FlatDeclMetaRecord](),
+            len(decl_meta_records),
+        )
 
         var total_bytes = align_up_64(cursor)
         var buf = List[UInt8](length=total_bytes, fill=UInt8(0))
@@ -976,6 +1033,7 @@ struct BaseImageBuilder:
         _write_pod_list(base_addr, Int(descs[27].offset), reg_blocks)
         _write_pod_list(base_addr, Int(descs[28].offset), op_regs)
         _write_pod_list(base_addr, Int(descs[29].offset), import_records)
+        _write_pod_list(base_addr, Int(descs[30].offset), decl_meta_records)
 
         # 10. Write header and compute 4-lane stripe checksum.
         var hdr = BaseImageHeader()
@@ -1109,6 +1167,7 @@ struct _BaseImageState(Movable):
     var region_blocks: _SecSlice
     var op_regions: _SecSlice
     var imports: _SecSlice
+    var decl_metas: _SecSlice
 
     def __init__(out self, var region: MmapRegion, header: BaseImageHeader):
         self.region = region^
@@ -1143,6 +1202,7 @@ struct _BaseImageState(Movable):
         self.region_blocks = _SecSlice()
         self.op_regions = _SecSlice()
         self.imports = _SecSlice()
+        self.decl_metas = _SecSlice()
 
     def __init__(out self, *, deinit move: Self):
         self.region = move.region^
@@ -1177,6 +1237,7 @@ struct _BaseImageState(Movable):
         self.region_blocks = move.region_blocks
         self.op_regions = move.op_regions
         self.imports = move.imports
+        self.decl_metas = move.decl_metas
 
     def record_section(mut self, desc: FlatSectionDesc):
         var sl = _SecSlice(Int(desc.offset), Int(desc.count))
@@ -1241,6 +1302,8 @@ struct _BaseImageState(Movable):
             self.op_regions = sl
         elif k == SEC_IMPORTS:
             self.imports = sl
+        elif k == SEC_DECL_META:
+            self.decl_metas = sl
 
 
 struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
@@ -1424,6 +1487,10 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def import_count(self) -> Int:
         return self._arc.get().imports.count
 
+    @always_inline
+    def decl_meta_count(self) -> Int:
+        return self._arc.get().decl_metas.count
+
     # -- Zero-copy section spans tied to ImmOrigin(o) --
 
     @always_inline
@@ -1574,6 +1641,11 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
         o: Origin, //
     ](ref[o] self) -> Span[FlatImportRecord, ImmOrigin(o)]:
         return self._span[FlatImportRecord](self._arc.get().imports)
+
+    def decl_metas[
+        o: Origin, //
+    ](ref[o] self) -> Span[FlatDeclMetaRecord, ImmOrigin(o)]:
+        return self._span[FlatDeclMetaRecord](self._arc.get().decl_metas)
 
     # -- Zero-copy string & record lookups --
 
@@ -1961,6 +2033,24 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             unsafe_ptr=ptr, length=end - start
         )
 
+    def decl_meta(self, decl_id: UInt32) -> Optional[FlatDeclMetaRecord]:
+        """O(log N) binary search over sparse `SEC_DECL_META` sorted by `decl_id`."""
+        if decl_id == INVALID_RAW_ID:
+            return None
+        var dms = self.decl_metas()
+        var lo = 0
+        var hi = len(dms)
+        while lo < hi:
+            var mid = lo + (hi - lo) // 2
+            var cur_id = dms[mid].decl_id
+            if cur_id < decl_id:
+                lo = mid + 1
+            elif cur_id > decl_id:
+                hi = mid
+            else:
+                return Optional(dms[mid])
+        return None
+
     # -- Two-tier origin bridge --
 
     def as_origin_table_view(self) -> OriginTable:
@@ -2038,6 +2128,32 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
                 out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
             out.write("]")
             return out^
+        if op == ParamOpKind.SELECT and len(args) == 3:
+            var c_s = self.format_param_expr(args[0], depth + 1, quote_strings)
+            var t_s = self.format_param_expr(args[1], depth + 1, quote_strings)
+            var f_s = self.format_param_expr(args[2], depth + 1, quote_strings)
+            return String(t"{t_s} if {c_s} else {f_s}")
+        if op == ParamOpKind.APPLY and node.sym_id != INVALID_RAW_ID:
+            var fn_s = String(self.get_str(node.sym_id))
+            if len(args) == 0:
+                return String(t"{fn_s}()")
+            var out = String(fn_s, "(")
+            for i in range(len(args)):
+                if i > 0:
+                    out.write(", ")
+                out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
+            out.write(")")
+            return out^
+        if len(args) == 1:
+            var a0 = self.format_param_expr(args[0], depth + 1, quote_strings)
+            if op == ParamOpKind.NOT:
+                return String(t"not {a0}")
+            if op == ParamOpKind.NEG:
+                return String(t"-{a0}")
+            if op == ParamOpKind.BIT_NOT:
+                return String(t"~{a0}")
+            if op == ParamOpKind.POS:
+                return String(t"+{a0}")
         if len(args) == 2:
             var lhs = self.format_param_expr(args[0], depth + 1, quote_strings)
             var rhs = self.format_param_expr(args[1], depth + 1, quote_strings)
@@ -2053,6 +2169,16 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
                 return String(t"{lhs} // {rhs}")
             if op == ParamOpKind.MOD:
                 return String(t"{lhs} % {rhs}")
+            if op == ParamOpKind.BIT_AND:
+                return String(t"{lhs} & {rhs}")
+            if op == ParamOpKind.BIT_OR:
+                return String(t"{lhs} | {rhs}")
+            if op == ParamOpKind.BIT_XOR:
+                return String(t"{lhs} ^ {rhs}")
+            if op == ParamOpKind.SHL:
+                return String(t"{lhs} << {rhs}")
+            if op == ParamOpKind.SHR:
+                return String(t"{lhs} >> {rhs}")
             if op == ParamOpKind.EQ:
                 return String(t"{lhs} == {rhs}")
             if op == ParamOpKind.NE:

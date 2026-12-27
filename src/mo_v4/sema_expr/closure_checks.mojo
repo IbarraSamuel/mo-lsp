@@ -2416,8 +2416,13 @@ def match_fn_type_sigs(
         ref ea = expected.args[i]
         var a_conv = _norm_conv(aa.convention)
         var e_conv = _norm_conv(ea.convention)
+        # Allow immutable/read-only actual arg where caller permits `mut`
+        # (upstream TTSMFS `muttoimm` thunk); keep rejecting `mut -> imm` and `var`.
+        var conv_ok = a_conv == e_conv or (
+            a_conv == ArgConvention.READ and e_conv == ArgConvention.MUT
+        )
         if (
-            a_conv != e_conv
+            not conv_ok
             and not exp_convs_unknown
             and not (is_partially_typed and not aa.has_explicit_conv)
         ):

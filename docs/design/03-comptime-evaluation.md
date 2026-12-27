@@ -1,6 +1,8 @@
 # 03 — Compile-Time Evaluation, `comptime` Control Flow, Reflection & Materialization
 
-This document specifies **Phase 4 (Compile-Time Evaluation, Symbolic Folding, Bounded Evaluation, `comptime` Control Flow, Reflection, and Materialization)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). All IR IDs, `PValue`, `ParamExprNode`, `OriginNode`, and error-recovery rules conform to [`01-architecture-and-ir.md`](01-architecture-and-ir.md). Implementations live in `src/mo_check/eval/`.
+> **v4 Package Mapping Note:** In `mo-lsp` v4 (legacy `src/mo_check/` removed), compile-time evaluation is implemented as a **single CoreIR interpreter** in **`src/mo_v4/interp/`** (`value.mojo`, `memory.mojo`, `eval.mojo`, `builtins.mojo`, `symbolic.mojo`, `ffi.mojo`, `queries.mojo`, `instantiate.mojo`) with zero dependency on `sema_*` and zero `mojo_source`/`mojoc_bytecode` branches outside `mojoc_base/`. Symbolic DAG canonicalization lives in `src/mo_v4/core_ir/param_expr.mojo` and `src/mo_v4/interp/symbolic.mojo`, memoized through `src/mo_v4/query_db/engine.mojo`. Unmarked short module paths in the body prose (e.g., `eval/...`, `ir/...`) refer to the historical v3 layout superseded by the v4 modules listed above.
+
+This document specifies **Phase 4 (Compile-Time Evaluation, Symbolic Folding, Bounded Evaluation, `comptime` Control Flow, Reflection, and Materialization)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). All IR IDs, `PValue`, `ParamExprNode`, `OriginNode`, and error-recovery rules conform to [`01-architecture-and-ir.md`](01-architecture-and-ir.md). Implementations live in `src/mo_v4/interp/` (plus `src/mo_v4/core_ir/param_expr.mojo`).
 
 ---
 
@@ -19,7 +21,7 @@ This document specifies **Phase 4 (Compile-Time Evaluation, Symbolic Folding, Bo
 | Runtime variable operand | Emit `[non-comptime-value-in-comptime]`; return `ErrorPVal(diag_id)`. |
 | Error-poisoned operand | Propagate `ErrorPVal(existing_diag)` silently (**Rule E3**). |
 
-**Stack-Scoped `EvalContext`, 6-Sub-Struct `ComptimeCFContext` & `EvalQueryCtx`** (`src/mo_check/eval/{comptime_core,query_ctx}.mojo`):
+**Stack-Scoped `EvalContext`, 6-Sub-Struct `ComptimeCFContext` & `EvalQueryCtx`** (historical v3 `comptime_core`/`query_ctx` design; v4 `src/mo_v4/interp/{eval,queries}.mojo`):
 - Threads lexical `ComptimeEnvFrame` bindings (keyed by `DeclId`, solving chained `comptime A = 16; comptime B = A * 2` and `0xFF & 0x0F` vs `TrA & TrB` disambiguation), `WhereAssumptionSet`, `EvalBudget`, and arena-backed `SpecToken` diagnostic buffers cleanly down the stack.
 - `ComptimeCFContext` organizes its state into 6 cohesive sub-structs (`EvalConfig`, `ComptimeExecState`, `ComptimeRecursionGuard`, `ComptimeQueryMemo`, `Phase3BridgeState`, `Phase4Summary`), and stack-scoped `EvalQueryCtx[base_o, sig_o, body_o, diag_o]` (`eval/query_ctx.mojo`, M11) borrows `WorkspaceBase` & `WorkspaceSignatureOverlay` **immutably** with `__accesses` contracts while allocating per-file body IR in `FileBodyArena` (`TAG_LOCAL`).
 
@@ -47,18 +49,18 @@ This document specifies **Phase 4 (Compile-Time Evaluation, Symbolic Folding, Bo
 ```
 
 ### 2.1 Stage 1: Symbolic Folding, SOP & `MOCO-2839` / `MOCO-4110`
-Implemented in [`src/mo_check/eval/stage1_fold.mojo`](../../src/mo_check/eval/stage1_fold.mojo) and [`src/mo_check/ir/param_expr.mojo`](../../src/mo_check/ir/param_expr.mojo):
+Implemented in v4 [`src/mo_v4/interp/symbolic.mojo`](../../src/mo_v4/interp/symbolic.mojo) and [`src/mo_v4/core_ir/param_expr.mojo`](../../src/mo_v4/core_ir/param_expr.mojo) (replacing historical v3 `stage1_fold.mojo`):
 - **`BuiltinFunctionFolder` (`MOCO-2839` fix)**: Folds `@always_inline("builtin")` functions with `PValue` args. Unlike `modular` (`SharedState.cpp:2897`), `kgen.param.assert` is **never** dropped: `True` continues, `False` emits `[comptime-assert-failed]` + `ErrorPVal`, symbolic bails out so Stage 3 checks it on specialization.
 - **Sum-of-Products (SOP) Canonicalization**: Flattens/sorts linear terms (`(a+b)*2 == 2*b + 2*a`), folds concrete `%`, `//`, `ceildiv` (closing Mojo's `Int.__mod__` opacity gap), cancels identities (`(n*x) % x -> 0` when `x != 0` proven), and guards division by `0` (`[comptime-div-by-zero]`).
 - **Short-Circuit `select` (`POC::Cond`) & `MOCO-4110` Fix**: Evaluates `cond` first; if concrete, touches only the live arm (preventing dead-arm error latching). If symbolic, evaluates arms in child `WhereAssumptionSet` scopes (`cond` / `not cond`) inside arena-backed `SpecToken` buffers; single-arm errors are deferred (`DeferredBranchError`) rather than poisoning generic definitions.
 
 ### 2.2 Stage 2: `O(|V|)` DAG Normalization
-- **Tarjan SCC + `ApplyInliner`**: Inlines acyclic generators; tags recursive SCCs (`is_recursive_inlined`) and bounds them via `EvalBudget.max_call_depth`.
+- **Tarjan SCC + `ApplyInliner`**: Inlines acyclic generators; tags recursive SCCs (`is_recursive_inlined`) and bounds them via `EvalBudget` *(historical v3; v4: `FuelConfig` / `FuelCounter`)* (`.max_call_depth`).
 - **Zero-Truncation-Epoch DAG Sharing**: Hash-consed `TypeArena` + `ParamExprStore` keeps `Pair[U_511, U_511]` at 512 nodes with saturating `UInt64` unfolded-tree-size checks; `PValue.dtype_val` preserves canonical `DType` codes without string unwrapping.
 - **`MOCO-4635` `tabulate` Indexing**: Canonicalizes `param_list_get(tabulate(N, Mapper), i)` to `apply(Mapper, i)` whenever `0 <= i < N` is provable.
 
 ### 2.3 Stage 3: Bounded Concrete Evaluation, Virtual Memory & Typed C-FFI
-- **Bounded AST & `.mojoc`-IR Evaluator (`src/mo_check/eval/`)**: Production Stage-3 evaluation executes via a **bounded AST & `.mojoc`-IR evaluator** — `comptime_ast_dag.mojo` decomposed across acyclic `comptime_dag_{ctrl,ops,sub,attr_alias}.mojo`, `comptime_ast_leaf.mojo`, `comptime_ast_leaf_calls.mojo`, `comptime_mojoc_eval.mojo`, `comptime_cf.mojo`, and `comptime_source_alias.mojo` — governed by `EvalBudget` (`max_steps`, `max_call_depth`, `max_loop_iters`, `loop_unroll_warn_threshold = 65536`; `consume_step()` polls `CancelToken` every 256 steps `(steps_used & 255) == 0` and exits cleanly without emitting false `comptime-step-limit` diagnostics), alongside Phase 2b **`SignatureFinalizer`** / `LayeredComptimeEvaluator` (`eval/sig_finalize.mojo`, implementing `loader/bridge_types.mojo:ComptimeEvalBridge`).
+- **Bounded Evaluator (v4 `src/mo_v4/interp/`)**: Historical v3 split Stage-3 evaluation across `comptime_ast_dag.mojo` / `comptime_mojoc_eval.mojo` / `comptime_cf.mojo` / `sig_finalize.mojo`; v4 unifies both `.mojoc` and `.mojo` CoreIR execution in `src/mo_v4/interp/` (`eval.mojo`, `builtins.mojo`, `memory.mojo`, `ffi.mojo`, `queries.mojo`, `instantiate.mojo`) governed by `FuelConfig` (`max_steps`, `max_depth`, `max_bytes`, defaults `100_000`, `128`, `64 MiB` at `src/mo_v4/query_db/engine.mojo:263-276`), `InterpConfig.loop_unroll_warn_threshold` (default `DEFAULT_LOOP_UNROLL_WARN_THRESHOLD = 1024` at `src/mo_v4/interp/eval.mojo:112,266-273,286,309,332`; `CheckerConfig.to_interp_config()` at `src/mo_v4/engine/driver.mojo:94,224,307` overrides `InterpConfig`'s `1024` default to `65536` for both CLI at `src/mo_v4/cli/main.mojo:16,65,98,159` and LSP at `src/mo_v4/lsp/server.mojo:1419`), and `FuelCounter.consume` polling `CancelToken` every 256 fuel steps via `(prev // CANCEL_CHECK_INTERVAL) != (next_steps // CANCEL_CHECK_INTERVAL)` (`CANCEL_CHECK_INTERVAL = 256` at `src/mo_v4/query_db/engine.mojo:62,365-368`), exiting cleanly without emitting false `comptime-step-limit` diagnostics (fuel exhaustion emits `E_FUEL_EXHAUSTED` at `src/mo_v4/interp/eval.mojo:998`).
 - **Pure Target Env, Virtual Memory & Isolated Typed FFI** *(retired dead `bytecode_vm.mojo` in M10; see [`docs/PLAN.md`](../PLAN.md#22-core-pipeline-stdsymbols-decomposition--namespace-builds))*:
   - **`eval/target_env.mojo`**: Pure `DefinesTable` (`lookup_defined_{string,int,bool,dtype}`) and `TargetDescriptor` (`from_triple`, OS/arch/accelerator predicates) importing only `std.*` and `ir.*`.
   - **`eval/comptime_mem.mojo`**: 4-segment `InterpreterState` memory model (`Heap` `1e9`, `Stack` `2e9`, `ConstGlobal` `3e9`, `Persistent` `4e9`), `MemoryBlob` byte-level relocation provenance, `check_comptime_call_eligibility`, and `materialize_pvalue` / `externalize_mem_ref`.
@@ -76,7 +78,7 @@ Implemented in [`src/mo_check/eval/stage1_fold.mojo`](../../src/mo_check/eval/st
 1. **Scoped `comptime` (`DeclKind.alias_decl`)**: Valid at module, struct/enum/union, trait, and function/block scopes.
    - Destructuring (`comptime (a, b) = pair`) is valid in module/function scopes and **rejected** in structs and traits (`[comptime-struct-destructure]`).
    - Omitting `= expr` is permitted **only** inside a `trait` with an explicit `: Type` annotation (`comptime Element: Movable`).
-   - Recursive cycles use `ActiveDeclStack` (`01` §7).
+   - Recursive cycles use `ActiveDeclStack` (historical pre-v4 `01` §7).
 2. **`comptime(expr)`, `type_of(x)`, `origin_of(x)`**:
    - `comptime(expr)` forces comptime evaluation inside a runtime expression; nesting inside an already-comptime context is rejected (`ExprNodes.cpp:4496`). Referencing runtime vars fails unless inside unevaluated `type_of(x)` / `origin_of(x)` (checked in a discarded scratch scope with no runtime move/call side effects).
 3. **`-D` Defines & `CompilationTarget` (`eval/target_env.mojo`)**:
@@ -86,7 +88,7 @@ Implemented in [`src/mo_check/eval/stage1_fold.mojo`](../../src/mo_check/eval/st
 
 ---
 
-## 4. `comptime` Control Flow & Assertions (`src/mo_check/eval/comptime_cf.mojo`)
+## 4. `comptime` Control Flow & Assertions (`src/mo_v4/interp/eval.mojo`)
 
 1. **`comptime if`, `comptime match`, `comptime guard` (stabilized in Mojo `1.3.0`, deprecating `__guard` and `;` clauses)**:
    - **All arms are type-checked in Phase 3** (unlike C `#ifdef`), except dead concrete arms are pruned by `LowerSemanticCF` before elaboration and Phase 5 (so `comptime if False: comptime assert False` passes).
@@ -94,7 +96,7 @@ Implemented in [`src/mo_check/eval/stage1_fold.mojo`](../../src/mo_check/eval/st
    - **Parametric `comptime if` & `Origin.equals`**: Unpruned in generic bodies; Phase 5 checks all arms under their refined `WhereAssumptionSet`. Using `Origin.equals` / `Origin.contains` in `comptime if` is rejected once cleanly in Phase 4 (`pe_contains_origin_eq` -> `E-ORIGIN-EQ-COMPTIME-IF`).
    - **`MOCO-4355` fix**: `WhereAssumptionSet` `ParamIdentical` equivalence classes (`comptime if T == Int:`) refine unification, implicit conversions, and member lookup without requiring `rebind`.
 2. **`comptime for` & `comptime assert`**:
-   - Loop variables are immutable `PValue`s (`[cannot-mutate-immutable]` on assignment). Unrolling warns above `loop_unroll_warn_threshold` (`65536`) and halts at `max_loop_iters` (`[comptime-loop-limit]`).
+   - Loop variables are immutable `PValue`s (`[cannot-mutate-immutable]` on assignment). Unrolling warns above `loop_unroll_warn_threshold` (`65536` CLI/driver default; `InterpConfig` library default `1024`) and halts at `max_loop_iters` *(historical v3; v4 bounds via `FuelConfig` / `FuelCounter`)* (`[comptime-loop-limit]`).
    - **`MOCO-4635` & `MOCO-5088` fixes**: Unrolled `tabulate` indexing folds structurally without `rebind`; loop-local `comptime` decls bind as immutable De Bruijn captures for nested lambdas.
    - **`comptime assert`** (`MOCO-5221` fix): Valid only inside function bodies; evaluated sequentially **before** subsequent `comptime(...)` expressions and injects `de_short_circuit_cond(cond)` into `WhereAssumptionSet`.
 
@@ -102,7 +104,7 @@ Implemented in [`src/mo_check/eval/stage1_fold.mojo`](../../src/mo_check/eval/st
 
 ## 5. `reflect[T]` & `materialize[v]()`
 
-### 5.1 `Reflected[T]` / `reflect[T]` (`src/mo_check/eval/comptime_ast_leaf_calls.mojo`)
+### 5.1 `Reflected[T]` / `reflect[T]` (`src/mo_v4/interp/builtins.mojo`)
 Multi-argument reflection ops (`field_index`, `annotation_index`, `target_expr`, `qualified_builtins`) encode directly in the 5-tuple `ParamExprNode.reflect_query(ReflectOpKind, target: ParamExprId, aux_sym: UInt32, aux_expr: ParamExprId, aux_type: TypeId)` (updated in M11 `61c2e88` to remain cleanly compatible with 2-bit `TAG_SIG`/`TAG_LOCAL` IDs):
 
 | API | `ReflectOpKind` / IR | Semantics |
@@ -132,7 +134,7 @@ Multi-argument reflection ops (`field_index`, `annotation_index`, `target_expr`,
 | `comptime-external-call` | Un-bridged C FFI, file/OS I/O, or FFI under `ComptimeFFIPolicy.disabled_lsp` | `ErrorPVal(diag_id)` |
 | `comptime-ffi-unsupported-abi` | Unsupported, void-arg, or mixed C-ABI signature in typed comptime FFI | `ErrorPVal(diag_id)` |
 | `comptime-asyncrt-unsupported` | `asyncrt`/GPU/threading call at comptime | `ErrorPVal(diag_id)` |
-| `comptime-step-limit` | `EvalBudget.steps_used >= max_steps` | Halts cleanly; `ErrorPVal(diag_id)` |
+| `comptime-step-limit` | `EvalBudget` *(historical v3; v4: `FuelConfig` / `FuelCounter`)* (`.steps_used >= max_steps`) | Halts cleanly; `ErrorPVal(diag_id)` |
 | `comptime-memory-limit` | Virtual memory budget exceeded | `ErrorPVal(diag_id)` |
 | `comptime-recursion-limit` | Generator/call depth exceeded | `ErrorPVal(diag_id)` |
 | `comptime-loop-limit` | `comptime for` exceeds `max_loop_iters` | `ErrorPVal(diag_id)` |

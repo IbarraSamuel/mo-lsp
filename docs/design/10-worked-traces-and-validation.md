@@ -1,20 +1,22 @@
 # 10 — End-to-End Worked Traces & External Validation
 
-This document traces challenging real-world Mojo constructs from external read-only targets (`/Users/samuel/coding/mojo/motoml`, `/Users/samuel/coding/mojo/mostra` [formerly `strata`], `/Users/samuel/coding/mojo/mnist_mojo`, `/Users/samuel/coding/mojo/modular`) and key corner cases through all six phases of `mo-check` (`01` §8.1), targeting stable **Mojo `1.3.0`** (`421b1046`). External repos are referenced strictly by path and short signatures and are never embedded in this repository. Across the **15-package** acyclic DAG (**135 modules**, M11–M12 complete with incremental `WorkspaceDb`, `LspQueryApi`, and live `bin/mo-lsp` stdio JSON-RPC 2.0 server verified across `.mojo` source and `.mojoc` stdlib targets), all **793** unit tests (**49** suites), **15/15** invariant harness tests, **812/812** corpus parse files (`754` `modular/Mojo/stdlib` + `25` `motoml` + `23` `mostra` + `10` `mnist_mojo`), live stdio `tests/integration/run_lsp_e2e.py` (**18.32 ms** median warm body-edit turnaround `< 50 ms`, **64** malformed fuzz edits `0` crashes), and **383/383** E2E cases — including `T4-CORPUS-MODULAR-MAX` (**146/146** `0/0` at **189.08 MiB** RSS), `T4-CORPUS-MODULAR-KERNELS` (**611/611** versioned error-budget gate `<= 1,553` at **235.67 MiB** RSS `< 250 MiB`), and self-host `cmd/mo_check_cli.mojo` `1/1`, `cmd/mo_lsp_cli.mojo` `1/1`, & `src/mo_check` **135/135** `0/0` — pass.
+> **v4 Package & Oracle Mapping Note:** §§2–6 preserve Mojo `1.3.0` real-world worked language traces across the 6 logical phases. Legacy v3 (`src/mo_check/`, 15 packages / 135 modules, and v3 `tests/{unit,integration,e2e}/` harnesses) has been removed. In **`mo-lsp` v4** (**17 layers**, **113 `.mojo` files**, **180,679 LOC** under `src/mo_v4/`, sole `bin/mo-check` & `bin/mo-lsp`), validation lives under **`tests/v4/`** (`unit/` — **39/39** suites, `integration/test_cst_corpus.mojo`, `invariants/lint_v4.py`, `conformance/{test_lsp_parity.py,test_kernels_corpus.py,test_lifetimes_suite.py}`, migrated lifetime fixtures `t1_f15..t1_f18` in `conformance/fixtures/lifetimes/`, `fuzz/{run_grammar_fuzz.py,run_inc_batch_fuzz.py}`) and **`tools/v4_oracles/`** (`run_lit.py`, `mojodoc_golden.py`, `lsp_replayer.py`, `lsp_diff.py`, `diff_runner.py`). See [`../v4/correctness_delivery.md`](../v4/correctness_delivery.md) and [`../v4/benchmarks.md`](../v4/benchmarks.md) for current v4 `-O3` results.
+
+This document traces challenging real-world Mojo constructs from external read-only targets (`motoml`, `mostra` [formerly `strata`], `mnist_mojo`, and `modular`, configured via `MO_V4_DEPS_DIR` / `MO_V4_MODULAR_DIR`) and key corner cases through all six logical phases of `mo-check` ([`00-overview.md`](00-overview.md#4-end-to-end-checking--lsp-flow) §4), targeting stable **Mojo `1.3.0`** (`421b1046`). External repos are referenced strictly by name/path suffix and short signatures and are never embedded in this repository. Current v4 verification passes all **39/39** unit suites (`tests/v4/unit/`), `lint_v4.py --strict-warnings` (**8/8** hard checks), `bin/mo-check -I src -I third_party/perno src/mo_v4` (**113/113** files, `0` errors / `0` warnings), `test_lsp_parity.py` (**5/5**), `lsp_diff.py` (**13 MATCH, 0 DIVERGE, 0 V4_FAIL**), `lsp_replayer.py` (**12/12**), and `test_kernels_corpus.py --corpora stdlib,max,kernels --strict-zero` (`0` errors, `0` crashes).
 
 ---
 
 ## 1. `.mojoc` Artifact Validation Matrix
 
-Verified read-only against `MPKG` v2 headers, `libzstd` payloads, and `MLIR24.0.0git` bytecode streams (`02` §1–2) by `tests/integration/run_mojoc_decode.py` and `tests/e2e/`:
+Read-only validation targets `MPKG` v2 headers, `libzstd` payloads, and `MLIR24.0.0git` bytecode streams (`02` §1–2). In v4 this is covered by `tests/v4/unit/test_mojoc_lower.mojo`, `tests/v4/unit/test_td_codegen.mojo`, and `tests/v4/unit/test_base_image.mojo` (replacing the retired legacy v3 `run_mojoc_decode.py` harness and `synthetic_mojoc.py` helper):
 
 | Artifact Category | Source | Header / Compatibility Characteristics | Expected Outcome |
 |---|---|---|---|
 | **Active toolchain `std.mojoc`** | `.pixi/envs/default/lib/mojo/std.mojoc` | `MPKG` v2, unstamped `1.3.0.dev0` / `26.8.0.dev0`, `raw=101` → **`hdr=104`** (3B pad), `MOJOC_CHECKSUM_1_3_0_RELEASE = 2ef41474...` (`types=119452`, `attrs=377361`, `ops=114027`, `sig_props=33623`) | Exact checksum match (**Phase 1** pass + lazy std decl resolution) |
-| **User `1.3.0` `.mojoc` (`mojo precompile`)** | Per-layer `mo_check` `.mojoc`, `mostra/package/mostra.mojoc`, cached `motoml.mojoc` (`/tmp/mo_check_bin_cache/`), `synthetic_mojoc.py` | `MPKG` v2, empty release label `1.3.0` / `26.8.0`, `raw=91` → **`hdr=96`** (5B pad), same `2ef41474...` checksum | Checksum-first match with `std.mojoc` (**Phase 1** pass) |
+| **User `1.3.0` `.mojoc` (`mojo precompile`)** | Per-layer `mo_v4` `.mojoc` (`$MO_V4_CACHE_DIR` / `/tmp/mo_v4_cache/`), `mostra/package/mostra.mojoc`, cached `motoml.mojoc` | `MPKG` v2, empty release label `1.3.0` / `26.8.0`, `raw=91` → **`hdr=96`** (5B pad), same `2ef41474...` checksum | Checksum-first match with `std.mojoc` (**Phase 1** pass) |
 | **Third-party `.dev0` `.mojoc` packages** | `mnist_mojo/.pixi/envs/default/lib/mojo/{layout,max}.mojoc` | `MPKG` v2, `1.3.0.dev0` / `26.8.0.dev0`, `raw=101` → **`hdr=104`** (3B pad), `2ef41474...` checksum | Checksum-first short-circuit **passes** despite `.dev0` label skew (`02` §1.2) |
-| **Historical `v2026_11` schema test** | Self-contained in-repo synthetic MPKG v2 archive (`tests/unit/test_mojoc_dialects.mojo`: `test_mojoc_schema_profile_deterministic_and_crisp_ods_errors`) | `MPKG` v2, historical `20261121` profile & `v2026_11` ODS layout (independent of mutable external repos) | Deterministically validates `MojocSchemaProfile.v2026_11` decoding and crisp ODS error reporting alongside live `1.3.0` `std.mojoc` |
-| **Version/checksum-skewed `.mojoc`** | Runtime-generated in temp dir via `tests/integration/synthetic_mojoc.py` (`run_mojoc_decode.py` 6/6) | `MPKG` v2, skewed version + checksum + zstd MLIR24 payload | Strict gate **rejects** with version-skew diagnostic; `--ignore-incompatible-precompiled-file-errors` bypasses `MPKG` gate and catches MLIR schema skew cleanly |
+| **Historical `v2026_11` schema test** | Retired legacy v3 test (`test_mojoc_dialects.mojo`); superseded in v4 by `tests/v4/unit/test_td_codegen.mojo` & `tests/v4/unit/test_mojoc_lower.mojo` | `MPKG` v2, historical `20261121` profile & `v2026_11` ODS layout (v4 uses deterministic `.td` codegen from `modular mojo/v1.3.0`) | Historical v3 schema check; v4 verifies TableGen-generated decoders and live `1.3.0` `std.mojoc` |
+| **Version/checksum-skewed `.mojoc`** | Retired legacy v3 helper `synthetic_mojoc.py`; superseded in v4 by `tests/v4/unit/test_base_image.mojo` (17 negative corruption checks) | `MPKG` v2, skewed version + checksum + zstd MLIR24 payload | Strict gate **rejects** with version-skew diagnostic; `--ignore-incompatible-precompiled-file-errors` bypasses `MPKG` gate cleanly |
 
 ---
 
@@ -38,12 +40,12 @@ Verified read-only against `MPKG` v2 headers, `libzstd` payloads, and `MLIR24.0.
   - **P5–P6**: `unsafe_take_value` initializes `out o` and calls `forget_deinit(self^)` (`DestroyMode.full_range`). Dropping unconsumed `Result` emits `E-LINEAR-ABANDONED` with `deinit self` notes (`forget()`, `unsafe_take_value()`) or thrown-error note.
 
 ### 2.3 `T4-MOTOML-3` — `try_parse_toml[Mode.Eager]`, `reflect[T]`, `KindPayload` & `motoml.mojoc`
-- **Locations**: `motoml/tests/test_comptime.mojo:3,43-46`; `motoml/src/types/view.mojo:73-1660`; `motoml/src/types/kind.mojo`; cached Mojo `1.3.0` `motoml.mojoc` (precompiled on demand via `tests/integration/synthetic_mojoc.py`)
+- **Locations**: `motoml/tests/test_comptime.mojo:3,43-46`; `motoml/src/types/view.mojo:73-1660`; `motoml/src/types/kind.mojo`; cached Mojo `1.3.0` `motoml.mojoc` (historical v3 precompiled via retired `synthetic_mojoc.py`)
 - **Construct**: `comptime PARSED_RES = try_parse_toml[Mode.Eager](TOML_TYPES)`, `var res = materialize[PARSED_RES]()`, `def _node(self) -> ref[self.origin] Node`, `def __getitem_param__[id: Int, //, k: _Kind[id]](self) -> KindPayload[id, Self.origin, Self.mode]`.
 - **6-Phase Trace**:
   - **P1–P2**: Decodes `motoml.mojoc` lazily (`DeclOriginSource.mojoc_bytecode`); binds `id: Int` as `infer_only` (`//`); resolves `self.origin` as `DeclKind.param_decl` (`Self.origin`, never `OriginField`).
   - **P3**: `doc["string"][Kind.String]` unifies `id = 0` -> `KindPayload` -> `String`; `comptime if case .Eager = Self.mode:` refines `Self.mode`.
-  - **P4**: Evaluates `PARSED_RES` under `EvalBudget`. Implicit `var bad = PARSED_RES` emits `comptime-non-implicitly-copyable`; explicit `materialize[PARSED_RES]()` succeeds. `reflect[T].base_name()` / `.field_names()` / `.field_types()` lower via `ParamExprNode.reflect_query`.
+  - **P4**: Evaluates `PARSED_RES` under `EvalBudget` *(historical v3; v4: `FuelConfig` / `FuelCounter`)*. Implicit `var bad = PARSED_RES` emits `comptime-non-implicitly-copyable`; explicit `materialize[PARSED_RES]()` succeeds. `reflect[T].base_name()` / `.field_names()` / `.field_types()` lower via `ParamExprNode.reflect_query`.
   - **P5–P6**: `nodes_ptr[unsafe_offset=...]` matches `ref[Self.origin] Node` via `OriginArena.covers_readonly`; `MaybeUninit` + `unsafe_forget()` (`DestroyMode.full_range`) tracks unwind bitvectors cleanly.
 
 ---
@@ -55,7 +57,7 @@ Verified read-only against `MPKG` v2 headers, `libzstd` payloads, and `MLIR24.0.
 - **Construct**: `AllPipeable[fns]` via `TypeList.tabulate[...].reduce_idx[True, FnsArePipeable[fns, ...]]`, `Parallel`/`Sequence` `&`/`|` operators returning `{}`, and `comptime_run[4]`.
 - **6-Phase Trace**:
   - **P1–P2**: Preserves `_` holes (`TypeList[Trait=FnTrait, _]`) and `...` partial binding (`GeneratorType`).
-  - **P3–P4**: Valid `(F[add_k[1]] & F[mul_k[2]]) & ... | F[sum_four]` flattens via `_concat_many`, checks `AllPipeable` (`TriBool.yes`), checks `return {}` via `InitializerUValue.set_init_lit`, and folds `comptime_run[4]` under `EvalBudget`. Invalid `F[int_to_float] | F[string_to_int]` fails `where Self.Out == Other.I` -> single `unsatisfied-where`.
+  - **P3–P4**: Valid `(F[add_k[1]] & F[mul_k[2]]) & ... | F[sum_four]` flattens via `_concat_many`, checks `AllPipeable` (`TriBool.yes`), checks `return {}` via `InitializerUValue.set_init_lit`, and folds `comptime_run[4]` under `EvalBudget` *(historical v3; v4: `FuelConfig` / `FuelCounter`)*. Invalid `F[int_to_float] | F[string_to_int]` fails `where Self.Out == Other.I` -> single `unsatisfied-where`.
   - **P5–P6**: Validates `TrivialRegisterPassable` pipelines and `mark_initialized` tuple writes.
 
 ### 3.2 `T4-STRATA-2` — `MutStage`, Origin Propagation, `OverloadFitness` & Aliasing
@@ -67,10 +69,10 @@ Verified read-only against `MPKG` v2 headers, `libzstd` payloads, and `MLIR24.0.
   - **P5–P6**: `ExclusivityChecker` accepts disjoint mutable stages and rejects aliasing `p1 & p1` with `E-EXCLUSIVITY-ALIAS`.
 
 ### 3.3 `T4-STRATA-3` — `__async def`, Nested `_` Holes & Skewed `.mojoc` Handling
-- **Locations**: `mostra/src/pipeline/async_fn.mojo:5-889`; `mostra/tests/test_pipeline_async.mojo:39-91`; `tests/integration/synthetic_mojoc.py`
+- **Locations**: `mostra/src/pipeline/async_fn.mojo:5-889`; `mostra/tests/test_pipeline_async.mojo:39-91`; retired legacy v3 `synthetic_mojoc.py`
 - **Construct**: `struct AsyncFn[i: TrivialRegisterPassable, o: Movable & Deinitable, //, F: __async def(i) thin -> o]` and `AllSameAsyncInput[fns: TypeList[Trait=AsyncFnTrait, _]] = fns.all[AsyncFnInputMatch[fns[0].I, _]]()`.
 - **6-Phase Trace**:
-  - **P1**: Live `mostra` sources (`23/23` `0/0`) and `mostra/package/mostra.mojoc` (`hdr=96`, `2ef41474...`) parse/decode cleanly; synthetic skewed `.mojoc` (`synthetic_mojoc.py`) triggers strict version-skew error, and `--ignore-incompatible-precompiled-file-errors` bypasses the `MPKG` header gate only and cleanly diagnoses MLIR schema mismatch.
+  - **P1**: Live `mostra` sources (`23/23` `0/0`) and `mostra/package/mostra.mojoc` (`hdr=96`, `2ef41474...`) parse/decode cleanly; synthetic skewed `.mojoc` (retired legacy v3 `synthetic_mojoc.py`) triggers strict version-skew error, and `--ignore-incompatible-precompiled-file-errors` bypasses the `MPKG` header gate only and cleanly diagnoses MLIR schema mismatch.
   - **P2–P4**: `FnMetadata(is_thin=True, is_async=True)` checks async/sync compatibility; `ImplicitParamManager` lifts nested `_` holes; `AsyncFn.__and__` / `__or__` verify `Self.O == Other.I` (mismatched pipe emits `unsatisfied-where` / `type-mismatch`); calling `__async def` in comptime emits `comptime-async-call`.
   - **P5–P6**: Enforces `TrivialRegisterPassable` with zero non-trivial destructors.
 
@@ -115,7 +117,7 @@ Verified read-only against `MPKG` v2 headers, `libzstd` payloads, and `MLIR24.0.
 
 | Case | Phases 1–4 | Phases 5–6 |
 |---|---|---|
-| **1. `Pair[U_511, U_511]` (`T2-E1`)** | Hash-consed into **512** `TypeId` nodes (`O(|V|)`); `var s: String = x` rejects in linear time without hang. | Skips poisoned assignment; single `type-mismatch`. |
+| **1. `Pair[U_511, U_511]` (`T2-E1`)** | Hash-consed into **512** `TypeId` nodes (`O(\|V\|)`); `var s: String = x` rejects in linear time without hang. | Skips poisoned assignment; single `type-mismatch`. |
 | **2. `conforms_to` + Declared Bound (`MOCO-4308`)** | `caller[T: A]() where conforms_to(T, B)` unions `{A, B}` in `WhereAssumptionSet`; proves `A & B`. | Zero false `"lacking evidence"` errors. |
 | **3. `where n % 2 == 0`** | Lowers `%` to `ParamOpCode.mod`; `[4]()` -> `TriBool.yes`, `[3]()` -> `TriBool.no`. | Passes `[4]()`; single `unsatisfied-where` on `[3]()`. |
 | **4. `Outer2[Int].M` & `xmod.PC` (`T2-E2`)** | Preserves `xmod` `ModuleId` and `Self.T = Int`, `U = String` without Mojo's silent override. | `type-mismatch` + portability note. |

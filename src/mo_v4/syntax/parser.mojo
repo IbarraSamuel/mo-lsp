@@ -410,8 +410,10 @@ def _is_decl_header_continuation(
             and bytes[p + 1] == UInt8(ord(">"))
         ):
             return True
-        if _starts_with_kw(bytes, p, nxt_end, "raises") or _starts_with_kw(
-            bytes, p, nxt_end, "capturing"
+        if (
+            _starts_with_kw(bytes, p, nxt_end, "raises")
+            or _starts_with_kw(bytes, p, nxt_end, "capturing")
+            or _starts_with_kw(bytes, p, nxt_end, "__accesses")
         ):
             return True
     return False

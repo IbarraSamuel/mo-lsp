@@ -1,5 +1,7 @@
 # Wave 5 Contracts: S5 Body Checking (1:1 `MojoParser` Port) & L2 Semantic LSP
 
+> **Historical Milestone Snapshot (Wave 5 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 5 bring-up. Legacy `src/mo_check/` has since been deleted, and `/home/antigravity/deps/modular` below denotes the local `MO_V4_MODULAR_DIR` sparse-checkout oracle path. See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
+
 Layer DAG (strictly acyclic, shallow per-layer `.mojoc` precompiles):
 `base`, `syntax`, `vfs`, `query_db`, `core_ir`, `mojoc_base`, `resolve`, `sig`
 -> `sema_infer`

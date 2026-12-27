@@ -1206,7 +1206,7 @@ def infer_call_params(
         var is_kwonly = (pspec.flags & PARAM_SPEC_KWONLY) != UInt32(0)
         var code = E_PARAM_MISSING_KWONLY if is_kwonly else E_PARAM_INFER_FAILED
         var msg = (
-            String(t"missing required keyword-only parameter: {pname}")
+            String(t"missing required keyword-only parameter: '{pname}'")
             if is_kwonly
             else String(t"failed to infer parameter '{pname}'")
         )

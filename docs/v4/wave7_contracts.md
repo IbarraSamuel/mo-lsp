@@ -1,5 +1,7 @@
 # Wave 7 Contracts: `mo_v4.lifetimes` (Origins, Exclusivity, Init/Deinit & Match Space on TypedBody CoreIR)
 
+> **Historical Milestone Snapshot (Wave 7 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 7 bring-up. Legacy `src/mo_check/lifetimes/` (referenced below as a spec source) has since been deleted; current implementation lives in `src/mo_v4/lifetimes/`. See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
+
 Layer DAG (strictly acyclic):
 `base`, `syntax`, `query_db`, `core_ir`, `mojoc_base`, `resolve`, `sig`, `interp`, `sema_infer`, `sema_traits`, `sema_overload`, `sema_expr`
 -> **`lifetimes`**

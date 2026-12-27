@@ -26,7 +26,7 @@ comptime DEFAULT_TRANSPORT_CHANNEL_CAP: Int = 64
 @inline(.never)
 def _log_transport_err(context: StaticString, detail: String):
     print(
-        "[mo-lsp-v4] level=error method=transport.",
+        "[mo-lsp] level=error method=transport.",
         context,
         " id=- detail=",
         detail,

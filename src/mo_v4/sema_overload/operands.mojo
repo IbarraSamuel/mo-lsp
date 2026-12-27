@@ -849,7 +849,7 @@ def match_call_operands(
                 DiagId.INVALID,
                 Severity.ERROR,
                 String("E_MISSING_ARG"),
-                String(t"missing required {kind_str}: {arg.name}"),
+                String(t"missing required {kind_str}: '{arg.name}'"),
                 call_span,
             )
         )
@@ -862,7 +862,7 @@ def match_call_operands(
         var msg: String
         if bad_op.is_keyword():
             var kw_name = bad_op.resolved_name(strings)
-            msg = String(t"unexpected keyword {kind_str} {kw_name}")
+            msg = String(t"unexpected keyword {kind_str} '{kw_name}'")
             for p_idx in range(len(pos_only_names)):
                 if pos_only_names[p_idx] == kw_name:
                     notes.append(

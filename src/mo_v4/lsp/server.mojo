@@ -50,6 +50,7 @@ from mo_v4.lsp.completion import (
     CompletionLocalBinding,
     compute_completions_with_ctx_snap,
     resolve_completion_item,
+    resolve_completion_item_base_only,
 )
 from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter, bytes_to_lossy_utf8
 from mo_v4.lsp.protocol import (
@@ -62,6 +63,8 @@ from mo_v4.lsp.protocol import (
     ERR_REQUEST_CANCELLED,
     ERR_SERVER_NOT_INITIALIZED,
     JsonRpcId,
+    LSP_WATCH_CREATED,
+    LSP_WATCH_DELETED,
     LspDiagnostic,
     LspDiagnosticsResult,
     LspFnSigSummary,
@@ -145,7 +148,7 @@ from mo_v4.lsp.semantic_features import (
     compute_signature_help_with_ctx_snap,
     compute_type_definition_with_ctx,
     compute_workspace_references_with_ctx,
-    prepare_rename,
+    prepare_rename_with_ctx,
 )
 from mo_v4.lsp.syntax_features import (
     SemanticTokensCache,
@@ -220,7 +223,7 @@ comptime MO_LSP_V4_VERSION: StaticString = "0.4.0"
 
 def _log_stderr(level: StaticString, method: String, req_id: String, detail: String):
     print(
-        "[mo-lsp-v4] level=",
+        "[mo-lsp] level=",
         level,
         " method=",
         method,
@@ -330,6 +333,7 @@ comptime _POLLOUT: Int16 = Int16(4)
 comptime _EINTR: Int32 = Int32(4)
 comptime _EAGAIN: Int32 = Int32(35) if CompilationTarget.is_macos() else Int32(11)
 comptime _MAX_FILE_ENGINES: Int = 8
+comptime MAX_VIRTUAL_DOCS: Int = 256
 
 
 @inline(.always)
@@ -3243,6 +3247,7 @@ struct LspV4CliConfig(Copyable, Movable):
     var record_transcript_path: String
     var replay_path: String
     var disable_prebuilt_packages: Bool
+    var extended_capabilities: Bool
     var show_help: Bool
     var show_version: Bool
 
@@ -3252,6 +3257,7 @@ struct LspV4CliConfig(Copyable, Movable):
         self.record_transcript_path = String("")
         self.replay_path = String("")
         self.disable_prebuilt_packages = False
+        self.extended_capabilities = False
         self.show_help = False
         self.show_version = False
 
@@ -3261,6 +3267,7 @@ struct LspV4CliConfig(Copyable, Movable):
         self.record_transcript_path = copy.record_transcript_path
         self.replay_path = copy.replay_path
         self.disable_prebuilt_packages = copy.disable_prebuilt_packages
+        self.extended_capabilities = copy.extended_capabilities
         self.show_help = copy.show_help
         self.show_version = copy.show_version
 
@@ -3286,13 +3293,14 @@ struct LspV4CliParseResult(Copyable, Movable):
 
 def lsp_v4_usage_text() -> String:
     return (
-        "Usage: mo-lsp-v4 [options]\n\n"
+        "Usage: mo-lsp [options]\n\n"
         "Options:\n"
         "  -I <dir>                      Add module search root (repeatable)\n"
         "  --cache-dir <dir>             Override BaseImage mmap cache directory\n"
         "  --record-transcript <path>    Record framed stdio requests for replay\n"
         "  --replay <path>               Replay recorded transcript deterministically\n"
         "  --disable-prebuilt-packages   Disable precompiled .mojoc/.moimg loading\n"
+        "  --extended-capabilities       Advertise typeDefinitionProvider and workspaceSymbolProvider\n"
         "  -V, --version                 Print version and exit\n"
         "  -h, --help                    Show this help message and exit\n"
     )
@@ -3313,6 +3321,9 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "--disable-prebuilt-packages":
             cfg.disable_prebuilt_packages = True
             i += 1
+        elif arg == "--extended-capabilities":
+            cfg.extended_capabilities = True
+            i += 1
         elif arg == "-I" or arg.startswith("-I"):
             var val: String
             if arg.byte_length() > 2:
@@ -3325,7 +3336,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
                 return LspV4CliParseResult(
                     False,
                     2,
-                    String("mo-lsp-v4: missing value for option -I"),
+                    String("mo-lsp: missing value for option -I"),
                     LspV4CliConfig(),
                 )
             cfg.include_roots.append(val^)
@@ -3341,7 +3352,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
                 return LspV4CliParseResult(
                     False,
                     2,
-                    String("mo-lsp-v4: missing value for --cache-dir"),
+                    String("mo-lsp: missing value for --cache-dir"),
                     LspV4CliConfig(),
                 )
             cfg.cache_dir = val^
@@ -3357,7 +3368,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
                 return LspV4CliParseResult(
                     False,
                     2,
-                    String("mo-lsp-v4: missing value for --record-transcript"),
+                    String("mo-lsp: missing value for --record-transcript"),
                     LspV4CliConfig(),
                 )
             cfg.record_transcript_path = val^
@@ -3373,7 +3384,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
                 return LspV4CliParseResult(
                     False,
                     2,
-                    String("mo-lsp-v4: missing value for --replay"),
+                    String("mo-lsp: missing value for --replay"),
                     LspV4CliConfig(),
                 )
             cfg.replay_path = val^
@@ -3381,7 +3392,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
             return LspV4CliParseResult(
                 False,
                 2,
-                String("mo-lsp-v4: unknown option: ", arg),
+                String("mo-lsp: unknown option: ", arg),
                 LspV4CliConfig(),
             )
     return LspV4CliParseResult(True, 0, String(""), cfg^)
@@ -3836,6 +3847,7 @@ struct LspServerV4(Deinitable, not Movable):
     var scheduler: LspScheduler
     var rctx: ResolverContext
     var disable_prebuilt_packages: Bool
+    var extended_capabilities: Bool
     var base_image: Optional[FrozenBaseImage]
     var _sync_sessions: _FileDiagSessionCache
     var _diag_worker_ptr: Optional[
@@ -3849,6 +3861,7 @@ struct LspServerV4(Deinitable, not Movable):
     var docs: Dict[String, OpenDocV4]
     var doc_order: List[String]
     var virtual_docs: Dict[String, String]
+    var virtual_doc_order: List[String]
     var initialized: Bool
     var shutdown_requested: Bool
     var exit_requested: Bool
@@ -3898,6 +3911,7 @@ struct LspServerV4(Deinitable, not Movable):
                     ),
                 )
         self.disable_prebuilt_packages = config.disable_prebuilt_packages
+        self.extended_capabilities = config.extended_capabilities
         self.base_image = bimg
         var vfs = VfsStore(OsFileSystem())
         self.include_roots = config.include_roots.copy()
@@ -3921,6 +3935,7 @@ struct LspServerV4(Deinitable, not Movable):
         self.docs = Dict[String, OpenDocV4]()
         self.doc_order = List[String]()
         self.virtual_docs = Dict[String, String]()
+        self.virtual_doc_order = List[String]()
         self.initialized = False
         self.shutdown_requested = False
         self.exit_requested = False
@@ -3948,6 +3963,35 @@ struct LspServerV4(Deinitable, not Movable):
                 if doc.file_path == req_path:
                     return Optional(u.copy())
         return None
+
+    def _store_virtual_doc(mut self, vuri: String, content: String):
+        if vuri in self.virtual_docs:
+            self.virtual_docs[vuri] = content
+            var kept = List[String](capacity=len(self.virtual_doc_order))
+            for i in range(len(self.virtual_doc_order)):
+                if self.virtual_doc_order[i] != vuri:
+                    kept.append(self.virtual_doc_order[i])
+            kept.append(vuri)
+            self.virtual_doc_order = kept^
+            return
+        while len(self.virtual_doc_order) >= MAX_VIRTUAL_DOCS:
+            var oldest = self.virtual_doc_order[0]
+            var shifted = List[String](capacity=len(self.virtual_doc_order) - 1)
+            for i in range(1, len(self.virtual_doc_order)):
+                shifted.append(self.virtual_doc_order[i])
+            self.virtual_doc_order = shifted^
+            if oldest in self.virtual_docs:
+                try:
+                    _ = self.virtual_docs.pop(oldest)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("virtual_docs.evict"),
+                        oldest,
+                        String(err),
+                    )
+        self.virtual_docs[vuri] = content
+        self.virtual_doc_order.append(vuri)
 
     def _drain_async_diag_results(mut self):
         if case .some(wp) = self._diag_worker_ptr:
@@ -4177,27 +4221,28 @@ struct LspServerV4(Deinitable, not Movable):
             )
             return
         var p = params_opt.value().copy()
-        if p.uri not in self.docs:
+        var resolved_opt = self._resolve_doc_uri(p.uri)
+        if not resolved_opt:
             return
+        var doc_uri = resolved_opt.value()
         var tracked = _apply_content_changes_tracked(
-            self.docs[p.uri].text, self.docs[p.uri].line_index, p.changes
+            self.docs[doc_uri].text, self.docs[doc_uri].line_index, p.changes
         )
         var updated = tracked[0]
         var ver_i64 = p.version.or_else(Int64(0))
-        var body_only = self.docs[p.uri].refresh_text_tracked(
+        var body_only = self.docs[doc_uri].refresh_text_tracked(
             updated, p.version, tracked[1], tracked[2], tracked[3], tracked[4]
         )
-        var fid = self.docs[p.uri].file_id
-        # Enqueue immediately so `_AsyncDiagWorker` runs in parallel with
-        # main-thread `rctx.update_overlay` and `scheduler.publish_snapshot`.
-        self._enqueue_or_run_diagnostics(p.uri, force_full=False, outgoing=outgoing)
+        var fid = self.docs[doc_uri].file_id
         _ = self.rctx.update_overlay(fid, updated)
         if body_only:
             self.comp_cache.invalidate_imported_for_file(fid)
         else:
             self.comp_cache.clear_imported_members()
-        _ = self.scheduler.publish_snapshot(p.uri, fid, ver_i64, updated)
-        _ = self.scheduler.schedule_diag_debounce(p.uri, ver_i64)
+        _ = self.scheduler.publish_snapshot(doc_uri, fid, ver_i64, updated)
+        self._enqueue_or_run_diagnostics(doc_uri, force_full=False, outgoing=outgoing)
+        if self._diag_worker_ptr:
+            _ = self.scheduler.schedule_diag_debounce(doc_uri, ver_i64)
 
     def _handle_did_save(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4206,17 +4251,26 @@ struct LspServerV4(Deinitable, not Movable):
         if not params_opt:
             return
         var p = params_opt.value().copy()
-        if p.uri in self.docs:
-            if case .some(txt) = p.text:
-                var ver = self.docs[p.uri].version
-                _ = self.docs[p.uri].refresh_text_tracked(
-                    txt, ver, False, 0, 0, String("")
-                )
-                var fid = self.docs[p.uri].file_id
-                _ = self.rctx.update_overlay(fid, txt)
-                _ = self.scheduler.publish_snapshot(p.uri, fid, Int64(0), txt)
+        var resolved_opt = self._resolve_doc_uri(p.uri)
+        if not resolved_opt:
+            return
+        var doc_uri = resolved_opt.value()
+        var has_text = False
+        if case .some(txt) = p.text:
+            has_text = True
+            var ver = self.docs[doc_uri].version
+            _ = self.docs[doc_uri].refresh_text_tracked(
+                txt, ver, False, 0, 0, String("")
+            )
+            var fid = self.docs[doc_uri].file_id
+            _ = self.rctx.update_overlay(fid, txt)
+            _ = self.scheduler.publish_snapshot(
+                doc_uri, fid, ver.or_else(Int64(0)), txt
+            )
             self.comp_cache.clear_imported_members()
-            self._enqueue_or_run_diagnostics(p.uri, force_full=False, outgoing=outgoing)
+        self._enqueue_or_run_diagnostics(
+            doc_uri, force_full=has_text, outgoing=outgoing
+        )
 
     def _handle_did_close(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4224,9 +4278,14 @@ struct LspServerV4(Deinitable, not Movable):
         var uri_opt = decode_did_close_uri(msg.doc, msg.params_node)
         if not uri_opt:
             return
-        var uri = uri_opt.value()
+        var raw_uri = uri_opt.value()
+        var uri = raw_uri
+        if case .some(resolved) = self._resolve_doc_uri(raw_uri):
+            uri = resolved
+        var closed_fid = Optional[FileId](None)
         if uri in self.docs:
             var cfid = self.docs[uri].file_id
+            closed_fid = Optional(cfid)
             _ = self.docs.pop(uri)
             self.rctx.state.vfs.close_overlay(cfid)
         var kept = List[String](capacity=len(self.doc_order))
@@ -4234,8 +4293,11 @@ struct LspServerV4(Deinitable, not Movable):
             if self.doc_order[i] != uri:
                 kept.append(self.doc_order[i])
         self.doc_order = kept^
+        if self.last_completion_uri == uri or self.last_completion_uri == raw_uri:
+            self.last_completion_uri = String("")
         self.sem_cache.remove_uri(uri)
-        self.comp_cache.clear_imported_members()
+        if case .some(cfid) = closed_fid:
+            self.comp_cache.invalidate_imported_for_file(cfid, include_owner=True)
         self.scheduler.remove_snapshot(uri)
         self.rctx.db.diagnostics.records.clear()
         var empty_pub = encode_publish_diagnostics(
@@ -4251,20 +4313,57 @@ struct LspServerV4(Deinitable, not Movable):
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
         var events = decode_watched_file_events(msg.doc, msg.params_node)
-        if len(events) > 0:
-            self.comp_cache.clear_imported_members()
-            self._sync_sessions.clear_all()
-            if case .some(wp) = self._diag_worker_ptr:
-                wp[].invalidate_all()
+        if len(events) == 0:
+            return
+        var any_structural = False
         for i in range(len(events)):
-            if events[i].uri in self.docs:
-                self._enqueue_or_run_diagnostics(
-                    events[i].uri, force_full=True, outgoing=outgoing
-                )
+            if (
+                events[i].change_type == LSP_WATCH_CREATED
+                or events[i].change_type == LSP_WATCH_DELETED
+            ):
+                any_structural = True
+                break
+        if any_structural:
+            self.comp_cache.clear_imported_members()
+        self._sync_sessions.clear_all()
+        if case .some(wp) = self._diag_worker_ptr:
+            wp[].invalidate_all()
+        for i in range(len(events)):
+            var ev = events[i].copy()
+            var resolved_opt = self._resolve_doc_uri(ev.uri)
+            if ev.change_type == LSP_WATCH_DELETED:
+                if case .some(doc_uri) = resolved_opt:
+                    var wfid = self.docs[doc_uri].file_id
+                    if not any_structural:
+                        self.comp_cache.invalidate_imported_for_file(
+                            wfid, include_owner=True
+                        )
+                    self._enqueue_or_run_diagnostics(
+                        doc_uri, force_full=True, outgoing=outgoing
+                    )
+                else:
+                    var wpath = self._uri_to_path(ev.uri)
+                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
+                        if not any_structural:
+                            self.comp_cache.invalidate_imported_for_file(
+                                wfid, include_owner=True
+                            )
+                        self.rctx.state.vfs.invalidate(wfid)
+                        _ = self.rctx.state.vfs.reload_from_disk(wfid)
             else:
-                var wpath = self._uri_to_path(events[i].uri)
-                if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
-                    _ = self.rctx.state.vfs.reload_from_disk(wfid)
+                if case .some(doc_uri) = resolved_opt:
+                    var wfid = self.docs[doc_uri].file_id
+                    if not any_structural:
+                        self.comp_cache.invalidate_imported_for_file(wfid)
+                    self._enqueue_or_run_diagnostics(
+                        doc_uri, force_full=True, outgoing=outgoing
+                    )
+                else:
+                    var wpath = self._uri_to_path(ev.uri)
+                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
+                        if not any_structural:
+                            self.comp_cache.invalidate_imported_for_file(wfid)
+                        _ = self.rctx.state.vfs.reload_from_disk(wfid)
 
     def _handle_cancel(mut self, msg: DecodedRpcMessage):
         var cid = decode_cancel_id(msg.doc, msg.params_node)
@@ -4290,11 +4389,19 @@ struct LspServerV4(Deinitable, not Movable):
             self._handle_did_save(msg, outgoing)
         elif msg.method == "textDocument/didClose":
             self._handle_did_close(msg, outgoing)
+        elif (
+            msg.method == "notebookDocument/didOpen"
+            or msg.method == "notebookDocument/didChange"
+            or msg.method == "notebookDocument/didSave"
+            or msg.method == "notebookDocument/didClose"
+        ):
+            # Acknowledged cleanly without error spam; full notebook cell translation is deferred.
+            return
         elif msg.method == "workspace/didChangeWatchedFiles":
             self._handle_watched_files(msg, outgoing)
         elif msg.method == "workspace/didChangeConfiguration":
+            # Decode settings node; unrecognized/empty keys are ignored without wiping caches.
             _ = decode_did_change_configuration(msg.doc, msg.params_node)
-            self.comp_cache.clear_imported_members()
 
     def _dispatch_request_inner(
         mut self,
@@ -4323,7 +4430,9 @@ struct LspServerV4(Deinitable, not Movable):
                 encode_response_result(
                     msg.id,
                     encode_initialize_result(
-                        "mojo-lsp-server", String(MO_LSP_V4_VERSION)
+                        "mojo-lsp-server",
+                        String(MO_LSP_V4_VERSION),
+                        include_extended_caps=self.extended_capabilities,
                     ),
                 )
             )
@@ -4369,11 +4478,12 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var huri = p[0]
+            var huri_opt = self._resolve_doc_uri(p[0])
             var hpos = p[1]
-            if huri not in self.docs:
+            if not huri_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
+            var huri = huri_opt.value()
             ref doc = self.docs[huri]
             var hov = compute_hover_l1_snap(
                 huri,
@@ -4407,11 +4517,12 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var duri = p[0]
+            var duri_opt = self._resolve_doc_uri(p[0])
             var dpos = p[1]
-            if duri not in self.docs:
+            if not duri_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
+            var duri = duri_opt.value()
             ref doc = self.docs[duri]
             var def_opt = compute_definition_l1_snap(
                 duri,
@@ -4430,7 +4541,7 @@ struct LspServerV4(Deinitable, not Movable):
                 if dt.is_mojoc:
                     if case .some(vuri) = dt.virtual_uri:
                         if case .some(stub) = dt.synthesized_stub:
-                            self.virtual_docs[vuri] = stub
+                            self._store_virtual_doc(vuri, stub)
                 outgoing.append(
                     encode_response_result(msg.id, encode_definition(dt))
                 )
@@ -4450,11 +4561,12 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var duri = p[0]
+            var duri_opt = self._resolve_doc_uri(p[0])
             var dpos = p[1]
-            if duri not in self.docs:
+            if not duri_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
+            var duri = duri_opt.value()
             var ws_files = self._collect_workspace_file_docs()
             ref doc = self.docs[duri]
             var snap_opt: Optional[LspSemanticSnapshot] = (
@@ -4462,7 +4574,7 @@ struct LspServerV4(Deinitable, not Movable):
                 if doc.sem_snapshot.valid
                 else None
             )
-            var extra_locals = _snapshot_extra_locals(doc.sem_snapshot)
+            var extra_locals = doc.cached_extra_locals.copy()
             var def_opt = compute_type_definition_with_ctx(
                 doc.text,
                 doc.line_index,
@@ -4481,7 +4593,7 @@ struct LspServerV4(Deinitable, not Movable):
                 if dt.is_mojoc:
                     if case .some(vuri) = dt.virtual_uri:
                         if case .some(stub) = dt.synthesized_stub:
-                            self.virtual_docs[vuri] = stub
+                            self._store_virtual_doc(vuri, stub)
                 outgoing.append(
                     encode_response_result(msg.id, encode_definition(dt))
                 )
@@ -4501,11 +4613,12 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var duri = p[0]
+            var duri_opt = self._resolve_doc_uri(p[0])
             var dpos = p[1]
-            if duri not in self.docs:
+            if not duri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
+            var duri = duri_opt.value()
             var ws_files = self._collect_workspace_file_docs()
             ref doc = self.docs[duri]
             var snap_opt: Optional[LspSemanticSnapshot] = (
@@ -4532,7 +4645,7 @@ struct LspServerV4(Deinitable, not Movable):
                 if impls[ii].is_mojoc:
                     if case .some(vuri) = impls[ii].virtual_uri:
                         if case .some(stub) = impls[ii].synthesized_stub:
-                            self.virtual_docs[vuri] = stub
+                            self._store_virtual_doc(vuri, stub)
                 w.write_raw(encode_definition(impls[ii]))
             w.write_raw_lit("]")
             outgoing.append(encode_response_result(msg.id, w^.take()))
@@ -4572,10 +4685,11 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 )
                 return
-            var uri = uri_opt.value()
-            if uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(uri_opt.value())
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
+            var uri = resolved_opt.value()
             ref doc = self.docs[uri]
             var syms = compute_document_symbols(
                 doc.tree, doc.item_tree, doc.interner, doc.text, doc.line_index
@@ -4610,10 +4724,11 @@ struct LspServerV4(Deinitable, not Movable):
             if not uri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var uri = uri_opt.value()
-            if uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(uri_opt.value())
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
+            var uri = resolved_opt.value()
             ref doc = self.docs[uri]
             var folds = compute_folding_ranges(
                 doc.tree, doc.text, doc.line_index
@@ -4629,10 +4744,11 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var sp = sp_opt.value().copy()
-            var suri = sp[0]
-            if suri not in self.docs:
+            var suri_opt = self._resolve_doc_uri(sp[0])
+            if not suri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
+            var suri = suri_opt.value()
             ref doc = self.docs[suri]
             var chains = compute_selection_ranges(
                 doc.tree, doc.text, doc.line_index, sp[1]
@@ -4649,12 +4765,13 @@ struct LspServerV4(Deinitable, not Movable):
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
-            var uri = uri_opt.value()
-            if uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(uri_opt.value())
+            if not resolved_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
+            var uri = resolved_opt.value()
             ref doc = self.docs[uri]
             var st = self.sem_cache.compute_full(
                 uri, doc.tree, doc.text, doc.line_index
@@ -4674,14 +4791,16 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var dp = dp_opt.value().copy()
-            if dp.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(dp.uri)
+            if not resolved_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
-            ref doc = self.docs[dp.uri]
+            var doc_uri = resolved_opt.value()
+            ref doc = self.docs[doc_uri]
             var dres = self.sem_cache.compute_delta(
-                dp.uri, dp.previous_result_id, doc.tree, doc.text, doc.line_index
+                doc_uri, dp.previous_result_id, doc.tree, doc.text, doc.line_index
             )
             if dres[0]:
                 outgoing.append(
@@ -4707,12 +4826,14 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var rp = rp_opt.value().copy()
-            if rp.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(rp.uri)
+            if not resolved_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
-            ref doc = self.docs[rp.uri]
+            var doc_uri = resolved_opt.value()
+            ref doc = self.docs[doc_uri]
             var st = self.sem_cache.compute_range(
                 doc.tree, doc.text, doc.line_index, rp.range
             )
@@ -4735,7 +4856,8 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var dp = dp_opt.value().copy()
-            if dp.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(dp.uri)
+            if not resolved_opt:
                 outgoing.append(
                     encode_response_result(
                         msg.id,
@@ -4745,11 +4867,12 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 )
                 return
-            var wait_gen = self.docs[dp.uri].diag_gen
+            var doc_uri = resolved_opt.value()
+            var wait_gen = self.docs[doc_uri].diag_gen
             if case .some(wp) = self._diag_worker_ptr:
-                wp[].wait_uri_gen(dp.uri, wait_gen)
+                wp[].wait_uri_gen(doc_uri, wait_gen)
                 self._drain_async_diag_results()
-            if dp.uri not in self.docs:
+            if doc_uri not in self.docs:
                 outgoing.append(
                     encode_response_result(
                         msg.id,
@@ -4759,7 +4882,7 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 )
                 return
-            ref doc = self.docs[dp.uri]
+            ref doc = self.docs[doc_uri]
             var rid = doc.last_diag_result.result_id
             if (
                 dp.previous_result_id
@@ -4790,9 +4913,10 @@ struct LspServerV4(Deinitable, not Movable):
             )
             var prev_map = Dict[String, String]()
             for i in range(len(wp.previous_result_ids)):
-                prev_map[wp.previous_result_ids[i].uri] = (
-                    wp.previous_result_ids[i].value
-                )
+                var prev_uri = wp.previous_result_ids[i].uri
+                if case .some(ru) = self._resolve_doc_uri(prev_uri):
+                    prev_uri = ru
+                prev_map[prev_uri] = wp.previous_result_ids[i].value
             var reports = List[WorkspaceDocumentDiagnosticReport]()
             for i in range(len(self.doc_order)):
                 var u = self.doc_order[i]
@@ -4825,15 +4949,17 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var cp = cp_opt.value().copy()
-            if cp.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(cp.uri)
+            if not resolved_opt:
                 outgoing.append(
                     encode_response_result(
                         msg.id, String('{"isIncomplete":false,"items":[]}')
                     )
                 )
                 return
-            self.last_completion_uri = cp.uri.copy()
-            ref doc = self.docs[cp.uri]
+            var doc_uri = resolved_opt.value()
+            self.last_completion_uri = doc_uri.copy()
+            ref doc = self.docs[doc_uri]
             var hooks = self._completion_hooks(doc)
             # Keep `vfs=None`: `VfsStore` is non-`Copyable` (`MutPointer[_VfsState]`);
             # `_complete_vfs_modules` uses `OsFileSystem` fallback when `vfs` is `None`.
@@ -4852,6 +4978,8 @@ struct LspServerV4(Deinitable, not Movable):
                 self.base_image,
                 None,
                 hooks,
+                doc_uri=doc_uri,
+                doc_version=doc.version,
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_completion_list(clist))
@@ -4872,8 +5000,44 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var item = item_opt.value().copy()
-            if self.last_completion_uri in self.docs:
-                ref doc = self.docs[self.last_completion_uri]
+            var data_src = String("")
+            var has_data_uri = False
+            var data_uri = String("")
+            var data_ver = Optional[Int64](None)
+            if item.data_json.byte_length() > 0:
+                var dparsed = JsonDoc.parse(item.data_json)
+                if dparsed.ok:
+                    data_src = dparsed.doc.obj_get_string(
+                        dparsed.doc.root, "src"
+                    ).or_else(String(""))
+                    if case .some(uri_node) = dparsed.doc.obj_get(
+                        dparsed.doc.root, "uri"
+                    ):
+                        has_data_uri = True
+                        data_uri = dparsed.doc.as_string(uri_node).or_else(
+                            String("")
+                        )
+                    data_ver = dparsed.doc.obj_get_int(dparsed.doc.root, "ver")
+            var target_uri = String("")
+            if has_data_uri:
+                if data_uri.byte_length() > 0:
+                    var r_opt = self._resolve_doc_uri(data_uri)
+                    if case .some(ru) = r_opt:
+                        target_uri = ru
+            elif self.last_completion_uri.byte_length() > 0:
+                var r_opt = self._resolve_doc_uri(self.last_completion_uri)
+                if case .some(ru) = r_opt:
+                    target_uri = ru
+            if target_uri.byte_length() > 0:
+                ref doc = self.docs[target_uri]
+                if case .some(exp_ver) = data_ver:
+                    if not doc.version or doc.version.value() != exp_ver:
+                        outgoing.append(
+                            encode_response_result(
+                                msg.id, encode_completion_item(item)
+                            )
+                        )
+                        return
                 var resolved = resolve_completion_item(
                     item,
                     doc.text,
@@ -4887,24 +5051,20 @@ struct LspServerV4(Deinitable, not Movable):
                         msg.id, encode_completion_item(resolved)
                     )
                 )
-            else:
-                var empty_tree = parse_source(String(""), PARSE_FULL)
-                var empty_int = StringInterner()
-                var empty_items = extract_item_tree_from_tree(
-                    FileId(UInt32(0)), empty_tree, empty_int
-                )
-                var resolved = resolve_completion_item(
-                    item,
-                    String(""),
-                    empty_tree,
-                    empty_items,
-                    empty_int,
-                    self.base_image,
+            elif (
+                data_src == "base" or data_src == "field" or data_src == "mod"
+            ):
+                var resolved = resolve_completion_item_base_only(
+                    item, self.base_image
                 )
                 outgoing.append(
                     encode_response_result(
                         msg.id, encode_completion_item(resolved)
                     )
+                )
+            else:
+                outgoing.append(
+                    encode_response_result(msg.id, encode_completion_item(item))
                 )
             return
 
@@ -4920,10 +5080,12 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            if p[0] not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(p[0])
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
-            ref doc = self.docs[p[0]]
+            var doc_uri = resolved_opt.value()
+            ref doc = self.docs[doc_uri]
             var extra_locals = doc.cached_extra_locals.copy()
             var sh_opt = compute_signature_help_with_ctx_snap(
                 doc.text,
@@ -4953,16 +5115,18 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var p = ih_opt.value().copy()
-            if p[0] not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(p[0])
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            ref doc = self.docs[p[0]]
+            var doc_uri = resolved_opt.value()
+            ref doc = self.docs[doc_uri]
             var snap_opt: Optional[LspSemanticSnapshot] = (
                 Optional(doc.sem_snapshot.copy())
                 if doc.sem_snapshot.valid
                 else None
             )
-            var extra_locals = _snapshot_extra_locals(doc.sem_snapshot)
+            var extra_locals = doc.cached_extra_locals.copy()
             var hints = compute_inlay_hints(
                 doc.text,
                 doc.line_index,
@@ -4991,19 +5155,21 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var rp = rp_opt.value().copy()
-            if rp.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(rp.uri)
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
+            var doc_uri = resolved_opt.value()
             var ws_files = self._collect_workspace_file_docs()
             var mentions = build_mention_index_snapshot(ws_files)
-            ref doc = self.docs[rp.uri]
+            ref doc = self.docs[doc_uri]
             var snap_opt: Optional[LspSemanticSnapshot] = (
                 Optional(doc.sem_snapshot.copy())
                 if doc.sem_snapshot.valid
                 else None
             )
             var locs = compute_workspace_references_with_ctx(
-                rp.uri,
+                doc_uri,
                 doc.text,
                 doc.line_index,
                 rp.position,
@@ -5026,10 +5192,12 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var p = td.value().copy()
-            if p[0] not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(p[0])
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            ref doc = self.docs[p[0]]
+            var doc_uri = resolved_opt.value()
+            ref doc = self.docs[doc_uri]
             var hls = compute_document_highlight(
                 doc.text,
                 doc.line_index,
@@ -5049,18 +5217,28 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var p = td.value().copy()
-            if p[0] not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(p[0])
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
-            ref doc = self.docs[p[0]]
-            var pr_opt = prepare_rename(
+            var doc_uri = resolved_opt.value()
+            ref doc = self.docs[doc_uri]
+            var snap_opt: Optional[LspSemanticSnapshot] = (
+                Optional(doc.sem_snapshot.copy())
+                if doc.sem_snapshot.valid
+                else None
+            )
+            var pr_opt = prepare_rename_with_ctx(
                 doc.text,
                 doc.line_index,
                 p[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
+                self.rctx,
+                doc.module_name,
                 self.base_image,
+                snap_opt,
             )
             if case .some(pr) = pr_opt:
                 outgoing.append(
@@ -5080,19 +5258,21 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var rn = rn_opt.value().copy()
-            if rn.uri not in self.docs:
+            var resolved_opt = self._resolve_doc_uri(rn.uri)
+            if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
+            var doc_uri = resolved_opt.value()
             var ws_files = self._collect_workspace_file_docs()
             var mentions = build_mention_index_snapshot(ws_files)
-            ref doc = self.docs[rn.uri]
+            ref doc = self.docs[doc_uri]
             var snap_opt: Optional[LspSemanticSnapshot] = (
                 Optional(doc.sem_snapshot.copy())
                 if doc.sem_snapshot.valid
                 else None
             )
             var rres = compute_rename_with_ctx(
-                rn.uri,
+                doc_uri,
                 doc.text,
                 doc.line_index,
                 rn.position,
@@ -5250,6 +5430,7 @@ struct LspServerV4(Deinitable, not Movable):
                         String("internal error: ", emsg),
                     )
                 )
+        self.rctx.set_cancel_token(CancelToken.none())
         _ = self.scheduler.finish_request(id_key)
         return outgoing^
 
@@ -5415,7 +5596,7 @@ struct LspServerV4(Deinitable, not Movable):
 
 
 def run_lsp_v4_cli() -> Int:
-    """Entrypoint helper for `cmd/mo_lsp_v4_cli.mojo`."""
+    """Entrypoint helper for `cmd/mo_lsp_cli.mojo`."""
     var raw_args = argv()
     var args = List[String]()
     for i in range(1, len(raw_args)):
@@ -5429,7 +5610,7 @@ def run_lsp_v4_cli() -> Int:
         print(lsp_v4_usage_text(), end="", flush=True)
         return 0
     if parsed.config.show_version:
-        print("mo-lsp-v4", MO_LSP_V4_VERSION, flush=True)
+        print("mo-lsp", MO_LSP_V4_VERSION, flush=True)
         return 0
 
     var cfg = parsed.config.copy()

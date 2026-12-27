@@ -1,5 +1,7 @@
 # `mo-lsp` v4: S6 CoreIR Interpreter, Purity Audit & 0-FP Corpora (+ S7 `lifetimes` Foundation)
 
+> **Historical Milestone Snapshot (S6, 2026-12-23):** Point-in-time snapshot. `bin/mo-check-v4` has since been promoted to `bin/mo-check`, legacy `src/mo_check/` has been deleted, and the `lower.mojo` body-op fidelity gap below was superseded by S7 (`148,023` ops lowered) and M6a (`13b9a7c`). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 - **Date**: 2026-12-23
 - **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`)
 - **Build**: `-O2 --Werror`, **0 warnings**, **0 crashes** across all corpora and self-host (`src/mo_check`, `src/mo_v4`)
@@ -8,7 +10,7 @@
 ## Modules Landed
 - `mo_v4.interp` (`value`, `memory`, `eval`, `builtins`, `symbolic`, `ffi`, `queries`, `instantiate`, `__init__`):
   - Single CoreIR interpreter operating over `CoreIrSource` (`BaseImageIrView` and `CoreModuleIrView`) with **0** `mojo_source`/`mojoc_bytecode` branches outside `mojoc_base/` and **0** hardcoded stdlib method tables.
-  - Evaluates `3,113` real `std.mojoc` `value_expr` declarations to `KNOWN`; body-backed `std.mojoc` helpers cleanly return `INDETERMINATE(UNSUPPORTED_OP)` pending `lower.mojo` body-op fidelity.
+  - Evaluates `3,113` real `std.mojoc` `value_expr` declarations to `KNOWN`; at this S6 snapshot, body-backed `std.mojoc` helpers returned `INDETERMINATE(UNSUPPORTED_OP)` *(superseded in S7 and M6a `13b9a7c` `lower.mojo` body-op lowering)*.
   - `ComptimeFFIPolicy.DISABLED_CLI` default unless `--allow-comptime-ffi` is passed (`CheckerConfig.to_interp_config`).
   - Tests: `test_interp_core` (6/6), `test_interp_builtins` (7/7), `test_instantiate` (5/5).
 - `mo_v4.lifetimes` (foundation, ready for Wave 7 wiring into `engine`/`lsp`):

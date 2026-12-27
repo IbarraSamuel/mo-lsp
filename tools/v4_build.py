@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build driver for `bin/mo-check-v4` and `bin/mo-lsp-v4`."""
+"""Build driver for `bin/mo-check` and `bin/mo-lsp`."""
 
 from __future__ import annotations
 
@@ -61,6 +61,8 @@ def build_target(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_bin = out_dir / target_name
     tmp_bin = out_dir / f".{target_name}.tmp.{os.getpid()}"
+    opt_file = out_dir / f".{target_name}.opt"
+    tmp_opt = out_dir / f".{target_name}.opt.tmp.{os.getpid()}"
 
     with open_compile_lock() as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -91,10 +93,14 @@ def build_target(
                 print(f"error: warnings during build of {target_name}", file=sys.stderr)
                 return 1
             os.chmod(tmp_bin, 0o755)
+            tmp_opt.write_text(f"-O{opt_level}\n", encoding="utf-8")
             os.replace(tmp_bin, out_bin)
+            os.replace(tmp_opt, opt_file)
         finally:
             if tmp_bin.exists():
                 tmp_bin.unlink()
+            if tmp_opt.exists():
+                tmp_opt.unlink()
 
     print(f"Built {out_bin} (-O{opt_level})")
     return 0
@@ -102,7 +108,7 @@ def build_target(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build mo-lsp v4 binaries")
-    parser.add_argument("--lsp", action="store_true", help="Build bin/mo-lsp-v4")
+    parser.add_argument("--lsp", action="store_true", help="Build bin/mo-lsp")
     parser.add_argument("--all", action="store_true", help="Build both CLI and LSP")
     parser.add_argument("--release", action="store_true", help="Use -O3 instead of -O2")
     parser.add_argument("--force", action="store_true")
@@ -115,13 +121,13 @@ def main() -> int:
     targets: list[tuple[str, str]] = []
     if args.all:
         targets = [
-            ("mo-check-v4", "cmd/mo_check_v4_cli.mojo"),
-            ("mo-lsp-v4", "cmd/mo_lsp_v4_cli.mojo"),
+            ("mo-check", "cmd/mo_check_cli.mojo"),
+            ("mo-lsp", "cmd/mo_lsp_cli.mojo"),
         ]
     elif args.lsp:
-        targets = [("mo-lsp-v4", "cmd/mo_lsp_v4_cli.mojo")]
+        targets = [("mo-lsp", "cmd/mo_lsp_cli.mojo")]
     else:
-        targets = [("mo-check-v4", "cmd/mo_check_v4_cli.mojo")]
+        targets = [("mo-check", "cmd/mo_check_cli.mojo")]
 
     for name, entry in targets:
         rc = build_target(repo_root, name, entry, opt_level, args.force, args.force_layers)

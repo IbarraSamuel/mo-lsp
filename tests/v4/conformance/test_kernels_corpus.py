@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full-corpus conformance & error-clustering runner for `bin/mo-check-v4`.
+"""Full-corpus conformance & error-clustering runner for `bin/mo-check`.
 
 Runs all 6 corpora using `MO_V4_MODULAR_DIR` and `MO_V4_DEPS_DIR` (falling back
 to `/home/antigravity/deps/modular` and `/home/antigravity/deps`):
@@ -35,7 +35,7 @@ from typing import Any
 DEFAULT_MODULAR_DIR = "/home/antigravity/deps/modular"
 DEFAULT_DEPS_DIR = "/home/antigravity/deps"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-DEFAULT_BIN = REPO_ROOT / "bin" / "mo-check-v4"
+DEFAULT_BIN = REPO_ROOT / "bin" / "mo-check"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -391,8 +391,8 @@ def print_report(results: list[dict[str, Any]], top_n: int, mod_dir: pathlib.Pat
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run mo-check-v4 across all 6 Mojo corpora")
-    parser.add_argument("--bin", type=pathlib.Path, default=DEFAULT_BIN, help="Path to mo-check-v4")
+    parser = argparse.ArgumentParser(description="Run mo-check across all 6 Mojo corpora")
+    parser.add_argument("--bin", type=pathlib.Path, default=DEFAULT_BIN, help="Path to mo-check")
     parser.add_argument(
         "--corpora",
         type=str,
@@ -401,7 +401,7 @@ def main() -> int:
     )
     parser.add_argument("--top", type=int, default=15, help="Top error clusters per corpus")
     parser.add_argument("--raw-top", type=int, default=15, help="Top raw messages / attrs per corpus")
-    parser.add_argument("-j", "--jobs", type=int, default=None, help="Pass -j N to mo-check-v4")
+    parser.add_argument("-j", "--jobs", type=int, default=None, help="Pass -j N to mo-check")
     parser.add_argument(
         "--with-sibling-deps",
         action="store_true",
@@ -418,7 +418,7 @@ def main() -> int:
         "--extra-arg",
         action="append",
         default=[],
-        help="Additional raw CLI flag passed to mo-check-v4 (repeatable)",
+        help="Additional raw CLI flag passed to mo-check (repeatable)",
     )
     parser.add_argument("--timeout", type=float, default=300.0, help="Per-corpus timeout in seconds")
     parser.add_argument("--json-out", type=pathlib.Path, default=None, help="Write JSON report here")

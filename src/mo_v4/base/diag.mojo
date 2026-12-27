@@ -633,6 +633,7 @@ struct DiagnosticEngine(Copyable, Movable):
         exit_code: Int,
         tool: String = "mo-check",
         max_notes_per_diagnostic: Int = 10,
+        files_checked: Int = -1,
     ) -> String:
         """Render deterministic JSON Schema v1 output matching `README.md`."""
         var indices = self.ordered_deduplicated_indices()
@@ -655,8 +656,10 @@ struct DiagnosticEngine(Copyable, Movable):
             errors,
             ',"warnings":',
             warnings,
-            '},"diagnostics":[',
         )
+        if files_checked >= 0:
+            out.write(',"files":', files_checked)
+        out.write('},"diagnostics":[')
         for i in range(len(indices)):
             if i > 0:
                 out.write(",")

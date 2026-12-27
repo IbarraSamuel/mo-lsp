@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end LSP semantic parity & burst-latency suite against `bin/mo-lsp-v4`."""
+"""End-to-end LSP semantic parity & burst-latency suite against `bin/mo-lsp`."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def test_workspace_parity() -> None:
     ov_txt = ov_p.read_text(encoding="utf-8")
     init_txt = init_p.read_text(encoding="utf-8")
 
-    client = LspClient("mo-lsp-v4", [str(DEFAULT_V4_BIN), "-I", str(ws)], os.environ.copy(), ws)
+    client = LspClient("mo-lsp", [str(DEFAULT_V4_BIN), "-I", str(ws)], os.environ.copy(), ws)
     try:
         init = client.initialize(ws.as_uri(), timeout=25.0)
         _assert("error" not in init and "_error" not in init, f"init failed: {init}")
@@ -401,15 +401,24 @@ def test_diff_harness() -> None:
 
 
 def test_live_burst_latency() -> None:
-    target = REPO_ROOT / "src" / "mo_check" / "sema" / "infer_stmt.mojo"
-    if not target.is_file():
-        target = REPO_ROOT / "src" / "mo_v4" / "sema_expr" / "check_body.mojo"
+    target = REPO_ROOT / "src" / "mo_v4" / "sema_expr" / "check_body.mojo"
     text = target.read_text(encoding="utf-8")
     uri = target.as_uri()
     # Pick a line near the middle with code
     lines = text.splitlines()
     mid = min(len(lines) - 2, max(10, len(lines) // 3))
-    client = LspClient("mo-lsp-v4", [str(DEFAULT_V4_BIN), "-I", str(REPO_ROOT / "src")], os.environ.copy(), REPO_ROOT)
+    client = LspClient(
+        "mo-lsp",
+        [
+            str(DEFAULT_V4_BIN),
+            "-I",
+            str(REPO_ROOT / "src"),
+            "-I",
+            str(REPO_ROOT / "third_party" / "perno"),
+        ],
+        os.environ.copy(),
+        REPO_ROOT,
+    )
     try:
         client.initialize(REPO_ROOT.as_uri(), timeout=25.0)
         client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "mojo", "version": 1, "text": text}})
@@ -420,8 +429,18 @@ def test_live_burst_latency() -> None:
         lat_hov: list[float] = []
         lat_sh: list[float] = []
         lat_ih: list[float] = []
-        dot_line = 4510 if len(lines) > 4510 and "solver.eval_ctx." in lines[4510] else mid
-        dot_col = lines[dot_line].find("solver.eval_ctx.") + len("solver.eval_ctx.") if "solver.eval_ctx." in lines[dot_line] else 1
+        dot_needle = "rv = self.body.ir.get_op_result(op_id, 0)"
+        dot_matches = [i for i, ln in enumerate(lines) if dot_needle in ln]
+        _assert(
+            len(dot_matches) == 1,
+            f"expected unique match for {dot_needle!r} in {target.name}, got {dot_matches}",
+        )
+        dot_line = dot_matches[0]
+        _assert(dot_line > mid, f"expected dot_line ({dot_line}) > mid ({mid}) in {target.name}")
+        dot_prefix = "self.body.ir."
+        dot_pos = lines[dot_line].find(dot_prefix)
+        _assert(dot_pos >= 0, f"missing {dot_prefix!r} on line {dot_line + 1} of {target.name}")
+        dot_col = dot_pos + len(dot_prefix)
         for step in range(2, 22):
             if step % 3 == 0:
                 change = {"range": {"start": {"line": mid, "character": 0}, "end": {"line": mid, "character": 0}}, "text": "def _bad(((\n"}
@@ -474,8 +493,10 @@ def test_live_burst_latency() -> None:
             _assert("error" not in r4 and "_error" not in r4, f"inlayHint failed: {r4}")
 
         all_q = lat_comp + lat_dot + lat_sh + lat_ih
+        opt_file = DEFAULT_V4_BIN.parent / f".{DEFAULT_V4_BIN.name}.opt"
+        opt_label = (opt_file.read_text(encoding="utf-8", errors="replace").strip() or "unknown") if opt_file.is_file() else "unknown"
         print(
-            f"[PASS] test_live_burst_latency ({target.name}, {len(lines)} LOC, -O2): "
+            f"[PASS] test_live_burst_latency ({target.name}, {len(lines)} LOC, {opt_label}): "
             f"comp p50={_percentile(lat_comp, 50):.2f}ms p99={_percentile(lat_comp, 99):.2f}ms | "
             f"dot p50={_percentile(lat_dot, 50):.2f}ms p99={_percentile(lat_dot, 99):.2f}ms | "
             f"hov+edit p50={_percentile(lat_hov, 50):.2f}ms p99={_percentile(lat_hov, 99):.2f}ms | "
@@ -489,7 +510,7 @@ def test_live_burst_latency() -> None:
 
 def test_did_change_trivia_shift_parity() -> None:
     """Verify push + pull diagnostics match batch after trivia-only didChange shifts (F3)."""
-    checker_bin = REPO_ROOT / "bin" / "mo-check-v4"
+    checker_bin = REPO_ROOT / "bin" / "mo-check"
     _assert(checker_bin.is_file(), f"missing checker binary: {checker_bin}")
 
     def _batch_norm(path: Path) -> list[tuple[int, int, str, str]]:
@@ -559,7 +580,7 @@ def test_did_change_trivia_shift_parity() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
-        client = LspClient("mo-lsp-v4", [str(DEFAULT_V4_BIN)], os.environ.copy(), td_path)
+        client = LspClient("mo-lsp", [str(DEFAULT_V4_BIN)], os.environ.copy(), td_path)
         try:
             init = client.initialize(td_path.as_uri(), timeout=25.0)
             _assert("error" not in init and "_error" not in init, f"init failed: {init}")
@@ -612,7 +633,7 @@ def test_did_change_trivia_shift_parity() -> None:
 
 def test_did_change_horizontal_ws_parity() -> None:
     """Verify push + pull start/end UTF-16 ranges match batch after mid-line whitespace edits (F3-H)."""
-    checker_bin = REPO_ROOT / "bin" / "mo-check-v4"
+    checker_bin = REPO_ROOT / "bin" / "mo-check"
     _assert(checker_bin.is_file(), f"missing checker binary: {checker_bin}")
 
     def _byte_to_utf16_pos(raw: bytes, byte_off: int) -> tuple[int, int]:
@@ -722,7 +743,7 @@ def test_did_change_horizontal_ws_parity() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
-        client = LspClient("mo-lsp-v4", [str(DEFAULT_V4_BIN)], os.environ.copy(), td_path)
+        client = LspClient("mo-lsp", [str(DEFAULT_V4_BIN)], os.environ.copy(), td_path)
         try:
             init = client.initialize(td_path.as_uri(), timeout=25.0)
             _assert("error" not in init and "_error" not in init, f"init failed: {init}")

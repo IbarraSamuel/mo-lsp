@@ -1245,7 +1245,7 @@ struct _SemTokenHistory(Copyable, Movable):
 @inline(.never)
 def _log_syntax_warn(op: StaticString, detail: String):
     print(
-        "[mo-lsp-v4] level=warn method=syntax_features.",
+        "[mo-lsp] level=warn method=syntax_features.",
         op,
         " id=- detail=",
         detail,

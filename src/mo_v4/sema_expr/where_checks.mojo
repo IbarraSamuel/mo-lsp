@@ -3168,6 +3168,46 @@ def _wc_strip_self_dot(raw: String) -> String:
     return out^
 
 
+def _wc_expand_self_aliases(
+    raw: String, owner_alias_rhs: Dict[String, String]
+) -> String:
+    """Expand `Self.<alias>` references using enclosing struct alias RHS bindings (cycle-safe)."""
+    if len(owner_alias_rhs) == 0 or raw.byte_length() == 0:
+        return raw
+    var cur = raw
+    for _ in range(8):
+        var bs = cur.as_bytes()
+        var n = len(bs)
+        var out = String("")
+        var changed = False
+        var i = 0
+        while i < n:
+            if i + 5 <= n and StringSpan(unsafe_from_utf8=bs[i : i + 5]) == "Self.":
+                var prev_ok = i == 0 or not _wc_is_ident_byte(bs[i - 1])
+                if prev_ok:
+                    var j = i + 5
+                    while j < n and _wc_is_ident_byte(bs[j]):
+                        j += 1
+                    if j > i + 5:
+                        var mem = String(StringSpan(unsafe_from_utf8=bs[i + 5 : j]))
+                        if case .some(ref rhs) = owner_alias_rhs.find(mem):
+                            var r_clean = _wc_trim(rhs)
+                            if (
+                                r_clean.byte_length() > 0
+                                and r_clean != String("Self.", mem)
+                            ):
+                                out.write(r_clean)
+                                i = j
+                                changed = True
+                                continue
+            out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+            i += 1
+        cur = out^
+        if not changed:
+            break
+    return cur^
+
+
 def _wc_is_type_param_name(name: String, params: List[ParamSig], owner_params: List[ParamSig]) -> Bool:
     var nm = _wc_trim(name)
     if nm.startswith("Self."):
@@ -3596,6 +3636,7 @@ def check_decl_signature_deferral(
     scope: ModuleScope,
     line_index: FileLineIndex,
     mut body: TypedBody,
+    owner_alias_rhs: Dict[String, String] = Dict[String, String](),
 ) -> Bool:
     """Collect and discharge deferred body constraints across all signature positions of a `def` or `struct`."""
     var hdr_pair = _wc_find_child(arena, decl_handle, SyntaxKind.HEADER)
@@ -3633,7 +3674,11 @@ def check_decl_signature_deferral(
             base_assumps.append(ow_bare[oi].copy())
     for ohi in range(len(owner_header_wheres)):
         var oc = _wc_strip_star_pack_prefix(
-            _wc_strip_self_dot(_wc_trim(owner_header_wheres[ohi].text))
+            _wc_strip_self_dot(
+                _wc_expand_self_aliases(
+                    _wc_trim(owner_header_wheres[ohi].text), owner_alias_rhs
+                )
+            )
         )
         if oc.byte_length() > 0:
             base_assumps.append(parse_where_clause(oc))
@@ -3642,7 +3687,11 @@ def check_decl_signature_deferral(
     for wi in range(len(sig.where_clauses)):
         var raw_w = _wc_strip_star_pack_prefix(
             expand_bool_alias_in_prop(
-                _wc_strip_self_dot(_wc_trim(sig.where_clauses[wi].text)),
+                _wc_strip_self_dot(
+                    _wc_expand_self_aliases(
+                        _wc_trim(sig.where_clauses[wi].text), owner_alias_rhs
+                    )
+                ),
                 alias_params,
                 alias_rhs,
             )
@@ -3868,6 +3917,16 @@ def check_decl_signature_deferral(
 
     if len(dctx.constraints) == 0:
         return False
+
+    if len(owner_alias_rhs) > 0:
+        for dci in range(len(dctx.constraints)):
+            var expanded_p = _wc_strip_self_dot(
+                _wc_expand_self_aliases(
+                    dctx.constraints[dci].prop_text, owner_alias_rhs
+                )
+            )
+            if expanded_p != dctx.constraints[dci].prop_text:
+                dctx.constraints[dci].prop_text = expanded_p^
 
     var all_discharge_assumps = base_assumps.copy()
     for ti in range(len(trailing)):

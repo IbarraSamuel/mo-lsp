@@ -1,5 +1,7 @@
 # `mo-lsp` v4: S5 `MojoParser` Body Checking, Workspace Indices & L2 Semantic LSP
 
+> **Historical Milestone Snapshot (S5 / L2, 2026-12-23):** Point-in-time L2 milestone snapshot. Legacy `src/mo_check/` has since been deleted and the Wave 6 items queued below are complete. See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 - **Date**: 2026-12-23
 - **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`)
 - **Zero warnings (`--Werror -O2`), ZERO `mo_check` imports, ZERO actual `except: pass` handlers in `src/mo_v4/lsp/`**

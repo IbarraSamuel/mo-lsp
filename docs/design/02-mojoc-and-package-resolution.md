@@ -1,10 +1,12 @@
 # 02 — `.mojoc` Ingestion & Package/Symbol Resolution
 
-This document specifies **Phase 1 (Package Discovery & `.mojoc` Binary Decoding)** and the **Phase 2 (`PackageProvider` / `DeclMaterializer`) bridge** for `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_check/mojoc/` and `src/mo_check/loader/`. All IR IDs and declaration contracts follow [`01-architecture-and-ir.md`](01-architecture-and-ir.md) §2 & §7.
+> **v4 Package Mapping Note:** In `mo-lsp` v4 (sole `bin/mo-check` & `bin/mo-lsp`; legacy `src/mo_check/` removed), the modules specified here live in **`src/mo_v4/mojoc_base/`** (`mpkg.mojo`, `mlir_bytecode.mojo`, `lower.mojo`, `mmap.mojo`, `base_image.mojo`, `dump_golden.mojo`, and 6 `.td`-generated dialect decoders (9 generated files total under `generated/`) produced by `tools/gen_mojoc_decoders.py`) and **`src/mo_v4/resolve/`** (`module_loader.mojo`, `resolver.mojo`, `scope.mojo`) over `src/mo_v4/vfs/fs.mojo` and `src/mo_v4/query_db/engine.mojo`. Runtime `.mojoc` decoding feeds the mmap `MOV4BASE` `FrozenBaseImage` (`_BASE_IMAGE_SCHEMA_SALT = "mov4-base-v8"`, `SEC_DECL_META = 31`), replacing historical v3 `MojocSchemaProfile` heuristics and `materializer.mojo`.
+
+This document specifies **Phase 1 (Package Discovery & `.mojoc` Binary Decoding)** and the **Phase 2 (`PackageProvider` / `DeclMaterializer`) bridge** for `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_v4/mojoc_base/` and `src/mo_v4/resolve/`. All IR IDs and declaration contracts follow [`01-architecture-and-ir.md`](01-architecture-and-ir.md) §2 & (historical pre-v4 §7).
 
 ---
 
-## 1. `.mojoc` `MPKG` Container & `libzstd` Decompression (`src/mo_check/mojoc/mpkg.mojo`)
+## 1. `.mojoc` `MPKG` Container & `libzstd` Decompression (`src/mo_v4/mojoc_base/mpkg.mojo`)
 
 ### 1.1 `MPKG` V1 & V2 Binary Layout
 Matching `MojoPrecompiledFile.h:143-163` and `MojoPrecompiledFile.cpp:106-339` (all multi-byte integers little-endian; strings UTF-8 NUL-terminated):
@@ -27,17 +29,17 @@ Matching `MojoPrecompiledFile.h:143-163` and `MojoPrecompiledFile.cpp:106-339` (
   - Bypassed when `MOJO_NO_VALIDATE_MOJOPKG` is set or `--ignore-incompatible-precompiled-file-errors` is passed.
   - If `header.mlir_checksum == expected_mlir_checksum`, accept immediately even if `mojo_version` differs (e.g., shipped `1.3.0` `std.mojoc` is built with unstamped `.dev0` label `hdr=104` while user `mojo precompile` emits empty release label `""` `hdr=96`; both share `MOJOC_CHECKSUM_1_3_0_RELEASE = 2ef41474f5cd2051bb61ffdfd1c318f8b7b09938b4a1870a28352629b890ce9d`).
   - On mismatch, emit exact `MojoPrecompiledFile.cpp` version-skew diagnostics (comparing `newer`/`older`/same-version-different-bytecode/missing-version) and advise recreating with `mojo precompile`.
-  - Skewed `.mojoc` strict-reject and bypass-framing tests use a self-contained runtime-generated archive in `tests/integration/synthetic_mojoc.py` (never committed to git).
+  - Skewed `.mojoc` strict-reject and bypass-framing checks originated in the retired legacy v3 helper `synthetic_mojoc.py` (in v4, archive decoding and 17 negative corruption checks are covered by `tests/v4/unit/test_mojoc_lower.mojo` and `tests/v4/unit/test_base_image.mojo`).
 - **Exact Header/Decompression Error Prefixes**: `"invalid Mojo precompiled file '<id>': <invalid magic bytes | invalid header size | read past end of buffer | invalid version encoding | invalid checksum encoding>"`, and `"failed to decompress Mojo precompiled file '<id>': ..."`.
-- **`libzstd` FFI (`src/mo_check/mojoc/mpkg.mojo`)**:
+- **`libzstd` FFI (`src/mo_v4/mojoc_base/mpkg.mojo`)**:
   - `_open_zstd_handle()` probes `$CONDA_PREFIX/lib/libzstd.{dylib,so}` -> `/opt/homebrew/lib/libzstd.dylib` (macOS) -> bare `libzstd.{dylib,so.1,so}` via `OwnedDLHandle`.
   - Supports both single-shot `ZSTD_decompress` and streamed `_decompress_zstd_streamed` (`ZSTD_decompressStream`), keeping the source `payload` alive past FFI calls and confining `ImmUnsafeUntrackedOrigin` strictly to the `ZSTD_getErrorName` C `const char*` return boundary.
 
 ---
 
-## 2. MLIR `24.0.0git` Bytecode Reader & Dialect Decoders (`src/mo_check/mojoc/`)
+## 2. MLIR `24.0.0git` Bytecode Reader & Dialect Decoders (`src/mo_v4/mojoc_base/`)
 
-Implemented in `mlir_bytecode.mojo`, `dialects.mojo`, and `dialect_props.mojo`.
+Implemented in `src/mo_v4/mojoc_base/mlir_bytecode.mojo`, `lower.mojo`, and TableGen-generated `generated/*_decoder.mojo` / `generated/op_props.mojo` (via `tools/gen_mojoc_decoders.py`).
 
 ### 2.1 Stream Header & Primitive Wire Encodings
 - **Header**: `"ML\xefR"` (`0x4D 0x4C 0xEF 0x52`), `bytecode_version: PrefixVarInt` (`6`), `producer: cstr` (`"MLIR24.0.0git\0"`).
@@ -71,7 +73,7 @@ Wire sequence per op: `op_name_idx` -> `op_mask` -> `loc_idx` -> `[0x01 kHasAttr
 - **O(1) Lazy Skip**: All container ops, `lit.fn`, and `kgen.conformance` wrap their body in an isolated `Section(4: kIR)`. Reading header + properties extracts `DeclSignature`; recording `(op_offset, region_offset)` in `DeclEntry.bytecode_handle` and advancing by `sub_len` skips bodies in `O(1)`.
 
 ### 2.4 Dialect Bytecode Tag Tables & `MojocSchemaProfile` (Mojo `1.3.0`)
-Stable Mojo `1.3.0` shares the exact binary bytecode & ODS schema of `MojocSchemaProfile.v2026_12_10` (`LITOps.td` changed comments only, updating `MOJOC_CHECKSUM_1_3_0_RELEASE = 2ef41474...` with zero tag/property changes; `resolve_mojoc_schema_profile` selects `v2026_11` vs `v2026_12_10` deterministically from `(mojo_version, mlir_checksum)` -> `SEC_DIALECT_VERSIONS` fallback, validated both against live `1.3.0` `std.mojoc` and a self-contained in-repo synthetic `v2026_11` archive in `tests/unit/test_mojoc_dialects.mojo`). `MLIRBytecodeFile` keeps resident indices + 1-byte `MojocOpKind` (replacing per-decl op-name strings) and an evictable `_raw: Optional[List[UInt8]]` buffer (M7 `82e68a5`). When `std` mounts from either `std.mojoc` or `-I Mojo/stdlib`, `MojocArenas.std_symbols` (`ir/std_symbols.mojo`) is populated identically so downstream phases perform zero raw stdlib name matching. Custom-encoded attrs/types begin with `tag: VarInt` (0-based index in `*DialectBytecode.td`):
+Stable Mojo `1.3.0` shares the exact binary bytecode & ODS schema of the `v2026_12_10` profile (`LITOps.td` changed comments only, updating `MOJOC_CHECKSUM_1_3_0_RELEASE = 2ef41474...` with zero tag/property changes; in historical v3, `resolve_mojoc_schema_profile` selected `v2026_11` vs `v2026_12_10` and was tested by the retired v3 test `test_mojoc_dialects.mojo`, whereas v4 generates decoders deterministically from `modular mojo/v1.3.0` `.td` sources via `tools/gen_mojoc_decoders.py`, tested by `tests/v4/unit/test_td_codegen.mojo` and `tests/v4/unit/test_mojoc_lower.mojo`). Historical v3 `MLIRBytecodeFile` kept resident indices + 1-byte `MojocOpKind` and an evictable `_raw: Optional[List[UInt8]]` buffer, and `MojocArenas.std_symbols` unified `std.mojoc` vs `-I Mojo/stdlib` (in v4, both lower into the shared `CoreIR` / `FrozenBaseImage` + `src/mo_v4/resolve/` prelude). Custom-encoded attrs/types begin with `tag: VarInt` (0-based index in `*DialectBytecode.td`):
 
 - **`builtin`**: Attrs `0..25` (`ArrayAttr`, `DictionaryAttr`, `StringAttr`, ..., `StridedLayoutAttr`); Types `0..35` (`IntegerType`, `IndexType`, `FunctionType`, floats, `MemRef`, `None`, `Tensor`, `Tuple`, vectors, FP8/4/6, `Token`, `Graph`, `MXI8`).
 - **`lit` (`LITDialectBytecode.td`, Mojo `1.3.0`)**:
@@ -84,7 +86,7 @@ Stable Mojo `1.3.0` shares the exact binary bytecode & ODS schema of `MojocSchem
 - **Supporting dialects**: `pop` (types `0..3`, attrs `0..38`), `co` (`0: CoroutineType`), `interp` (attrs `0..9`), `M` (types `0..1`, attrs `0..7`), `debuginfo` (types `0..8`, attrs `0..5`), `hlcf` (no custom bytecode; ASM attrs + generic op framing).
 
 ### 2.5 Alphabetical ODS `Properties` Schemas (15 Signature Ops)
-Inherent non-derived attrs serialize strictly alphabetically (`[req]` = `VarInt`, `[opt]` = `VarIntWithFlag`), followed by explicit `Property` fields in ODS declaration order (`src/mo_check/mojoc/dialect_props.mojo`):
+Inherent non-derived attrs serialize strictly alphabetically (`[req]` = `VarInt`, `[opt]` = `VarIntWithFlag`), followed by explicit `Property` fields in ODS declaration order (`src/mo_v4/mojoc_base/generated/op_props.mojo`, generated from `modular` `.td` definitions):
 
 | Op | Alphabetical Inherent Attributes + Trailing `Property` |
 |---|---|
@@ -106,18 +108,18 @@ Inherent non-derived attrs serialize strictly alphabetically (`[req]` = `VarInt`
 
 ---
 
-## 3. Two-Stage Lazy Materialization (`src/mo_check/mojoc/materializer.mojo`)
+## 3. Two-Stage Lazy Materialization (historical v3 design; v4 `src/mo_v4/mojoc_base/{lower,base_image}.mojo`)
 
 - **Top-Level Thunks & Closures**: `load_package` unwraps leading `lit.package(isNamespace=True)` wrappers and deduplicates sibling top-level `lit.fn` (`thunkKey`), `lit.struct.decl` (`closureThunkKey`), and `"##__mojo_closure__##"` into `TopLevelModule`.
 - **`bytecode_handle: UInt64` Packing**: `0` = `.mojo_source`; `.mojoc_bytecode` sets bit 63 (`SENTINEL_BIT`), bits `32..62` = `region_offset` (up to 2 GiB), bits `0..31` = `op_header_offset`.
 - **Dual Lookup**: Maintains per-container mangled MLIR symbol table `(container_decl, mlir_sym_name_sym) -> DeclId` alongside demangled lexical `ScopeArena` (`sourceName`, `demangle_parameter_name`, `"extension:<Target>"`). Cross-boundary `.mojoc -> .mojo_source` lookups resolve source container child signatures before querying the MLIR symbol table.
 - **Stage 1 (`resolve_decl_signature`: `unparsed -> signature`)**: Checks `ActiveDeclStack` (`.mojoc` cycle returns success; `.mojo` cycle emits diagnostic & poisons), decodes ODS signature properties and walks referenced `SymbolRefAttr`s **without** opening `lit.fn` body regions.
 - **Stage 2 (`materialize_decl_body`: `signature -> body`)**: Materializes `dependencies` first on `package_decl`, seeks to `region_offset` in `O(1)`, inflates immediate children (or `fn_decl` body ops), walks `kgen.conformance` witnesses at **`signature`-only depth** (`walk_signatures_only`), and caches `BytecodeRefWalker` visits only on uninterrupted success. *(P0 fix: only mark `DeclResolvedness.body` after `set_body` succeeds; use `active_decls` for cycle breaking.)*
-- **Decode-Once `FrozenArc[WorkspaceBase]` (`src/mo_check/mojoc/workspace_base.mojo`, M11)**: Separates frozen `MojocIndex` (immutable decoded archive metadata + `TAG_BASE` `IrArenas` + `StdSymbols` + `prelude_scope`) from transient `MojocWalkScratch`. `build_workspace_base` / `build_workspace_base_from_bytes` return `FrozenArc[WorkspaceBase]` shared read-only across incremental edits (0ms warm `.mojoc` re-decode).
+- **Decode-Once `FrozenArc[BaseImage]` (v4 `src/mo_v4/mojoc_base/base_image.mojo`)**: Replaces v3's `workspace_base.mojo` (`FrozenArc[WorkspaceBase]`): v4 lowers `std.mojoc` once per checksum into an atomic mmap-backed `MOV4BASE` `.moimg` image (`FrozenBaseImage`, wrapped in `src/mo_v4/base/sync.mojo:FrozenArc`) shared read-only across queries and LSP requests.
 
 ---
 
-## 4. Package Discovery & Namespace Resolution (`src/mo_check/loader/module_loader.mojo`)
+## 4. Package Discovery & Namespace Resolution (`src/mo_v4/resolve/module_loader.mojo`)
 
 1. **Precedence**: `source_package` (`dir/__init__.mojo`) `< precompiled` (`name.mojoc`) `< source_module` (`name.mojo`/`.🔥`) `< source_dir` (plain namespace dir). Equal kinds break ties lexicographically on **raw filename** before symlink canonicalization. Per Mojo `1.3.0`, plain non-package subdirectories act only as namespace chains and are not searched for bare module names; precompiled packages expose the exact same non-leaking symbol surface as source packages.
 2. **Search Order**: `auto_import_dirs` (`-I` roots) -> `working_dir` (main entry file walked upward via `outside_source_packages`) -> `include_dirs`. Submodules inside a `source_package` ignore all `.mojoc` candidates (`is_inside_source_package`).
@@ -127,4 +129,4 @@ Inherent non-derived attrs serialize strictly alphabetically (`[req]` = `VarInt`
    - `source_package` / `precompiled`: `init_scope` = `__init__` scope, `nested_modules` = sibling modules/subpackages. `pkg.sym` / `from pkg import sym` redirects to `init_scope` (falling back to `try_import_sub_module`), while `import pkg.sub` traverses `nested_modules` directly.
    - `source_module`: `init_scope` = own scope, `nested_modules` = empty. `source_dir`: `init_scope` = `INVALID`, access strictly via `nested_modules`.
    - **Dual `selfReferential` guard** inside `__init__.mojo`: skips recursive `__init__` lookup during body/binding resolution and falls through to `try_import_sub_module`.
-6. **Canonical Aliasing, Dependency Edges, `FileSystemProvider` & `WorkspaceSignatureOverlay`**: Duplicate canonical paths alias the first mount (`PackageHandle.alias_of`) with a warning + note. `dep_edges` records edges to imported targets and every ancestor `__init__.mojo`. All filesystem access in `loader/module_loader.mojo` routes through `vfs/fs.mojo:FileSystemProvider` (`OsFileSystem` / `InMemoryFileSystem` / `VfsStore`, **0** raw OS I/O calls in `module_loader.mojo`, M11), so editor overlays shadow disk seamlessly. `loader/sig_overlay.mojo` freezes Phase 2 source decls into `WorkspaceSignatureOverlay` (`TAG_SIG` `IrArenas`, `SourceDeclMeta`, inverted `reverse_deps`, `bfs_dirty_closure`, and stack-scoped `BridgeQueryCtx`) to drive incremental invalidation in `workspace/db.mojo`. Remaining diagnostics cover self-import, relative imports from top-level / exceeding depth, and missing `std.{runtime,gpu,algorithm}` migration hint (`from max.<module>`).
+6. **Canonical Aliasing, Dependency Edges, `FileSystem` Trait / `VfsStore` & Incremental Query Overlay**: Duplicate canonical paths alias the first mount (`PackageHandle.alias_of`) with a warning + note. `dep_edges` records edges to imported targets and every ancestor `__init__.mojo`. All filesystem access in `src/mo_v4/resolve/module_loader.mojo` routes through the `FileSystem` trait (`src/mo_v4/vfs/fs.mojo:414`) and `VfsStore` (`src/mo_v4/vfs/fs.mojo:903`), replacing historical v3 `FileSystemProvider`, so editor overlays shadow disk seamlessly. Incremental signature caching and invalidation live in `src/mo_v4/sig/` and `src/mo_v4/query_db/engine.mojo` (replacing historical v3 `loader/sig_overlay.mojo` and `workspace/db.mojo`). Remaining diagnostics cover self-import, relative imports from top-level / exceeding depth, and missing `std.{runtime,gpu,algorithm}` migration hint (`from max.<module>`).

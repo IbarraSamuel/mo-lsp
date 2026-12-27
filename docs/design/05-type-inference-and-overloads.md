@@ -1,19 +1,21 @@
 # 05 — Zero-`Unknown` Bidirectional Type Inference, Contextual Typing & Overload Resolution
 
-This document specifies **Phase 3 (Expression Type Inference, Contextual Propagation, Conversions, Function Subtyping, Overload Resolution, and DAG Unification)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_check/sema/{solver_ctx,fn_matching,infer*,overload*}.mojo`. All IR contracts follow [`01-architecture-and-ir.md`](01-architecture-and-ir.md).
+> **v4 Package Mapping Note:** In `mo-lsp` v4 (legacy `src/mo_check/` removed), expression checking, contextual typing, conversions, closure/match checks, and `TypedBody` output live in **`src/mo_v4/sema_expr/`** (`check_body.mojo`, `conversions.mojo`, `closure_checks.mojo`, `match_checks.mojo`, `typed_body.mojo`); overload fitness, operands, and resolution live in **`src/mo_v4/sema_overload/`** (`fitness.mojo`, `operands.mojo`, `overload_set.mojo`); and persistent `InferenceState` (replacing v3 `SolverTrialToken` undo logs), `ParamBinding`, `MetaVar`, `DeferredObligation`, `MatchOutcome`, `VerifiedParamBindings`, and `InferCallResult` live in **`src/mo_v4/sema_infer/`** (`state.mojo`, `param_inf.mojo`, `param_matcher.mojo` — mirroring upstream Modular C++ `ParamInf.cpp` / `ParamMatcher.cpp`). Workspace span/symbol indices live in `src/mo_v4/engine/indices.mojo`. Unmarked short module paths in the body prose (e.g., `sema/...`) refer to the historical v3 layout superseded by the v4 modules listed above.
+
+This document specifies **Phase 3 (Expression Type Inference, Contextual Propagation, Conversions, Function Subtyping, Overload Resolution, and DAG Unification)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_v4/sema_expr/`, `src/mo_v4/sema_overload/`, and `src/mo_v4/sema_infer/`. All IR contracts follow [`01-architecture-and-ir.md`](01-architecture-and-ir.md).
 
 ---
 
 ## 1. Bidirectional Engine & Zero-`Unknown` Invariant
 
-Phase 3 runs inside the demand-driven loop interleaved with Phase 2 (lazy decl signatures) and Phase 4 (comptime folding), strictly before Phase 5 (origins/lifetimes). Every non-concrete state belongs to one of the 5 mutually exclusive states in [`01`](01-architecture-and-ir.md) §3.1 (`unresolved_slot`, transient `UValue`, rigid symbolic `ParamIndexType`/`ParamDeclType`/`TypeProjection`, bottom `NeverType`, post-diagnostic `ErrorType(DiagId)`).
+Phase 3 runs inside the demand-driven loop interleaved with Phase 2 (lazy decl signatures) and Phase 4 (comptime folding), strictly before Phase 5 (origins/lifetimes). Every non-concrete state belongs to one of the 5 mutually exclusive states in [`01`](01-architecture-and-ir.md) (historical pre-v4 §3.1) (`unresolved_slot`, transient `UValue`, rigid symbolic `ParamIndexType`/`ParamDeclType`/`TypeProjection`, bottom `NeverType`, post-diagnostic `ErrorType(DiagId)`).
 
-**Single-Pass Bidirectional Flow & Concrete `InferHooks` (`src/mo_check/sema/infer*.mojo`)**:
+**Single-Pass Bidirectional Flow & Concrete `InferHooks` (`src/mo_v4/sema_expr/`)**:
 - **`synthesize(ctx, expr) -> AnyValue`**: Evaluates bottom-up without requiring a destination, returning `UValue` (`overload_set`, `initializer_lit`, `inferred_base_attr_ref`, `unresolved_lambda`), `CValue` (concrete/symbolic `TypeId` + `OriginId` + value category), or `error_val(DiagId)`.
 - **`check(ctx, expr, dest: ExprDest) -> CValue`**: Threads `ExprDest` (`ExprContext` + target kind: unguided, expected `TypeId`, `unresolved_decl`, `lvalue_target`, etc.) downward into `IfElse`, `Tuple`, `InitializerLit`, `InferredBaseAttrRef`, `Lambda`, `ReturnStmt`, and `VarDecl` initializers, then runs `coerce_to_dest`.
 - **`coerce_to_dest`**: Resolves `UValue` against `dest` (or defaults if allowed), materializes nonmaterializable literals on unannotated `unresolved_decl` slots (`IntLiteral -> Int`, `FloatLiteral -> Float64`, `StringLiteral -> String`), checks single-step implicit conversions, and calls `ExprDest.reset_for_error` on failure (**Rule E3**).
-- **Concrete `InferHooks` & Immutable Phase 2b Signatures**: Cross-module recursion across `infer_{expr,stmt,calls,attr_sub,common_type,type_eval,uvalue_assign}.mojo` threads a concrete `TrivialRegisterPassable` fn-pointer struct **`InferHooks`** (`sema/infer_core.mojo`, replacing single-impl generic `InferDispatch` in M10). `DeclSignature` is finalized upfront by Phase 2b **`SignatureFinalizer`** (`eval/sig_finalize.mojo`) and remains immutable throughout Phase 3 (all legacy `_repair_mojo_source_*` repairs retired in M10).
-- **Stack-Scoped `SolverContext`, `InferQueryCtx` & Retained `FileTypedInfo`** (`src/mo_check/sema/{solver_ctx,query_ctx,infer_core}.mojo`): `SolverContext` owns `M4InferenceState`, `InferVarTable`, `WhereAssumptionSet`, `DeferredTypingContext`, `SolverTrialToken`, and `-D` defines. In M11, stack-scoped `InferQueryCtx[base_o, sig_o, body_o, diag_o]` (`sema/query_ctx.mojo`) borrows `WorkspaceBase` & `WorkspaceSignatureOverlay` **immutably** while allocating local decls/scopes/types/origins in `FileBodyArena` (`TAG_LOCAL`), and `FileTypedInfo` (`comptime FileTypedInfo = Phase3TypedInfo`, filtered per file on `FileCheckArtifact`) retains 6 LSP semantic side tables (`type_expr_decls`, `attr_ref_decls`, `kwarg_param_decls`, `import_targets`/`import_item_targets`, `comptime_expr_vals`, `stmt_scopes`) powering `SpatialSpanIndex`, `FileSemanticIndex`, and `LspQueryApi`.
+- **Concrete `InferHooks` & Immutable Phase 2b Signatures**: Cross-module recursion in v3's `infer_{expr,stmt,calls,attr_sub,common_type,type_eval,uvalue_assign}.mojo` is consolidated in v4's `src/mo_v4/sema_expr/check_body.mojo` and helper modules (`conversions.mojo`, `closure_checks.mojo`, `match_checks.mojo`, `typed_body.mojo`) over immutable `DeclSignature`s produced by `src/mo_v4/sig/`.
+- **Persistent `InferenceState` & Retained `TypedBody` (`src/mo_v4/sema_infer/state.mojo`, `src/mo_v4/sema_expr/typed_body.mojo`)**: Historical v3 used mutable `SolverContext` / `SolverTrialToken` undo logs and `FileTypedInfo`; v4 replaces undo logs with immutable `PersistentMap`-backed `InferenceState` and emits `TypedBody` records consumed by `src/mo_v4/lifetimes/` and `src/mo_v4/engine/indices.mojo` (`SpatialSpanIndex`, `FileSymbolIndex`, `WorkspaceMentionIndex`).
 
 ---
 
@@ -41,7 +43,7 @@ Closed AST grammar: `.IDENT`, plus outer calls `.m(...)`, attributes `.m.n`, sub
 1. **`IF_EXPR` (`a if c else b`, `sema/infer_common_type.mojo`)**:
    - Installs branch `WhereAssumptionSet` scopes for `comptime` conditions; threads `dest` into both arms (or lets a `CValue` sibling resolve a `UValue` arm).
    - **`handle_two_mvalues` runs BEFORE `find_common_type`** (`IREmitter.cpp:1730-1813`): two dominating `MValue` refs of equal element type merge into `ref_type(elem, origin_union(...))` without copying `NonCopy` values.
-   - **6-Step `find_common_type` cascade**: (1) canonical equality `unify(T1, T2)`; (2) first-level type expressions -> `merge_two_metatype_bounds` (`06` §3.3); (3) `__merge_with__[other_type=...]`; (4) contextual `expected_type` if both convert; (5) asymmetric `@implicit` conversion (both directions = `ambiguous-merge`); (6) `@__nonmaterializable` target bridge. Failure emits `incompatible-conditional-branches`.
+   - **6-Step `find_common_type` cascade**: (1) canonical equality `unify(T1, T2)`; (2) first-level type expressions -> `merge_two_metatype_bounds` (`06` §3, item 3); (3) `__merge_with__[other_type=...]`; (4) contextual `expected_type` if both convert; (5) asymmetric `@implicit` conversion (both directions = `ambiguous-merge`); (6) `@__nonmaterializable` target bridge. Failure emits `incompatible-conditional-branches`.
    - Rejects unguided `1 if c else None`, `i8 if c else i16`, and rigid `List[T]` vs `List[Int]`; accepts guided `var x: Optional[Int] = 1 if c else None`.
 2. **Container-Literal Tuple Exactness**: `return [(1, 2)]` for `-> List[Tuple[Int, Optional[Int]]]` **must be rejected** (`Tuple[Int, Int]` has no element-wise implicit conversion to `Tuple[Int, Optional[Int]]`). Guided `[(1, 1 if c else None)]` and `[(1, Optional(2))]` pass.
 3. **Tuple Destructuring & Subscripts**:
@@ -52,7 +54,7 @@ Closed AST grammar: `.IDENT`, plus outer calls `.m(...)`, attributes `.m.n`, sub
 
 ## 4. Literals, Closures/Lambdas, `@implicit` & Function Subtyping
 
-1. **Nonmaterializable Literals**: `IntLiteral -> Int`, `FloatLiteral -> Float64`, `StringLiteral -> String` (`01` §3.2). Unconstrained `T: AnyType` infers materialized target (`+1` conversion cost); unannotated `var` materializes; `comptime` keeps literal type; method lookup falls back to `nm_target` (except `type_call`/`implicit_convert`); `MetaType` barrier prevents materializing `IntLiteral` as a type value.
+1. **Nonmaterializable Literals**: `IntLiteral -> Int`, `FloatLiteral -> Float64`, `StringLiteral -> String` (historical pre-v4 `01` §3.2). Unconstrained `T: AnyType` infers materialized target (`+1` conversion cost); unannotated `var` materializes; `comptime` keeps literal type; method lookup falls back to `nm_target` (except `type_call`/`implicit_convert`); `MetaType` barrier prevents materializing `IntLiteral` as a type value.
 2. **Closures & Partially Untyped Lambdas (Mojo `1.3.0`)**:
    - **Nested `def`**: No default capture convention; 0 captures -> `thin` function pointer; capturing runtime vars without explicit `{imm/mut/var/ref ...}` emits `"Could not infer capture convention"`. Legacy `capturing`/`escaping` effects and `@__parameter`/`@parameter`/`@__copy_capture`/`@__move_capture` decorators are errors.
    - **`lambda` (`partially-untyped-lambda.md`)**: Supports unparenthesized & partially/untyped params (`lambda x, y: x + y`, `lambda (x: Int, y): x + y`, `lambda x {y} -> R: e`) via `UValue.unresolved_lambda` (`UnresolvedLambdaInfo`), `ArgConvention.unresolved` / `LoweredArgConvention.unresolved` (`= 13`), and `FnMetadata.effects_unresolved` (`fn_effects & (1 << 10)`). Rejects self-referential untyped params (`E-LAMBDA-SELF-REF-UNTYPED`), skips `PassingKind.implicit` slots, enforces invariant written types and `raises E -> Never` (`+1` pbind) overload ranking, extracts contextual callable types across `fn_type`/`generator_type`/`Some[def]`/closure traits/`[F: def(...)]`/braced `{kw = lambda ...}`/containers, promotes zero-capture lambdas to `thin` (rejecting capture lists against `thin`), and falls back unguided (`E-LAMBDA-UNTYPED-NO-CTX` on untyped params, default `imm` conv, rvalue decay `E-NON-IMPLICITLY-COPYABLE`). Default capture is `imm` when `{...}` is omitted; by-value (`{var^}`) closures conform to `Copyable`/`ImplicitlyCopyable` iff all captures do; capturing closures are rejected in parameter-domain expressions.
@@ -65,12 +67,12 @@ Closed AST grammar: `.IDENT`, plus outer calls `.m(...)`, attributes `.m.n`, sub
    - **`__accesses` subtyping (Mojo `1.3.0`, `4d0e1ab549`)**: `are_fn_access_contracts_compatible` (`sema/{solver_ctx,param_helpers,param_matcher,fn_matching,traits}.mojo`) enforces `actual.nested_origin_access >= expected.nested_origin_access` and per-access `covers_readonly` + `a.perm <= e.perm` across function subtyping, structural alignment, zero-cost conversions, and unified `FnWitnessMatcher` trait witness matching (`none -> imm -> mut`, `mut p.x -> mut p`, `ReadNone -> ReadOnly -> Unrestricted`).
 5. **Heterogeneous Typed `except` & `#7819` (`sema/{infer_core,infer_stmt}.mojo`)**:
    - Classifies `AstExceptClause` into `ExceptClauseKind.{catch_all_bare, catch_all_bind, typed, legacy_ident}` (emitting `W-PARSE-DEPRECATED-EXCEPT-AS` on `__as` and unbinding type-resolved `legacy_ident` decls).
-   - Evaluates ordered `TryRaiseSet` subtraction across clauses (exact, origin-aware `ParamMatcher`, and 1-hop `@implicit`/`Error` conversions): empty subtraction emits `W-UNREACHABLE-EXCEPT` (suppressing false warnings on unexpanded parametric `comptime for`), catch-all binds unify remaining errors (`E-TRY-ERROR-UNIFY`), escaping remainders propagate to enclosing `try` / `raises E` (`E-UNHANDLED-RAISES`), and `#7819` preserves exact error types across `finally` (no `except`) & bare `raise`.
+   - Evaluates ordered `TryRaiseSet` subtraction across clauses (exact, origin-aware `param_matcher.mojo` (upstream `ParamMatcher.cpp`), and 1-hop `@implicit`/`Error` conversions): empty subtraction emits `W-UNREACHABLE-EXCEPT` (suppressing false warnings on unexpanded parametric `comptime for`), catch-all binds unify remaining errors (`E-TRY-ERROR-UNIFY`), escaping remainders propagate to enclosing `try` / `raises E` (`E-UNHANDLED-RAISES`), and `#7819` preserves exact error types across `finally` (no `except`) & bare `raise`.
    - Persists `ResolvedTryInfo` on `Phase3TypedInfo` so Phase 5 constructs exact typed CFG unwind edges and runs `E-TRY-ERROR-ORIGIN-ESCAPE` across all typed and untyped handlers ([`08`](08-value-semantics-and-lifetimes.md) §4.3).
 
 ---
 
-## 5. Overload Resolution & Operators (`src/mo_check/sema/overload*.mojo`, `sema/fn_matching.mojo`)
+## 5. Overload Resolution & Operators (`src/mo_v4/sema_overload/{overload_set,fitness,operands}.mojo`, `src/mo_v4/sema_traits/conformance.mojo`)
 
 Candidate evaluation is decomposed across `overload.mojo`, `overload_cand_state.mojo`, and `overload_cand_return.mojo`, sharing unified non-generic **`FnWitnessMatcher`** (`sema/fn_matching.mojo`) for witness/callable alignment:
 
@@ -86,10 +88,10 @@ Candidate evaluation is decomposed across `overload.mojo`, `overload_cand_state.
 
 ---
 
-## 6. Layer-2 DAG Unification & Cycle-Safe Aliases (`src/mo_check/sema/solver_ctx.mojo`)
+## 6. Layer-2 DAG Unification & Cycle-Safe Aliases (`src/mo_v4/sema_infer/{state,param_matcher}.mojo`)
 
 - **Unified `unify_types`**: Fast-paths `lhs == rhs` and `canonical_id` desugaring; returns `False` (never wildcard) on `ErrorType`; consults `m4.unify_memo` **only when `not assumptions.has_assumptions()`** (`O(|V|)` across `Pair[U_511, U_511]`); when `assumptions.has_assumptions()` is `True`, bypasses global memo and evaluates through `WhereAssumptionSet` equivalence classes (`MOCO-4355`).
-- **Cycle-Safe Aliases**: `ActiveDeclStack` (`01` §7) catches `.mojo` cycles (`recursive-decl-cycle`, Rule E2) while permitting `.mojoc` re-entry.
+- **Cycle-Safe Aliases**: `ActiveDeclStack` (historical pre-v4 `01` §7) catches `.mojo` cycles (`recursive-decl-cycle`, Rule E2) while permitting `.mojoc` re-entry.
 
 ---
 

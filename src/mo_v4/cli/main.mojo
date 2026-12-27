@@ -1,4 +1,4 @@
-"""CLI frontend argument parser and driver delegation for `bin/mo-check-v4`.
+"""CLI frontend argument parser and driver delegation for `bin/mo-check`.
 
 Preserves `bin/mo-check` flags, exit codes (`0`/`1`/`2`), and exact JSON Schema v1
 output, plus v4 flags `--cache-dir <dir>` and `-j/--jobs <N>`.
@@ -22,7 +22,7 @@ from mo_v4.engine import (
 
 
 struct CliConfig(Copyable, Movable):
-    """Parsed CLI options and target paths for `mo-check-v4`."""
+    """Parsed CLI options and target paths for `mo-check`."""
 
     var include_roots: List[String]
     var defines: List[String]
@@ -798,7 +798,10 @@ def _format_summary_output(
 ) -> String:
     if output_format == "json":
         return summary.diags.render_json_v1(
-            summary.exit_code, "mo-check", max_notes_per_diagnostic
+            summary.exit_code,
+            "mo-check",
+            max_notes_per_diagnostic,
+            files_checked=summary.files_checked,
         )
     if diagnostic_format == "json":
         return summary.diags.render_modular_json(

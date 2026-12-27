@@ -1,5 +1,7 @@
 # Wave 6 Contracts: `mo_v4.interp` (Single CoreIR Interpreter), Purity Cleanup & Kernels 0 FP
 
+> **Historical Milestone Snapshot (Wave 6 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 6 bring-up. Current implementation lives in `src/mo_v4/interp/`; see [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
+
 Layer DAG (strictly acyclic):
 `base`, `syntax`, `vfs`, `query_db`, `core_ir`, `mojoc_base`, `resolve`, `sig`
 -> **`interp`** (depends ONLY on `base`, `query_db`, `core_ir`, `mojoc_base`, `resolve`, `sig` — ZERO dependency on `sema_*`!)

@@ -519,6 +519,28 @@ def f():
     )
 
 
+def test_fn_type_arg_convention_subtyping() raises:
+    var imm_fn = parse_fn_type_sig(String("def(imm MemType) thin -> None")).value().copy()
+    var mut_fn = parse_fn_type_sig(String("def(mut MemType) thin -> None")).value().copy()
+    var var_fn = parse_fn_type_sig(String("def(var MemType) thin -> None")).value().copy()
+    assert_true(
+        match_fn_type_sigs(imm_fn, mut_fn).matched,
+        "def(imm T) -> None must convert to def(mut T) -> None",
+    )
+    assert_true(
+        not match_fn_type_sigs(mut_fn, imm_fn).matched,
+        "def(mut T) -> None must NOT convert to def(imm T) -> None",
+    )
+    assert_true(
+        not match_fn_type_sigs(var_fn, mut_fn).matched,
+        "def(var T) -> None must NOT convert to def(mut T) -> None",
+    )
+    assert_true(
+        not match_fn_type_sigs(imm_fn, var_fn).matched,
+        "def(imm T) -> None must NOT convert to def(var T) -> None",
+    )
+
+
 def main() raises:
     var runner = TestRunner("test_closures_d3")
     runner.run("sig_fn_type_roundtrip", test_sig_fn_type_roundtrip)
@@ -530,4 +552,5 @@ def main() raises:
     runner.run("corpus_fp_regressions", test_corpus_fp_regressions)
     runner.run("d3_fix2_soundness_and_fp_regressions", test_d3_fix2_soundness_and_fp_regressions)
     runner.run("d2_fn_with_decorator_carryover", test_d2_fn_with_decorator_carryover)
+    runner.run("fn_type_arg_convention_subtyping", test_fn_type_arg_convention_subtyping)
     runner.finish()

@@ -1262,6 +1262,30 @@ def test_multiline_return_continuation() raises:
     assert_equal(len(t_binop_sib.diagnostics[]), 0, "multiline binop + sib must emit 0 parse diagnostics")
 
 
+def test_multiline_accesses_header_continuation() raises:
+    var src = (
+        "def f(x: Int)\n"
+        "    __accesses(imm x):\n"
+        "    pass\n"
+    )
+    var t_full = parse_source(src, PARSE_FULL)
+    assert_true(t_full.render_bytes_eq(src), "multiline __accesses lossless")
+    assert_equal(len(t_full.diagnostics[]), 0, "multiline __accesses emits 0 parse diags")
+    ref arena = t_full.arena[]
+    var found_hdr = False
+    for i in range(arena.node_child_count(t_full.root)):
+        var ch = arena.node_child_at(t_full.root, i)
+        if arena.child_kind(ch) == SyntaxKind.DECL_FUNC:
+            for j in range(arena.node_child_count(ch)):
+                var sub = arena.node_child_at(ch, j)
+                if arena.child_kind(sub) == SyntaxKind.HEADER:
+                    var htxt = arena.render(sub)
+                    assert_true("__accesses(imm x)" in htxt, "HEADER must include __accesses(imm x)")
+                    found_hdr = True
+    assert_true(found_hdr, "expected DECL_FUNC HEADER")
+    assert_equal(_count_stmt_lines_in_first_fn(t_full), 1, "body must contain 1 statement")
+
+
 def main() raises:
     var runner = TestRunner("test_cst")
     runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
@@ -1280,4 +1304,8 @@ def main() raises:
     runner.run("expr_nesting_limit", test_expr_nesting_limit)
     runner.run("trailing_where_headers", test_trailing_where_headers)
     runner.run("multiline_return_continuation", test_multiline_return_continuation)
+    runner.run(
+        "multiline_accesses_header_continuation",
+        test_multiline_accesses_header_continuation,
+    )
     runner.finish()

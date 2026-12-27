@@ -1,5 +1,7 @@
 # `mo-lsp` v4: S3 CoreIR, `.td`-Generated `.mojoc` Decoders & Mmap BaseImage
 
+> **Historical Milestone Snapshot (S3, 2026-12-23):** Point-in-time bring-up snapshot. Schema salt has since evolved to `mov4-base-v8` (`SEC_DECL_META = 31`) and `mojodoc_golden` parity progressed further in M5–M7+. See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 - **Date**: 2026-12-23
 - **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`)
 - **Zero hand-written `MojocSchemaProfile` heuristics**: all 6 dialect decoders + 11 custom C++ hooks are generated deterministically from `modular mojo/v1.3.0` `.td` and `*Dialect.cpp` sources.

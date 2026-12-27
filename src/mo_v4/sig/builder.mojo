@@ -582,6 +582,14 @@ def build_decl_signature_from_base_image(
     sig.is_deprecated = (d.flags & _DECL_FLAG_DEPRECATED) != 0
     sig.is_stability_tracked = (d.flags & _DECL_FLAG_STABILITY_TRACKED) != 0
     sig.is_stable = (d.flags & _DECL_FLAG_STABLE) != 0
+    if case .some(dm) = img.decl_meta(d.decl_id):
+        if dm.deprecated_sym != INVALID_RAW_ID:
+            sig.deprecated_message = String(img.get_str(dm.deprecated_sym))
+            sig.is_deprecated = True
+        if dm.replacement_sym != INVALID_RAW_ID:
+            sig.deprecated_replacement = String(img.get_str(dm.replacement_sym))
+        if dm.since_version_sym != INVALID_RAW_ID:
+            sig.since_version = String(img.get_str(dm.since_version_sym))
     sig.raises = (d.flags & DECL_FLAG_RAISES) != 0
     if d.raises_type != INVALID_RAW_ID:
         sig.raises_type_id = TypeId(d.raises_type)
@@ -1095,6 +1103,36 @@ def _parse_single_entry(
             conv = ArgConvention.REF
             var tmp = _trim(StringSpan(unsafe_from_utf8=rest.as_bytes()[4:]))
             rest = tmp^
+        else:
+            var pre_colon = _find_top_level_char(rest, UInt8(ord(":")))
+            if pre_colon > 0:
+                var kw = _trim(
+                    StringSpan(unsafe_from_utf8=rest.as_bytes()[:pre_colon])
+                )
+                var matched_kw = False
+                if kw == "read" or kw == "imm" or kw == "borrowed":
+                    conv = ArgConvention.READ
+                    matched_kw = True
+                elif kw == "mut" or kw == "inout":
+                    conv = ArgConvention.MUT
+                    matched_kw = True
+                elif kw == "var" or kw == "owned":
+                    conv = ArgConvention.VAR
+                    matched_kw = True
+                elif kw == "out":
+                    conv = ArgConvention.OUT
+                    matched_kw = True
+                elif kw == "deinit":
+                    conv = ArgConvention.DEINIT
+                    matched_kw = True
+                elif kw == "ref":
+                    conv = ArgConvention.REF
+                    matched_kw = True
+                if matched_kw:
+                    var tmp = _trim(
+                        StringSpan(unsafe_from_utf8=rest.as_bytes()[pre_colon:])
+                    )
+                    rest = tmp^
 
     var vk = VariadicKind.NONE
     if _starts_with(rest, "**"):

@@ -1,6 +1,0 @@
-struct Bad:
-    comptime a, b = (1, 2)
-
-
-def main():
-    pass

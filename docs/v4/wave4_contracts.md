@@ -1,5 +1,7 @@
 # Wave 4 Contracts: `mo_v4.resolve`, `mo_v4.sig`, `mo_v4.engine`, `mo_v4.lsp`, `mo_v4.cli`
 
+> **Historical Milestone Snapshot (Wave 4 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 4 bring-up. The `cmd/mo_{check,lsp}_v4_cli.mojo` entrypoints and `bin/mo-{check,lsp}-v4` binaries listed below have since been promoted to `cmd/mo_{check,lsp}_cli.mojo` and `bin/mo-{check,lsp}` after removing legacy v3. See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
+
 Layer DAG (strictly acyclic):
 `base` -> `syntax`, `vfs`, `query_db`, `core_ir` -> `mojoc_base` -> `resolve` -> `sig` -> `engine` -> `lsp`, `cli`.
 (Keep `cli` independent of `lsp`!)

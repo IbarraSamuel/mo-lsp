@@ -4,8 +4,8 @@
 Enforces Opus §3-§4 invariants without mutating any repository files:
   1. `layer_dag` (hard): acyclic shallow layer DAG strictly ordered by
      `PREFERRED_LAYER_ORDER` (`tools/v4_layer_cache.py`).
-  2. `no_mo_check_imports` (hard): zero `mo_check` imports in `src/mo_v4/` or
-     `tests/v4/`.
+  2. `no_mo_check_imports` (hard): zero legacy v3 package references in
+     `src/`, `cmd/`, or `tests/` (self-excluding this linter script).
   3. `no_format_branches` (hard): zero `mojo_source` vs `mojoc_bytecode`
      branches outside `src/mo_v4/mojoc_base/` (allows non-branch filename
      extension predicate `_is_mojo_source_ext`).
@@ -17,9 +17,8 @@ Enforces Opus §3-§4 invariants without mutating any repository files:
      `except <var>: _ = <var>` silent swallows in `src/mo_v4/lsp/`).
   7. `upstream_citations` (hard): `# upstream:` citations in every semantic
      layer module (excluding `__init__.mojo`).
-  8. `codegen_drift` (hard): `python3 tools/gen_mojoc_decoders.py --check`.
-  9. `v3_untouched` (hard): `git diff <base-ref> --stat src/mo_check/` is empty.
- 10. `format_check` (opt-in `--format-check`, informational unless
+  8. `codegen_drift` (hard unless `--skip-codegen`): `python3 tools/gen_mojoc_decoders.py --check`.
+  9. `format_check` (opt-in `--format-check`, informational unless
      `--strict-format`): copies `src/mo_v4/` to a temp dir and runs
      `mojo format -q` (since Mojo 1.3.0 has no `--check` flag).
 
@@ -70,9 +69,6 @@ SEMANTIC_LAYERS = (
 
 IMPORT_LINE_RE = re.compile(
     r"^\s*(?:from\s+(mo_v4\.[A-Za-z0-9_.]+)\s+import|import\s+(mo_v4\.[A-Za-z0-9_.]+))"
-)
-MO_CHECK_IMPORT_RE = re.compile(
-    r"^\s*(?:from|import)\s+mo_check(?:\.|\s|$)"
 )
 MO_CHECK_REF_RE = re.compile(r"\bmo_check\b")
 FORMAT_BRANCH_RE = re.compile(r"\b\w*(?:mojo_source|mojoc_bytecode)\w*\b")
@@ -443,46 +439,31 @@ def check_layer_dag(repo_root: Path) -> CheckResult:
 
 def check_no_mo_check_imports(repo_root: Path) -> CheckResult:
     violations: list[str] = []
-    non_import_mentions: list[str] = []
-    for rel_root in ("src/mo_v4", "tests/v4"):
+    self_rel = "tests/v4/invariants/lint_v4.py"
+    for rel_root in ("src", "cmd", "tests"):
         base = repo_root / rel_root
         if not base.is_dir():
             continue
         for fpath in sorted(base.rglob("*")):
-            if not fpath.is_file() or fpath.suffix not in (".mojo", ".🔥", ".py"):
+            if not fpath.is_file() or fpath.suffix not in (".mojo", ".🔥", ".py", ".sh"):
                 continue
             rel = fpath.relative_to(repo_root).as_posix()
+            if rel == self_rel:
+                continue
             raw = fpath.read_text(encoding="utf-8", errors="replace")
-            if fpath.suffix == ".py":
-                code_lines = [
-                    line.split("#", 1)[0] for line in raw.splitlines()
-                ]
-                code_no_str = code_lines
-            else:
-                code_lines = strip_mojo_comments_and_docstrings(raw)
-                code_no_str = strip_all_strings_and_comments(raw)
-            for lineno, (line, bare) in enumerate(zip(code_lines, code_no_str), 1):
-                if MO_CHECK_IMPORT_RE.match(bare):
+            for lineno, line in enumerate(raw.splitlines(), 1):
+                if MO_CHECK_REF_RE.search(line):
                     violations.append(f"{rel}:{lineno}: {line.strip()}")
-                elif rel_root == "src/mo_v4" and MO_CHECK_REF_RE.search(bare):
-                    violations.append(f"{rel}:{lineno}: code ref: {line.strip()}")
-                elif MO_CHECK_REF_RE.search(line) and "src/mo_check" in line:
-                    non_import_mentions.append(f"{rel}:{lineno}: {line.strip()}")
-    details = violations + [f"(info, corpus path string) {m}" for m in non_import_mentions]
     status = "FAIL" if violations else "PASS"
-    summary = (
-        f"{len(violations)} mo_check imports/code refs in src/mo_v4 & tests/v4 "
-        f"({len(non_import_mentions)} corpus-path string mentions)"
-    )
+    summary = f"{len(violations)} legacy v3 references in src/, cmd/, tests/"
     return CheckResult(
         "no_mo_check_imports",
         status,
         True,
         summary,
-        details=details,
+        details=violations,
         metrics={
             "violations": len(violations),
-            "corpus_path_mentions": len(non_import_mentions),
         },
     )
 
@@ -905,41 +886,6 @@ def check_codegen_drift(repo_root: Path) -> CheckResult:
     )
 
 
-def check_v3_untouched(repo_root: Path, base_ref: str) -> CheckResult:
-    proc = subprocess.run(
-        ["git", "diff", base_ref, "--stat", "src/mo_check/"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
-        return CheckResult(
-            "v3_untouched",
-            "FAIL",
-            True,
-            f"git diff {base_ref} failed (rc={proc.returncode}): {err}",
-            metrics={"base_ref": base_ref, "exit_code": proc.returncode},
-        )
-    diff_out = proc.stdout.strip()
-    ok = diff_out == ""
-    summary = (
-        f"src/mo_check/ identical to {base_ref}"
-        if ok
-        else f"src/mo_check/ modified relative to {base_ref}"
-    )
-    return CheckResult(
-        "v3_untouched",
-        "PASS" if ok else "FAIL",
-        True,
-        summary,
-        details=diff_out.splitlines() if not ok else [],
-        metrics={"base_ref": base_ref, "empty": ok},
-    )
-
-
 def check_format(repo_root: Path, strict: bool) -> CheckResult:
     """Check `mojo format` diff on a temp copy (Mojo 1.3.0 lacks `--check`)."""
     try:
@@ -1001,9 +947,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Static Opus §3-§4 architectural invariant linter for src/mo_v4/"
     )
     parser.add_argument(
-        "--base-ref",
-        default="b929c71",
-        help="Git ref for v3 untouched check (default: b929c71)",
+        "--skip-codegen",
+        action="store_true",
+        help="Skip gen_mojoc_decoders.py --check (for self-contained CI without modular checkout)",
     )
     parser.add_argument(
         "--format-check",
@@ -1044,9 +990,9 @@ def main(argv: list[str] | None = None) -> int:
         check_no_silent_depth_caps(REPO_ROOT),
         check_no_lsp_silent_except(REPO_ROOT),
         check_upstream_citations(REPO_ROOT),
-        check_codegen_drift(REPO_ROOT),
-        check_v3_untouched(REPO_ROOT, args.base_ref),
     ]
+    if not args.skip_codegen:
+        results.append(check_codegen_drift(REPO_ROOT))
     if args.format_check:
         results.append(check_format(REPO_ROOT, strict=args.strict_format))
 
@@ -1074,7 +1020,6 @@ def main(argv: list[str] | None = None) -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "repo_root": str(REPO_ROOT),
-            "base_ref": args.base_ref,
             "wall_time_s": wall_s,
             "summary": {
                 "total": len(results),

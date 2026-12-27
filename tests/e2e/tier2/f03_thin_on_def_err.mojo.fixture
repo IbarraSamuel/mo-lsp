@@ -1,6 +1,0 @@
-def bad_thin() thin:
-    pass
-
-
-def main():
-    bad_thin()

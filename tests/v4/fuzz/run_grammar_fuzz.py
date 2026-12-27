@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic seeded grammar & robustness fuzzer for `mo_v4` CST and `mo-check-v4`.
+"""Deterministic seeded grammar & robustness fuzzer for `mo_v4` CST and `mo-check`.
 
 Mutates real Mojo source files from:
 - `src/mo_v4/`
@@ -16,7 +16,7 @@ Mutation operators:
 - unicode and control bytes (emoji, RTL, NUL, C0 controls, CRLF/CR, invalid UTF-8)
 
 Checks:
-1. `bin/mo-check-v4 --output-format json` on every mutated input with strict
+1. `bin/mo-check --output-format json` on every mutated input with strict
    per-input timeout (default 5.0s): asserts 0 crashes (exit code 0 or 1 only,
    no SIGSEGV/SIGABRT), 0 hangs, and valid JSON stdout.
 2. CST lossless byte-for-byte round-trip (`render_bytes_eq`) in `PARSE_FULL`,
@@ -393,7 +393,7 @@ def build_cst_harness(td_path: pathlib.Path) -> tuple[pathlib.Path | None, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Deterministic seeded grammar & crash fuzzer for mo-check-v4 and mo_v4.syntax"
+        description="Deterministic seeded grammar & crash fuzzer for mo-check and mo_v4.syntax"
     )
     parser.add_argument("--seed", type=int, default=1337, help="Deterministic RNG seed")
     parser.add_argument(
@@ -404,7 +404,7 @@ def main() -> int:
     )
     parser.add_argument("--smoke", action="store_true", help="Fast CI smoke mode")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-input timeout in seconds")
-    parser.add_argument("--check-bin", default="bin/mo-check-v4", help="Path to mo-check-v4 binary")
+    parser.add_argument("--check-bin", default="bin/mo-check", help="Path to mo-check binary")
     parser.add_argument("--cache-dir", default="", help="Override BaseImage cache directory")
     parser.add_argument(
         "--with-cst",

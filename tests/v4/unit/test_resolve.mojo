@@ -24,6 +24,7 @@ from mo_v4.resolve import (
     QUERY_KIND_MODULE_SCOPE,
     ResolverContext,
     ScopeKind,
+    diagnose_module_lookup,
     is_internal_name,
     list_module_files,
     load_module_item_tree,
@@ -1083,6 +1084,94 @@ def test_wildcard_reexported_extensions() raises:
     assert_true(saw_exp_cycle, "expected E_QUERY_CYCLE for explicit import cycle")
 
 
+def test_backtick_escaped_dotted_modules() raises:
+    var mem = InMemoryFileSystem(working_dir="/proj")
+    mem.write_file(
+        "/proj/dotted.pkg/__init__.mojo",
+        "def pkg_init_fn() -> Int:\n    return 1\n",
+    )
+    mem.write_file(
+        "/proj/dotted.pkg/module.mojo",
+        "def in_module() -> Int:\n    return 2\n\ndef `fn.with.dots`() -> Int:\n    return 7\n",
+    )
+    mem.write_file(
+        "/proj/dotted.pkg/module.with.dots.mojo",
+        "def in_dotted_module() -> Int:\n    return 3\n",
+    )
+    mem.write_file(
+        "/proj/dotted.pkg/sub.pkg/__init__.mojo",
+        "",
+    )
+    mem.write_file(
+        "/proj/dotted.pkg/sub.pkg/deep.mojo",
+        "def in_deep() -> Int:\n    return 4\n",
+    )
+    mem.write_file(
+        "/proj/main.mojo",
+        (
+            "import `dotted.pkg`\n"
+            "import `dotted.pkg`.module\n"
+            "import `dotted.pkg`.`module.with.dots`\n"
+            "from `dotted.pkg` import `module.with.dots`\n"
+            "from `dotted.pkg`.module import `fn.with.dots`\n"
+        ),
+    )
+    var roots = List[String]()
+    roots.append("/proj")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/proj",
+    )
+    var spec_pkg = resolve_module_spec(
+        ctx.state.vfs, "`dotted.pkg`", ctx.state.include_roots, "/proj"
+    )
+    assert_true(Bool(spec_pkg), "resolve `dotted.pkg`")
+    assert_equal(spec_pkg.value().kind, ModuleKind.SOURCE_PACKAGE)
+
+    var spec_mod = resolve_module_spec(
+        ctx.state.vfs, "`dotted.pkg`.`module.with.dots`", ctx.state.include_roots, "/proj"
+    )
+    assert_true(Bool(spec_mod), "resolve `dotted.pkg`.`module.with.dots`")
+    assert_equal(spec_mod.value().kind, ModuleKind.SOURCE_MODULE)
+
+    var spec_deep = resolve_module_spec(
+        ctx.state.vfs, "`dotted.pkg`.`sub.pkg`.deep", ctx.state.include_roots, "/proj"
+    )
+    assert_true(Bool(spec_deep), "resolve `dotted.pkg`.`sub.pkg`.deep")
+    assert_equal(spec_deep.value().kind, ModuleKind.SOURCE_MODULE)
+
+    # Diagnostic paths render unquoted dotted component names.
+    assert_equal(
+        ctx.state.first_missing_module_segment("`no.such.pkg`"),
+        "no.such.pkg",
+    )
+    assert_equal(
+        diagnose_module_lookup(
+            ctx.state.vfs,
+            "`dotted.pkg`.`module.with.dots`.nested",
+            ctx.state.include_roots,
+            "/proj",
+        ),
+        "'module.with.dots' is a module, not a package; it has no nested module or package 'nested'",
+    )
+
+    # Imports and backtick-escaped def identifiers resolve under stripped names.
+    assert_equal(
+        len(lookup_in_module_scope(ctx, "main", "dotted.pkg", include_local=True).unwrap()),
+        1,
+    )
+    assert_equal(
+        len(lookup_in_module_scope(ctx, "main", "module.with.dots", include_local=True).unwrap()),
+        1,
+    )
+    assert_equal(
+        len(lookup_in_module_scope(ctx, "main", "fn.with.dots", include_local=True).unwrap()),
+        1,
+    )
+    assert_equal(len(ctx.db.diagnostics.records), 0)
+
+
 def main() raises:
     var runner = TestRunner("resolve")
     runner.run(
@@ -1124,5 +1213,9 @@ def main() raises:
     runner.run(
         "test_wildcard_reexported_extensions",
         test_wildcard_reexported_extensions,
+    )
+    runner.run(
+        "test_backtick_escaped_dotted_modules",
+        test_backtick_escaped_dotted_modules,
     )
     runner.finish()

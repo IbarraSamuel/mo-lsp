@@ -1,3 +1,0 @@
-from t3_31_multifile_cycle_json_span.b import CycB
-
-comptime CycA = CycB

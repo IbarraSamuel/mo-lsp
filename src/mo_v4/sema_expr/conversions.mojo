@@ -852,6 +852,43 @@ def _type_satisfies_bound(
 ) -> UInt8:
     """Return 1=CONFORMS, 0=DOES_NOT_CONFORM, 2=INDETERMINATE."""
     var bn = _trim_ws(bound_name)
+    # Split top-level trait intersections (`A & B & ...`) from lowered `TRAIT_TYPE`.
+    var conjuncts = List[String]()
+    var bbytes = bn.as_bytes()
+    var bdepth = 0
+    var bseg_start = 0
+    for bi in range(len(bbytes)):
+        var bc = bbytes[bi]
+        if bc == UInt8(ord("[")) or bc == UInt8(ord("(")) or bc == UInt8(ord("{")):
+            bdepth += 1
+        elif bc == UInt8(ord("]")) or bc == UInt8(ord(")")) or bc == UInt8(ord("}")):
+            if bdepth > 0:
+                bdepth -= 1
+        elif bc == UInt8(ord("&")) and bdepth == 0:
+            var part = _trim_ws(String(bn[byte=bseg_start:bi]))
+            if part.byte_length() > 0:
+                conjuncts.append(part^)
+            bseg_start = bi + 1
+    if len(conjuncts) > 0:
+        var tail = _trim_ws(String(bn[byte=bseg_start : bn.byte_length()]))
+        if tail.byte_length() > 0:
+            conjuncts.append(tail^)
+    if len(conjuncts) > 1:
+        var saw_indet_c = False
+        for ci in range(len(conjuncts)):
+            var cr = _type_satisfies_bound(
+                ctx,
+                src_name,
+                conjuncts[ci],
+                caller_param_bounds,
+                scope,
+                bound_verified_trait=False,
+            )
+            if cr == UInt8(0):
+                return UInt8(0)
+            if cr == UInt8(2):
+                saw_indet_c = True
+        return UInt8(2) if saw_indet_c else UInt8(1)
     var bb = _strip_params(bn)
     if bb.byte_length() == 0 or bb == "AnyType":
         return UInt8(1)
@@ -951,7 +988,18 @@ def _match_implicit_ctor_type(
             len(ra_elems) == 1
             and _starts_with(_trim_ws(ra_elems[0]), "TypeList[")
         )
-        if is_star_pack or is_typelist_pack:
+        var is_witness_typelist_pack = False
+        var witness_param = String("")
+        if len(ra_elems) == 2 and _starts_with(_trim_ws(ra_elems[1]), "TypeList["):
+            var w0 = _strip_self_dot(_trim_ws(ra_elems[0]))[1]
+            if w0 == "values":
+                is_witness_typelist_pack = True
+            elif w0.byte_length() > 7 and String(
+                w0[byte=w0.byte_length() - 7 : w0.byte_length()]
+            ) == ".values":
+                is_witness_typelist_pack = True
+                witness_param = String(w0[byte=0 : w0.byte_length() - 7])
+        if is_star_pack or is_typelist_pack or is_witness_typelist_pack:
             var pack_idx = -1
             if is_star_pack:
                 var pack_raw = _trim_ws(
@@ -973,6 +1021,11 @@ def _match_implicit_ctor_type(
                         break
             else:
                 for pi in range(len(struct_params)):
+                    if (
+                        witness_param.byte_length() > 0
+                        and struct_params[pi].name != witness_param
+                    ):
+                        continue
                     if struct_params[pi].is_variadic or _starts_with(
                         _trim_ws(struct_params[pi].type_name), "TypeList"
                     ):

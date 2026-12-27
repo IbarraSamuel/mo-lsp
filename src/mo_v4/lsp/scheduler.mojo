@@ -97,7 +97,7 @@ def _pin_keep_alive(p: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
 @inline(.never)
 def _log_scheduler_warn(op: StaticString, detail: String):
     print(
-        "[mo-lsp-v4] level=warn method=scheduler.",
+        "[mo-lsp] level=warn method=scheduler.",
         op,
         " id=- detail=",
         detail,

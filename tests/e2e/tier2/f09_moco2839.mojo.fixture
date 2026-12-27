@@ -1,8 +1,0 @@
-@always_inline("builtin")
-def check_width[w: Int]() -> Int:
-    comptime assert w > 0, "bad width"
-    return w
-
-
-def main():
-    _ = check_width[0]()

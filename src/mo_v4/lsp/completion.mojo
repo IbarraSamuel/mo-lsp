@@ -45,7 +45,6 @@ from mo_v4.base import (
     INVALID_RAW_ID,
     LspPosition,
     StringInterner,
-    fnv1a_64_extend,
     fnv1a_64_u64,
 )
 from mo_v4.core_ir import (
@@ -67,6 +66,7 @@ from mo_v4.lsp.protocol import (
     LspCompletionKind,
     LspCompletionList,
     LspSemanticSnapshot,
+    fs_path_to_uri,
 )
 from mo_v4.lsp.syntax_features import make_mojoc_virtual_uri
 from mo_v4.mojoc_base import FrozenBaseImage
@@ -238,6 +238,7 @@ struct _ImportedMemberEntry(Copyable, Movable):
     var kind: LspCompletionKind
     var detail: String
     var prio: UInt8
+    var data_json: String
 
     def __init__(
         out self,
@@ -245,17 +246,20 @@ struct _ImportedMemberEntry(Copyable, Movable):
         kind: LspCompletionKind,
         detail: String,
         prio: UInt8,
+        data_json: String = "",
     ):
         self.name = name.copy()
         self.kind = kind
         self.detail = detail.copy()
         self.prio = prio
+        self.data_json = data_json.copy()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name.copy()
         self.kind = copy.kind
         self.detail = copy.detail.copy()
         self.prio = copy.prio
+        self.data_json = copy.data_json.copy()
 
 
 struct _CachedImportedTypeMembers(Copyable, Movable):
@@ -307,6 +311,7 @@ struct CompletionCache(Copyable, Movable):
     var _decls_by_parent: Dict[UInt32, List[UInt32]]
     var _decls_by_module: Dict[UInt32, List[UInt32]]
     var _imported_members: Dict[String, _CachedImportedTypeMembers]
+    var _imported_order: List[String]
 
     def __init__(out self):
         self._indexed_checksum = UInt64(0)
@@ -319,6 +324,7 @@ struct CompletionCache(Copyable, Movable):
         self._decls_by_parent = Dict[UInt32, List[UInt32]]()
         self._decls_by_module = Dict[UInt32, List[UInt32]]()
         self._imported_members = Dict[String, _CachedImportedTypeMembers]()
+        self._imported_order = List[String]()
 
     def __init__(out self, *, copy: Self):
         self._indexed_checksum = copy._indexed_checksum
@@ -331,17 +337,57 @@ struct CompletionCache(Copyable, Movable):
         self._decls_by_parent = copy._decls_by_parent.copy()
         self._decls_by_module = copy._decls_by_module.copy()
         self._imported_members = copy._imported_members.copy()
+        self._imported_order = copy._imported_order.copy()
 
     def clear_imported_members(mut self):
         self._imported_members.clear()
+        self._imported_order.clear()
 
-    def invalidate_imported_for_file(mut self, file_id: FileId):
+    def _touch_imported_key(mut self, key: String):
+        for i in range(len(self._imported_order)):
+            if self._imported_order[i] == key:
+                return
+        self._imported_order.append(key.copy())
+
+    def _evict_oldest_half_imported(mut self):
+        var n = len(self._imported_order)
+        if n == 0:
+            self._imported_members.clear()
+            return
+        var drop_n = n // 2
+        if drop_n == 0:
+            drop_n = 1
+        var kept_order = List[String](capacity=n - drop_n)
+        for i in range(n):
+            var k = self._imported_order[i]
+            if i < drop_n:
+                if k in self._imported_members:
+                    try:
+                        _ = self._imported_members.pop(k)
+                    except err:
+                        print(
+                            "[mo-lsp] level=warn method=completion detail=",
+                            err,
+                            sep="",
+                            file=stderr,
+                            flush=True,
+                        )
+            else:
+                kept_order.append(k.copy())
+        self._imported_order = kept_order^
+
+    def invalidate_imported_for_file(
+        mut self, file_id: FileId, include_owner: Bool = False
+    ):
         if len(self._imported_members) == 0:
             return
         var has_match = False
         for kv in self._imported_members.items():
             ref entry = kv.value
             if entry.owner_file_id == file_id:
+                if include_owner:
+                    has_match = True
+                    break
                 continue
             for si in range(len(entry.source_file_ids)):
                 if entry.source_file_ids[si] == file_id:
@@ -352,16 +398,23 @@ struct CompletionCache(Copyable, Movable):
         if not has_match:
             return
         var kept = Dict[String, _CachedImportedTypeMembers]()
-        for kv in self._imported_members.items():
-            ref entry = kv.value
-            var drop = False
-            for si in range(len(entry.source_file_ids)):
-                if entry.source_file_ids[si] == file_id:
-                    drop = True
-                    break
-            if not drop:
-                kept[kv.key] = entry.copy()
+        var kept_order = List[String](capacity=len(self._imported_order))
+        for oi in range(len(self._imported_order)):
+            var k = self._imported_order[oi]
+            if case .some(entry) = self._imported_members.find(k):
+                var drop = False
+                if entry.owner_file_id == file_id:
+                    drop = include_owner
+                else:
+                    for si in range(len(entry.source_file_ids)):
+                        if entry.source_file_ids[si] == file_id:
+                            drop = True
+                            break
+                if not drop:
+                    kept[k] = entry.copy()
+                    kept_order.append(k.copy())
         self._imported_members = kept^
+        self._imported_order = kept_order^
 
     def ensure_base_modules(mut self, img: FrozenBaseImage):
         var csum = img.header().payload_checksum
@@ -407,7 +460,7 @@ struct CompletionCache(Copyable, Movable):
                     self._child_modules[parent_key] = fresh^
             except err:
                 print(
-                    "[mo-lsp-v4] level=warn method=completion detail=",
+                    "[mo-lsp] level=warn method=completion detail=",
                     err,
                     sep="",
                     file=stderr,
@@ -440,7 +493,7 @@ struct CompletionCache(Copyable, Movable):
                     self._decls_by_module[rec.module_id].append(rec.decl_id)
             except err:
                 print(
-                    "[mo-lsp-v4] level=warn method=completion detail=",
+                    "[mo-lsp] level=warn method=completion detail=",
                     err,
                     sep="",
                     file=stderr,
@@ -801,12 +854,23 @@ def _make_base_field_data_json(
     return w^.take()
 
 
-def _make_cst_data_json(item_idx: Int, name: String) -> String:
-    var w = JsonWriter(capacity=name.byte_length() + 40)
+def _make_cst_data_json(
+    item_idx: Int,
+    name: String,
+    uri: String = "",
+    version: Optional[Int64] = None,
+) -> String:
+    var w = JsonWriter(capacity=name.byte_length() + uri.byte_length() + 64)
     w.write_raw_lit('{"src":"cst","item":')
     w.write_int_val(item_idx)
     w.write_raw_lit(',"name":')
     w.write_str(name)
+    if uri.byte_length() > 0:
+        w.write_raw_lit(',"uri":')
+        w.write_str(uri)
+        if case .some(ver) = version:
+            w.write_raw_lit(',"ver":')
+            w.write_int(ver)
     w.write_raw_lit("}")
     return w^.take()
 
@@ -2370,6 +2434,8 @@ def _collect_local_type_members(
     mut cache: CompletionCache,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ):
     var inherited_traits = List[String]()
     for i in range(len(item_tree.items)):
@@ -2433,7 +2499,7 @@ def _collect_local_type_members(
                 detail,
                 prefix,
                 prio,
-                data_json=_make_cst_data_json(kidx, kname),
+                data_json=_make_cst_data_json(kidx, kname, doc_uri, doc_version),
                 allow_private=True,
                 hide_dunder_unless_prefixed=True,
             )
@@ -2458,7 +2524,9 @@ def _collect_local_type_members(
                             String("trait method"),
                             prefix,
                             UInt8(2),
-                            data_json=_make_cst_data_json(kidx, kname),
+                            data_json=_make_cst_data_json(
+                                kidx, kname, doc_uri, doc_version
+                            ),
                             allow_private=False,
                             hide_dunder_unless_prefixed=True,
                         )
@@ -2554,6 +2622,8 @@ def _complete_member_access(
     sem_snapshot: LspSemanticSnapshot,
     module_name: String = "",
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ):
     """Mode 1: member completion (`foo.`) from struct/trait/extension/module/snapshot/BaseImage/rctx."""
     var target_type = _resolve_receiver_type_name(
@@ -2580,6 +2650,8 @@ def _complete_member_access(
         cache,
         out,
         seen,
+        doc_uri,
+        doc_version,
     )
 
     if sem_snapshot.valid:
@@ -2628,6 +2700,8 @@ def _complete_member_access(
                         cache,
                         out,
                         seen,
+                        doc_uri,
+                        doc_version,
                     )
 
     if case .some(img) = base_image:
@@ -2685,24 +2759,23 @@ def _complete_member_access(
             if case .some(img) = base_image:
                 base_checksum = img.header().payload_checksum
             var import_sig = fnv1a_64_u64(FNV1A_64_OFFSET_BASIS, base_checksum)
-            var sep_nl = String("\n")
             var maybe_imported = False
             for ii in range(len(item_tree.items)):
                 ref imp = item_tree.items[ii]
                 if imp.kind != ItemKind.IMPORT:
                     continue
-                var ihdr = tree.arena[].render(imp.node_handle)
-                import_sig = fnv1a_64_extend(import_sig, ihdr.as_bytes())
-                import_sig = fnv1a_64_extend(import_sig, sep_nl.as_bytes())
-                if not maybe_imported and (
-                    "*" in ihdr
-                    or _ident_token_in_text(ihdr, target_type)
-                    or (
-                        root_recv != target_type
-                        and _ident_token_in_text(ihdr, root_recv)
-                    )
-                ):
-                    maybe_imported = True
+                import_sig = fnv1a_64_u64(import_sig, imp.header_hash)
+                if not maybe_imported:
+                    var ihdr = tree.arena[].render(imp.node_handle)
+                    if (
+                        "*" in ihdr
+                        or _ident_token_in_text(ihdr, target_type)
+                        or (
+                            root_recv != target_type
+                            and _ident_token_in_text(ihdr, root_recv)
+                        )
+                    ):
+                        maybe_imported = True
             if not maybe_imported:
                 return
             var mname = (
@@ -2739,6 +2812,7 @@ def _complete_member_access(
                             ent.detail,
                             ctx.prefix,
                             ent.prio,
+                            data_json=ent.data_json,
                             allow_private=True,
                             hide_dunder_unless_prefixed=True,
                         )
@@ -2804,9 +2878,21 @@ def _complete_member_access(
                                         var ckind = _item_kind_to_completion_kind(
                                             kit.kind, True
                                         )
+                                        var m_data = String("")
+                                        var src_path_opt = (
+                                            rcp[].state.vfs.path_for_file_id(
+                                                sym.file_id
+                                            )
+                                        )
+                                        if case .some(src_path) = src_path_opt:
+                                            m_data = _make_cst_data_json(
+                                                kids[ki],
+                                                kname,
+                                                fs_path_to_uri(src_path),
+                                            )
                                         entry.members.append(
                                             _ImportedMemberEntry(
-                                                kname, ckind, detail, prio
+                                                kname, ckind, detail, prio, m_data
                                             )
                                         )
                                         _add_candidate(
@@ -2817,6 +2903,7 @@ def _complete_member_access(
                                             detail,
                                             ctx.prefix,
                                             prio,
+                                            data_json=m_data,
                                             allow_private=True,
                                             hide_dunder_unless_prefixed=True,
                                         )
@@ -2832,9 +2919,14 @@ def _complete_member_access(
                     if can_cache and (
                         len(entry.members) > 0 or len(entry.base_decl_ids) > 0
                     ):
-                        if len(cache._imported_members) >= MAX_IMPORTED_MEMBER_CACHE:
-                            cache._imported_members.clear()
+                        if (
+                            cache_key not in cache._imported_members
+                            and len(cache._imported_members)
+                            >= MAX_IMPORTED_MEMBER_CACHE
+                        ):
+                            cache._evict_oldest_half_imported()
                         cache._imported_members[cache_key] = entry^
+                        cache._touch_imported_key(cache_key)
 
 
 # ---------------------------------------------------------------------------
@@ -2851,6 +2943,8 @@ def _complete_contextual_dot(
     mut cache: CompletionCache,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ):
     """Mode 2: contextual `.Variant` completion for enums, unions, and static aliases."""
     var target = ctx.expected_type_hint
@@ -2868,6 +2962,8 @@ def _complete_contextual_dot(
         cache,
         out,
         seen,
+        doc_uri,
+        doc_version,
     )
     if case .some(img) = base_image:
         var matches = img.lookup_decls_by_name_global(target)
@@ -2928,7 +3024,7 @@ def _complete_vfs_modules(
                         )
         except err:
             print(
-                "[mo-lsp-v4] level=warn method=completion dir=",
+                "[mo-lsp] level=warn method=completion dir=",
                 dir_path,
                 " detail=",
                 err,
@@ -2975,7 +3071,7 @@ def _complete_vfs_modules(
                         )
         except err:
             print(
-                "[mo-lsp-v4] level=warn method=completion dir=",
+                "[mo-lsp] level=warn method=completion dir=",
                 dir_path,
                 " detail=",
                 err,
@@ -3080,6 +3176,8 @@ def _emit_kwarg_from_cst_item(
     ctx: CompletionCursorContext,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ):
     ref it = item_tree.items[item_idx]
     var args_to_scan = List[Tuple[String, String, PassingKind, Bool]]()
@@ -3151,7 +3249,9 @@ def _emit_kwarg_from_cst_item(
             ctx.prefix,
             UInt8(0),
             insert_text=lbl,
-            data_json=_make_cst_data_json(item_idx, interner.resolve(it.name)),
+            data_json=_make_cst_data_json(
+                item_idx, interner.resolve(it.name), doc_uri, doc_version
+            ),
             allow_private=True,
         )
 
@@ -3219,6 +3319,8 @@ def _complete_kwargs(
     base_image: Optional[FrozenBaseImage],
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ):
     """Mode 4: keyword-argument completion (`fn_name(arg=`)."""
     var cname = ctx.callee_name
@@ -3251,7 +3353,16 @@ def _complete_kwargs(
                     ref kit = item_tree.items[kids[k]]
                     if kit.kind == ItemKind.FUNC and interner.resolve(kit.name) == cname:
                         _emit_kwarg_from_cst_item(
-                            tree, item_tree, interner, kids[k], True, ctx, out, seen
+                            tree,
+                            item_tree,
+                            interner,
+                            kids[k],
+                            True,
+                            ctx,
+                            out,
+                            seen,
+                            doc_uri,
+                            doc_version,
                         )
         if case .some(img) = base_image:
             var rmatches = img.lookup_decls_by_name_global(recv_type)
@@ -3276,7 +3387,16 @@ def _complete_kwargs(
         if it.parent_idx < 0 and interner.resolve(it.name) == cname:
             if it.kind == ItemKind.FUNC or it.kind == ItemKind.STRUCT:
                 _emit_kwarg_from_cst_item(
-                    tree, item_tree, interner, i, False, ctx, out, seen
+                    tree,
+                    item_tree,
+                    interner,
+                    i,
+                    False,
+                    ctx,
+                    out,
+                    seen,
+                    doc_uri,
+                    doc_version,
                 )
     if case .some(img) = base_image:
         var matches = img.lookup_decls_by_name_global(cname)
@@ -3342,6 +3462,8 @@ def _complete_lexical_scope(
     priority_base: UInt8,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ):
     """Mode 5: locals -> module decls -> prelude -> Mojo keywords."""
     if case .some(img) = base_image:
@@ -3389,7 +3511,7 @@ def _complete_lexical_scope(
             String("module decl"),
             ctx.prefix,
             mod_prio,
-            data_json=_make_cst_data_json(i, nm),
+            data_json=_make_cst_data_json(i, nm, doc_uri, doc_version),
             allow_private=True,
         )
 
@@ -3447,6 +3569,8 @@ def _compute_completions_impl(
     sem_snapshot: LspSemanticSnapshot,
     module_name: String,
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ) -> LspCompletionList:
     var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
     var ctx = analyze_completion_cursor(
@@ -3486,10 +3610,21 @@ def _compute_completions_impl(
             sem_snapshot,
             module_name,
             rctx_opt,
+            doc_uri,
+            doc_version,
         )
     elif ctx.kind == CompletionContextKind.contextual_dot:
         _complete_contextual_dot(
-            ctx, tree, item_tree, interner, base_image, cache, out, seen
+            ctx,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            cache,
+            out,
+            seen,
+            doc_uri,
+            doc_version,
         )
     elif (
         ctx.kind == CompletionContextKind.import_module
@@ -3500,15 +3635,44 @@ def _compute_completions_impl(
         )
     elif ctx.kind == CompletionContextKind.keyword_arg:
         _complete_kwargs(
-            ctx, locals_list, tree, item_tree, interner, base_image, out, seen
+            ctx,
+            locals_list,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            out,
+            seen,
+            doc_uri,
+            doc_version,
         )
         var lex_prio: UInt8 = UInt8(10) if len(out) > 0 else UInt8(1)
         _complete_lexical_scope(
-            ctx, locals_list, item_tree, interner, base_image, cache, lex_prio, out, seen
+            ctx,
+            locals_list,
+            item_tree,
+            interner,
+            base_image,
+            cache,
+            lex_prio,
+            out,
+            seen,
+            doc_uri,
+            doc_version,
         )
     else:
         _complete_lexical_scope(
-            ctx, locals_list, item_tree, interner, base_image, cache, UInt8(1), out, seen
+            ctx,
+            locals_list,
+            item_tree,
+            interner,
+            base_image,
+            cache,
+            UInt8(1),
+            out,
+            seen,
+            doc_uri,
+            doc_version,
         )
 
     _sort_items(out)
@@ -3653,6 +3817,8 @@ def compute_completions_with_ctx_snap(
     vfs: Optional[VfsStore] = None,
     hooks: CompletionHooks = CompletionHooks(),
     limit: Int = DEFAULT_COMPLETION_LIMIT,
+    doc_uri: String = "",
+    doc_version: Optional[Int64] = None,
 ) -> LspCompletionList:
     """Zero-copy variant of `compute_completions_with_ctx` borrowing `sem_snapshot`."""
     var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
@@ -3672,6 +3838,8 @@ def compute_completions_with_ctx_snap(
         sem_snapshot,
         module_name,
         Optional(rctx_ptr),
+        doc_uri,
+        doc_version,
     )
 
 
@@ -3791,31 +3959,17 @@ def _find_node_byte_off(
     return None
 
 
-# upstream: Mojo/lib/MojoParser/DeclSignaturePrinter.cpp:synthesizeDeclSignature
-def resolve_completion_item(
-    item: LspCompletionItem,
-    src: String,
-    tree: GreenTree,
-    item_tree: ItemTree,
-    interner: StringInterner,
-    base_image: Optional[FrozenBaseImage] = None,
-) -> LspCompletionItem:
-    """Lazily attach full `DeclSignaturePrinter` signature, detail, and docs."""
-    var out = item.copy()
-    if item.data_json.byte_length() == 0:
-        return out^
-
-    var parsed = JsonDoc.parse(item.data_json)
-    if not parsed.ok:
-        return out^
-    var doc = parsed.doc.copy()
-    var root = doc.root
-    var src_tag = doc.obj_get_string(root, "src").or_else(String(""))
-
+def _resolve_non_cst_completion_item(
+    mut out: LspCompletionItem,
+    doc: JsonDoc,
+    root: Int,
+    src_tag: String,
+    base_image: Optional[FrozenBaseImage],
+) -> Bool:
     if src_tag == "base":
         var id_opt = doc.obj_get_int(root, "id")
         if not id_opt:
-            return out^
+            return True
         var decl_idx = UInt32(id_opt.value())
         if case .some(img) = base_image:
             var sres = build_decl_signature_from_base_image(img, DeclId(decl_idx))
@@ -3838,13 +3992,13 @@ def resolve_completion_item(
                         md.write(": ")
                         md.write(sig.deprecated_message)
                 out.docstring = Optional(md^)
-        return out^
+        return True
 
     if src_tag == "field":
         var id_opt = doc.obj_get_int(root, "id")
-        var fname = doc.obj_get_string(root, "name").or_else(item.label)
+        var fname = doc.obj_get_string(root, "name").or_else(out.label)
         if not id_opt:
-            return out^
+            return True
         var owner_idx = UInt32(id_opt.value())
         if case .some(img) = base_image:
             var owner_name = String("")
@@ -3862,6 +4016,62 @@ def resolve_completion_item(
                         String("Field of `", owner_name, "` (`", mod_q, "`)")
                     )
                     break
+        return True
+
+    if src_tag == "mod":
+        var mq = doc.obj_get_string(root, "mod").or_else(out.label)
+        out.detail = String("module ", mq)
+        if base_image:
+            var vuri = make_mojoc_virtual_uri(mq, String("__init__"))
+            out.docstring = Optional(String("Mojo module `", mq, "` (`", vuri, "`)"))
+        else:
+            out.docstring = Optional(String("Mojo module `", mq, "`"))
+        return True
+
+    return False
+
+
+# upstream: Mojo/lib/MojoParser/DeclSignaturePrinter.cpp:synthesizeDeclSignature
+def resolve_completion_item_base_only(
+    item: LspCompletionItem,
+    base_image: Optional[FrozenBaseImage] = None,
+) -> LspCompletionItem:
+    """Resolve `base`/`field`/`mod` completion items without requiring an open document."""
+    var out = item.copy()
+    if item.data_json.byte_length() == 0:
+        return out^
+    var parsed = JsonDoc.parse(item.data_json)
+    if not parsed.ok:
+        return out^
+    var doc = parsed.doc.copy()
+    var root = doc.root
+    var src_tag = doc.obj_get_string(root, "src").or_else(String(""))
+    _ = _resolve_non_cst_completion_item(out, doc, root, src_tag, base_image)
+    return out^
+
+
+# upstream: Mojo/lib/MojoParser/DeclSignaturePrinter.cpp:synthesizeDeclSignature
+def resolve_completion_item(
+    item: LspCompletionItem,
+    src: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage] = None,
+) -> LspCompletionItem:
+    """Lazily attach full `DeclSignaturePrinter` signature, detail, and docs."""
+    var out = item.copy()
+    if item.data_json.byte_length() == 0:
+        return out^
+
+    var parsed = JsonDoc.parse(item.data_json)
+    if not parsed.ok:
+        return out^
+    var doc = parsed.doc.copy()
+    var root = doc.root
+    var src_tag = doc.obj_get_string(root, "src").or_else(String(""))
+
+    if _resolve_non_cst_completion_item(out, doc, root, src_tag, base_image):
         return out^
 
     if src_tag == "cst":
@@ -3872,6 +4082,9 @@ def resolve_completion_item(
         if idx < 0 or idx >= len(item_tree.items):
             return out^
         ref it = item_tree.items[idx]
+        if case .some(exp_name) = doc.obj_get_string(root, "name"):
+            if interner.resolve(it.name) != exp_name:
+                return out^
         var owner = String("")
         if it.parent_idx >= 0:
             owner = interner.resolve(item_tree.items[Int(it.parent_idx)].name)
@@ -3897,16 +4110,6 @@ def resolve_completion_item(
         )
         if ds:
             out.docstring = ds^
-        return out^
-
-    if src_tag == "mod":
-        var mq = doc.obj_get_string(root, "mod").or_else(item.label)
-        out.detail = String("module ", mq)
-        if base_image:
-            var vuri = make_mojoc_virtual_uri(mq, String("__init__"))
-            out.docstring = Optional(String("Mojo module `", mq, "` (`", vuri, "`)"))
-        else:
-            out.docstring = Optional(String("Mojo module `", mq, "`"))
         return out^
 
     return out^

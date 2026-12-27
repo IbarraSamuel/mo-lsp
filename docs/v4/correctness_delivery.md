@@ -1,129 +1,154 @@
-# `mo-lsp` v4: Correctness Effort & M7 Release Summary
+# `mo-lsp` v4: Correctness Effort & Final Merge-Readiness Delivery Summary
 
-- **Date**: 2026-12-27
-- **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`)
-- **Commit Range**: `a08f090..2afbc9a` (20 verified milestone commits across M1–M6c) + pending `<M7_COMMIT>` (M7 Fix 1 in `src/mo_v4/lsp/` + `docs/v4/`)
-- **Schema Salt**: `"mov4-base-v2"` (`a08f090`) → `"mov4-base-v7"` (`src/mo_v4/engine/driver.mojo:96`)
-- **Release Binaries (`-O3 --Werror`, 0 warnings)**:
-  - `bin/mo-check-v4`: `10,353,896` B (`10.35 MB` / `9.87 MiB`), sha256 `b1335b44b5f6c6cb04c1662901fe78e42458a123122a7e21295fef46cb0de17d`
-  - `bin/mo-lsp-v4`: `12,422,648` B (`12.42 MB` / `11.85 MiB`), sha256 `25affe140a1daa60c053cfb3ed9834f989403c7527995801af366dfdd048001d`
-- **Benchmarks**: See [`benchmarks.md`](./benchmarks.md#final-m7--o3-release-benchmarks-2026-12-27) (**6/6 Opus §5 guard budgets PASS** uncontended).
-
----
-
-## Before (`a08f090`) vs After (`M7`, `-O3 --Werror`)
-
-| Gate / Metric | Before (`a08f090`) | After (`M7`, `2afbc9a + Fix 1`) | Notes |
-|---|---|---|---|
-| `lint_v4.py` | `7 PASS, 2 WARN, 0 HARD FAIL` | **`9 PASS, 0 WARN, 0 HARD FAIL`** | `layer_dag` 17 layers / 76 deps / 0 cycles; `no_hardcoded_stdlib_tables` 0; `no_silent_depth_caps` 0 silent (12 sound / 35 allowlisted); `no_lsp_silent_except` 34 except blocks / 0 violations; `upstream_citations` `46/46` (730 refs) |
-| `gen_mojoc_decoders.py --check` | `OK (9 files)` | **`OK (9 files)`** | Byte-for-byte match |
-| `git diff b929c71 --stat src/mo_check/` | empty | **empty** | `0` bytes; untouched v3 tree |
-| Valid corpora (7 corpora) | `0e` (`1,323` files) | **`0e / 0w` (`1,333` files)** | `stdlib` 293, `max` 146, `kernels` 611, `motoml` 25, `mnist` 10, `src/mo_v4` 113 (+10 vs `103` at `a08f090`), `src/mo_check` 135 |
-| `mostra` (with `-I`) | `18e` (`14` + `4` FP) | **`14e / 0w` (`0` FP)** | `23` files; all 14 errors are Mojo 1.3.0 `TypeList._concat` |
-| `mostra` (without `-I`) | `27e` (`14` + `13` FP) | **`14e / 0w` (`0` FP)** | Same 14 `TypeList._concat` errors |
-| `run_lit.py` (baseline `367`) | `200/367` (`54.50%`) | **`315/367` (`85.83%`)** | `pass=315 fail=52 skip=336`, `wall=10.509s`, `rss=30.04 MiB` (`runnable_expect_fail` `8/8`, `runnable_check_diagnostics` `26/27`, `runnable_verify_diagnostics` `109/146`, `runnable_parse_ok` `172/186`) |
-| `runnable_parse_ok` | `169/186` (`17` rej) | **`172/186` (`14` rej)** | M2.2 reached `175/186` (0 genuine frontend FPs); M3–M4 tightened parser/lifetime checks exposing 3 `CheckLifetimes`-skewed files (`slice_literal`, `generic_calls`, `type_refinement_ir`) |
-| `run_lit.py --split-input-file` | disabled (skipped) | **`20/53` files (`205/419` segs, `48.93%`)** | `2` files / `16` segs skipped (`skip_non_parser_tool`); tracked separately from `367` baseline |
-| `run_lit.py --multi-file-temp-dir` | disabled (skipped) | **`6/6` files (`7/7` runs, `100.00%`)** | Tracked separately from `367` baseline |
-| `test_lifetimes_suite.py` (`LIFETIME` raw) | `72/249` (`28.9%`) `Line+Sev`, `53/249` Exact | **`220/249` (`88.4%`) `Line+Sev`, `125/249` Exact** | `38/47` (`80.9%`) neg files, **`0/27` pos FPs**, `0` crashes (`ALL` oracle diags: `311/380` `81.8%` `Line+Sev`, `167/380` `43.9%` Exact, `313/380` `82.4%` `AnyLine±1`) |
-| `mojodoc_golden.py` CI (`--ignore-meta --ignore-signature-text`) | `814/3,498` (`23.27%`), `extra=104`, `param_pk_mism=144`* | **`1,828/3,498` (`52.26%`), `missing=0`, `extra=0`, `param_pk_mism=4`** | `mismatched=1,670`, `raises_mismatches=0`, `arg_pk_mism=14`, `arg_conv_mism=10`; remaining 4 `param_pk_mism` are 2 symmetric swaps (`debug_assert`, `assert_equal`). *(Pre-M5 `b3e2a8d` was `816/3,498` / `23.33%`, `extra=104`, `param_pk_mism=225`.)* |
-| `mojodoc_golden.py` strict | `726/3,498` (`20.75%`) at `b3e2a8d` | **`798/3,498` (`22.81%`), `missing=0`, `extra=0`** | `mismatched=2,700`, `signature_mismatches=2,273` (`structs 90/157`, `traits 42/47`, `functions 207/2,449`, `aliases 93/468`, `fields 113/124`) |
-| CoreIR `interp/` coverage (M6a `13b9a7c`) | partial ops; `param_inf` unwired | **`mov4-base-v7`, `116/116` probes** | `test_mojoc_lower` (`-O3` in M7): `ops=148,023`, `ops_with_param_expr=15,054`, `param_expr_nodes=6,781`, `imports=2,769`, `warnings=0`, `MOIMG=19,232,256 B`; `ComptimeFFIPolicy.DISABLED_CLI` / `DISABLED_LSP` default |
-| `lsp_replayer.py` | `12/12 PASS` (`skip=1`) | **`12/12 PASS` (`fail=0`, `skip=1`)** | `definition.test` skipped (`REQUIRES: disabled`); `wall=0.67s` post-Fix-1 |
-| `lsp_diff.py` vs upstream `mojo-lsp-server` | — | **`MATCH=13, UNSUPPORTED_UPSTREAM=8, DIVERGE=0, V4_FAIL=0`** | Live dual-server stdio JSON-RPC over 5-file `lsp_workspace` fixture |
-| `test_lsp_parity.py` | — | **`5/5 PASS`** | Post-Fix-1 (`-O3` binary; script hardcodes `-O2` display label): `comp p50=2.32ms p99=4.79ms \| dot p50=0.81ms p99=3.63ms \| sig p50=0.49ms p99=3.01ms \| ih60L p50=0.73ms p99=0.86ms` |
-| Unit tests (`tests/v4/unit/test_*.mojo`) | `27/27 PASS` | **M4 full: `39/39` (`377` cases); M7 targeted: `4/4` PASS** | See Unit Test Scope note below (`tools/v4_ci.py:133` hardcodes `timeout=900.0`) |
-| `run_inc_batch_fuzz.py --smoke` | `0` mismatches | **`0` mismatches (`inc_drift=0, lsp_vs_batch=0`), `0` crashes** | `commits=8 opens=5 edits=16`, `query_db debug_reverify PASS`, `wall=7.04s` |
-| `run_inc_batch_fuzz.py --steps 50 --skip-unit` | `0` mismatches | **`0` mismatches (`inc_drift=0, lsp_vs_batch=0`), `0` crashes** | Post-Fix-1: `seed=42`, `commits=25 opens=14 edits=50`, `wall=28.04s` |
-| `run_grammar_fuzz.py --smoke` | `40/40`, `0` crashes | **`40/40`, `0` crashes / timeouts / JSON errors** | `wall=1.08s` |
-
-### `test_lifetimes_suite.py` Breakdown (`220/249` Raw `Line+Sev`)
-
-- **By suite (`Line+Sev`)**: `mojo_parser_core` `156/164` (`106` exact), `mojo_parser_extended` `50/71` (`13` exact), `tier1_f15` `4/4`, `tier1_f16` `3/3`, `tier1_f17` `5/5`, `tier1_f18` `2/2`.
-- **By category (`Line+Sev`)**: `access-contract` `8/8`, `exclusivity` `37/37` (`36` exact), `init-deinit` `4/4`, `interior` `2/2`, `linear` `45/46`, `match` `100/100` (`67` exact), `origin` `24/52`.
-- **Skew-adjusted recall**: Of the `29` missed `LIFETIME` oracle diagnostics, `27` are Mojo 1.3.0 `Origin.subtree` missing-attribute errors (`13`) and their direct cascades (`14`) across `exclusivity_diags.mojo` (4), `interior_origin_cldiags.mojo` (2), `ownership_cldiags.mojo` (17), and `ownership_refs.mojo` (4); the remaining `2` are upstream HEAD `runnable_parse_ok` cases rejected by Mojo 1.3.0 (`indirect_conversion_needing_origin.mojo:65`, `closure_capture_trait_alias_origin.mojo:49`). Meanwhile, `6` matched semicolon-deprecation warnings (`interior_origin_cldiags.mojo` L667/673/679/685/691 and `ownership_cf.mojo` L1032) are misclassified as `match` / `is_lifetime_diag=True` by `test_lifetimes_suite.py`. Excluding those `6` misclassified warnings and the `29` skew items leaves **`214/214` (`100.0%`)** on genuine non-skew Mojo 1.3.0 lifetime diagnostics.
-
-### `mojodoc_golden.py` CI Category Breakdown (`1,828/3,498`, `missing=0`, `extra=0`)
-
-`packages 50/50`, `modules 203/203`, `traits 47/47`, `fields 113/124`, `structs 94/157`, `functions 1,183/2,449`, `aliases 138/468`. Exact mismatch buckets: `arg_mismatches=788`, `constraint_mismatches=532`, `param_mismatches=516`, `return_type_mismatches=455`, `alias_mismatches=384`, `conformance_mismatches=81`, `field_mismatches=19`, `other_mismatches=4`, `raises_mismatches=0`.
-
-### Unit Test Scope Note (Transparent)
-
-`tools/v4_ci.py:133` runs `tools/v4_test.py` with no `--filter` flag and a hardcoded `timeout=900.0 if not skip_slow else 600.0`. Because compiling and running all 39 `tests/v4/unit/test_*.mojo` files serially at `-O2 --Werror` exceeded 900s (`5,296.63s` cumulative at M4 `b3e2a8d`, where all **`39/39` suites / `377` cases passed, `0` fail, `0` skip**), M7 executed the non-unit CI stages individually against `-O3` binaries and ran the affected unit suites directly:
-- `test_mojoc_lower.mojo`: `PASS` (`7.57s`, pre-Fix-1; untouched by Fix 1)
-- `test_lsp_proto.mojo`: `PASS` (`9/9`, `5.13s`, post-Fix-1)
-- `test_lsp_l1.mojo`: `PASS` (`11/11`, `374.50s`, post-Fix-1)
-- `test_lsp_l2.mojo`: `PASS` (`20/20`, `23.80s`, post-Fix-1; completion bench `p50=0.244ms p99=0.426ms`)
-
-The remaining `35/39` unit suites were not re-run in M7 post-Fix-1 (Fix 1 modified only `src/mo_v4/lsp/`).
-
-### M7 Fix 1 Summary (`src/mo_v4/lsp/`, 4 files)
-
-M7 benchmarking initially caught a real M6b regression on Opus §5 `#5` (`p99 = 21.767 ms` vs `≤ 10.0 ms`, compounded by external orphan PID `2817199`): synchronous `module_scope(rcp[], mname)` re-evaluation on cross-file `cursor.` completion immediately after `didChange`, plus per-request `doc.sem_snapshot.copy()`. M7 Fix 1 resolved both cleanly (`+705 / -210` across `completion.mojo`, `semantic_features.mojo`, `syntax_features.mojo`, `server.mojo`):
-- Bounded (`MAX_IMPORTED_MEMBER_CACHE = 128`), version- and import-signature-keyed cross-file imported-member cache on `CompletionCache` with unfiltered entries and sound invalidation on body-only vs header/import/file edits.
-- Zero-copy borrowed `LspSemanticSnapshot` entrypoints (`compute_completions_with_ctx_snap`, `compute_hover_l1_snap`, `compute_definition_l1_snap`, `compute_signature_help_with_ctx_snap`) and cached `OpenDocV4.cached_extra_locals`.
-- Two real VFS bugs fixed during invalidation testing: `_handle_did_close` now calls `self.rctx.state.vfs.close_overlay(cfid)`, and `_handle_watched_files` now calls `reload_from_disk(wfid)` for non-open watched files.
-- Verified on real `infer_stmt.mojo` (`cursor.`, 49 stable members, load `comp 2.46–4.16ms` vs `8.39–17.43ms` pre-Fix-1) and 8/8 temp-workspace invalidation assertions; Opus §5 `#5` improved from `p50=11.322ms / p99=21.767ms` (`MISS`) to **`p50=2.664ms / p99=7.003ms` (`PASS`)**.
+- **Date**: 2026-12-27 · [Index](README.md)
+- **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`, `pixi 0.87.0`, `third_party/perno` `be7a4b2d9bcbca756ac83ba7f237149200341c99` / `v1.3.2`)
+- **Commit Baseline**: `a08f090..12cd44b` (21 commits across M1–M7, incl. M7 commit **`12cd44b`** `perf(lsp),docs(v4): M7 fix #5 imported-member cache, -O3 release verification & delivery summary`) + **WS1–WS5 merge-readiness pass** (current uncommitted working tree on top of `HEAD = 12cd44b56c79c15d566ca3d15bf67a9c3f6e7f07`, pre-commit; `origin/main` = `b929c710f3b023945f16eb2847d114a12b02296b`, `ANCESTOR_OK`)
+- **Architecture**: 17-layer `src/mo_v4/` acyclic DAG (**113 `.mojo` files, 180,679 LOC, 76 edges, 0 cycles**); legacy v3 (`src/mo_check/`, v3 `tests/`, v3 `tools/`) completely removed and v4 promoted to sole `bin/mo-check` & `bin/mo-lsp`
+- **Schema Salt & Flat Format**: `"mov4-base-v8"` (`src/mo_v4/engine/driver.mojo:96`), `MOV4BASE` v1 with **`31` sections** incl. `SEC_DECL_META = 31` (`src/mo_v4/core_ir/flat_format.mojo:61`) and `BASE_IMAGE_SECTION_COUNT = 31` (`src/mo_v4/mojoc_base/base_image.mojo:125`)
+- **LSP Version & Identity**: `MO_LSP_V4_VERSION = "0.4.0"` (`src/mo_v4/lsp/server.mojo:216`), `serverInfo.name = "mojo-lsp-server"`
+- **Release Binaries (`-O3 --Werror`, `0` warnings, `exact_O3=True` in `.opt` stamps)**:
+  - `bin/mo-check`: **`10,459,696` B**, sha256 `a4245a2f97accdb3e22f849ad72f9ee101bffaa1cf6dd255de56c624c67d2926` (build wall `281.556s`)
+  - `bin/mo-lsp`: **`12,576,480` B**, sha256 `4938fc878992f400711a09190ddba2c0a34954c90ab60c0b1460f523e15d1161` (build wall `344.770s`)
+- **Benchmarks**: See [`benchmarks.md`](benchmarks.md) for the fresh `-O3 --Werror` benchmark suite (**`3 PASS, 5 MISS, 0 SKIP`** on `src/mo_v4` / `check_body.mojo` `34,822` LOC).
 
 ---
 
-## Milestone Commit Table (`a08f090..2afbc9a` + Pending M7)
+## Final Verified Scorecard (WS1–WS5 Merge-Readiness, `-O3 --Werror` Binaries)
 
-All 20 commits verified directly from `git log --reverse a08f090..2afbc9a`:
-
-| Milestone | Commit | Date | Title (`git log`) | Key Metric / Note |
+| Gate / Suite | Baseline (`a08f090`) | M7 (`12cd44b`) | Final (Post-WS1–WS4, `-O3`) | Notes |
 |---|---|---|---|---|
-| M1 (WS A) | `ba6eeac` | 2026-12-24 | `feat(v4): lower std.mojoc imports, retire hardcoded stdlib tables, remove expr_depth 128 cap` | `lint_v4` `7/2/0 → 9/0/0`, `SEC_IMPORTS=2,769`, `mov4-base-v3`, `std_reexports.mojo` deleted |
-| M2.1 (WS B) | `11cfc0d` | 2026-12-25 | `fix(v4): M2.1 eliminate mostra FPs, core B2 Group A & fail-closed origin checks` | `mostra` `14e/0w` (0 FP, `-I` & no-`-I`), `run_lit 204/367`, `mojodoc 816/3,498` |
-| M2.2 (WS B) | `6670a1c` | 2026-12-25 | `fix(v4): M2.2 eliminate remaining genuine runnable_parse_ok frontend FPs` | `runnable_parse_ok 175/186` (0 genuine frontend FPs), `run_lit 207/367` |
+| `lint_v4.py --strict-warnings` | `7 PASS, 2 WARN, 0 HARD FAIL` | `9 PASS, 0 WARN, 0 HARD FAIL` | **`8 PASS, 0 WARN, 0 HARD FAIL`** | Check #9 (`v3_untouched`) retired after v3 deletion; check #2 asserts `0` legacy `mo_check` refs in `src/`, `cmd/`, `tests/`; `46/46` `# upstream:` (`730` refs); `36/36` LSP `except` non-silent |
+| `gen_mojoc_decoders.py --check` | `OK (9 files)` | `OK (9 files)` | **`OK (9 files match byte-for-byte)`** | Zero `generated/*` edits |
+| Self-host `src/mo_v4` (JSON v1) | `0e` (`103` files) | `0e/0w` (`113` files) | **`files=113, errors=0, warnings=0`** | Added `summary.files` to `render_json_v1` |
+| `test_kernels_corpus.py --strict-zero` | `0e` (`950`+ files) | `0e/0w` (`1,050` files) | **`1,050` files `0e/0w`** (`EXIT 0`, `15.157s`) | `stdlib` `293` (`1.41s`, `88.67 MiB`), `max` `146` (`0.76s`, `94.55 MiB`), `kernels` `611` (`12.84s`, `188.57 MiB`) |
+| Unit tests (`tools/v4_test.py -j 4`, `-O2 --Werror`) | `27/27 PASS` | M4 `39/39`; M7 `4/4` targeted | **`39/39 PASS` (`39 HIT, 0 MISS, build=0.00s, run=9.31s, wall=3.85s`)** | Content-addressed binary cache, weighted LPT `--shard K/N`, `--build-jobs 2`, `test_lsp_l1` single `load_or_build_base_image()` call |
+| `tools/v4_ci.py --self-contained --skip-build --skip-unit --release` | — | — | **`8 PASS, 0 FAIL, 5 SKIP` (`35.84s`, `EXIT 0`)** | Hardened JSON/warning/exit-code gates, `--unit-timeout` default `1800.0`, `--self-contained`, `lsp_parity`, `lsp_diff` |
+| `lsp_replayer.py --bin bin/mo-lsp` | `12/12 PASS` (`skip=1`) | `12/12 PASS` (`0.67s`) | **`12/12 pass, 0 fail, 1 skip` (`wall=0.54s`)** | `definition.test` skipped (`REQUIRES: disabled`); `--extended-capabilities` opt-in preserves `initialize-params.test` `CHECK-NEXT:` |
+| `lsp_diff.py --v4 bin/mo-lsp --json` | — | `13/8/0/0` | **`MATCH=13, UNSUPPORTED_UPSTREAM=8, DIVERGE=0, V4_FAIL=0`** | `v4_diags_app=0`, `upstream_diags_app=0`, `workspaceSymbolProvider` added to `cap_keys` |
+| `test_lsp_parity.py` | — | `5/5 PASS` | **`5/5 PASS`** (`-O3` display label fixed) | `comp p50=7.54ms p99=21.54ms \| dot p50=4.03ms p99=19.58ms \| hov+edit p50=202.57ms p99=338.57ms \| sig p50=2.29ms p99=16.29ms \| ih60L p50=4.81ms p99=19.74ms \| queries p50=5.43ms p99=21.54ms` (`check_body.mojo`, `34,822` LOC) |
+| `run_lit.py` baseline (`367` exec, `336` skip) | `200/367` (`54.50%`) | `315/367` (`85.83%`) | **`315/367` (`85.8311%`, `fail=52`, `wall=6.688s`, `rss=30.75 MiB`)** | `0` crashes, `0` invalid JSON, `0` timeouts; `implicit_var_decl` & `call_emission_diags` improved in WS3C |
+| `run_lit.py --split-input-file` | disabled | `20/53` files (`205/419` segs) | **`23/53` files (`43.3962%`), `224/419` segs (`53.4606%`)** | **+3 files / +19 segs**; `wall=2.994s`, `rss=26.68 MiB`, `2` files / `16` segs skipped (`skip_non_parser_tool`) |
+| `run_lit.py --multi-file-temp-dir` | disabled | `6/6` files (`7/7` runs) | **`6/6` files (`100.0%`), `7/7` runs** | `wall=0.078s`, `rss=26.77 MiB`, `0` failures |
+| `test_lifetimes_suite.py` (6 suites, 65 fixtures) | `72/249` (`28.9%`) | `220/249` (`88.4%`), `6` misclassified | **`match=94/94`, `other=97/137`, `0` misclassified `"are deprecated"`, `pos_fp=0/27`, `crashes=0`** | `all_oracle=311/380` (`81.84%`), `lifetime_oracle=214/243` (`88.07%`), `neg_files=38/47` (`80.85%`), `cache_hits=65, cache_misses=0` |
+| `mojodoc_golden.py` FULL (no ignores) | `726/3498` (`20.75%`) | `798/3498` (`22.81%`) | **`1840/3498` (`52.6015%`, `missing=0, extra=0`)** | **`+1,042` decls / `+29.79 pp`** vs M7; `SEC_DECL_META=31` zeroed meta diffs (`0` leaf hits for `deprecated`/`since_version`/`passing_kind`/`convention`/`raises`/`stability`/`is_meta`) |
+| `mojodoc_golden.py --ignore-meta` | — | `852/3498` (`24.36%`) | **`1840/3498` (`52.6015%`, `missing=0, extra=0`)** | Identical to FULL (`mismatched=1658`) |
+| `mojodoc_golden.py --ignore-meta --ignore-signature-text` | `814/3498` (`23.27%`) | `1828/3498` (`52.26%`) | **`1863/3498` (`53.259%`, `missing=0, extra=0`)** | `mismatched=1635`; `packages 50/50`, `modules 203/203`, `traits 47/47` |
+| `test_mojoc_lower.mojo` (`mov4-base-v8`) | — | `mov4-base-v7`, `19,232,256 B` | **`MOIMG=19,313,984 B`, `mmap_open_us=55.78`, `warnings=0`** | `ops=148,023`, `regions=19,380`, `blocks=19,380`, `ops_with_param_expr=15,054`, `param_expr_nodes=7,704`, `imports=2,769` |
+| `run_inc_batch_fuzz.py --smoke --skip-unit` | `0` mismatches | `0` mismatches | **`0` mismatches (`inc_drift=0, lsp_vs_batch=0`), `0` crashes** | Via `v4_ci.py`: `commits_replayed=8 opens=5 edits_replayed=16`, `wall=3.536s` |
+| `run_grammar_fuzz.py --smoke` | `40/40`, `0` crashes | `40/40`, `0` crashes | **`40/40`, `0` crashes / timeouts / JSON errors** | Via `v4_ci.py`: `wall=1.095s` |
+
+---
+
+## Detailed Phase 1 `-O3` Breakdown
+
+### `test_lifetimes_suite.py` (6 Suites, 65 Fixtures, `Mojo 1.3.0 (421b1046)`)
+
+All `6` semicolon-deprecation warnings (`interior_origin_cldiags.mojo` L667/673/679/685/691 and `ownership_cf.mojo` L1032) are now properly classified as `category="other"`, `is_lifetime_diag=False` (**`0` misclassified**).
+
+- **Overall**: `total_fixtures=65`, `negative_fixtures=47`, `oracle_error_free_fixtures=27`, `file_level_detected=38` (`0.8085`), `positive_false_positives=0`, `crashes=0`.
+  - `all_oracle`: `total=380`, `exact_line_col_sev=167` (`0.4395`), `line_sev=311` (`0.8184`), `line_tol1_sev=311` (`0.8184`), `msg_match=311` (`0.8184`), `any_sev_line=313` (`0.8237`).
+  - `lifetime_oracle`: `total=243`, `exact_line_col_sev=119` (`0.4897`), `line_sev=214` (`0.8807`), `line_tol1_sev=214` (`0.8807`), `msg_match=214` (`0.8807`), `any_sev_line=214` (`0.8807`).
+- **By suite (`line_sev / total`, `exact`)**:
+  - `mojo_parser_core`: `all=217/250` (`131` exact), `lifetime=151/159` (`101` exact)
+  - `mojo_parser_extended`: `all=75/108` (`25` exact), `lifetime=49/70` (`12` exact)
+  - `tier1_f15`: `all=4/4` (`2` exact), `lifetime=4/4` (`2` exact)
+  - `tier1_f16`: `all=3/3` (`2` exact), `lifetime=3/3` (`2` exact)
+  - `tier1_f17`: `all=9/11` (`5` exact), `lifetime=5/5` (`1` exact)
+  - `tier1_f18`: `all=3/4` (`2` exact), `lifetime=2/2` (`1` exact)
+- **By category (`all_oracle` `line_sev / total`, `exact`)**:
+  - `access-contract`: `8/8` (`0` exact)
+  - `exclusivity`: `37/37` (`36` exact)
+  - `init-deinit`: `4/4` (`1` exact)
+  - `interior`: `2/2` (`0` exact)
+  - `linear`: `45/46` (`15` exact)
+  - `match`: `94/94` (`61` exact)
+  - `origin`: `24/52` (`6` exact)
+  - `other`: `97/137` (`48` exact; `lifetime_oracle.total=0`)
+- **Self-contained subset (via `v4_ci.py --self-contained`, `tier1_f15..f18`, `23` migrated fixtures)**: `neg_files=15/15`, `all_oracle=19/22`, `lifetime_oracle=14/14` (`1.000`), `pos_fp=0`, `crashes=0`, `wall=0.822s`.
+
+### `run_lit.py` (All 3 Modes; `checker_crash=0`, `invalid_json=0`, `checker_timeout=0`)
+
+- **Baseline** (`total_manifest_tests=703`, `executed=367`, `pass=315`, `fail=52`, `skip=336`, `pass_rate=0.858311`, `wall_time_s=6.688`, `peak_rss_mib=30.75`):
+  - By classification: `runnable_check_diagnostics` `26/27`, `runnable_expect_fail` `8/8`, `runnable_parse_ok` `172/186`, `runnable_verify_diagnostics` `109/146`.
+  - Failure categories: `missing_expected_error=26`, `parse_ok_rejected=14`, `missing_expected_warning=6`, `unexpected_error=5`, `check_diag_mismatch=1`.
+  - Skip reasons: `helper_no_run=202`, `split_input_file=55`, `precompile_package_test=26`, `kgen_opt_verify_diagnostics=24`, `mojo_doc_test=23`, `multi_file_temp_dir=6`.
+- **`--split-input-file`** (`total_split_files=55`, `files_executed=53`, `files_pass=23`, `files_fail=30`, `files_skip=2`, `file_pass_rate=0.433962`, `segments_total=435`, `segments_executed=419`, `segments_pass=224`, `segments_fail=195`, `segments_skip=16`, `segment_pass_rate=0.534606`, `wall_time_s=2.994`, `peak_rss_mib=26.68`):
+  - By mode: `check_diagnostics` `1/4` files (`4/8` segs), `parse_ok_only` `10/14` files (`119/127` segs), `verify_diagnostics` `12/35` files (`101/284` segs).
+  - Failure categories: `missing_expected_error=20`, `parse_ok_rejected=4`, `message_mismatch=3`, `expected_fail_accepted=3`.
+- **`--multi-file-temp-dir`** (`total_multi_file_tests=6`, `files_executed=6`, `files_pass=6`, `files_fail=0`, `files_skip=0`, `file_pass_rate=1.0`, `runs_executed=7`, `runs_pass=7`, `runs_fail=0`, `wall_time_s=0.078`, `peak_rss_mib=26.77`).
+
+*Note on `CheckLifetimes` phase-skew:* All 3 M3–M4 `runnable_parse_ok` cases (`exprs/slice_literal.mojo:21`, `generic_calls.mojo:30`, `type_refinement_ir.mojo:300`) were verified against live `mojo 1.3.0` and genuinely fail `CheckLifetimes` (`%parse-mojo-isolated` runs pre-`CheckLifetimes`). `E_LINEAR_ABANDONED`, `CheckLifetimes`, and `check_deprecated=False` were intentionally not weakened.
+
+### `mojodoc_golden.py` (`3,498` Decls, `missing=0, extra=0`, `SEC_DECL_META=31`)
+
+| Mode | Exit | Golden | Candidate | Matched | Mismatched | Missing | Extra | Exact % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| FULL (no ignores) | 1 | 3498 | 3498 | 1840 | 1658 | 0 | 0 | `52.6015%` |
+| `--ignore-meta` | 1 | 3498 | 3498 | 1840 | 1658 | 0 | 0 | `52.6015%` |
+| `--ignore-meta --ignore-signature-text` | 1 | 3498 | 3498 | 1863 | 1635 | 0 | 0 | `53.259%` |
+
+- **FULL per-category**: `packages 50/50`, `modules 203/203`, `traits 47/47`, `fields 116/124`, `structs 102/157`, `functions 1184/2449`, `aliases 138/468`. (`--ignore-meta --ignore-signature-text`: `functions 1207/2449`, all other categories identical.)
+- **FULL mismatch breakdown**: `signature_mismatches=1131`, `arg_mismatches=602`, `constraint_mismatches=532`, `param_mismatches=458`, `return_type_mismatches=443`, `alias_mismatches=415`, `conformance_mismatches=55`, `field_mismatches=16`, `raises_mismatches=0`, `other_mismatches=0`.
+- **Leaf-level diff count (`3,652` total diffs)**: `signature=1139`, `type=910`, `constraints=532`, `return_type=443`, `value=319`, `default=159`, `__len__=81`, `condition=55`, `path=10`, `name=4`. Exact leaf count of `deprecated`/`since_version`/`since`/`passing_kind`/`convention`/`raises`/`stability`/`is_meta` = **`0`**.
+
+### Unit Test Runner Upgrade (`tools/v4_test.py`) & `39/39` Verification
+
+- WS2 replaced the slow serial uncached runner (and removed `tools/v4_ci.py`'s stale hardcoded 900s unit timeout, raising default `--unit-timeout` to `1800.0` and adding `--self-contained`, `--unit-shard`, `--skip-unit`, `lsp_parity`, `lsp_diff`).
+- `tools/v4_test.py` now uses a content-addressed binary cache under `$MO_V4_CACHE_DIR/tests` (excluding runtime env vars like `MO_V4_DUMP_GOLDEN_OUT` so cache HITs still dump golden JSON), coordinated compile locking for `--build-jobs > 1` (`~1.57×` true wall-time speedup on heavy pairs, peak RSS `5,826.9 MiB / 5.69 GiB`), and empirical/dependency-weighted LPT `--shard K/N` (`4`-shard ratio `1.007×` vs old `1.914×`; `8`-shard ratio `1.014×`, used in `.github/workflows/ci.yml`).
+- `tests/v4/unit/test_lsp_l1.mojo` (and `test_lsp_l2.mojo` in WS3A) replaced unkeyed `base_*.moimg` scans with a single `load_or_build_base_image().image` call shared across subtests (`test_lsp_l1.mojo` cold `build=372.20s run=0.04s`, warm `run=0.02–0.04s`, `11/11 PASS`).
+- **Full cold run (WS2, `-O2 --Werror`, `0` warnings)**: `39/39 PASS` (`sum cold build_s = 6,684.16s`, `sum cold run_s = 12.01s`).
+- **Phase 1 warm run (`tools/v4_test.py -j 4`, `-O2 --Werror`, `0` warnings)**: **`39/39 passed (39 HIT, 0 MISS, build=0.00s, run=9.31s, wall=3.85s)`** (outer `WALL_TIME_S=4.155`).
+
+### `--extended-capabilities` vs `initialize-params.test` `CHECK-NEXT:`
+
+Upstream `Mojo/test/mojo-lsp-server/initialize-params.test:19-24` asserts `CHECK-NEXT:` immediately after `"textDocumentSync": { "change": 2, "openClose": true, "save": true }` expecting `},`. Because `tools/v4_oracles/lsp_replayer.py` serializes responses with `json.dumps(msg, indent=2, sort_keys=True)`, emitting `"typeDefinitionProvider"` or `"workspaceSymbolProvider"` unconditionally places them alphabetically after `"textDocumentSync"` and drops `lsp_replayer.py` from `12/12` to `11/12`. Both request handlers are always enabled in `src/mo_v4/lsp/server.mojo`; `encode_initialize_result` (`src/mo_v4/lsp/protocol.mojo:1818-1861`) defaults `include_extended_caps=False` (**18** keys, `lsp_replayer.py` **`12/12`**), and `bin/mo-lsp --extended-capabilities` advertises both (**20** keys).
+
+---
+
+## Milestone Commit Table (`a08f090..12cd44b` + WS1–WS5 Merge-Readiness)
+
+| Milestone | Commit | Date | Summary | Key Metric / Note |
+|---|---|---|---|---|
+| M1 (WS A) | `ba6eeac` | 2026-12-24 | `feat(v4): lower std.mojoc imports, retire hardcoded stdlib tables, remove expr_depth 128 cap` | `lint_v4` `7/2/0 → 9/0/0`, `SEC_IMPORTS=2,769`, `mov4-base-v3` |
+| M2.1 (WS B) | `11cfc0d` | 2026-12-25 | `fix(v4): M2.1 eliminate mostra FPs, core B2 Group A & fail-closed origin checks` | `mostra` `14e/0w` (0 FP), `run_lit 204/367`, `mojodoc 816/3,498` |
+| M2.2 (WS B) | `6670a1c` | 2026-12-25 | `fix(v4): M2.2 eliminate remaining genuine runnable_parse_ok frontend FPs` | `runnable_parse_ok 175/186`, `run_lit 207/367` |
 | M3 C1 | `9ff3ef8` | 2026-12-25 | `feat(v4): M3 C1 linear @explicit_destroy, Deinitable & nested field tracking` | `lifetimes 72 → 114/249` |
-| M3 C2 | `2fe5f5d` | 2026-12-25 | `feat(v4): M3 C2 origin wiring, subscript __getitem__, interior & exclusivity` | `lifetimes 114 → 137/249` (`exclusivity 37/37`, `interior 2/2`, `init-deinit 4/4`) |
-| M3 C3 | `1ade898` | 2026-12-25 | `v4(m3-c3): __accesses contracts, AnyOrigin captures, origin checks & C2 follow-ups` | `lifetimes 137 → 161/249` (`access-contract 8/8`, `origin 23/52`) |
-| M3 C4 | `e5e210e` | 2026-12-25 | `v4(m3-c4): generic/parametric/nested match exhaustiveness & pattern legality` | `lifetimes 161 → 214/249` (`match 94/100`, `linear 45/46`, `origin 24/52`), `run_lit 210/367`, `30/30` units |
-| M4 D1 | `23a895c` | 2026-12-25 | `v4(m4-d1): opt-in lint/diag CLI flags, stability markers, docstrings & cross-file note offsets` | `run_lit 228/367` (opt-in flags default OFF) |
+| M3 C2 | `2fe5f5d` | 2026-12-25 | `feat(v4): M3 C2 origin wiring, subscript __getitem__, interior & exclusivity` | `lifetimes 114 → 137/249` |
+| M3 C3 | `1ade898` | 2026-12-25 | `v4(m3-c3): __accesses contracts, AnyOrigin captures, origin checks & C2 follow-ups` | `lifetimes 137 → 161/249` |
+| M3 C4 | `e5e210e` | 2026-12-25 | `v4(m3-c4): generic/parametric/nested match exhaustiveness & pattern legality` | `lifetimes 161 → 214/249`, `run_lit 210/367`, `30/30` units |
+| M4 D1 | `23a895c` | 2026-12-25 | `v4(m4-d1): opt-in lint/diag CLI flags, stability markers, docstrings & cross-file note offsets` | `run_lit 228/367` |
 | M4 D2 | `ee01f83` | 2026-12-25 | `v4(m4-d2): decorators, align, annotation, transparent_wrapper, export/name/doc_inline, deinit deprecation, dead-code warnings, abi & var AS` | `run_lit 239/367` |
 | M4 D3 | `1ced213` | 2026-12-25 | `feat(v4): D3 closures, capture lists, lambda inference & fn types (run_lit 252/367)` | `run_lit 252/367` |
 | M4 D4a | `9933f30` | 2026-12-26 | `feat(v4): D4a where clauses, messages, prover, return/AS & D3 fixes (run_lit 264/367)` | `run_lit 264/367` |
 | M4 D4b | `b314a44` | 2026-12-26 | `feat(v4): M4 D4b traits, conditional conformances, defaults & type-differ` | `run_lit 274/367` |
 | M4 D4c | `d6500d8` | 2026-12-26 | `feat(v4): M4 D4c body deferral, lazy members, overloads & fn-type where` | `run_lit 281/367` |
 | M4 D5 | `2021ef8` | 2026-12-26 | `feat(v4): M4 D5 comptime refinement, deferred MLIR, imports & fixes` | `run_lit 298/367` |
-| M4 D6a | `7ff409e` | 2026-12-26 | `feat(v4): M4 D6a lit harnesses, --disable-builtins, diags & Fix 1` | `run_lit 310/367`, `split_input_file` & `multi_file_temp_dir` enabled |
-| M4 D6b | `b3e2a8d` | 2026-12-26 | `feat(v4): M4 D6b decl/t-string/raise/module diags & final M4 closeout` | `run_lit 315/367`, `split 20/53`, `multifile 6/6`, `lifetimes 220/249`, `39/39` units (`377` cases) |
-| M5 (WS E) | `9602424` | 2026-12-26 | `feat(v4): M5 WS-E mojo doc golden parity (23.33% -> 52.26%) & v4_ci exact_match_pct` | `mojodoc` CI `816 → 1,828/3,498`, `missing=0`, `extra=0`, `v4_ci.py:205` fixed, `mov4-base-v6` |
-| M6a (WS F1–F2) | `13b9a7c` | 2026-12-26 | `feat(v4): M6a CoreIR interp coverage, metadata lowering & param_inf wiring` | `mov4-base-v7`, `116/116` probes, `DISABLED_CLI`/`DISABLED_LSP` default |
-| M6b (WS F3–F7) | `f2886d8` | 2026-12-26 | `feat(v4): M6b deep LSP semantic parity, $/sync, transport logging & diff harness` | `LspSemanticSnapshot`, `lsp_diff 13/8/0/0`, `test_lsp_parity` |
-| M6c | `2afbc9a` | 2026-12-26 | `fix(v4): M6c inc/batch diag parity, W3-B1 rename scoping & trivia/col shift` | `lsp_vs_batch 5 → 0`, `W3-B1`, F3/F3-H trivia & col-shift parity |
-| M7 (Fix 1 + docs) | `<M7_COMMIT>` | 2026-12-27 | *(pending)* M7 `#5` cross-file completion cache, zero-copy snapshot borrow, VFS close/reload fixes & `docs/v4/` | All 6 Opus §5 `-O3` guard budgets `PASS` (`#5 p99=7.003ms`) |
+| M4 D6a | `7ff409e` | 2026-12-26 | `feat(v4): M4 D6a lit harnesses, --disable-builtins, diags & Fix 1` | `run_lit 310/367`, `split` & `multi_file` enabled |
+| M4 D6b | `b3e2a8d` | 2026-12-26 | `feat(v4): M4 D6b decl/t-string/raise/module diags & final M4 closeout` | `run_lit 315/367`, `39/39` units (`377` cases) |
+| M5 (WS E) | `9602424` | 2026-12-26 | `feat(v4): M5 WS-E mojo doc golden parity (23.33% -> 52.26%) & v4_ci exact_match_pct` | `mojodoc` CI `816 → 1,828/3,498`, `mov4-base-v6` |
+| M6a (WS F1–F2) | `13b9a7c` | 2026-12-26 | `feat(v4): M6a CoreIR interp coverage, metadata lowering & param_inf wiring` | `mov4-base-v7`, `116/116` probes |
+| M6b (WS F3–F7) | `f2886d8` | 2026-12-26 | `feat(v4): M6b deep LSP semantic parity, $/sync, transport logging & diff harness` | `lsp_diff 13/8/0/0`, `test_lsp_parity` |
+| M6c | `2afbc9a` | 2026-12-26 | `fix(v4): M6c inc/batch diag parity, W3-B1 rename scoping & trivia/col shift` | `lsp_vs_batch 5 → 0`, F3/F3-H parity |
+| M7 | `12cd44b` | 2026-12-27 | `perf(lsp),docs(v4): M7 fix #5 imported-member cache, -O3 release verification & delivery summary` | `6/6` guard budgets PASS on `infer_stmt.mojo` / `src/mo_check` |
+| **WS1–WS5** | *(uncommitted tree on `12cd44b`)* | 2026-12-27 | Replace v3 (`src/mo_check/` removed, promoted `bin/mo-check` & `bin/mo-lsp`), `v4_test.py` caching/LPT sharding & `v4_ci.py --self-contained`, WS3A–D fixes (`SEC_DECL_META=31`, `mov4-base-v8`, `--extended-capabilities`, `test_lifetimes_suite` 0 misclassified, `split` `23/53`), GitHub Actions CI (`ci.yml`, `oracles-nightly.yml`), docs & fresh `-O3` benchmarks | **`39/39` units, `lint_v4 8/8`, `mojodoc` FULL `22.81% → 52.60%`, `kernels 1,050 0e/0w`, `bench 3 PASS / 5 MISS`** |
 
 ---
 
-## Opus §5 `-O3` Benchmark Summary
+## Pre-Existing & Non-Blocking Deferred Follow-Ups
 
-Full tables, pre-fix contended comparison, and `#7` RSS trace are in [`benchmarks.md`](./benchmarks.md#final-m7--o3-release-benchmarks-2026-12-27):
+### Accepted Post-PR-1 Follow-Ups (`B-IT5-1..4`, Option A)
 
-- **Guard `#1` Cold start** (`p50 ≤ 50 ms`): **`29.237 ms` / `29.179 ms`** (`15/15`, `rss_p50=22.957 MiB`) — **PASS**
-- **Non-guard `#2` Open 10K-line** (`vis ≤ 100 ms, full ≤ 300 ms`): `vis=405.333 ms`, `full=979.346 ms` (`diags=0`, `unch=0.320 ms`) — `MISS` (non-guard)
-- **Guard `#3` Body keystroke** (`p50 ≤ 15, p99 ≤ 50 ms`): **`p50=13.358 ms / p99=14.655 ms`** (`max=14.763 ms`) — **PASS**
-- **Guard `#4` Transient syntax error** (`p50 ≤ 15, p99 ≤ 50 ms`): **`p50=14.099 ms / p99=17.947 ms`** (`err=[2,2,2,2,2]`) — **PASS**
-- **Guard `#5` Interactive under load** (`p99 ≤ 10 ms, errs=0`): **`p50=2.664 ms / p99=7.003 ms`** (`errs=0`) — **PASS**
-- **Non-guard `#6` Batch throughput** (`≥ 40K LOC/s/core`): `-j1: 16.792 s (21,571/core)`, `-j4: 6.009 s (60,282/s)`, `def(4): 6.078 s (14,899/core)`, `2.79×` scaling — `MISS` (non-guard)
-- **Guard `#7` Long edit session RSS** (`drift, spread ≤ 10%`): **`218.22 → 219.33 MiB` (`+0.51%` drift, `0.51%` spread, `+5.68 KiB/edit`)** — **PASS**
-- **Guard `#8` Kernels corpus** (`0e, ≤ 250 MiB, ≤ 15 s`): **`9.464 s`, `223.96 MiB`, `0e/0w`** — **PASS**
+Raised during WS3 It5 adversarial testing as **pre-existing** bugs (not WS3 regressions) and transparently deferred post-PR-1 to avoid an unrelated layer-1 `item_tree.mojo` full rebuild:
 
----
+1. **`B-IT5-1` (`src/mo_v4/syntax/item_tree.mojo:369`)**: Backtick-quoted member *declarations* (e.g., ``struct S: def `copy`(self)``; backtick *call sites* like ``s.`copy`()`` work) retain backticks in `ItemTree.name` and anchor on the opening `` ` ``, inverting `documentHighlight` member matching.
+2. **`B-IT5-2` (`src/mo_v4/lsp/completion.mojo` `scan_block_locals`)**: Nested `def inner()` inside a function/method is not tracked as a local, so `documentHighlight` leaks same-named `inner` across functions.
+3. **`B-IT5-3` (`byte_offset_from_utf16` at `src/mo_v4/base/line_index.mojo:169` / cursor clamp)**: Out-of-range cursor `(999, 999)` / `(last_line, 999)` clamps to the last line when a file ends with 0–1 `\n`, returning highlights instead of `[]`.
+4. **`B-IT5-4` (`_extract_ident_span_at_byte` single-line check)**: Cursor inside a multiline triple-quoted string (`"""\ncopy\n"""`) returns highlights instead of `[]`.
 
-## Remaining Skew & Deferred Notes
+### Other Non-Blocking Deferred Items
 
-- **Sparse-checkout missing `Mojo/test/test-packages/`**: Affects `decls/decorators/max_license/decorators.mojo`, `docs/parser_doc.mojo`, `exprs/target_param.mojo`, and partial `decls/union_synthesis_diags.mojo`. Intentionally not stubbed.
-- **Mojo 1.3.0 vs Modular HEAD stdlib/parser skew**:
-  - `mostra` `14e/0w` (`TypeList._concat`).
-  - `test_lifetimes_suite.py`: `13` `Origin.subtree` errors + `14` cascades (`27`), plus `2` HEAD `runnable_parse_ok` cases rejected by Mojo 1.3.0 (`indirect_conversion_needing_origin.mojo:65`, `closure_capture_trait_alias_origin.mojo:49`), and `6` matched semicolon-deprecation warnings misclassified as `match` / `is_lifetime_diag=True` (`interior_origin_cldiags.mojo` L667/673/679/685/691, `ownership_cf.mojo` L1032).
-  - `run_lit.py` remaining `14` `parse_ok_rejected` and `5` `unexpected_error` tests include `Mojo 1.3.0` stdlib/stub drift (`Pointer.store` / `parametric_alias_unbound_reference`, `list_exprs`, `tuple_exprs`, `decls`, `packs`, `unified_closure_advanced`, `parameters`, `closure_interior_origin_diags`) and `CheckLifetimes` phase-skew (`structs`, `unified_closures_diags`, `slice_literal`, `generic_calls`, `type_refinement_ir`, `control_flow`, `match_diags`, `call_emission`). *(Note: the M4 D6b closeout handoff estimated a `346/367` strict Mojo 1.3.0 ceiling, putting `315/367` at `91.04%` of that estimate; individual tests beyond the `52` failures listed in `/tmp/m7_lit.json` were not re-probed against `mojo` during M7 docs.)*
-- **Policy defaults preserved**: `check_deprecated=False` (explaining `warning_policy.mojo` and `deprecated_diags.mojo`); opt-in lint flags (`--warn-on-unstable-apis`, `--diagnose-missing-doc-strings`, `--ignore-deprecated=`, `--diagnostic-format`) default OFF; `ComptimeFFIPolicy.DISABLED_CLI` / `DISABLED_LSP` default fail-closed (no `dlopen`/`dlsym`).
-- **Deferred D6c wording tails (baseline `run_lit`)**: Large wording-parity tails intentionally deferred per pacing directive (`inline_mlir_op_fstring_diags`, `mlir_features_diags`, `implicit_var_decl`, `parametric_alias_diags`, `pack_diags`, `fn_def_decls_diags`, `type_conversion_diags`, `call_emission_diags`, `exclusivity_diags`, `parameters_diags`, `expressions`, `expressions_diags`, `decls_diags`, `moco2698`).
-- **Deferred `mojodoc_golden` Batch 3 / remaining CI buckets**: Strict-mode metadata (`SEC_DECL_META` for `deprecated`, `since_version`, full `signature` text: `2,273` diffs), docstring `Constraints:` prose (`532`), and `4` `param_pk_mism` entries (2 symmetric overload swaps: `debug_assert`, `assert_equal`).
-- **Tooling / runtime follow-ups**:
-  - `tools/v4_ci.py:133` hardcoded `timeout=900.0` on full `tools/v4_test.py` (39 files serial at `-O2`).
-  - Non-guard `#2` (`405.333 / 979.346 ms`) and `#6` (`-j 1: 16.792 s / 21,571 LOC/s/core`) deltas vs Post-P4 (`235.04 / 642.17 ms`, `8.946 s / 40,492 LOC/s/core`), reflecting feature/binary growth (`5.2M/6.8M` → `10.35M/12.42M` decimal MB).
-  - Cold first cross-file dot-completion (`cursor.`) latency (`161.877 ms` p99 / `168.595 ms` max idle on first session call; warm idle `0.582 ms` p50).
-  - `tests/v4/conformance/test_lsp_parity.py` hardcodes `"-O2"` in its printed latency summary label even when run against `-O3` binaries.
+- **LSP architectural**: `run_stdio` live in-flight `$/cancelRequest` decoupling; closed-file `workspace/symbol` & 256-file cap in `_collect_workspace_file_docs`; full notebook cell translation (currently clean no-op acknowledgements); rendering `deprecated_message`/`since_version` in LSP hover (`completion.mojo` already renders `deprecated_message`); `extract_enclosing_block_slice` col-0 triple-quote quirk; `_find_token_occurrences_in_slice` skipping numeric literals (`1e5`/`1.e5`/`1.j`); `data_json` `"ver"` on cached `_ImportedMemberEntry`.
+- **Track 3C/3D follow-ups**: `# comment` inside multiline `__accesses(...)`; `_d3_resolve_fn_type_from_str` unknown/duplicate kwarg rejection; `_wc_expand_self_aliases` output-size cap; `first_missing_module_segment` backtick-first segment wording; `lower.mojo` `_unwrap_ref_type` for `ref[...]` return prefix; `sig/printer.mojo` `MUT_REF`; remaining `poc_16/25/26/27` & `pop.const` formatting; `TRAIT_TYPE` transitive supertrait pruning; `test_sig.mojo` direct unit tests for `def(mut: M)` & `decl_meta`.
+- **Track 3B**: `test_lifetimes_suite.py` adverb/future deprecation forms (`"is now deprecated"` — none present in current 65 fixtures).
+- **External oracle skew**: `27` `Origin.subtree`/cascade errors + `2` HEAD-only `runnable_parse_ok` cases in `test_lifetimes_suite.py`; `Mojo/test/test-packages/` absent from sparse checkout; `run_lit.py` multi-run (`>= 3` runs per split segment) category-overwrite issue noted in WS4 (dormant on current `lit_manifest.json`).
+- **Performance follow-ups**: See [`benchmarks.md`](benchmarks.md) for the honest `-O3` results (`#2–#5` and `#6` `MISS` on `check_body.mojo` `34,822` LOC and `src/mo_v4` `180,679` LOC).

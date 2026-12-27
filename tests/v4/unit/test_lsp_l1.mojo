@@ -1,6 +1,7 @@
 """Unit & DST tests for `mo_v4.lsp` scheduler, L1 syntax features, and server lifecycle."""
 
 from std.collections import List, Optional
+from std.sys import stderr
 
 from mo_v4.base import (
     FileId,
@@ -10,7 +11,9 @@ from mo_v4.base import (
     StringInterner,
 )
 from mo_v4.engine import load_or_build_base_image
-from mo_v4.lsp import (
+from mo_v4.lsp.json import JsonDoc
+from mo_v4.lsp.protocol import ERR_CONTENT_MODIFIED, ERR_REQUEST_CANCELLED
+from mo_v4.lsp.scheduler import (
     AdaptiveDebouncer,
     CANCEL_CONTENT_MODIFIED,
     CANCEL_REQUESTED,
@@ -19,10 +22,6 @@ from mo_v4.lsp import (
     DEFAULT_DEBOUNCE_MAX_MS,
     DEFAULT_DEBOUNCE_MIN_MS,
     DebounceRunStats,
-    ERR_CONTENT_MODIFIED,
-    ERR_REQUEST_CANCELLED,
-    LspServerV4,
-    LspV4CliConfig,
     PRIO_CANCEL,
     PRIO_INTERACTIVE,
     PRIO_LATENCY,
@@ -30,8 +29,15 @@ from mo_v4.lsp import (
     PRIO_SEMANTIC,
     PRIO_WORKSPACE,
     PriorityQueue,
-    SemanticTokensCache,
     WheelDebouncer,
+    sim_run_cancel_race,
+    sim_run_debounce_burst,
+    sim_run_priority_dispatch,
+)
+from mo_v4.lsp.semantic_features import compute_lsp_module_name
+from mo_v4.lsp.server import LspServerV4, LspV4CliConfig
+from mo_v4.lsp.syntax_features import (
+    SemanticTokensCache,
     collect_file_workspace_symbols,
     compute_definition_l1,
     compute_definition_local,
@@ -39,19 +45,43 @@ from mo_v4.lsp import (
     compute_folding_ranges,
     compute_hover_l1,
     compute_hover_local,
-    compute_lsp_module_name,
     compute_selection_ranges,
     compute_workspace_symbols,
-    sim_run_cancel_race,
-    sim_run_debounce_burst,
-    sim_run_priority_dispatch,
 )
-from mo_v4.lsp.json import JsonDoc
+from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
 from perno import Duration, FiberIo, sim_run
 from perno.spi import SimProactor, WorkerHandle
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
+
+
+def _run_bimg_test(
+    mut runner: TestRunner,
+    name: String,
+    bimg: Optional[FrozenBaseImage],
+    test_fn: def(Optional[FrozenBaseImage]) thin raises -> None,
+):
+    if runner.filter.byte_length() > 0:
+        if runner.filter not in name and runner.filter not in runner.suite_name:
+            runner.total_skipped += 1
+            return
+    runner.total_run += 1
+    try:
+        test_fn(bimg)
+        runner.total_passed += 1
+    except e:
+        runner.total_failed += 1
+        print(
+            "FAIL ",
+            runner.suite_name,
+            "::",
+            name,
+            ": ",
+            e,
+            sep="",
+            file=stderr,
+        )
 
 
 def _contains(hay: String, needle: String) -> Bool:
@@ -173,9 +203,7 @@ def test_sim_cancel_race_and_bounded_ids() raises:
     assert_equal(cset.count(), 2)
 
 
-def test_hover_and_def_with_base_image() raises:
-    var loaded = load_or_build_base_image()
-    var bimg = loaded.image
+def test_hover_and_def_with_base_image(bimg: Optional[FrozenBaseImage]) raises:
     assert_true(Bool(bimg), "expected std.mojoc FrozenBaseImage")
 
     var src = String(
@@ -219,9 +247,7 @@ def test_hover_and_def_with_base_image() raises:
     assert_true(def_int.value().synthesized_stub.value().byte_length() > 0)
 
 
-def test_document_and_workspace_symbols() raises:
-    var loaded = load_or_build_base_image()
-    var bimg = loaded.image
+def test_document_and_workspace_symbols(bimg: Optional[FrozenBaseImage]) raises:
 
     var src = String(
         "struct Greeter:\n"
@@ -458,9 +484,7 @@ def test_sync_returns_null_and_module_name() raises:
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
-def test_hover_def_qualifier_and_overload() raises:
-    var loaded = load_or_build_base_image()
-    var bimg = loaded.image
+def test_hover_def_qualifier_and_overload(bimg: Optional[FrozenBaseImage]) raises:
     var src = String(
         "struct Widget:\n"
         "    def compute(self) -> String:\n"
@@ -531,16 +555,17 @@ def test_hover_def_qualifier_and_overload() raises:
 
 
 def main() raises:
+    var shared_bimg = load_or_build_base_image().image
     var runner = TestRunner("mo_v4.lsp.l1")
     runner.run("sim_debounce_coalescing", test_sim_debounce_coalescing)
     runner.run("wheel_debounce_and_adaptive_bounds", test_wheel_debounce_and_adaptive_bounds)
     runner.run("sim_priority_latency_preemption", test_sim_priority_latency_preemption)
     runner.run("sim_cancel_race_and_bounded_ids", test_sim_cancel_race_and_bounded_ids)
-    runner.run("hover_and_def_with_base_image", test_hover_and_def_with_base_image)
-    runner.run("document_and_workspace_symbols", test_document_and_workspace_symbols)
+    _run_bimg_test(runner, "hover_and_def_with_base_image", shared_bimg, test_hover_and_def_with_base_image)
+    _run_bimg_test(runner, "document_and_workspace_symbols", shared_bimg, test_document_and_workspace_symbols)
     runner.run("semantic_tokens_full_delta_range", test_semantic_tokens_full_delta_range)
     runner.run("folding_and_selection_ranges", test_folding_and_selection_ranges)
     runner.run("pull_diagnostics_and_server_lifecycle", test_pull_diagnostics_and_server_lifecycle)
     runner.run("sync_returns_null_and_module_name", test_sync_returns_null_and_module_name)
-    runner.run("hover_def_qualifier_and_overload", test_hover_def_qualifier_and_overload)
+    _run_bimg_test(runner, "hover_def_qualifier_and_overload", shared_bimg, test_hover_def_qualifier_and_overload)
     runner.finish()

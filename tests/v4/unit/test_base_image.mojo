@@ -27,6 +27,7 @@ from mo_v4.core_ir import (
     ConstraintSpec,
     CoreDecl,
     CoreDeclKind,
+    CoreDeclMeta,
     CoreImportRecord,
     CoreModule,
     CoreOp,
@@ -814,7 +815,7 @@ def test_builder_roundtrip_indices_and_golden_json() raises:
     assert_equal(img.name_index_count(), 9)
     assert_equal(img.conformance_index_count(), 3)
     assert_equal(img.header().section_count, UInt32(BASE_IMAGE_SECTION_COUNT))
-    assert_equal(img.header().section_count, UInt32(30))
+    assert_equal(img.header().section_count, UInt32(BASE_IMAGE_SECTION_COUNT))
     assert_equal(img.import_count(), 0)
     assert_equal(img.header().toolchain_hash, UInt64(0xCAFEBABE))
     assert_equal(img.header().source_checksum, UInt64(0x0123456789ABCDEF))
@@ -1116,6 +1117,81 @@ def test_imports_section_roundtrip_and_sorting() raises:
     _ = posix_unlink(p)
 
 
+def test_decl_meta_section_roundtrip_and_lookup() raises:
+    var dir = _tmp_dir()
+    ensure_dir_all(dir)
+    var m = CoreModule()
+    var mod_name = m.intern_str("m")
+    var mod0 = m.add_module(mod_name, mod_name)
+
+    var d0_rec = CoreDecl()
+    d0_rec.kind = CoreDeclKind.FN
+    d0_rec.name = m.intern_str("old_fn")
+    d0_rec.qualified_name = m.intern_str("m.old_fn")
+    d0_rec.module_id = mod0
+    var d0 = m.add_decl(d0_rec)
+
+    var d1_rec = CoreDecl()
+    d1_rec.kind = CoreDeclKind.FN
+    d1_rec.name = m.intern_str("plain_fn")
+    d1_rec.qualified_name = m.intern_str("m.plain_fn")
+    d1_rec.module_id = mod0
+    var d1 = m.add_decl(d1_rec)
+
+    var d2_rec = CoreDecl()
+    d2_rec.kind = CoreDeclKind.STRUCT
+    d2_rec.name = m.intern_str("StableStruct")
+    d2_rec.qualified_name = m.intern_str("m.StableStruct")
+    d2_rec.module_id = mod0
+    var d2 = m.add_decl(d2_rec)
+
+    # Insert out of decl_id order to verify builder heapsort.
+    _ = m.add_decl_meta(
+        CoreDeclMeta(
+            d2, SymId.INVALID, SymId.INVALID, m.intern_str("1.3")
+        )
+    )
+    _ = m.add_decl_meta(
+        CoreDeclMeta(
+            d0,
+            m.intern_str("use new_fn instead"),
+            m.intern_str("new_fn"),
+            m.intern_str("1.0"),
+        )
+    )
+
+    var p = BaseImageBuilder.write_to_cache(
+        m,
+        toolchain_ver="1.3.0",
+        source_sha=UInt64(0x2233445566778899),
+        toolchain_hash=UInt64(0xCAFEBABE),
+        cache_dir=dir,
+    )
+    var img = FrozenBaseImage.open(p, verify_checksum=True)
+    assert_equal(img.header().section_count, UInt32(BASE_IMAGE_SECTION_COUNT))
+    assert_equal(img.decl_meta_count(), 2)
+
+    var all_dm = img.decl_metas()
+    assert_true(all_dm[0].decl_id < all_dm[1].decl_id)
+
+    var dm0 = img.decl_meta(d0.raw)
+    assert_true(dm0 is not None)
+    assert_equal(String(img.get_str(dm0.value().deprecated_sym)), "use new_fn instead")
+    assert_equal(String(img.get_str(dm0.value().replacement_sym)), "new_fn")
+    assert_equal(String(img.get_str(dm0.value().since_version_sym)), "1.0")
+
+    assert_true(img.decl_meta(d1.raw) is None)
+
+    var dm2 = img.decl_meta(d2.raw)
+    assert_true(dm2 is not None)
+    assert_equal(dm2.value().deprecated_sym, INVALID_RAW_ID)
+    assert_equal(String(img.get_str(dm2.value().since_version_sym)), "1.3")
+
+    assert_true(img.decl_meta(UInt32(999)) is None)
+    assert_true(img.decl_meta(INVALID_RAW_ID) is None)
+    _ = posix_unlink(p)
+
+
 def main() raises:
     var runner = TestRunner("base_image")
     runner.run("mmap_region_roundtrip_and_guards", test_mmap_region_roundtrip_and_guards)
@@ -1127,6 +1203,10 @@ def main() raises:
     runner.run(
         "imports_section_roundtrip_and_sorting",
         test_imports_section_roundtrip_and_sorting,
+    )
+    runner.run(
+        "decl_meta_section_roundtrip_and_lookup",
+        test_decl_meta_section_roundtrip_and_lookup,
     )
     runner.run("mmap_open_latency_bench", test_mmap_open_latency_bench)
     runner.finish()

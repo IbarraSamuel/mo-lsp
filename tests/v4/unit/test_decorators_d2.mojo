@@ -646,6 +646,35 @@ def test_dead_elif_and_call_arg_int_literal_nb() raises:
     assert_true(_has_diag(dep_call, Severity.WARNING, "deprecated implicit conversion from 'IntLiteral[42]' to 'W'"))
 
 
+def test_implicit_init_non_self_out_arg() raises:
+    var ok_src = String(
+        "struct DepValue[a: Int](Movable where False):\n"
+        "    pass\n"
+        "struct DepUser[b: Int](Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__[x: Int](value: DepValue[x], out result: DepUser[x+1]):\n"
+        "        pass\n"
+    )
+    var ok_res = _check_src("/tmp/d2_impl_out_ok.mojo", ok_src)
+    assert_true(ok_res.diags.error_count() == 0, "non-self out arg must not count as extra positional arg")
+
+    var bad_src = String(
+        "struct TwoArg(Movable where False):\n"
+        "    @implicit\n"
+        "    def __init__(out result: Self, a: Int, b: Int):\n"
+        "        pass\n"
+    )
+    var bad_res = _check_src("/tmp/d2_impl_out_bad.mojo", bad_src)
+    assert_true(
+        _has_diag(
+            bad_res,
+            Severity.ERROR,
+            "'@implicit' initializers must accept a single positional argument value",
+        ),
+        "two positional args with non-self out must still emit E_DECORATOR",
+    )
+
+
 def main() raises:
     var r = TestRunner("test_decorators_d2")
     r.run("test_del_deprecation_and_json_fixit", test_del_deprecation_and_json_fixit)
@@ -664,4 +693,5 @@ def main() raises:
     r.run("test_name_above_bare_export_b3", test_name_above_bare_export_b3)
     r.run("test_module_and_struct_compound_decorators_b4", test_module_and_struct_compound_decorators_b4)
     r.run("test_dead_elif_and_call_arg_int_literal_nb", test_dead_elif_and_call_arg_int_literal_nb)
+    r.run("test_implicit_init_non_self_out_arg", test_implicit_init_non_self_out_arg)
     r.finish()

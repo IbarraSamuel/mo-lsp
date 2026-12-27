@@ -19,6 +19,8 @@ from mo_v4.core_ir import (
     ARG_SPEC_IMPLICIT,
     ARG_SPEC_KWONLY,
     ARG_SPEC_POSONLY,
+    ARG_SPEC_SELF,
+    ARG_SPEC_VARIADIC,
     ArgConvention,
     CONSTRAINT_CONFORMS,
     CONSTRAINT_EQ,
@@ -45,6 +47,7 @@ from mo_v4.core_ir import (
     PARAM_SPEC_IMPLICIT,
     PARAM_SPEC_INFERRED,
     PARAM_SPEC_KWONLY,
+    PARAM_SPEC_VARIADIC,
 )
 from mo_v4.mojoc_base.base_image import BaseImageError, FrozenBaseImage
 from mo_v4.mojoc_base.mmap import atomic_write_file
@@ -59,6 +62,7 @@ comptime _DECL_FLAG_SYNTHETIC: UInt32 = UInt32(1 << 15)
 comptime _DECL_FLAG_REGISTER_PASSABLE_TRIVIAL: UInt32 = UInt32(1 << 16)
 comptime _PARAM_SPEC_SYNTHETIC: UInt32 = UInt32(1 << 6)
 comptime _PARAM_SPEC_POSONLY: UInt32 = UInt32(1 << 7)
+comptime _ARG_SPEC_KW_VARIADIC: UInt8 = UInt8(1 << 6)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -273,7 +277,7 @@ def _is_private_fq(fq: String) -> Bool:
 def _arg_convention_str(conv: UInt8) -> StaticString:
     if conv == ArgConvention.READ.code or conv == ArgConvention.IMM_REF.code:
         return "imm"
-    if conv == ArgConvention.MUT.code or conv == ArgConvention.MUT_REF.code:
+    if conv == ArgConvention.MUT.code:
         return "mut"
     if conv == ArgConvention.VAR.code or conv == ArgConvention.OWNED.code:
         return "var"
@@ -281,7 +285,7 @@ def _arg_convention_str(conv: UInt8) -> StaticString:
         return "out"
     if conv == ArgConvention.DEINIT.code:
         return "deinit"
-    if conv == ArgConvention.REF.code:
+    if conv == ArgConvention.REF.code or conv == ArgConvention.MUT_REF.code:
         return "ref"
     return "imm"
 
@@ -503,7 +507,12 @@ def _make_parent_trait_entry(
     if cf.trait_decl != INVALID_RAW_ID:
         name = _decl_name(img, cf.trait_decl)
         if Int(cf.trait_decl) < len(decl_fqs):
-            path = _fq_to_doc_path(decl_fqs[Int(cf.trait_decl)])
+            var tfq = decl_fqs[Int(cf.trait_decl)]
+            if (
+                tfq != "std.builtin._enum.__Union"
+                and tfq != "std.builtin._enum.__Enum"
+            ):
+                path = _fq_to_doc_path(tfq)
     if name.byte_length() == 0:
         name = img.format_type(cf.trait_type)
     var cond = _format_constraints_list(img, img.conformance_constraints(cf))
@@ -562,6 +571,8 @@ def _write_params_json(
         var ptype = img.format_type(p.type_id)
         if not include_private and _is_synthetic_param(pname, ptype, p.flags):
             continue
+        if (p.flags & PARAM_SPEC_VARIADIC) != 0 and not pname.startswith("*"):
+            pname = String("*", pname)
         if emitted > 0:
             out.write(",")
         emitted += 1
@@ -694,6 +705,48 @@ def _normalize_golden_default(def_str: String, type_str: String) -> String:
     return def_str
 
 
+def _split_top_level_commas(inner: StringSpan[_]) -> List[String]:
+    var out = List[String]()
+    var b = inner.as_bytes()
+    var n = len(b)
+    var depth = 0
+    var start = 0
+    for i in range(n + 1):
+        if i == n or (depth == 0 and b[i] == UInt8(ord(","))):
+            var s = start
+            var e = i
+            while s < e and (b[s] == UInt8(ord(" ")) or b[s] == UInt8(ord("\t"))):
+                s += 1
+            while e > s and (b[e - 1] == UInt8(ord(" ")) or b[e - 1] == UInt8(ord("\t"))):
+                e -= 1
+            out.append(String(StringSpan(unsafe_from_utf8=b[s:e])))
+            start = i + 1
+        elif b[i] == UInt8(ord("[")) or b[i] == UInt8(ord("(")) or b[i] == UInt8(ord("{")):
+            depth += 1
+        elif b[i] == UInt8(ord("]")) or b[i] == UInt8(ord(")")) or b[i] == UInt8(ord("}")):
+            if depth > 0:
+                depth -= 1
+    return out^
+
+
+def _unwrap_variadic_arg_type(atype: String) -> String:
+    if atype.startswith("VariadicList[") and atype.endswith("]"):
+        var inner = StringSpan(
+            unsafe_from_utf8=atype.as_bytes()[13 : atype.byte_length() - 1]
+        )
+        var parts = _split_top_level_commas(inner)
+        if len(parts) == 5:
+            return parts[3]
+    elif atype.startswith("VariadicPack[") and atype.endswith("]"):
+        var inner = StringSpan(
+            unsafe_from_utf8=atype.as_bytes()[13 : atype.byte_length() - 1]
+        )
+        var parts = _split_top_level_commas(inner)
+        if len(parts) == 7:
+            return String("*", parts[6], ".", parts[4])
+    return atype
+
+
 def _write_args_json(
     mut out: String,
     img: FrozenBaseImage,
@@ -709,6 +762,11 @@ def _write_args_json(
         total_args += 1
         var aname = String(img.get_str(a.name_sym))
         var atype = img.format_type(a.type_id)
+        if (a.flags & ARG_SPEC_VARIADIC) != 0:
+            if not aname.startswith("*"):
+                var star_pfx = "**" if (a.flags & _ARG_SPEC_KW_VARIADIC) != 0 else "*"
+                aname = String(star_pfx, aname)
+            atype = _unwrap_variadic_arg_type(atype)
         var adef = _normalize_golden_default(
             img.format_param_expr(a.default_expr), atype
         )
@@ -736,24 +794,60 @@ def _write_sig_params(
 ):
     var pbuf = String("")
     var emitted = 0
+    var prev_inferred = False
+    var prev_posonly = False
+    var emitted_kw_sep = False
     for i in range(len(params)):
-        var pname = String(img.get_str(params[i].name_sym))
-        var pt = img.format_type(params[i].type_id)
+        var p = params[i]
+        var pname = String(img.get_str(p.name_sym))
+        var pt = img.format_type(p.type_id)
         if not include_private and _is_synthetic_param(
-            pname, pt, params[i].flags
+            pname, pt, p.flags
         ):
             continue
+        var is_inf = (p.flags & PARAM_SPEC_INFERRED) != 0
+        var is_pos = (p.flags & _PARAM_SPEC_POSONLY) != 0
+        var is_kw = (p.flags & PARAM_SPEC_KWONLY) != 0
+        var is_var = (p.flags & PARAM_SPEC_VARIADIC) != 0
+        if prev_inferred and not is_inf:
+            if emitted > 0:
+                pbuf.write(", ")
+            pbuf.write("//")
+            emitted += 1
+        if prev_posonly and not is_pos:
+            if emitted > 0:
+                pbuf.write(", ")
+            pbuf.write("/")
+            emitted += 1
+        if is_kw and not emitted_kw_sep:
+            if emitted > 0:
+                pbuf.write(", ")
+            pbuf.write("*")
+            emitted += 1
+            emitted_kw_sep = True
         if emitted > 0:
             pbuf.write(", ")
         emitted += 1
+        if is_var and not pname.startswith("*"):
+            pname = String("*", pname)
         pbuf.write(pname)
         if pt.byte_length() > 0:
             pbuf.write(": ", pt)
         var pd = _normalize_golden_default(
-            img.format_param_expr(params[i].default_expr), pt
+            img.format_param_expr(p.default_expr), pt
         )
         if pd.byte_length() > 0:
             pbuf.write(" = ", pd)
+        prev_inferred = is_inf
+        prev_posonly = is_pos
+    if prev_inferred:
+        if emitted > 0:
+            pbuf.write(", ")
+        pbuf.write("//")
+    elif prev_posonly:
+        if emitted > 0:
+            pbuf.write(", ")
+        pbuf.write("/")
     if emitted > 0:
         out.write("[", pbuf, "]")
 
@@ -769,28 +863,76 @@ def _format_fn_signature(
     constraints: String,
     include_private: Bool = False,
 ) -> String:
+    _ = raises  # `mojo doc` golden signature strings omit top-level `raises`.
     var out = String("def ", name)
     _write_sig_params(out, img, params, include_private)
     out.write("(")
+    var init_out_self_idx = -1
+    if name == "__init__":
+        for i in range(len(args)):
+            if (args[i].flags & ARG_SPEC_SELF) != 0 and _arg_convention_str(
+                args[i].convention
+            ) == "out":
+                init_out_self_idx = i
+                break
+    var emitted = 0
+    if init_out_self_idx >= 0:
+        var s_at = img.format_type(args[init_out_self_idx].type_id)
+        out.write("out self")
+        if s_at.byte_length() > 0 and s_at != "Self":
+            out.write(": ", s_at)
+        emitted = 1
+    var prev_posonly = False
+    var emitted_kw_sep = False
     for i in range(len(args)):
-        if i > 0:
+        if i == init_out_self_idx:
+            continue
+        var a = args[i]
+        var is_pos = (a.flags & ARG_SPEC_POSONLY) != 0
+        var is_kw = (a.flags & ARG_SPEC_KWONLY) != 0
+        var is_var = (a.flags & ARG_SPEC_VARIADIC) != 0
+        if prev_posonly and not is_pos:
+            if emitted > 0:
+                out.write(", ")
+            out.write("/")
+            emitted += 1
+        if is_kw and not emitted_kw_sep:
+            if emitted > 0:
+                out.write(", ")
+            out.write("*")
+            emitted += 1
+            emitted_kw_sep = True
+        if emitted > 0:
             out.write(", ")
-        var conv = _arg_convention_str(args[i].convention)
+        emitted += 1
+        var conv = _arg_convention_str(a.convention)
         if conv != "imm":
             out.write(conv, " ")
-        out.write(String(img.get_str(args[i].name_sym)))
-        var at = img.format_type(args[i].type_id)
-        if at.byte_length() > 0:
+        var aname = String(img.get_str(a.name_sym))
+        var at = img.format_type(a.type_id)
+        if is_var:
+            if not aname.startswith("*"):
+                var star_pfx = "**" if (a.flags & _ARG_SPEC_KW_VARIADIC) != 0 else "*"
+                aname = String(star_pfx, aname)
+            at = _unwrap_variadic_arg_type(at)
+        out.write(aname)
+        var is_self = (a.flags & ARG_SPEC_SELF) != 0 or aname == "self"
+        if at.byte_length() > 0 and not (is_self and at == "Self"):
             out.write(": ", at)
         var ad = _normalize_golden_default(
-            img.format_param_expr(args[i].default_expr), at
+            img.format_param_expr(a.default_expr), at
         )
         if ad.byte_length() > 0:
             out.write(" = ", ad)
+        prev_posonly = is_pos
+    if prev_posonly:
+        if emitted > 0:
+            out.write(", ")
+        out.write("/")
     out.write(")")
-    if raises:
-        out.write(" raises")
-    if ret_type.byte_length() > 0:
+    if ret_type.byte_length() > 0 and not (
+        init_out_self_idx >= 0 and ret_type == "Self"
+    ):
         out.write(" -> ", ret_type)
     if constraints.byte_length() > 0:
         out.write(" where ", constraints)
@@ -1088,7 +1230,7 @@ def dump_base_image_golden_json(
                         var ridx = len(field_recs)
                         field_keys.append(ffq)
                         field_recs.append(
-                            _FieldFlatRec(fname, fq, "struct", fi, ftype)
+                            _FieldFlatRec(fname, fq, "struct", len(f_idxs), ftype)
                         )
                         f_idxs.append(ridx)
             struct_fields_map[fq] = f_idxs^
@@ -1113,7 +1255,7 @@ def dump_base_image_golden_json(
                     var ridx = len(field_recs)
                     field_keys.append(ffq)
                     field_recs.append(
-                        _FieldFlatRec(fname, fq, "trait", fi, ftype)
+                        _FieldFlatRec(fname, fq, "trait", len(f_idxs), ftype)
                     )
                     f_idxs.append(ridx)
             struct_fields_map[fq] = f_idxs^
@@ -1295,6 +1437,13 @@ def dump_base_image_golden_json(
             al_refs = als.copy()
             _dedup_sorted_strings(al_refs)
 
+        var dep_s = String("")
+        var since_s = String("")
+        if case .some(dm) = img.decl_meta(d.decl_id):
+            if dm.deprecated_sym != INVALID_RAW_ID:
+                dep_s = String(img.get_str(dm.deprecated_sym))
+            if dm.since_version_sym != INVALID_RAW_ID:
+                since_s = String(img.get_str(dm.since_version_sym))
         _write_json_str(structs_json, fq)
         structs_json.write(':{"aliases":')
         _write_json_str_list(structs_json, al_refs)
@@ -1302,7 +1451,9 @@ def dump_base_image_golden_json(
         _write_json_str(structs_json, cons_str)
         structs_json.write(',"convention":')
         _write_json_str(structs_json, String(_struct_convention(d.flags)))
-        structs_json.write(',"deprecated":"","fields":[')
+        structs_json.write(',"deprecated":')
+        _write_json_str(structs_json, dep_s)
+        structs_json.write(',"fields":[')
         if case .some(ref fidxs) = struct_fields_map.find(fq):
             for fi in range(len(fidxs)):
                 if fi > 0:
@@ -1341,7 +1492,9 @@ def dump_base_image_golden_json(
         _write_parent_traits_json(structs_json, pts)
         structs_json.write(',"signature":')
         _write_json_str(structs_json, sig)
-        structs_json.write(',"since_version":""}')
+        structs_json.write(',"since_version":')
+        _write_json_str(structs_json, since_s)
+        structs_json.write("}")
     structs_json.write("}")
 
     # Traits JSON
@@ -1371,10 +1524,19 @@ def dump_base_image_golden_json(
             al_refs = als.copy()
             _dedup_sorted_strings(al_refs)
 
+        var dep_s = String("")
+        var since_s = String("")
+        if case .some(dm) = img.decl_meta(d.decl_id):
+            if dm.deprecated_sym != INVALID_RAW_ID:
+                dep_s = String(img.get_str(dm.deprecated_sym))
+            if dm.since_version_sym != INVALID_RAW_ID:
+                since_s = String(img.get_str(dm.since_version_sym))
         _write_json_str(traits_json, fq)
         traits_json.write(':{"aliases":')
         _write_json_str_list(traits_json, al_refs)
-        traits_json.write(',"deprecated":"","fields":[')
+        traits_json.write(',"deprecated":')
+        _write_json_str(traits_json, dep_s)
+        traits_json.write(',"fields":[')
         if case .some(ref fidxs) = struct_fields_map.find(fq):
             for fi in range(len(fidxs)):
                 if fi > 0:
@@ -1401,7 +1563,9 @@ def dump_base_image_golden_json(
         _write_json_str(traits_json, name)
         traits_json.write(',"parent_traits":')
         _write_parent_traits_json(traits_json, pts)
-        traits_json.write(',"since_version":""}')
+        traits_json.write(',"since_version":')
+        _write_json_str(traits_json, since_s)
+        traits_json.write("}")
     traits_json.write("}")
 
     # Functions JSON
@@ -1460,7 +1624,16 @@ def dump_base_image_golden_json(
             )
             ov.write(',"constraints":')
             _write_json_str(ov, cons_str)
-            ov.write(',"deprecated":"","has_default_implementation":')
+            var dep_s = String("")
+            var since_s = String("")
+            if case .some(dm) = img.decl_meta(d.decl_id):
+                if dm.deprecated_sym != INVALID_RAW_ID:
+                    dep_s = String(img.get_str(dm.deprecated_sym))
+                if dm.since_version_sym != INVALID_RAW_ID:
+                    since_s = String(img.get_str(dm.since_version_sym))
+            ov.write(',"deprecated":')
+            _write_json_str(ov, dep_s)
+            ov.write(',"has_default_implementation":')
             ov.write(
                 "true"
                 if (d.flags & DECL_FLAG_DEFAULTED_TRAIT_FN) != 0
@@ -1504,7 +1677,9 @@ def dump_base_image_golden_json(
             _write_json_str(ov, ret_type)
             ov.write(',"signature":')
             _write_json_str(ov, sig)
-            ov.write(',"since_version":""}')
+            ov.write(',"since_version":')
+            _write_json_str(ov, since_s)
+            ov.write("}")
             rendered_ovs.append(ov^)
         _sort_strings(rendered_ovs)
         for oi in range(len(rendered_ovs)):
@@ -1535,8 +1710,17 @@ def dump_base_image_golden_json(
         if not include_private and aval.byte_length() > 0:
             atype = String("")
         var sig = String("comptime ", name)
+        var dep_s = String("")
+        var since_s = String("")
+        if case .some(dm) = img.decl_meta(d.decl_id):
+            if dm.deprecated_sym != INVALID_RAW_ID:
+                dep_s = String(img.get_str(dm.deprecated_sym))
+            if dm.since_version_sym != INVALID_RAW_ID:
+                since_s = String(img.get_str(dm.since_version_sym))
         _write_json_str(aliases_json, fq)
-        aliases_json.write(':{"deprecated":"","is_stability_tracked":')
+        aliases_json.write(':{"deprecated":')
+        _write_json_str(aliases_json, dep_s)
+        aliases_json.write(',"is_stability_tracked":')
         aliases_json.write(
             "true" if (d.flags & _DECL_FLAG_STABILITY_TRACKED) != 0 else "false"
         )
@@ -1562,7 +1746,9 @@ def dump_base_image_golden_json(
         )
         aliases_json.write(',"signature":')
         _write_json_str(aliases_json, sig)
-        aliases_json.write(',"since_version":"","type":')
+        aliases_json.write(',"since_version":')
+        _write_json_str(aliases_json, since_s)
+        aliases_json.write(',"type":')
         _write_json_str(aliases_json, atype)
         aliases_json.write(',"value":')
         _write_json_str(aliases_json, aval)

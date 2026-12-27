@@ -660,6 +660,22 @@ struct CoreImportRecord(Defaultable, Equatable, TrivialRegisterPassable):
 
 
 @fieldwise_init
+struct CoreDeclMeta(Defaultable, Equatable, TrivialRegisterPassable):
+    """16-byte sparse declaration metadata entry (1:1 with `FlatDeclMetaRecord`)."""
+
+    var decl_id: DeclId  # @0
+    var deprecated_sym: SymId  # @4
+    var replacement_sym: SymId  # @8
+    var since_version_sym: SymId  # @12
+
+    def __init__(out self):
+        self.decl_id = DeclId.INVALID
+        self.deprecated_sym = SymId.INVALID
+        self.replacement_sym = SymId.INVALID
+        self.since_version_sym = SymId.INVALID
+
+
+@fieldwise_init
 struct CoreDecl(Defaultable, Equatable, TrivialRegisterPassable):
     """Flat arena-indexed declaration covering modules, types, fns, aliases, and members."""
 
@@ -853,6 +869,7 @@ struct CoreModule(Copyable, Movable):
     var constraints: List[ConstraintSpec]
     var conformances: List[ConformanceSpec]
     var imports: List[CoreImportRecord]
+    var decl_metas: List[CoreDeclMeta]
 
     var regions: List[CoreRegion]
     var blocks: List[CoreBlock]
@@ -880,6 +897,7 @@ struct CoreModule(Copyable, Movable):
         self.constraints = List[ConstraintSpec]()
         self.conformances = List[ConformanceSpec]()
         self.imports = List[CoreImportRecord]()
+        self.decl_metas = List[CoreDeclMeta]()
         self.regions = List[CoreRegion]()
         self.blocks = List[CoreBlock]()
         self.ops = List[CoreOp]()
@@ -905,6 +923,10 @@ struct CoreModule(Copyable, Movable):
     @always_inline
     def import_count(self) -> Int:
         return len(self.imports)
+
+    @always_inline
+    def decl_meta_count(self) -> Int:
+        return len(self.decl_metas)
 
     @always_inline
     def op_count(self) -> Int:
@@ -993,6 +1015,11 @@ struct CoreModule(Copyable, Movable):
     def add_import(mut self, spec: CoreImportRecord) -> UInt32:
         var idx = UInt32(len(self.imports))
         self.imports.append(spec)
+        return idx
+
+    def add_decl_meta(mut self, meta: CoreDeclMeta) -> UInt32:
+        var idx = UInt32(len(self.decl_metas))
+        self.decl_metas.append(meta)
         return idx
 
     # -- SSA / Region builders --

@@ -1,0 +1,478 @@
+name: Oracles Nightly
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  oracles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          cache: true
+
+      - name: Resolve perno submodule SHA
+        id: perno
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD:third_party/perno)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: unexpected perno commit SHA: ${sha}" >&2
+            exit 1
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "perno commit: ${sha}"
+
+      - name: Configure temp directory environment
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:-}"
+          case "${RUNNER_TEMP}" in *$'\n'*|*$'\r'*) echo "Invalid newline in RUNNER_TEMP" >&2; exit 1 ;; esac
+          printf 'MO_V4_MODULAR_DIR=%s/modular\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+          printf 'MO_V4_CACHE_DIR=%s/mo_v4_cache\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Restore layer build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MO_V4_CACHE_DIR }}
+          key: mo-v4-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-${{ hashFiles('src/mo_v4/**', 'cmd/**', 'tools/v4_build.py', 'tools/v4_layer_cache.py') }}
+          restore-keys: |
+            mo-v4-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-
+            mo-v4-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
+
+      - name: Sparse-checkout modular at mojo/v1.3.0
+        run: |
+          set -euo pipefail
+          rm -rf -- "${MO_V4_MODULAR_DIR:?}"
+          git clone --depth 1 --branch mojo/v1.3.0 --filter=blob:none --sparse \
+            https://github.com/modular/modular.git "$MO_V4_MODULAR_DIR"
+          git -C "$MO_V4_MODULAR_DIR" sparse-checkout set --cone \
+            Mojo/stdlib \
+            Mojo/test/mojo-parser \
+            Mojo/test/mojo-lsp-server \
+            Mojo/include/Mojo \
+            Mojo/lib \
+            max/mojo \
+            max/kernels/src
+          for rel in \
+            Mojo/stdlib \
+            Mojo/test/mojo-parser \
+            Mojo/test/mojo-lsp-server \
+            Mojo/include/Mojo \
+            Mojo/lib \
+            max/mojo \
+            max/kernels/src; do
+            test -d "${MO_V4_MODULAR_DIR}/${rel}" || {
+              echo "error: missing sparse-checkout directory: ${MO_V4_MODULAR_DIR}/${rel}" >&2
+              exit 1
+            }
+          done
+          echo "modular HEAD: $(git -C "$MO_V4_MODULAR_DIR" rev-parse HEAD)"
+
+      - name: Prepare oracle reports directory
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/oracle_reports"
+
+      - name: Check mojoc decoder codegen drift
+        run: |
+          set -euo pipefail
+          pixi run python3 tools/gen_mojoc_decoders.py --check --modular-dir "$MO_V4_MODULAR_DIR"
+
+      - name: Run full architectural invariant linter (8/8 incl. codegen_drift)
+        run: |
+          set -euo pipefail
+          rm -f -- "${RUNNER_TEMP}/oracle_reports/lint_v4.json"
+          pixi run python3 tests/v4/invariants/lint_v4.py \
+            --strict-warnings \
+            --json-out "${RUNNER_TEMP}/oracle_reports/lint_v4.json"
+
+      - name: Build release binaries and verify -O3 stamps
+        run: |
+          set -euo pipefail
+          pixi run python3 tools/v4_build.py --all --release
+          test -f bin/mo-check
+          test -s bin/mo-check
+          test -x bin/mo-check
+          test -f bin/mo-lsp
+          test -s bin/mo-lsp
+          test -x bin/mo-lsp
+          test -f bin/.mo-check.opt
+          test -f bin/.mo-lsp.opt
+          pixi run python3 - <<'PY'
+          import pathlib
+          for p in ("bin/.mo-check.opt", "bin/.mo-lsp.opt"):
+              raw = pathlib.Path(p).read_bytes()
+              assert raw in (b"-O3\n", b"-O3"), f"unexpected {p}: {raw!r}"
+              print(f"{p}: {raw!r}")
+          PY
+
+      - name: Run upstream mojo-lsp-server transcript replayer
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/oracle_reports/lsp_replayer.json"
+          rm -f -- "$OUT"
+          pixi run python3 tools/v4_oracles/lsp_replayer.py --bin bin/mo-lsp --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_nonneg_strict_int(val: object) -> bool:
+              return type(val) is int and val >= 0
+
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          total = payload.get("total")
+          passed = payload.get("passed")
+          failed = payload.get("failed")
+          skipped = payload.get("skipped")
+          for key, val in (
+              ("total", total),
+              ("passed", passed),
+              ("failed", failed),
+              ("skipped", skipped),
+          ):
+              assert is_nonneg_strict_int(val), (
+                  f"{key} must be non-negative strict int, got {val!r}"
+              )
+          print(
+              f"lsp_replayer: total={total} passed={passed} "
+              f"failed={failed} skipped={skipped}"
+          )
+          assert total == passed + failed + skipped, (
+              f"expected total ({total}) == passed ({passed}) + failed ({failed}) + skipped ({skipped})"
+          )
+          assert passed >= 12, f"expected passed >= 12, got {passed}"
+          assert failed == 0, f"expected failed == 0, got {failed}"
+          assert 0 <= skipped <= 1, f"expected 0 <= skipped <= 1, got {skipped}"
+          PY
+
+      - name: Run mojo-parser lit suite (baseline)
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/oracle_reports/run_lit_baseline.json"
+          rm -f -- "$OUT"
+          pixi run python3 tools/v4_oracles/run_lit.py \
+            --bin bin/mo-check \
+            --modular-dir "$MO_V4_MODULAR_DIR" \
+            --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          BAD_CATS = {"checker_crash", "invalid_json", "checker_timeout"}
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          summary = payload.get("summary")
+          assert isinstance(summary, dict), "missing summary object"
+          assert "mode" not in summary, (
+              f"baseline summary must not declare mode, got {summary.get('mode')!r}"
+          )
+          executed = summary.get("executed")
+          assert is_strict_int(executed) and executed > 0, (
+              f"summary.executed must be strict int > 0, got {executed!r}"
+          )
+          fail_cats = summary.get("failure_categories")
+          assert isinstance(fail_cats, dict), "summary.failure_categories must be dict"
+          for cat in sorted(BAD_CATS):
+              count = fail_cats.get(cat, 0)
+              assert is_strict_int(count) and count == 0, (
+                  f"summary.failure_categories[{cat!r}] must be strict int 0, got {count!r}"
+              )
+          results = payload.get("results")
+          assert isinstance(results, list) and len(results) > 0, "results must be non-empty list"
+          bad = []
+          for idx, item in enumerate(results):
+              assert isinstance(item, dict), f"results[{idx}] must be dict"
+              if item.get("category") in BAD_CATS:
+                  bad.append((item.get("id", idx), item.get("category")))
+          print(
+              f"run_lit baseline: executed={executed} pass={summary.get('pass')} "
+              f"fail={summary.get('fail')} bad={len(bad)}"
+          )
+          assert not bad, f"baseline checker_crash/invalid_json/checker_timeout entries: {bad[:10]}"
+          PY
+
+      - name: Run mojo-parser lit suite (split-input-file)
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/oracle_reports/run_lit_split.json"
+          rm -f -- "$OUT"
+          pixi run python3 tools/v4_oracles/run_lit.py \
+            --bin bin/mo-check \
+            --modular-dir "$MO_V4_MODULAR_DIR" \
+            --split-input-file \
+            --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          BAD_CATS = {"checker_crash", "invalid_json", "checker_timeout"}
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          summary = payload.get("summary")
+          assert isinstance(summary, dict), "missing summary object"
+          assert summary.get("mode") == "split_input_file", (
+              f"unexpected mode: {summary.get('mode')!r}"
+          )
+          files_exec = summary.get("files_executed")
+          segs_exec = summary.get("segments_executed")
+          assert is_strict_int(files_exec) and files_exec > 0, (
+              f"summary.files_executed must be strict int > 0, got {files_exec!r}"
+          )
+          assert is_strict_int(segs_exec) and segs_exec > 0, (
+              f"summary.segments_executed must be strict int > 0, got {segs_exec!r}"
+          )
+          fail_cats = summary.get("failure_categories")
+          assert isinstance(fail_cats, dict), "summary.failure_categories must be dict"
+          for cat in sorted(BAD_CATS):
+              count = fail_cats.get(cat, 0)
+              assert is_strict_int(count) and count == 0, (
+                  f"summary.failure_categories[{cat!r}] must be strict int 0, got {count!r}"
+              )
+          results = payload.get("results")
+          assert isinstance(results, list) and len(results) > 0, "results must be non-empty list"
+          bad = []
+          for idx, item in enumerate(results):
+              assert isinstance(item, dict), f"results[{idx}] must be dict"
+              item_id = item.get("id", idx)
+              if item.get("category") in BAD_CATS:
+                  bad.append((item_id, "file", item.get("category")))
+              seg_results = item.get("segment_results")
+              assert isinstance(seg_results, list), (
+                  f"results[{idx}].segment_results must be list, got {type(seg_results).__name__}"
+              )
+              for sidx, seg in enumerate(seg_results):
+                  assert isinstance(seg, dict), f"results[{idx}].segment_results[{sidx}] must be dict"
+                  if seg.get("category") in BAD_CATS:
+                      bad.append((item_id, f"seg:{sidx}", seg.get("category")))
+          print(
+              f"run_lit split: files_executed={files_exec} segments_executed={segs_exec} "
+              f"files_pass={summary.get('files_pass')} files_fail={summary.get('files_fail')} bad={len(bad)}"
+          )
+          assert not bad, f"split checker_crash/invalid_json/checker_timeout entries: {bad[:10]}"
+          PY
+
+      - name: Run mojo-parser lit suite (multi-file-temp-dir)
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/oracle_reports/run_lit_multi_file.json"
+          rm -f -- "$OUT"
+          pixi run python3 tools/v4_oracles/run_lit.py \
+            --bin bin/mo-check \
+            --modular-dir "$MO_V4_MODULAR_DIR" \
+            --multi-file-temp-dir \
+            --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          BAD_CATS = {"checker_crash", "invalid_json", "checker_timeout"}
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          summary = payload.get("summary")
+          assert isinstance(summary, dict), "missing summary object"
+          assert summary.get("mode") == "multi_file_temp_dir", (
+              f"unexpected mode: {summary.get('mode')!r}"
+          )
+          files_exec = summary.get("files_executed")
+          runs_exec = summary.get("runs_executed")
+          assert is_strict_int(files_exec) and files_exec > 0, (
+              f"summary.files_executed must be strict int > 0, got {files_exec!r}"
+          )
+          assert is_strict_int(runs_exec) and runs_exec > 0, (
+              f"summary.runs_executed must be strict int > 0, got {runs_exec!r}"
+          )
+          fail_cats = summary.get("failure_categories")
+          assert isinstance(fail_cats, dict), "summary.failure_categories must be dict"
+          for cat in sorted(BAD_CATS):
+              count = fail_cats.get(cat, 0)
+              assert is_strict_int(count) and count == 0, (
+                  f"summary.failure_categories[{cat!r}] must be strict int 0, got {count!r}"
+              )
+          results = payload.get("results")
+          assert isinstance(results, list) and len(results) > 0, "results must be non-empty list"
+          bad = []
+          for idx, item in enumerate(results):
+              assert isinstance(item, dict), f"results[{idx}] must be dict"
+              item_id = item.get("id", idx)
+              if item.get("category") in BAD_CATS:
+                  bad.append((item_id, "file", item.get("category")))
+              run_results = item.get("run_results")
+              assert isinstance(run_results, list), (
+                  f"results[{idx}].run_results must be list, got {type(run_results).__name__}"
+              )
+              for ridx, run in enumerate(run_results):
+                  assert isinstance(run, dict), f"results[{idx}].run_results[{ridx}] must be dict"
+                  if run.get("category") in BAD_CATS:
+                      bad.append((item_id, f"run:{ridx}", run.get("category")))
+          print(
+              f"run_lit multi_file: files_executed={files_exec} runs_executed={runs_exec} "
+              f"files_pass={summary.get('files_pass')} files_fail={summary.get('files_fail')} bad={len(bad)}"
+          )
+          assert not bad, f"multi_file checker_crash/invalid_json/checker_timeout entries: {bad[:10]}"
+          PY
+
+      - name: Run full lifetimes conformance suite
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/oracle_reports/lifetimes_full.json"
+          rm -f -- "$OUT"
+          pixi run python3 tests/v4/conformance/test_lifetimes_suite.py \
+            --bin bin/mo-check \
+            --modular-dir "$MO_V4_MODULAR_DIR" \
+            --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              report = json.load(fh)
+          assert isinstance(report, dict), f"expected JSON object, got {type(report).__name__}"
+          skipped_suites = report.get("skipped_suites")
+          assert skipped_suites is None or (isinstance(skipped_suites, list) and len(skipped_suites) == 0), (
+              f"unexpected skipped_suites={skipped_suites!r}"
+          )
+          summary = report.get("summary")
+          assert isinstance(summary, dict), "missing summary object in lifetimes JSON"
+          assert "all_skipped" not in summary or summary["all_skipped"] is False, (
+              f"lifetimes suite unexpected all_skipped={summary.get('all_skipped')!r}"
+          )
+          expected_suites = {
+              "tier1_f15",
+              "tier1_f16",
+              "tier1_f17",
+              "tier1_f18",
+              "mojo_parser_core",
+              "mojo_parser_extended",
+          }
+          by_suite = report.get("by_suite")
+          assert isinstance(by_suite, dict), "missing by_suite object in lifetimes JSON"
+          assert expected_suites.issubset(by_suite.keys()), (
+              f"missing suites in by_suite: {sorted(expected_suites - set(by_suite.keys()))}"
+          )
+          for suite_name in sorted(expected_suites):
+              suite_data = by_suite[suite_name]
+              assert isinstance(suite_data, dict), f"by_suite[{suite_name!r}] must be dict"
+              for bucket in ("all_oracle", "lifetime_oracle"):
+                  bucket_data = suite_data.get(bucket)
+                  assert isinstance(bucket_data, dict), (
+                      f"by_suite[{suite_name!r}].{bucket} must be dict"
+                  )
+                  bucket_total = bucket_data.get("total")
+                  assert is_strict_int(bucket_total) and bucket_total >= 0, (
+                      f"by_suite[{suite_name!r}].{bucket}.total must be non-negative strict int, "
+                      f"got {bucket_total!r}"
+                  )
+          total = summary.get("total_fixtures")
+          pos_fp = summary.get("positive_false_positives")
+          crashes = summary.get("crashes")
+          for key, val in (
+              ("total_fixtures", total),
+              ("positive_false_positives", pos_fp),
+              ("crashes", crashes),
+          ):
+              assert is_strict_int(val), f"summary.{key} must be strict int, got {val!r}"
+          print(
+              f"lifetimes full: total_fixtures={total} "
+              f"positive_false_positives={pos_fp} crashes={crashes}"
+          )
+          assert total > 0, f"expected total_fixtures > 0, got {total}"
+          assert pos_fp == 0, f"expected positive_false_positives == 0, got {pos_fp}"
+          assert crashes == 0, f"expected crashes == 0, got {crashes}"
+          PY
+
+      - name: Run stdlib, max, and kernels corpus checks (--strict-zero)
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/oracle_reports/kernels_corpus.json"
+          rm -f -- "$OUT"
+          pixi run python3 tests/v4/conformance/test_kernels_corpus.py \
+            --bin bin/mo-check \
+            --corpora stdlib,max,kernels \
+            --strict-zero \
+            --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          results = payload.get("results")
+          assert isinstance(results, list) and len(results) == 3, (
+              f"expected list of 3 corpora results, got {type(results).__name__} len={len(results) if isinstance(results, list) else 'n/a'}"
+          )
+          expected = {"stdlib", "max", "kernels"}
+          seen = set()
+          for idx, item in enumerate(results):
+              assert isinstance(item, dict), f"results[{idx}] must be dict"
+              name = item.get("name")
+              assert isinstance(name, str), f"results[{idx}].name must be str"
+              seen.add(name)
+              crashed = item.get("crashed")
+              files = item.get("files")
+              errors = item.get("errors")
+              assert crashed is False, f"corpus {name} crashed={crashed!r}"
+              assert is_strict_int(files) and files > 0, (
+                  f"corpus {name} files must be strict int > 0, got {files!r}"
+              )
+              assert is_strict_int(errors) and errors == 0, (
+                  f"corpus {name} errors must be strict int 0, got {errors!r}"
+              )
+              print(f"corpus {name}: files={files} errors={errors} warnings={item.get('warnings')}")
+          assert seen == expected, f"expected corpora {sorted(expected)}, got {sorted(seen)}"
+          PY
+
+      - name: Upload oracle reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-reports
+          path: ${{ runner.temp }}/oracle_reports/*.json
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential stdio JSON-RPC harness comparing `mo-lsp-v4` vs upstream `mojo-lsp-server`.
+"""Differential stdio JSON-RPC harness comparing `mo-lsp` vs upstream `mojo-lsp-server`.
 
 Honesty rules:
 - Probes upstream `initialize` server capabilities and live responses.
@@ -7,7 +7,7 @@ Honesty rules:
   `-32600: renaming is only available for local variables`) as `UNSUPPORTED_UPSTREAM`
   instead of hiding failures or fabricating agreements.
 - Exits non-zero on crashes, timeouts, protocol errors, `$/sync` failures, or real
-  `mo-lsp-v4` regressions.
+  `mo-lsp` regressions.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WORKSPACE = REPO_ROOT / "tests" / "v4" / "conformance" / "fixtures" / "lsp_workspace"
-DEFAULT_V4_BIN = REPO_ROOT / "bin" / "mo-lsp-v4"
+DEFAULT_V4_BIN = REPO_ROOT / "bin" / "mo-lsp"
 DEFAULT_UPSTREAM_BIN = REPO_ROOT / ".pixi" / "envs" / "default" / "bin" / "mojo-lsp-server"
 
 
@@ -372,7 +372,7 @@ def run_diff(v4_bin: Path, upstream_bin: Path, workspace: Path, timeout: float =
     if pixi_lib_mojo.is_dir():
         up_cmd.extend(["-I", str(pixi_lib_mojo)])
 
-    v4 = LspClient("mo-lsp-v4", v4_cmd, os.environ.copy(), workspace)
+    v4 = LspClient("mo-lsp", v4_cmd, os.environ.copy(), workspace)
     up = LspClient("mojo-lsp-server", up_cmd, _env_for_upstream(upstream_bin), workspace)
 
     try:
@@ -673,6 +673,7 @@ def run_diff(v4_bin: Path, upstream_bin: Path, workspace: Path, timeout: float =
             "signatureHelpProvider",
             "inlayHintProvider",
             "documentSymbolProvider",
+            "workspaceSymbolProvider",
             "codeActionProvider",
         ]
         cap_matrix = {
@@ -698,7 +699,7 @@ def run_diff(v4_bin: Path, upstream_bin: Path, workspace: Path, timeout: float =
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Differential LSP harness: mo-lsp-v4 vs mojo-lsp-server")
+    parser = argparse.ArgumentParser(description="Differential LSP harness: mo-lsp vs mojo-lsp-server")
     parser.add_argument("--v4", type=Path, default=DEFAULT_V4_BIN)
     parser.add_argument("--upstream", type=Path, default=DEFAULT_UPSTREAM_BIN)
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)

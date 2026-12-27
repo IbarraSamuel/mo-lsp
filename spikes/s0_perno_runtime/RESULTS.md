@@ -1,5 +1,7 @@
 # S0 `perno` Runtime Spike — Results
 
+> **Historical Milestone Snapshot (S0 Spike, 2026-12-23):** Point-in-time prototype results that informed `src/mo_v4/base/sync.mojo`, `query_db/`, and `lsp/`. Note that `spike_perno.mojo:35` retains a historical v3 `from mo_check.ir.sync import FrozenArc` import (`src/mo_check/` was deleted in v4 and replaced by `src/mo_v4/base/sync.mojo:FrozenArc`). See [`docs/v4/correctness_delivery.md`](../../docs/v4/correctness_delivery.md), [`docs/v4/benchmarks.md`](../../docs/v4/benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 Status: **PASS** (0 warnings with `--Werror`, 0 failures, 0 leaks, `open_fds == 0` at both `-O2` and `-O3`)
 
 ## Environment
@@ -7,7 +9,7 @@ Status: **PASS** (0 warnings with `--Werror`, 0 failures, 0 leaks, `open_fds == 
 - **Host**: Linux `devbox 6.18.65 #1-DevBox SMP PREEMPT_DYNAMIC x86_64`, `nproc = 4`
 - **Mojo**: `Mojo 1.3.0 (421b1046)` (`.pixi/envs/default/bin/mojo`)
 - **Perno**: `third_party/perno/` v1.3.2, precompiled at `/tmp/mo_v4_cache/perno.mojoc` (`4,844,840 B`)
-- **Source**: [spike_perno.mojo](file:///home/antigravity/IbarraSamuel/mo-lsp/spikes/s0_perno_runtime/spike_perno.mojo)
+- **Source**: [spike_perno.mojo](spike_perno.mojo)
 
 ## Build & Run Commands
 
@@ -34,7 +36,7 @@ flock /tmp/mo_v4_compile.lock \
 
 ## APIs Used
 
-- **`mo_check.ir.sync`**: `FrozenArc[T]` (immutable `ArcPointer[T]` wrapper exposing `ImmOrigin` accessors, `strong_count()`, `__is__`).
+- **`mo_check.ir.sync`** *(historical v3 import in `spike_perno.mojo:35`; deleted in v4 and replaced by `mo_v4.base.sync`)*: `FrozenArc[T]` (immutable `ArcPointer[T]` wrapper exposing `ImmOrigin` accessors, `strong_count()`, `__is__`).
 - **Tier 1 (`perno`)**: `AsyncRwLock`, `ComputePool`, `Duration`, `FiberIo`, `IoError`, `IoGroup`, `OneshotChannel`, `Runtime`, `RuntimeConfig`, `StopSource`, `StopToken`, `TaskPriority`, `TimeoutStopGuard`, `oneshot_channel`, `sim_run`.
 - **Tier 2 (`perno.spi`)**: `CalibratedClock`, `ComputeCtx`, `CoreShard`, `FiberExecutor`, `IntrusiveOpHeader`, `NoopProactor`, `OneshotSender`, `OpKind`, `ProactorConfig`, `Send`, `SimFaultConfig`, `SimProactor`, `SleepSender`, `SpinLock`, `Sync`, `TimerNode`, `TimingWheel`, `WithStopToken`, `WorkerHandle`, `compute_pool_config`, `join_recurse`.
 - **Proactor probe (`perno.proactor.linux_epoll`)**: `LinuxProactorKind`, `probe_linux_proactor_kind`.
@@ -110,7 +112,7 @@ Both regimes are orders of magnitude below interactive LSP latency budgets (1–
    - `OneshotChannel` and `oneshot_channel` are in Tier 1 (`perno`), but `OneshotSender`, `SpinLock`, `TimingWheel`, `ComputeCtx`, `join_recurse`, `SleepSender`, `WithStopToken`, `Send`, `Sync`, `compute_pool_config` are in Tier 2 (`perno.spi`).
    - `probe_linux_proactor_kind` / `LinuxProactorKind` are in `perno.proactor.linux_epoll`.
 5. **`FrozenArc[T]` Interop with `perno.sync.channels`**:
-   - `mo_check.ir.sync.FrozenArc[T]` does not conform to `perno.spi.Send` / `Sync` (to keep `mo_check.ir` decoupled from `perno`). Sending snapshots through `OneshotChannel` requires a thin wrapper struct conforming to `Copyable, Deinitable, Movable, Send, Sync`.
+   - `mo_check.ir.sync.FrozenArc[T]` *(historical v3 import; now `mo_v4.base.sync.FrozenArc[T]`)* did not conform to `perno.spi.Send` / `Sync` (to keep `mo_check.ir` decoupled from `perno`). Sending snapshots through `OneshotChannel` requires a thin wrapper struct conforming to `Copyable, Deinitable, Movable, Send, Sync`.
 6. **Mojo 1.3.0 Syntax / `--Werror` Notes**:
    - Multi-statement `lambda` bodies fail to parse; use nested `def` functions.
    - `Dict.pop(key)` / `Dict[key]` raise `DictKeyError[K]`, which does not implicitly convert to `IoError`; catch and map explicitly.

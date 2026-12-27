@@ -1,7 +1,6 @@
 """Unit & latency benchmark tests for L2 semantic LSP (`completion` & `semantic_features`)."""
 
 from std.collections import Dict, List, Optional
-from std.os.path import join
 from std.time import perf_counter_ns
 
 from mo_v4.base import (
@@ -12,6 +11,7 @@ from mo_v4.base import (
     Severity,
     StringInterner,
 )
+from mo_v4.engine import load_or_build_base_image
 from mo_v4.lsp.completion import (
     CompletionCache,
     CompletionContextKind,
@@ -35,6 +35,7 @@ from mo_v4.lsp.protocol import (
     LspMemberSummary,
     LspSemanticSnapshot,
     LspWorkspaceEdit,
+    encode_initialize_result,
 )
 from mo_v4.lsp.json import JsonDoc
 from mo_v4.lsp.semantic_features import (
@@ -51,38 +52,22 @@ from mo_v4.lsp.semantic_features import (
     compute_workspace_references,
     prepare_rename,
 )
-from mo_v4.lsp.server import LspServerV4, LspV4CliConfig
-from mo_v4.lsp.syntax_features import compute_document_symbols
-from mo_v4.mojoc_base import (
-    BASE_IMAGE_SECTION_COUNT,
-    FrozenBaseImage,
-    default_cache_dir,
+from mo_v4.lsp.server import (
+    LspServerV4,
+    LspV4CliConfig,
+    parse_lsp_v4_cli_args,
 )
+from mo_v4.lsp.syntax_features import compute_document_symbols
+from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
-from mo_v4.vfs import InMemoryFileSystem, OsFileSystem, VfsStore
+from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 
 
 def _load_cached_base_image() -> Optional[FrozenBaseImage]:
-    """Open the prebuilt `base_1.3.0_*.moimg` from cache without depending on `mo_v4.engine`."""
-    var dir = default_cache_dir()
-    var fs = OsFileSystem()
-    if not fs.is_dir(dir):
-        return None
-    try:
-        var entries = fs.list_dir(dir)
-        for i in range(len(entries)):
-            var nm = entries[i]
-            if nm.startswith("base_") and nm.endswith(".moimg"):
-                var full = join(dir, nm)
-                var img = FrozenBaseImage.open(full)
-                if img.header().section_count < UInt32(BASE_IMAGE_SECTION_COUNT):
-                    continue
-                return Optional(img)
-    except:
-        pass
-    return None
+    """Load the keyed cached `FrozenBaseImage` via `mo_v4.engine`."""
+    return load_or_build_base_image().image
 
 
 def _has_label(items: List[LspCompletionItem], target: String) -> Bool:
@@ -850,6 +835,9 @@ def test_upstream_initialize_and_diagnostics() raises:
     assert_true('"name":"mojo-lsp-server"' in init_out[0], init_out[0])
     assert_false('"typeDefinitionProvider"' in init_out[0], init_out[0])
     assert_false('"workspaceSymbolProvider"' in init_out[0], init_out[0])
+    var ext_init = encode_initialize_result(include_extended_caps=True)
+    assert_true('"typeDefinitionProvider":true' in ext_init, ext_init)
+    assert_true('"workspaceSymbolProvider":true' in ext_init, ext_init)
 
     # publishDiagnostics emits "diagnostics" before "uri" and "version".
     var open_out = srv.handle_message(
@@ -2135,6 +2123,1265 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
         "f_param header x must cover distinct lines 3, 8, and 9",
     )
 
+def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
+    var bimg = _load_cached_base_image()
+
+    # 1. --extended-capabilities CLI flag advertises typeDefinitionProvider and workspaceSymbolProvider.
+    var cli_args = List[String]()
+    cli_args.append(String("--extended-capabilities"))
+    var parsed_cli = parse_lsp_v4_cli_args(cli_args)
+    assert_true(parsed_cli.ok, parsed_cli.error_message)
+    assert_true(parsed_cli.config.extended_capabilities)
+    var ext_cfg = parsed_cli.config.copy()
+    ext_cfg.disable_prebuilt_packages = True
+    var srv_ext = LspServerV4(ext_cfg^, bimg)
+    var ext_init = srv_ext.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    assert_equal(len(ext_init), 1)
+    assert_true('"typeDefinitionProvider":true' in ext_init[0], ext_init[0])
+    assert_true('"workspaceSymbolProvider":true' in ext_init[0], ext_init[0])
+    _ = srv_ext.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv_ext.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+
+    # 2. notebookDocument/* notifications produce zero error responses.
+    assert_equal(
+        len(
+            srv.handle_message(
+                String(
+                    '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{}}'
+                )
+            )
+        ),
+        0,
+    )
+    assert_equal(
+        len(
+            srv.handle_message(
+                String(
+                    '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{}}'
+                )
+            )
+        ),
+        0,
+    )
+    assert_equal(
+        len(
+            srv.handle_message(
+                String(
+                    '{"jsonrpc":"2.0","method":"notebookDocument/didSave","params":{}}'
+                )
+            )
+        ),
+        0,
+    )
+    assert_equal(
+        len(
+            srv.handle_message(
+                String(
+                    '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{}}'
+                )
+            )
+        ),
+        0,
+    )
+
+    # 3. Percent-encoded URI resolution across hover, didSave, completion, and didClose.
+    var enc_uri = String("file:///my%20dir/a%20b.mojo")
+    var dec_uri = String("file:///my dir/a b.mojo")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            enc_uri,
+            '","languageId":"mojo","version":5,'
+            '"text":"def greet_user() -> Int:\\n    return 42\\n"}}}'
+        )
+    )
+    var hov = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{'
+            '"textDocument":{"uri":"',
+            dec_uri,
+            '"},"position":{"line":0,"character":5}}}'
+        )
+    )
+    assert_equal(len(hov), 1)
+    assert_true("greet_user" in hov[0], hov[0])
+
+    # 4. didSave preserves snapshot version and does not wipe comp_cache when text is None.
+    srv.comp_cache._imported_order.append(String("sentinel_entry"))
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{'
+            '"textDocument":{"uri":"',
+            dec_uri,
+            '"}}}'
+        )
+    )
+    var snap_no_text = srv.scheduler.latest_snapshot(enc_uri)
+    assert_true(Bool(snap_no_text), "expected snapshot after didSave without text")
+    assert_equal(snap_no_text.value().get().version, Int64(5))
+    assert_equal(
+        len(srv.comp_cache._imported_order),
+        1,
+        "didSave without text must not wipe comp_cache",
+    )
+
+    # didSave with text still preserves version 5 and invalidates imported cache.
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{'
+            '"textDocument":{"uri":"',
+            dec_uri,
+            '"},"text":"def greet_user() -> Int:\\n    return 7\\n"}}'
+        )
+    )
+    var snap_with_text = srv.scheduler.latest_snapshot(enc_uri)
+    assert_true(Bool(snap_with_text), "expected snapshot after didSave with text")
+    assert_equal(snap_with_text.value().get().version, Int64(5))
+    assert_equal(
+        len(srv.comp_cache._imported_order),
+        0,
+        "didSave with text should clear imported cache",
+    )
+
+    # 5. didClose clears last_completion_uri for matching URI (including decoded variant).
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{'
+            '"textDocument":{"uri":"',
+            dec_uri,
+            '"},"position":{"line":1,"character":11}}}'
+        )
+    )
+    assert_equal(srv.last_completion_uri, enc_uri)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{'
+            '"textDocument":{"uri":"',
+            dec_uri,
+            '"}}}'
+        )
+    )
+    assert_equal(srv.last_completion_uri, String(""))
+    assert_false(enc_uri in srv.docs)
+
+    # 6. Cross-file completionItem/resolve resolves file A item even after completing in file B.
+    var uri_a = String("file:///file_a.mojo")
+    var uri_b = String("file:///file_b.mojo")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            uri_a,
+            '","languageId":"mojo","version":1,'
+            '"text":"def alpha_fn() -> Int:\\n    \\"\\"\\"Doc from file A.\\"\\"\\"\\n    return 1\\n'
+            'def call_a() -> Int:\\n    var v = alpha_fn()\\n    return v\\n"}}}'
+        )
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            uri_b,
+            '","languageId":"mojo","version":1,'
+            '"text":"def beta_fn() -> String:\\n    \\"\\"\\"Doc from file B.\\"\\"\\"\\n    return \\"b\\"\\n'
+            'def call_b() -> String:\\n    var w = beta_fn()\\n    return w\\n"}}}'
+        )
+    )
+    var comp_a = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{'
+            '"textDocument":{"uri":"',
+            uri_a,
+            '"},"position":{"line":4,"character":17}}}'
+        )
+    )
+    assert_equal(len(comp_a), 1)
+    var doc_a = JsonDoc.parse(comp_a[0]).doc.copy()
+    var res_node_a = doc_a.obj_get(doc_a.root, "result").value()
+    var items_a = doc_a.obj_get_array(res_node_a, "items").value()
+    var alpha_json = String("")
+    for i in range(doc_a.arr_len(items_a)):
+        var node = doc_a.arr_get(items_a, i)
+        if doc_a.obj_get_string(node, "label").or_else(String("")) == "alpha_fn":
+            alpha_json = doc_a.serialize_node(node)
+            break
+    assert_true(alpha_json.byte_length() > 0, "expected alpha_fn item JSON")
+    assert_true('"uri":"file:///file_a.mojo"' in alpha_json, alpha_json)
+    assert_true('"ver":1' in alpha_json, alpha_json)
+
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{'
+            '"textDocument":{"uri":"',
+            uri_b,
+            '"},"position":{"line":4,"character":16}}}'
+        )
+    )
+    assert_equal(srv.last_completion_uri, uri_b)
+
+    var res_a = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"completionItem/resolve","params":',
+            alpha_json,
+            '}',
+        )
+    )
+    assert_equal(len(res_a), 1)
+    assert_true("def alpha_fn" in res_a[0], res_a[0])
+    assert_true("Doc from file A" in res_a[0], res_a[0])
+    assert_false("Doc from file B" in res_a[0], res_a[0])
+
+    # Stale version mismatch must not resolve against edited document.
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{'
+            '"textDocument":{"uri":"',
+            uri_a,
+            '","version":2},'
+            '"contentChanges":[{"text":"def alpha_fn() -> Int:\\n    \\"\\"\\"Doc from file A v2.\\"\\"\\"\\n    return 2\\n"}]}}'
+        )
+    )
+    var res_stale = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"completionItem/resolve","params":',
+            alpha_json,
+            '}',
+        )
+    )
+    assert_equal(len(res_stale), 1)
+    assert_false("def alpha_fn" in res_stale[0], res_stale[0])
+    assert_false("Doc from file A" in res_stale[0], res_stale[0])
+
+    # Closed source file must not fall back to last_completion_uri (file B).
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{'
+            '"textDocument":{"uri":"',
+            uri_a,
+            '"}}}'
+        )
+    )
+    var res_closed = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"completionItem/resolve","params":',
+            alpha_json,
+            '}',
+        )
+    )
+    assert_equal(len(res_closed), 1)
+    assert_false("Doc from file B" in res_closed[0], res_closed[0])
+    assert_false("def alpha_fn" in res_closed[0], res_closed[0])
+
+    # 7. Sync-mode didChange updates overlay before running diagnostics.
+    var sync_uri = String("file:///sync_edit.mojo")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            sync_uri,
+            '","languageId":"mojo","version":1,'
+            '"text":"def ok_fn() -> Int:\\n    return 1\\n"}}}'
+        )
+    )
+    var sync_chg = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{'
+            '"textDocument":{"uri":"',
+            sync_uri,
+            '","version":2},'
+            '"contentChanges":[{"text":"def ok_fn() -> Int:\\n    if True\\n        return 1\\n"}]}}'
+        )
+    )
+    assert_true(len(sync_chg) >= 1, "expected diagnostics after sync didChange")
+    assert_true('"diagnostics":[{' in sync_chg[0], sync_chg[0])
+    var sync_fid = srv.docs[sync_uri].file_id
+    var sync_ft = srv.rctx.state.vfs.read(sync_fid)
+    assert_true(Bool(sync_ft))
+    assert_true("if True" in sync_ft.value().get().text())
+
+    # 8. prepareRename rejects stdlib member access even with same-named top-level symbol.
+    var pr_src = String(
+        "def byte_length() -> Int:\n"
+        "    return 0\n"
+        "\n"
+        "struct Point:\n"
+        "    var x: Int\n"
+        "\n"
+        "def x() -> Int:\n"
+        "    return 0\n"
+        "\n"
+        "def use_vals(s: String, p: Point) -> Int:\n"
+        "    _ = p.x\n"
+        "    return s.byte_length()\n"
+    )
+    var pr_li = FileLineIndex(pr_src)
+    var pr_tree = parse_source(pr_src, PARSE_FULL)
+    var pr_int = StringInterner()
+    var pr_itree = extract_item_tree_from_tree(FileId(UInt32(0)), pr_tree, pr_int)
+    var pr_top = prepare_rename(
+        pr_src, pr_li, LspPosition(UInt32(0), UInt32(6)), pr_tree, pr_itree, pr_int, bimg
+    )
+    assert_true(Bool(pr_top), "top-level byte_length decl should be renameable")
+    var pr_local_mem = prepare_rename(
+        pr_src, pr_li, LspPosition(UInt32(10), UInt32(10)), pr_tree, pr_itree, pr_int, bimg
+    )
+    assert_true(Bool(pr_local_mem), "local struct member p.x should be renameable")
+    if bimg:
+        var pr_stdlib_mem = prepare_rename(
+            pr_src, pr_li, LspPosition(UInt32(11), UInt32(15)), pr_tree, pr_itree, pr_int, bimg
+        )
+        assert_false(
+            Bool(pr_stdlib_mem),
+            "stdlib member s.byte_length must not be renameable despite top-level def byte_length",
+        )
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":9,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+    assert_equal(srv.exit_code, 0)
+
+
+def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
+    var bimg = _load_cached_base_image()
+    var cfg = LspV4CliConfig()
+    if not bimg:
+        cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+
+    # 1. B1: non-identifier receiver dot-member accesses must NEVER fall through
+    # to bare top-level/local symbols in prepareRename or rename.
+    var b1_src = String(
+        "def copy() -> Int:\n"
+        "    return 1\n"
+        "def byte_length() -> Int:\n"
+        "    return 2\n"
+        "def get_str() -> String:\n"
+        "    return 'hi'\n"
+        "struct MyType:\n"
+        "    var foo: Int\n"
+        "    def copy(self) -> Int:\n"
+        "        return self.foo\n"
+        "def test_all(mt: MyType, arr: List[String], x: String) -> Int:\n"
+        "    var a = String('hi').copy()\n"
+        "    var b = String('hi').byte_length()\n"
+        "    var c = get_str().copy()\n"
+        "    var d = arr[0].copy()\n"
+        "    var e = (x).copy()\n"
+        "    var f = mt.copy()\n"
+        "    var g = mt.foo\n"
+        "    var m = (\n"
+        "        get_str().\n"
+        "        copy()\n"
+        "    )\n"
+        "    # comment ending with dot.\n"
+        "    var h = copy()\n"
+        "    var i = byte_length()\n"
+        "    return a + b + c + d + e + f + g + m + h + i\n"
+    )
+    var b1_li = FileLineIndex(b1_src)
+    var b1_tree = parse_source(b1_src, PARSE_FULL)
+    var b1_int = StringInterner()
+    var b1_itree = extract_item_tree_from_tree(FileId(UInt32(0)), b1_tree, b1_int)
+    var b1_uri = String("file:///b1_member_rename.mojo")
+    var b1_files = List[WorkspaceFileDoc]()
+    b1_files.append(WorkspaceFileDoc(b1_uri, String("/b1_member_rename.mojo"), b1_src, True))
+
+    var rejected_positions = List[LspPosition]()
+    rejected_positions.append(LspPosition(UInt32(11), UInt32(27)))  # String('hi').copy()
+    rejected_positions.append(LspPosition(UInt32(12), UInt32(28)))  # String('hi').byte_length()
+    rejected_positions.append(LspPosition(UInt32(13), UInt32(24)))  # get_str().copy()
+    rejected_positions.append(LspPosition(UInt32(14), UInt32(21)))  # arr[0].copy()
+    rejected_positions.append(LspPosition(UInt32(15), UInt32(18)))  # (x).copy()
+    rejected_positions.append(LspPosition(UInt32(20), UInt32(10)))  # get_str().\n copy()
+    for pi in range(len(rejected_positions)):
+        var pos = rejected_positions[pi]
+        var pr_with_img = prepare_rename(
+            b1_src, b1_li, pos, b1_tree, b1_itree, b1_int, bimg
+        )
+        assert_false(
+            Bool(pr_with_img),
+            String("prepare_rename (bimg) must reject non-ident receiver at idx ", pi),
+        )
+        var pr_no_img = prepare_rename(
+            b1_src, b1_li, pos, b1_tree, b1_itree, b1_int, None
+        )
+        assert_false(
+            Bool(pr_no_img),
+            String("prepare_rename (no bimg) must reject non-ident receiver at idx ", pi),
+        )
+        var rn_with_img = compute_rename(
+            b1_uri, b1_src, b1_li, pos, String("my_renamed"), b1_files, bimg
+        )
+        assert_false(
+            Bool(rn_with_img[0]),
+            String("compute_rename (bimg) must reject non-ident receiver at idx ", pi),
+        )
+        var rn_no_img = compute_rename(
+            b1_uri, b1_src, b1_li, pos, String("my_renamed"), b1_files, None
+        )
+        assert_false(
+            Bool(rn_no_img[0]),
+            String("compute_rename (no bimg) must reject non-ident receiver at idx ", pi),
+        )
+
+    # Ident-receiver member accesses and bare calls after comment-ending-with-dot still work.
+    assert_true(
+        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(9), UInt32(21)), b1_tree, b1_itree, b1_int, bimg)),
+        "self.foo must remain renameable",
+    )
+    assert_true(
+        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(16), UInt32(17)), b1_tree, b1_itree, b1_int, bimg)),
+        "local_var mt.copy() must remain renameable",
+    )
+    assert_true(
+        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(17), UInt32(16)), b1_tree, b1_itree, b1_int, bimg)),
+        "local_var mt.foo must remain renameable",
+    )
+    assert_true(
+        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(23), UInt32(14)), b1_tree, b1_itree, b1_int, bimg)),
+        "bare copy() after comment ending with dot must remain renameable",
+    )
+
+    # Also verify via LSP server dispatch.
+    var b1_esc = b1_src.replace("\n", "\\n")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            b1_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            b1_esc,
+            '"}}}'
+        )
+    )
+    var srv_pr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{'
+            '"textDocument":{"uri":"',
+            b1_uri,
+            '"},"position":{"line":11,"character":27}}}'
+        )
+    )
+    assert_equal(len(srv_pr), 1)
+    assert_true('"result":null' in srv_pr[0], srv_pr[0])
+    var srv_rn = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{'
+            '"textDocument":{"uri":"',
+            b1_uri,
+            '"},"position":{"line":11,"character":27},"newName":"my_copy"}}'
+        )
+    )
+    assert_equal(len(srv_rn), 1)
+    assert_true('"error":' in srv_rn[0], srv_rn[0])
+    assert_false("my_copy" in srv_rn[0], srv_rn[0])
+
+    # 2. Non-blocking #1: completionItem/resolve with explicit empty or non-string "uri"
+    # must NOT fall back to last_completion_uri (file B).
+    var uri_b = String("file:///nb1_file_b.mojo")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            uri_b,
+            '","languageId":"mojo","version":1,'
+            '"text":"def shared_sym() -> Int:\\n    \\"\\"\\"BETA DOC.\\"\\"\\"\\n    return 1\\n'
+            'def use_b() -> Int:\\n    return shared_sym()\\n"}}}'
+        )
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{'
+            '"textDocument":{"uri":"',
+            uri_b,
+            '"},"position":{"line":4,"character":15}}}'
+        )
+    )
+    assert_equal(srv.last_completion_uri, uri_b)
+    var res_empty_uri = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"completionItem/resolve","params":{'
+            '"label":"shared_sym","data":{"src":"cst","item":0,"name":"shared_sym","uri":""}}}'
+        )
+    )
+    assert_equal(len(res_empty_uri), 1)
+    assert_false("BETA DOC" in res_empty_uri[0], res_empty_uri[0])
+    assert_false("def shared_sym" in res_empty_uri[0], res_empty_uri[0])
+
+    var res_int_uri = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"completionItem/resolve","params":{'
+            '"label":"shared_sym","data":{"src":"cst","item":0,"name":"shared_sym","uri":123}}}'
+        )
+    )
+    assert_equal(len(res_int_uri), 1)
+    assert_false("BETA DOC" in res_int_uri[0], res_int_uri[0])
+    assert_false("def shared_sym" in res_int_uri[0], res_int_uri[0])
+
+    var res_null_uri = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"completionItem/resolve","params":{'
+            '"label":"shared_sym","data":{"src":"cst","item":0,"name":"shared_sym","uri":null}}}'
+        )
+    )
+    assert_equal(len(res_null_uri), 1)
+    assert_false("BETA DOC" in res_null_uri[0], res_null_uri[0])
+    assert_false("def shared_sym" in res_null_uri[0], res_null_uri[0])
+
+    # Legacy item with "uri" key completely absent still falls back to last_completion_uri.
+    var res_no_uri = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"completionItem/resolve","params":{'
+            '"label":"shared_sym","data":{"src":"cst","item":0,"name":"shared_sym"}}}'
+        )
+    )
+    assert_equal(len(res_no_uri), 1)
+    assert_true("BETA DOC" in res_no_uri[0], res_no_uri[0])
+
+    # 3. Non-blocking #2: workspace/diagnostic previousResultIds matches %2D vs %2d.
+    var pct_upper = String("file:///my%20dir/hello%2Dworld.mojo")
+    var pct_lower = String("file:///my%20dir/hello%2dworld.mojo")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+            '{"uri":"',
+            pct_upper,
+            '","languageId":"mojo","version":1,'
+            '"text":"def ok_pct() -> Int:\\n    return 1\\n"}}}'
+        )
+    )
+    var wd_first = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":9,"method":"workspace/diagnostic",'
+            '"params":{"previousResultIds":[]}}'
+        )
+    )
+    assert_equal(len(wd_first), 1)
+    var wd_doc = JsonDoc.parse(wd_first[0]).doc.copy()
+    var wd_res = wd_doc.obj_get(wd_doc.root, "result").value()
+    var wd_items = wd_doc.obj_get_array(wd_res, "items").value()
+    var pct_rid = String("")
+    for wi in range(wd_doc.arr_len(wd_items)):
+        var witem = wd_doc.arr_get(wd_items, wi)
+        if wd_doc.obj_get_string(witem, "uri").or_else(String("")) == pct_upper:
+            pct_rid = wd_doc.obj_get_string(witem, "resultId").or_else(String(""))
+            break
+    assert_true(pct_rid.byte_length() > 0, wd_first[0])
+
+    var wd_second = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":10,"method":"workspace/diagnostic","params":{'
+            '"previousResultIds":[{"uri":"',
+            pct_lower,
+            '","value":"',
+            pct_rid,
+            '"}]}}'
+        )
+    )
+    assert_equal(len(wd_second), 1)
+    var wd2_doc = JsonDoc.parse(wd_second[0]).doc.copy()
+    var wd2_res = wd2_doc.obj_get(wd2_doc.root, "result").value()
+    var wd2_items = wd2_doc.obj_get_array(wd2_res, "items").value()
+    var pct_kind = String("")
+    for wi in range(wd2_doc.arr_len(wd2_items)):
+        var witem = wd2_doc.arr_get(wd2_items, wi)
+        if wd2_doc.obj_get_string(witem, "uri").or_else(String("")) == pct_upper:
+            pct_kind = wd2_doc.obj_get_string(witem, "kind").or_else(String(""))
+            break
+    assert_equal(pct_kind, String("unchanged"), wd_second[0])
+
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":11,"method":"shutdown"}'))
+    _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
+    assert_equal(srv.exit_code, 0)
+
+
+def test_ws3_b1_lexer_dot_regressions() raises:
+    var bimg = _load_cached_base_image()
+
+    # B1-R1 + B1-R2 + triple-quote + NB-R3 fixture.
+    var lex_src = String(
+        "def copy() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "def get_str() -> String:\n"  # 2
+        "    return 'hi'\n"  # 3
+        "struct MyType:\n"  # 4
+        "    def copy(self) -> Int:\n"  # 5
+        "        return 1\n"  # 6
+        "def check(mt: MyType, a1: String, arr: List[String]):\n"  # 7
+        "    _ = get_str().  copy()\n"  # 8
+        "    _ = get_str().\n"  # 9
+        "        copy()\n"  # 10
+        "    _ = mt.  copy()\n"  # 11
+        "    _ = mt.\n"  # 12
+        "        copy()\n"  # 13
+        "    _ = get_str().\\\n"  # 14
+        "        copy()\n"  # 15
+        "    _ = (get_str().  # comment\n"  # 16
+        "        copy())\n"  # 17
+        "    _ = (get_str().\n"  # 18
+        "        # comment\n"  # 19
+        "        copy())\n"  # 20
+        '    _ = ("""a\n'  # 21
+        'b""".\n'  # 22
+        "        copy())\n"  # 23
+        "    _ = ('''a\n"  # 24
+        "b'''.\n"  # 25
+        "        copy())\n"  # 26
+        '    _ = ("""a\n'  # 27
+        'line # x""" + "y".\n'  # 28
+        "        copy())\n"  # 29
+        "    _ = a1.\n"  # 30
+        "        copy()\n"  # 31
+        "    _ = arr[0].\n"  # 32
+        "        copy()\n"  # 33
+        "    _ = String('hi').copy()\n"  # 34
+        "    _ = copy()\n"  # 35
+    )
+    var li = FileLineIndex(lex_src)
+    var tree = parse_source(lex_src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+    var uri = String("file:///ws3_lex_dot.mojo")
+    var files = List[WorkspaceFileDoc]()
+    files.append(WorkspaceFileDoc(uri, String("/ws3_lex_dot.mojo"), lex_src, True))
+
+    # B1-R1: renaming bare `def copy()` must ONLY edit lines 0 and 35.
+    var rn_bare = compute_rename(
+        uri, lex_src, li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), files, bimg
+    )
+    assert_true(Bool(rn_bare[0]), rn_bare[1])
+    var bare_wedit = rn_bare[0].value().copy()
+    assert_equal(len(bare_wedit.uris), 1)
+    assert_equal(
+        len(bare_wedit.edits[0]),
+        2,
+        "B1-R1: renaming bare def copy() must only touch def copy() (L0) and bare copy() (L35)",
+    )
+    var saw_l0 = False
+    var saw_l35 = False
+    for ei in range(len(bare_wedit.edits[0])):
+        var ln = bare_wedit.edits[0][ei].range.start.line
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(35),
+            String("B1-R1: unexpected edit on member access line ", ln),
+        )
+        if ln == UInt32(0):
+            saw_l0 = True
+        if ln == UInt32(35):
+            saw_l35 = True
+    assert_true(saw_l0 and saw_l35, "expected edits on L0 and L35")
+
+    # B1-R1 (CRLF): renaming bare `def copy()` must not touch `s.\r\n        copy()`.
+    var crlf_src = String(
+        "def copy() -> Int:\r\n"
+        "    return 1\r\n"
+        "def f(s: String):\r\n"
+        "    _ = s.\r\n"
+        "        copy()\r\n"
+        "    _ = copy()\r\n"
+    )
+    var crlf_li = FileLineIndex(crlf_src)
+    var crlf_uri = String("file:///ws3_lex_crlf.mojo")
+    var crlf_files = List[WorkspaceFileDoc]()
+    crlf_files.append(WorkspaceFileDoc(crlf_uri, String("/ws3_lex_crlf.mojo"), crlf_src, True))
+    var rn_crlf = compute_rename(
+        crlf_uri, crlf_src, crlf_li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), crlf_files, bimg
+    )
+    assert_true(Bool(rn_crlf[0]), rn_crlf[1])
+    var crlf_edits = rn_crlf[0].value().edits[0].copy()
+    assert_equal(len(crlf_edits), 2, "B1-R1 CRLF: only L0 and L5 may be renamed")
+    for ei in range(len(crlf_edits)):
+        assert_true(
+            crlf_edits[ei].range.start.line == UInt32(0)
+            or crlf_edits[ei].range.start.line == UInt32(5),
+            String("B1-R1 CRLF: unexpected line ", crlf_edits[ei].range.start.line),
+        )
+
+    # B1-R2 + triple-quote + a1./arr[0].: prepareRename and rename must all reject.
+    var bad_member_positions = List[LspPosition]()
+    bad_member_positions.append(LspPosition(UInt32(8), UInt32(21)))   # get_str().  copy()
+    bad_member_positions.append(LspPosition(UInt32(10), UInt32(9)))   # get_str().\n copy()
+    bad_member_positions.append(LspPosition(UInt32(11), UInt32(14)))  # mt.  copy()
+    bad_member_positions.append(LspPosition(UInt32(13), UInt32(9)))   # mt.\n copy()
+    bad_member_positions.append(LspPosition(UInt32(15), UInt32(9)))   # get_str().\\\n copy()
+    bad_member_positions.append(LspPosition(UInt32(17), UInt32(9)))   # (get_str(). # comment\n copy())
+    bad_member_positions.append(LspPosition(UInt32(20), UInt32(9)))   # (get_str().\n # comment\n copy())
+    bad_member_positions.append(LspPosition(UInt32(23), UInt32(9)))   # ("""a\nb""".\n copy())
+    bad_member_positions.append(LspPosition(UInt32(26), UInt32(9)))   # ('''a\nb'''.\n copy())
+    bad_member_positions.append(LspPosition(UInt32(29), UInt32(9)))   # ("""a\nline # x""" + "y".\n copy())
+    bad_member_positions.append(LspPosition(UInt32(31), UInt32(9)))   # a1.\n copy()
+    bad_member_positions.append(LspPosition(UInt32(33), UInt32(9)))   # arr[0].\n copy()
+    for pi in range(len(bad_member_positions)):
+        var pos = bad_member_positions[pi]
+        assert_false(
+            Bool(prepare_rename(lex_src, li, pos, tree, itree, interner, bimg)),
+            String("B1-R2: prepare_rename (bimg) must reject idx ", pi),
+        )
+        assert_false(
+            Bool(prepare_rename(lex_src, li, pos, tree, itree, interner, None)),
+            String("B1-R2: prepare_rename (no bimg) must reject idx ", pi),
+        )
+        var rn_b = compute_rename(uri, lex_src, li, pos, String("my_copy"), files, bimg)
+        assert_false(
+            Bool(rn_b[0]),
+            String("B1-R2: compute_rename (bimg) must reject idx ", pi),
+        )
+        var rn_n = compute_rename(uri, lex_src, li, pos, String("my_copy"), files, None)
+        assert_false(
+            Bool(rn_n[0]),
+            String("B1-R2: compute_rename (no bimg) must reject idx ", pi),
+        )
+
+    # NB-R3: references on String('hi').copy() and get_str().  copy() must NOT return bare def copy() or bare copy().
+    var refs_str = compute_workspace_references(
+        uri, lex_src, li, LspPosition(UInt32(34), UInt32(22)), files, True
+    )
+    assert_true(len(refs_str) > 0, "expected member references for String('hi').copy()")
+    for ri in range(len(refs_str)):
+        var ln = refs_str[ri].range.start.line
+        assert_true(ln != UInt32(0), "NB-R3: bare def copy() (L0) must NOT appear in String('hi').copy() refs")
+        assert_true(ln != UInt32(35), "NB-R3: bare copy() (L35) must NOT appear in String('hi').copy() refs")
+
+    var refs_spaced = compute_workspace_references(
+        uri, lex_src, li, LspPosition(UInt32(8), UInt32(21)), files, True
+    )
+    assert_true(len(refs_spaced) > 0, "expected member references for get_str().  copy()")
+    for ri in range(len(refs_spaced)):
+        var ln = refs_spaced[ri].range.start.line
+        assert_true(ln != UInt32(0), "NB-R3: bare def copy() (L0) must NOT appear in get_str().  copy() refs")
+        assert_true(ln != UInt32(35), "NB-R3: bare copy() (L35) must NOT appear in get_str().  copy() refs")
+
+    # documentHighlight on String('hi').copy() must exclude bare def copy() (L0) and bare copy() (L35).
+    var hls_member = compute_document_highlight(
+        lex_src, li, LspPosition(UInt32(34), UInt32(22)), tree, itree, interner
+    )
+    assert_true(len(hls_member) > 0, "expected member highlights for String('hi').copy()")
+    for hi in range(len(hls_member)):
+        var ln = hls_member[hi].range.start.line
+        assert_true(ln != UInt32(0), "documentHighlight member must exclude bare def copy() (L0)")
+        assert_true(ln != UInt32(35), "documentHighlight member must exclude bare copy() (L35)")
+
+    # B2: trailing-dot float literals (`0.`, `1.`, `1_000.`) must NOT suppress rename/prepareRename on next line.
+    var b2_src = String(
+        "def copy() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "def b2_total():\n"  # 2
+        "    var total = 0.\n"  # 3
+        "    total += 1.0\n"  # 4
+        "def b2_calls():\n"  # 5
+        "    var x = 1.\n"  # 6
+        "    copy()\n"  # 7
+        "    var y = 1_000.\n"  # 8
+        "    copy()\n"  # 9
+        "    var z = 1.   \n"  # 10
+        "    copy()\n"  # 11
+        "    var s = 'hi.'\n"  # 12
+        "    copy()\n"  # 13
+        "    # comment.\n"  # 14
+        "    copy()\n"  # 15
+        "def b2_local():\n"  # 16
+        "    var copy = 10\n"  # 17
+        "    1.\n"  # 18
+        "    _ = copy\n"  # 19
+    )
+    var b2_li = FileLineIndex(b2_src)
+    var b2_tree = parse_source(b2_src, PARSE_FULL)
+    var b2_int = StringInterner()
+    var b2_itree = extract_item_tree_from_tree(FileId(UInt32(0)), b2_tree, b2_int)
+    var b2_uri = String("file:///ws3_b2_float.mojo")
+    var b2_files = List[WorkspaceFileDoc]()
+    b2_files.append(WorkspaceFileDoc(b2_uri, String("/ws3_b2_float.mojo"), b2_src, True))
+
+    assert_true(
+        Bool(prepare_rename(b2_src, b2_li, LspPosition(UInt32(4), UInt32(5)), b2_tree, b2_itree, b2_int, bimg)),
+        "B2: total after `0.` must allow prepare_rename",
+    )
+    var rn_total = compute_rename(
+        b2_uri, b2_src, b2_li, LspPosition(UInt32(4), UInt32(5)), String("sum_val"), b2_files, bimg
+    )
+    assert_true(Bool(rn_total[0]), rn_total[1])
+    assert_equal(len(rn_total[0].value().edits[0]), 2, "B2: total rename edits L3 and L4")
+
+    var b2_call_lines = List[UInt32]()
+    b2_call_lines.append(UInt32(7))   # after 1.
+    b2_call_lines.append(UInt32(9))   # after 1_000.
+    b2_call_lines.append(UInt32(11))  # after 1.   
+    b2_call_lines.append(UInt32(13))  # after 'hi.'
+    b2_call_lines.append(UInt32(15))  # after # comment.
+    for bi in range(len(b2_call_lines)):
+        var pos = LspPosition(b2_call_lines[bi], UInt32(5))
+        assert_true(
+            Bool(prepare_rename(b2_src, b2_li, pos, b2_tree, b2_itree, b2_int, bimg)),
+            String("B2: prepare_rename must allow bare copy() on line ", b2_call_lines[bi]),
+        )
+        var rn_c = compute_rename(
+            b2_uri, b2_src, b2_li, pos, String("my_copy"), b2_files, bimg
+        )
+        assert_true(
+            Bool(rn_c[0]),
+            String("B2: compute_rename must allow bare copy() on line ", b2_call_lines[bi]),
+        )
+
+    # Local `var copy = 10` followed by `1.\n    _ = copy`.
+    assert_true(
+        Bool(prepare_rename(b2_src, b2_li, LspPosition(UInt32(19), UInt32(9)), b2_tree, b2_itree, b2_int, bimg)),
+        "B2: local copy ref after `1.` must allow prepare_rename",
+    )
+    var rn_local = compute_rename(
+        b2_uri, b2_src, b2_li, LspPosition(UInt32(19), UInt32(9)), String("local_copy"), b2_files, bimg
+    )
+    assert_true(Bool(rn_local[0]), rn_local[1])
+    var loc_edits = rn_local[0].value().edits[0].copy()
+    assert_equal(len(loc_edits), 2, "B2: local copy rename must only edit L17 and L19")
+    for ei in range(len(loc_edits)):
+        var ln = loc_edits[ei].range.start.line
+        assert_true(ln == UInt32(17) or ln == UInt32(19), String("B2: unexpected local edit line ", ln))
+
+    # B2 CRLF: `var x = 1.\r\n    copy()`.
+    var b2_crlf = String(
+        "def copy() -> Int:\r\n"
+        "    return 1\r\n"
+        "def f():\r\n"
+        "    var x = 1.\r\n"
+        "    copy()\r\n"
+    )
+    var b2_crlf_li = FileLineIndex(b2_crlf)
+    var b2_crlf_tree = parse_source(b2_crlf, PARSE_FULL)
+    var b2_crlf_int = StringInterner()
+    var b2_crlf_itree = extract_item_tree_from_tree(FileId(UInt32(0)), b2_crlf_tree, b2_crlf_int)
+    var b2_crlf_uri = String("file:///ws3_b2_crlf.mojo")
+    var b2_crlf_files = List[WorkspaceFileDoc]()
+    b2_crlf_files.append(WorkspaceFileDoc(b2_crlf_uri, String("/ws3_b2_crlf.mojo"), b2_crlf, True))
+    assert_true(
+        Bool(prepare_rename(b2_crlf, b2_crlf_li, LspPosition(UInt32(4), UInt32(5)), b2_crlf_tree, b2_crlf_itree, b2_crlf_int, bimg)),
+        "B2 CRLF: copy() after `1.` must allow prepare_rename",
+    )
+    var rn_b2_crlf = compute_rename(
+        b2_crlf_uri, b2_crlf, b2_crlf_li, LspPosition(UInt32(4), UInt32(5)), String("my_copy"), b2_crlf_files, bimg
+    )
+    assert_true(Bool(rn_b2_crlf[0]), rn_b2_crlf[1])
+
+    # Backtick member access (`a.` + `` `copy`() ``, multiline, `s.`, `String('hi').`):
+    # prepareRename/rename must reject them, and bare `def copy()` rename/refs/documentHighlight must exclude them.
+    var bt_src = String(
+        "def copy() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "struct S:\n"  # 2
+        "    def copy(self) -> Int:\n"  # 3
+        "        return 1\n"  # 4
+        "def bt_check(a: String, s: S):\n"  # 5
+        "    _ = a.`copy`()\n"  # 6
+        "    _ = a.\n"  # 7
+        "        `copy`()\n"  # 8
+        "    _ = s.`copy`()\n"  # 9
+        "    _ = String('hi').`copy`()\n"  # 10
+        "    _ = copy()\n"  # 11
+    )
+    var bt_li = FileLineIndex(bt_src)
+    var bt_tree = parse_source(bt_src, PARSE_FULL)
+    var bt_int = StringInterner()
+    var bt_itree = extract_item_tree_from_tree(FileId(UInt32(0)), bt_tree, bt_int)
+    var bt_uri = String("file:///ws3_bt_member.mojo")
+    var bt_files = List[WorkspaceFileDoc]()
+    bt_files.append(WorkspaceFileDoc(bt_uri, String("/ws3_bt_member.mojo"), bt_src, True))
+
+    var bt_positions = List[LspPosition]()
+    bt_positions.append(LspPosition(UInt32(6), UInt32(12)))   # a.`copy`()
+    bt_positions.append(LspPosition(UInt32(8), UInt32(10)))   # a.\n        `copy`()
+    bt_positions.append(LspPosition(UInt32(9), UInt32(12)))   # s.`copy`()
+    bt_positions.append(LspPosition(UInt32(10), UInt32(23)))  # String('hi').`copy`()
+    for bi in range(len(bt_positions)):
+        var pos = bt_positions[bi]
+        assert_false(
+            Bool(prepare_rename(bt_src, bt_li, pos, bt_tree, bt_itree, bt_int, bimg)),
+            String("backtick member: prepare_rename (bimg) must reject idx ", bi),
+        )
+        assert_false(
+            Bool(prepare_rename(bt_src, bt_li, pos, bt_tree, bt_itree, bt_int, None)),
+            String("backtick member: prepare_rename (no bimg) must reject idx ", bi),
+        )
+        var rn_bt_b = compute_rename(bt_uri, bt_src, bt_li, pos, String("my_copy"), bt_files, bimg)
+        assert_false(
+            Bool(rn_bt_b[0]),
+            String("backtick member: compute_rename (bimg) must reject idx ", bi),
+        )
+        var rn_bt_n = compute_rename(bt_uri, bt_src, bt_li, pos, String("my_copy"), bt_files, None)
+        assert_false(
+            Bool(rn_bt_n[0]),
+            String("backtick member: compute_rename (no bimg) must reject idx ", bi),
+        )
+
+    var rn_bt_bare = compute_rename(
+        bt_uri, bt_src, bt_li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), bt_files, bimg
+    )
+    assert_true(Bool(rn_bt_bare[0]), rn_bt_bare[1])
+    var bt_edits = rn_bt_bare[0].value().edits[0].copy()
+    assert_equal(len(bt_edits), 2, "backtick member: bare def copy() rename must only edit L0 and L11")
+    for ei in range(len(bt_edits)):
+        var ln = bt_edits[ei].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(11), String("backtick member: unexpected edit line ", ln))
+
+    var refs_bt_bare = compute_workspace_references(
+        bt_uri, bt_src, bt_li, LspPosition(UInt32(0), UInt32(5)), bt_files, True
+    )
+    assert_equal(len(refs_bt_bare), 2, "backtick member: bare def copy() refs must only include L0 and L11")
+    for ri in range(len(refs_bt_bare)):
+        var ln = refs_bt_bare[ri].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(11), String("backtick member: unexpected ref line ", ln))
+
+    var hls_bt_bare = compute_document_highlight(
+        bt_src, bt_li, LspPosition(UInt32(0), UInt32(5)), bt_tree, bt_itree, bt_int
+    )
+    assert_equal(len(hls_bt_bare), 2, "backtick member: documentHighlight on bare def copy() must only match L0 and L11")
+    var saw_bt0 = False
+    var saw_bt11 = False
+    for hi in range(len(hls_bt_bare)):
+        var ln = hls_bt_bare[hi].range.start.line
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(11),
+            String("backtick member: documentHighlight on bare def copy() unexpected line ", ln),
+        )
+        if ln == UInt32(0):
+            saw_bt0 = True
+        if ln == UInt32(11):
+            saw_bt11 = True
+    assert_true(saw_bt0 and saw_bt11, "backtick member: documentHighlight on bare def copy() must include L0 and L11")
+
+    # Single-line string CRLF continuation (`"a\\\r\n    copy()\\\r\n    "`):
+    # rename, references, and documentHighlight on bare `def copy()` must not match inside string literals.
+    var str_crlf_src = String(
+        "def copy() -> Int:\r\n"  # 0
+        "    return 1\r\n"  # 1
+        "def f():\r\n"  # 2
+        '    var s1 = "a\\\r\n'  # 3
+        "    copy()\\\r\n"  # 4
+        '    "\r\n'  # 5
+        "    var s2 = 'a\\\r\n"  # 6
+        "    copy()\\\r\n"  # 7
+        "    '\r\n"  # 8
+        '    var s3 = r"a\\\r\n'  # 9
+        "    copy()\\\r\n"  # 10
+        '    "\r\n'  # 11
+        "    _ = copy()\r\n"  # 12
+    )
+    var sc_li = FileLineIndex(str_crlf_src)
+    var sc_tree = parse_source(str_crlf_src, PARSE_FULL)
+    var sc_int = StringInterner()
+    var sc_itree = extract_item_tree_from_tree(FileId(UInt32(0)), sc_tree, sc_int)
+    var sc_uri = String("file:///ws3_str_crlf.mojo")
+    var sc_files = List[WorkspaceFileDoc]()
+    sc_files.append(WorkspaceFileDoc(sc_uri, String("/ws3_str_crlf.mojo"), str_crlf_src, True))
+
+    var rn_sc = compute_rename(
+        sc_uri, str_crlf_src, sc_li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), sc_files, bimg
+    )
+    assert_true(Bool(rn_sc[0]), rn_sc[1])
+    var sc_edits = rn_sc[0].value().edits[0].copy()
+    assert_equal(len(sc_edits), 2, "CRLF string cont: rename must only edit L0 and L12")
+    for ei in range(len(sc_edits)):
+        var ln = sc_edits[ei].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(12), String("CRLF string cont: unexpected edit line ", ln))
+
+    var refs_sc = compute_workspace_references(
+        sc_uri, str_crlf_src, sc_li, LspPosition(UInt32(0), UInt32(5)), sc_files, True
+    )
+    assert_equal(len(refs_sc), 2, "CRLF string cont: refs must only include L0 and L12")
+    for ri in range(len(refs_sc)):
+        var ln = refs_sc[ri].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(12), String("CRLF string cont: unexpected ref line ", ln))
+
+    var hls_sc = compute_document_highlight(
+        str_crlf_src, sc_li, LspPosition(UInt32(0), UInt32(5)), sc_tree, sc_itree, sc_int
+    )
+    assert_equal(len(hls_sc), 2, "CRLF string cont: documentHighlight must only include L0 and L12")
+    for hi in range(len(hls_sc)):
+        var ln = hls_sc[hi].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(12), String("CRLF string cont: unexpected highlight line ", ln))
+
+    # documentHighlight on bare `def copy()` and bare `copy()` must exclude ALL member calls
+    # (regular, spaced, multiline, backslash-cont, commented, triple-quote, and backtick).
+    var dh_src = String(
+        "def copy() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "def get_str() -> String:\n"  # 2
+        "    return 'hi'\n"  # 3
+        "def dh_check(a: String):\n"  # 4
+        "    _ = copy()\n"  # 5
+        "    _ = String('hi').copy()\n"  # 6
+        "    _ = get_str().  copy()\n"  # 7
+        "    _ = get_str().\n"  # 8
+        "        copy()\n"  # 9
+        "    _ = get_str().\\\n"  # 10
+        "        copy()\n"  # 11
+        "    _ = (get_str().  # comment\n"  # 12
+        "        copy())\n"  # 13
+        '    _ = ("""a\n'  # 14
+        'b""".\n'  # 15
+        "        copy())\n"  # 16
+        "    _ = a.`copy`()\n"  # 17
+    )
+    var dh_li = FileLineIndex(dh_src)
+    var dh_tree = parse_source(dh_src, PARSE_FULL)
+    var dh_int = StringInterner()
+    var dh_itree = extract_item_tree_from_tree(FileId(UInt32(0)), dh_tree, dh_int)
+
+    var hls_def = compute_document_highlight(
+        dh_src, dh_li, LspPosition(UInt32(0), UInt32(5)), dh_tree, dh_itree, dh_int
+    )
+    assert_equal(len(hls_def), 2, "documentHighlight on bare def copy() must only match L0 and L5")
+    for hi in range(len(hls_def)):
+        var ln = hls_def[hi].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(5), String("documentHighlight bare def leaked line ", ln))
+
+    var hls_call = compute_document_highlight(
+        dh_src, dh_li, LspPosition(UInt32(5), UInt32(9)), dh_tree, dh_itree, dh_int
+    )
+    assert_equal(len(hls_call), 2, "documentHighlight on bare copy() must only match L0 and L5")
+    for hi in range(len(hls_call)):
+        var ln = hls_call[hi].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(5), String("documentHighlight bare call leaked line ", ln))
+
+    var bl_src = String(
+        "def byte_length() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "def get_str() -> String:\n"  # 2
+        "    return 'hi'\n"  # 3
+        "def bl_check():\n"  # 4
+        "    _ = byte_length()\n"  # 5
+        "    _ = String('hi').byte_length()\n"  # 6
+        "    _ = get_str().\n"  # 7
+        "        byte_length()\n"  # 8
+    )
+    var bl_li = FileLineIndex(bl_src)
+    var bl_tree = parse_source(bl_src, PARSE_FULL)
+    var bl_int = StringInterner()
+    var bl_itree = extract_item_tree_from_tree(FileId(UInt32(0)), bl_tree, bl_int)
+    var hls_bl = compute_document_highlight(
+        bl_src, bl_li, LspPosition(UInt32(0), UInt32(5)), bl_tree, bl_itree, bl_int
+    )
+    assert_equal(len(hls_bl), 2, "documentHighlight on bare def byte_length() must only match L0 and L5")
+    for hi in range(len(hls_bl)):
+        var ln = hls_bl[hi].range.start.line
+        assert_true(ln == UInt32(0) or ln == UInt32(5), String("documentHighlight bare byte_length leaked line ", ln))
+
+    var helper_src = String(
+        "def helper() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "struct Box:\n"  # 2
+        "    var helper: Int\n"  # 3
+        "def h_check(b: Box):\n"  # 4
+        "    _ = helper()\n"  # 5
+        "    _ = b.helper\n"  # 6
+    )
+    var h_li = FileLineIndex(helper_src)
+    var h_tree = parse_source(helper_src, PARSE_FULL)
+    var h_int = StringInterner()
+    var h_itree = extract_item_tree_from_tree(FileId(UInt32(0)), h_tree, h_int)
+    var hls_h = compute_document_highlight(
+        helper_src, h_li, LspPosition(UInt32(0), UInt32(5)), h_tree, h_itree, h_int
+    )
+    assert_equal(len(hls_h), 2, "documentHighlight on bare def helper() must only match L0 and L5")
+    var saw_h0 = False
+    var saw_h5 = False
+    for hi in range(len(hls_h)):
+        var ln = hls_h[hi].range.start.line
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(5),
+            String("documentHighlight on bare def helper() unexpected line ", ln),
+        )
+        if ln == UInt32(0):
+            saw_h0 = True
+        if ln == UInt32(5):
+            saw_h5 = True
+    assert_true(saw_h0 and saw_h5, "documentHighlight on bare def helper() must include L0 and L5")
+
+    var hls_box_h = compute_document_highlight(
+        helper_src, h_li, LspPosition(UInt32(3), UInt32(9)), h_tree, h_itree, h_int
+    )
+    assert_equal(len(hls_box_h), 2, "documentHighlight on Box.helper decl must only match L3 and L6")
+    var saw_bh3 = False
+    var saw_bh6 = False
+    for hi in range(len(hls_box_h)):
+        var ln = hls_box_h[hi].range.start.line
+        assert_true(
+            ln == UInt32(3) or ln == UInt32(6),
+            String("documentHighlight on Box.helper decl unexpected line ", ln),
+        )
+        if ln == UInt32(3):
+            saw_bh3 = True
+        if ln == UInt32(6):
+            saw_bh6 = True
+    assert_true(saw_bh3 and saw_bh6, "documentHighlight on Box.helper decl must include L3 and L6")
+
+    # Struct field & method declarations must highlight dot-preceded usages (including backticks).
+    var counter_src = String(
+        "struct Counter:\n"  # 0
+        "    var count: Int\n"  # 1
+        "    def inc(mut self):\n"  # 2
+        "        self.count += 1\n"  # 3
+        "def use_c(mut c: Counter):\n"  # 4
+        "    c.inc()\n"  # 5
+        "    _ = c.count\n"  # 6
+        "    _ = c.`count`\n"  # 7
+        "    c.`inc`()\n"  # 8
+    )
+    var c_li = FileLineIndex(counter_src)
+    var c_tree = parse_source(counter_src, PARSE_FULL)
+    var c_int = StringInterner()
+    var c_itree = extract_item_tree_from_tree(FileId(UInt32(0)), c_tree, c_int)
+
+    var hls_cnt = compute_document_highlight(
+        counter_src, c_li, LspPosition(UInt32(1), UInt32(9)), c_tree, c_itree, c_int
+    )
+    assert_equal(len(hls_cnt), 4, "Counter.count decl must highlight L1, L3, L6, L7")
+    var saw_c1 = False
+    var saw_c3 = False
+    var saw_c6 = False
+    var saw_c7 = False
+    for hi in range(len(hls_cnt)):
+        var ln = hls_cnt[hi].range.start.line
+        assert_true(
+            ln == UInt32(1) or ln == UInt32(3) or ln == UInt32(6) or ln == UInt32(7),
+            String("Counter.count decl unexpected highlight line ", ln),
+        )
+        if ln == UInt32(1):
+            saw_c1 = True
+            assert_equal(hls_cnt[hi].kind, LSP_HIGHLIGHT_WRITE, "Counter.count decl must be WRITE")
+        elif ln == UInt32(3):
+            saw_c3 = True
+        elif ln == UInt32(6):
+            saw_c6 = True
+        elif ln == UInt32(7):
+            saw_c7 = True
+    assert_true(saw_c1 and saw_c3 and saw_c6 and saw_c7, "Counter.count decl missing expected highlight line")
+
+    var hls_inc = compute_document_highlight(
+        counter_src, c_li, LspPosition(UInt32(2), UInt32(9)), c_tree, c_itree, c_int
+    )
+    assert_equal(len(hls_inc), 3, "Counter.inc decl must highlight L2, L5, L8")
+    var saw_i2 = False
+    var saw_i5 = False
+    var saw_i8 = False
+    for hi in range(len(hls_inc)):
+        var ln = hls_inc[hi].range.start.line
+        assert_true(
+            ln == UInt32(2) or ln == UInt32(5) or ln == UInt32(8),
+            String("Counter.inc decl unexpected highlight line ", ln),
+        )
+        if ln == UInt32(2):
+            saw_i2 = True
+            assert_equal(hls_inc[hi].kind, LSP_HIGHLIGHT_WRITE, "Counter.inc decl must be WRITE")
+        elif ln == UInt32(5):
+            saw_i5 = True
+        elif ln == UInt32(8):
+            saw_i8 = True
+    assert_true(saw_i2 and saw_i5 and saw_i8, "Counter.inc decl missing expected highlight line")
+
+    # Struct method `S.copy` vs bare `def copy()` must remain strictly isolated in both directions.
+    var scopy_src = String(
+        "def copy() -> Int:\n"  # 0
+        "    return 1\n"  # 1
+        "struct S:\n"  # 2
+        "    def copy(self) -> Int:\n"  # 3
+        "        return 1\n"  # 4
+        "    def dup(self) -> Int:\n"  # 5
+        "        return self.copy()\n"  # 6
+        "def f(s: S):\n"  # 7
+        "    _ = copy()\n"  # 8
+        "    _ = s.copy()\n"  # 9
+        "    _ = s.`copy`()\n"  # 10
+    )
+    var scopy_li = FileLineIndex(scopy_src)
+    var scopy_tree = parse_source(scopy_src, PARSE_FULL)
+    var scopy_int = StringInterner()
+    var scopy_itree = extract_item_tree_from_tree(FileId(UInt32(0)), scopy_tree, scopy_int)
+
+    var hls_scopy_decl = compute_document_highlight(
+        scopy_src, scopy_li, LspPosition(UInt32(3), UInt32(9)), scopy_tree, scopy_itree, scopy_int
+    )
+    assert_equal(len(hls_scopy_decl), 4, "S.copy decl must highlight L3, L6, L9, L10 only")
+    var saw_sc3 = False
+    var saw_sc6 = False
+    var saw_sc9 = False
+    var saw_sc10 = False
+    for hi in range(len(hls_scopy_decl)):
+        var ln = hls_scopy_decl[hi].range.start.line
+        assert_true(
+            ln == UInt32(3) or ln == UInt32(6) or ln == UInt32(9) or ln == UInt32(10),
+            String("S.copy decl leaked unexpected line ", ln),
+        )
+        if ln == UInt32(3):
+            saw_sc3 = True
+        elif ln == UInt32(6):
+            saw_sc6 = True
+        elif ln == UInt32(9):
+            saw_sc9 = True
+        elif ln == UInt32(10):
+            saw_sc10 = True
+    assert_true(saw_sc3 and saw_sc6 and saw_sc9 and saw_sc10, "S.copy decl missing expected highlight line")
+
+    var hls_scopy_bare = compute_document_highlight(
+        scopy_src, scopy_li, LspPosition(UInt32(0), UInt32(5)), scopy_tree, scopy_itree, scopy_int
+    )
+    assert_equal(len(hls_scopy_bare), 2, "bare def copy() must highlight L0 and L8 only")
+    var saw_sb0 = False
+    var saw_sb8 = False
+    for hi in range(len(hls_scopy_bare)):
+        var ln = hls_scopy_bare[hi].range.start.line
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(8),
+            String("bare def copy() leaked unexpected line ", ln),
+        )
+        if ln == UInt32(0):
+            saw_sb0 = True
+        elif ln == UInt32(8):
+            saw_sb8 = True
+    assert_true(saw_sb0 and saw_sb8, "bare def copy() missing expected highlight line")
+
+    # Nested function inside `def` must not be misclassified as a struct/trait member declaration.
+    var nested_src = String(
+        "def outer() -> Int:\n"  # 0
+        "    def inner() -> Int:\n"  # 1
+        "        return 1\n"  # 2
+        "    return inner()\n"  # 3
+    )
+    var n_li = FileLineIndex(nested_src)
+    var n_tree = parse_source(nested_src, PARSE_FULL)
+    var n_int = StringInterner()
+    var n_itree = extract_item_tree_from_tree(FileId(UInt32(0)), n_tree, n_int)
+
+    var hls_inner_decl = compute_document_highlight(
+        nested_src, n_li, LspPosition(UInt32(1), UInt32(9)), n_tree, n_itree, n_int
+    )
+    assert_equal(len(hls_inner_decl), 2, "nested def inner() must highlight L1 and L3")
+    var saw_in1 = False
+    var saw_in3 = False
+    for hi in range(len(hls_inner_decl)):
+        var ln = hls_inner_decl[hi].range.start.line
+        assert_true(
+            ln == UInt32(1) or ln == UInt32(3),
+            String("nested def inner() unexpected highlight line ", ln),
+        )
+        if ln == UInt32(1):
+            saw_in1 = True
+        elif ln == UInt32(3):
+            saw_in3 = True
+    assert_true(saw_in1 and saw_in3, "nested def inner() missing expected highlight line")
+
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -2157,4 +3404,7 @@ def main() raises:
     r.run("incremental_sema_tables_parity", test_incremental_sema_tables_parity)
     r.run("semantic_snapshot_and_isolated_refs_rename", test_semantic_snapshot_and_isolated_refs_rename)
     r.run("b1_b2_b3_scoping_and_dedup_ranges", test_b1_b2_b3_scoping_and_dedup_ranges)
+    r.run("ws3a_lsp_protocol_lifecycle_and_resolve", test_ws3a_lsp_protocol_lifecycle_and_resolve)
+    r.run("ws3_b1_member_rename_and_uri_edge_cases", test_ws3_b1_member_rename_and_uri_edge_cases)
+    r.run("ws3_b1_lexer_dot_regressions", test_ws3_b1_lexer_dot_regressions)
     r.finish()

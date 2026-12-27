@@ -253,17 +253,57 @@ def resolve_child_in_dir(
     return None
 
 
+def strip_outer_backticks(raw: String) -> String:
+    """Strip one pair of surrounding backticks from an escaped identifier."""
+    var bs = raw.as_bytes()
+    if (
+        len(bs) >= 2
+        and bs[0] == UInt8(ord("`"))
+        and bs[len(bs) - 1] == UInt8(ord("`"))
+    ):
+        return String(raw[byte = 1 : len(bs) - 1])
+    return raw.copy()
+
+
+def escape_segment_if_dotted(seg: String) -> String:
+    """Wrap `seg` in backticks when it contains `.` and is not already escaped."""
+    var bs = seg.as_bytes()
+    if (
+        len(bs) >= 2
+        and bs[0] == UInt8(ord("`"))
+        and bs[len(bs) - 1] == UInt8(ord("`"))
+    ):
+        return seg.copy()
+    for i in range(len(bs)):
+        if bs[i] == UInt8(ord(".")):
+            return String("`", seg, "`")
+    return seg.copy()
+
+
+def join_child_mod(parent: String, child: String) -> String:
+    """Join `parent` and `child` module segments, quoting dotted names."""
+    return String(parent, ".", escape_segment_if_dotted(child))
+
+
 def _split_dotted(raw: String) -> List[String]:
     var out = List[String]()
     var bs = raw.as_bytes()
     var start = 0
+    var in_bt = False
     for i in range(len(bs)):
-        if bs[i] == UInt8(ord(".")):
+        var b = bs[i]
+        if b == UInt8(ord("`")):
+            in_bt = not in_bt
+        elif b == UInt8(ord(".")) and not in_bt:
             if i > start:
-                out.append(String(raw[byte=start:i]))
+                var seg = strip_outer_backticks(String(raw[byte=start:i]))
+                if seg.byte_length() > 0:
+                    out.append(seg^)
             start = i + 1
     if start < len(bs):
-        out.append(String(raw[byte = start : len(bs)]))
+        var seg = strip_outer_backticks(String(raw[byte = start : len(bs)]))
+        if seg.byte_length() > 0:
+            out.append(seg^)
     return out^
 
 
@@ -272,7 +312,7 @@ def _join_dotted(parts: List[String], end_exclusive: Int) -> String:
     for i in range(end_exclusive):
         if i > 0:
             out.write(".")
-        out.write(parts[i])
+        out.write(escape_segment_if_dotted(parts[i]))
     return out^
 
 
@@ -645,7 +685,7 @@ struct ImportPath(Copyable, Movable):
         for i in range(len(self.components)):
             if i > 0:
                 out.write(".")
-            out.write(self.components[i])
+            out.write(escape_segment_if_dotted(self.components[i]))
         return out^
 
     @staticmethod
@@ -783,7 +823,7 @@ def _parse_single_import_header(
                 break
         while i < n and toks[i].kind != SyntaxKind.KW_IMPORT:
             if toks[i].kind.is_ident_like():
-                comps.append(toks[i].text.copy())
+                comps.append(strip_outer_backticks(toks[i].text))
             i += 1
         if i >= n or toks[i].kind != SyntaxKind.KW_IMPORT:
             return
@@ -810,7 +850,7 @@ def _parse_single_import_header(
                 continue
             if not tk.is_ident_like():
                 break
-            var src_name = toks[i].text.copy()
+            var src_name = strip_outer_backticks(toks[i].text)
             i += 1
             if (
                 i + 1 < n
@@ -819,7 +859,9 @@ def _parse_single_import_header(
             ):
                 items.append(
                     ParsedImportItem(
-                        src_name, toks[i + 1].text.copy(), has_alias=True
+                        src_name,
+                        strip_outer_backticks(toks[i + 1].text),
+                        has_alias=True,
                     )
                 )
                 i += 2
@@ -845,14 +887,14 @@ def _parse_single_import_header(
             var comps = List[String]()
             if not toks[i].kind.is_ident_like():
                 break
-            comps.append(toks[i].text.copy())
+            comps.append(strip_outer_backticks(toks[i].text))
             i += 1
             while (
                 i + 1 < n
                 and toks[i].kind == SyntaxKind.DOT
                 and toks[i + 1].kind.is_ident_like()
             ):
-                comps.append(toks[i + 1].text.copy())
+                comps.append(strip_outer_backticks(toks[i + 1].text))
                 i += 2
             var items = List[ParsedImportItem]()
             if (
@@ -863,7 +905,7 @@ def _parse_single_import_header(
                 items.append(
                     ParsedImportItem(
                         comps[len(comps) - 1],
-                        toks[i + 1].text.copy(),
+                        strip_outer_backticks(toks[i + 1].text),
                         has_alias=True,
                     )
                 )

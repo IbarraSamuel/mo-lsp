@@ -75,11 +75,14 @@ from .module_loader import (
     ParsedImportItem,
     base_module_synthetic_file_id,
     diagnose_module_lookup,
+    escape_segment_if_dotted,
+    join_child_mod,
     list_module_files_impl,
     list_package_children,
     parse_imports_from_cst,
     resolve_module_spec,
     resolve_relative_module_name,
+    strip_outer_backticks,
 )
 from .scope import (
     ModuleScope,
@@ -306,15 +309,25 @@ def _split_segments(raw: String) -> List[String]:
     var out = List[String]()
     var bs = raw.as_bytes()
     var start = 0
+    var in_bt = False
     for i in range(len(bs)):
-        if bs[i] == UInt8(ord(".")):
+        var b = bs[i]
+        if b == UInt8(ord("`")):
+            in_bt = not in_bt
+        elif b == UInt8(ord(".")) and not in_bt:
             if i > start:
-                out.append(String(raw[byte=start:i]))
+                var seg = strip_outer_backticks(String(raw[byte=start:i]))
+                if seg.byte_length() > 0:
+                    out.append(seg^)
             start = i + 1
     if start == 0 and len(bs) > 0:
-        out.append(raw.copy())
+        var seg = strip_outer_backticks(raw)
+        if seg.byte_length() > 0:
+            out.append(seg^)
     elif start < len(bs):
-        out.append(String(raw[byte = start : len(bs)]))
+        var seg = strip_outer_backticks(String(raw[byte = start : len(bs)]))
+        if seg.byte_length() > 0:
+            out.append(seg^)
     return out^
 
 
@@ -502,14 +515,22 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:723-734
     def first_missing_module_segment(mut self, mod_name: String) -> String:
         """Walk dotted prefixes of `mod_name` and return the first missing segment."""
-        var missing_seg = mod_name
+        var missing_seg = strip_outer_backticks(mod_name)
         var m_bytes = mod_name.as_bytes()
         var seg_start = 0
         var parent_ok = False
+        var in_bt = False
         for si in range(len(m_bytes) + 1):
-            if si == len(m_bytes) or m_bytes[si] == UInt8(ord(".")):
+            if si < len(m_bytes) and m_bytes[si] == UInt8(ord("`")):
+                in_bt = not in_bt
+                continue
+            if si == len(m_bytes) or (
+                m_bytes[si] == UInt8(ord(".")) and not in_bt
+            ):
                 var prefix = String(mod_name[byte=:si])
-                var seg_nm = String(mod_name[byte=seg_start:si])
+                var seg_nm = strip_outer_backticks(
+                    String(mod_name[byte=seg_start:si])
+                )
                 var p_spec = self._resolve_module_spec_cached(prefix)
                 var p_base = (
                     not self.disable_prebuilt
@@ -749,12 +770,19 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         var decl_id = self.decl_interner.intern(entry.key)
         var dkind = _item_kind_to_decl_kind(entry.kind)
         var vis = _syntax_vis_to_core_vis(entry.visibility)
+        var raw_name = self.sym_interner.resolve(entry.name)
+        var clean_name = strip_outer_backticks(raw_name)
+        var reg_sym = (
+            entry.name
+            if clean_name == raw_name
+            else self.sym_interner.intern(clean_name)
+        )
         var binding = _DeclBinding(
             decl_id=decl_id,
             source_kind=SYMBOL_ORIGIN_SOURCE,
             decl_kind=dkind,
             visibility=vis,
-            name_sym=entry.name,
+            name_sym=reg_sym,
             file_id=file_id,
             item_idx=item_idx,
             base_decl_idx=INVALID_RAW_ID,
@@ -1060,14 +1088,16 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 if len(imp.items) > 0:
                     var item = imp.items[0].copy()
                     var stub_target = (
-                        target_mod if item.has_alias else item.source_name
+                        target_mod
+                        if item.has_alias
+                        else escape_segment_if_dotted(item.source_name)
                     )
                     if self._module_exists_anywhere(stub_target):
                         var stub = self._register_module_stub(
                             stub_target, item.alias_name
                         )
-                        var is_child_sub = is_package and stub_target == String(
-                            mod_name, ".", item.alias_name
+                        var is_child_sub = is_package and stub_target == join_child_mod(
+                            mod_name, item.alias_name
                         )
                         if is_child_sub:
                             self._insert_base_resolved_sym(
@@ -1114,7 +1144,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 var item = imp.items[ii].copy()
                 if is_prelude and is_internal_name(item.alias_name):
                     continue
-                var child_mod = String(target_mod, ".", item.source_name)
+                var child_mod = join_child_mod(target_mod, item.source_name)
                 if target_mod == mod_name or (
                     mod_name.startswith(String(target_mod, "."))
                     and imp.module_path.relative_level > 0
@@ -1469,7 +1499,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             for s in range(len(segs) - 1):
                 if s > 0:
                     pkg_name.write(".")
-                pkg_name.write(segs[s])
+                pkg_name.write(escape_segment_if_dotted(segs[s]))
 
         if spec.is_source_module():
             var fid = self.vfs.file_id_for_path(spec.path)
@@ -1524,7 +1554,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 self.disable_prebuilt,
             )
             for c in range(len(children)):
-                var child_fq = String(mod_name, ".", children[c].name)
+                var child_fq = join_child_mod(mod_name, children[c].name)
                 var stub = self._register_module_stub(
                     child_fq, children[c].name
                 )
@@ -1621,7 +1651,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 var item = imp.items[ii].copy()
                 if item.alias_name != name_text:
                     continue
-                var child_mod = String(target_mod, ".", item.source_name)
+                var child_mod = join_child_mod(target_mod, item.source_name)
                 if target_mod == mod_name or (
                     mod_name.startswith(String(target_mod, "."))
                     and imp.module_path.relative_level > 0
@@ -1685,7 +1715,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             except:
                 continue
             var stub_target = (
-                target_mod if item.has_alias else item.source_name
+                target_mod
+                if item.has_alias
+                else escape_segment_if_dotted(item.source_name)
             )
             if self._module_exists_anywhere(stub_target):
                 out.append(
@@ -1742,7 +1774,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             self._export_cache[qk] = local_syms^
             return AnalysisResult[QueryPayload].known(QueryPayload.from_u64(h5))
 
-        var child_fq = String(mod_name, ".", name_text)
+        var child_fq = join_child_mod(mod_name, name_text)
         if self._module_exists_anywhere(child_fq):
             out.append(self._register_module_stub(child_fq, name_text))
 
@@ -1827,7 +1859,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 var item = imp.items[ii].copy()
                 if item.alias_name != name_text:
                     continue
-                var child_mod = String(sub_mod, ".", item.source_name)
+                var child_mod = join_child_mod(sub_mod, item.source_name)
                 if sub_mod == target_mod or (
                     target_mod.startswith(String(sub_mod, "."))
                     and imp.module_path.relative_level > 0
@@ -1882,7 +1914,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             except:
                 continue
             var stub_target = (
-                sub_mod if item.has_alias else item.source_name
+                sub_mod
+                if item.has_alias
+                else escape_segment_if_dotted(item.source_name)
             )
             if self._module_exists_anywhere(stub_target):
                 var stub = self._register_module_stub(
@@ -2062,7 +2096,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                     continue
                 var src_sym = self.sym_interner.intern(item.source_name)
                 var dst_sym = self.sym_interner.intern(item.alias_name)
-                var child_mod = String(sub_mod, ".", item.source_name)
+                var child_mod = join_child_mod(sub_mod, item.source_name)
                 if sub_mod == target_mod and self._module_exists_anywhere(
                     child_mod
                 ):
@@ -2211,7 +2245,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 if len(imp.items) > 0:
                     var item = imp.items[0].copy()
                     var stub_target = (
-                        target_mod if item.has_alias else item.source_name
+                        target_mod
+                        if item.has_alias
+                        else escape_segment_if_dotted(item.source_name)
                     )
                     var stub = self._register_module_stub(
                         stub_target, item.alias_name
@@ -2282,7 +2318,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             var target_missing = False
             for ii in range(len(imp.items)):
                 var item = imp.items[ii].copy()
-                var child_mod = String(target_mod, ".", item.source_name)
+                var child_mod = join_child_mod(target_mod, item.source_name)
                 if target_mod == mod_name or (
                     mod_name.startswith(String(target_mod, "."))
                     and imp.module_path.relative_level > 0
@@ -2360,7 +2396,7 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
 
             for ii in range(len(imp.items)):
                 var item = imp.items[ii].copy()
-                var child_mod = String(target_mod, ".", item.source_name)
+                var child_mod = join_child_mod(target_mod, item.source_name)
                 if target_mod == mod_name or (
                     mod_name.startswith(String(target_mod, "."))
                     and imp.module_path.relative_level > 0
@@ -2743,8 +2779,12 @@ struct ResolverContext(Deinitable, not Movable):
         var _ = self.state._resolve_module_spec_cached(mod_name)
         var bs = mod_name.as_bytes()
         var n = len(bs)
+        var in_bt = False
         for i in range(n + 1):
-            if i != n and bs[i] != UInt8(ord(".")):
+            if i < n and bs[i] == UInt8(ord("`")):
+                in_bt = not in_bt
+                continue
+            if i != n and (bs[i] != UInt8(ord(".")) or in_bt):
                 continue
             if i == 0:
                 continue

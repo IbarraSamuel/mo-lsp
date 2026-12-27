@@ -885,6 +885,25 @@ def run_one_split_test(
     seg_results: list[dict[str, Any]] = []
     file_cat = "ok"
     runs_exec = 0
+    _cat_priority = {
+        "ok": 0,
+        "checker_timeout": 2,
+        "invalid_json": 3,
+        "checker_crash": 4,
+    }
+
+    def _record_seg_failure(
+        seg_idx: int, cat: str, details: dict[str, Any]
+    ) -> None:
+        nonlocal file_cat
+        seg_passed_flags[seg_idx] = False
+        seg_results[seg_idx]["status"] = "fail"
+        cur_seg_cat = str(seg_results[seg_idx].get("category") or "ok")
+        if _cat_priority.get(cat, 1) > _cat_priority.get(cur_seg_cat, 1):
+            seg_results[seg_idx]["category"] = cat
+            seg_results[seg_idx]["details"] = details
+        if _cat_priority.get(cat, 1) > _cat_priority.get(file_cat, 1):
+            file_cat = cat
 
     for seg_idx, (start_line, seg_lines) in enumerate(segments):
         seg_text = "\n".join(seg_lines) + ("\n" if seg_lines else "")
@@ -922,12 +941,11 @@ def run_one_split_test(
                         cmd, test_id, file_mode, seg_path, args.timeout
                     )
                     if err_res is not None:
-                        seg_passed_flags[seg_idx] = False
-                        seg_results[seg_idx]["status"] = "fail"
-                        seg_results[seg_idx]["category"] = err_res["category"]
-                        seg_results[seg_idx]["details"] = err_res.get("details", {})
-                        if file_cat == "ok":
-                            file_cat = err_res["category"]
+                        _record_seg_failure(
+                            seg_idx,
+                            err_res["category"],
+                            err_res.get("details", {}),
+                        )
                         continue
                     exp = _extract_expected_diagnostics_split(seg_lines)
                     ok, cat, details = match_verify_diagnostics(
@@ -937,12 +955,7 @@ def run_one_split_test(
                         target_file=str(seg_path),
                     )
                     if not ok:
-                        seg_passed_flags[seg_idx] = False
-                        seg_results[seg_idx]["status"] = "fail"
-                        seg_results[seg_idx]["category"] = cat
-                        seg_results[seg_idx]["details"] = details
-                        if file_cat == "ok":
-                            file_cat = cat
+                        _record_seg_failure(seg_idx, cat, details)
                 else:
                     inc_dirs = _resolve_run_include_dirs(
                         r.get("include_dirs_raw") or [], test_path.parent
@@ -962,12 +975,11 @@ def run_one_split_test(
                         cmd, test_id, file_mode, seg_path, args.timeout
                     )
                     if err_res is not None:
-                        seg_passed_flags[seg_idx] = False
-                        seg_results[seg_idx]["status"] = "fail"
-                        seg_results[seg_idx]["category"] = err_res["category"]
-                        seg_results[seg_idx]["details"] = err_res.get("details", {})
-                        if file_cat == "ok":
-                            file_cat = err_res["category"]
+                        _record_seg_failure(
+                            seg_idx,
+                            err_res["category"],
+                            err_res.get("details", {}),
+                        )
                         continue
                     seg_run_diags[ri] = (rc, diags)
                     # For parse_ok_only runs, verify exit code 0 and zero errors per segment.
@@ -984,19 +996,18 @@ def run_one_split_test(
                     if not has_run_diag_chks:
                         errors = [d for d in diags if d["severity"] == "error"]
                         if rc != 0 or errors:
-                            seg_passed_flags[seg_idx] = False
-                            seg_results[seg_idx]["status"] = "fail"
-                            seg_results[seg_idx]["category"] = "parse_ok_rejected"
-                            seg_results[seg_idx]["details"] = {
-                                "exit_code": rc,
-                                "errors": len(errors),
-                                "sample": [
-                                    f"@{d['line']}:{d['col']}: {d['message'][:100]}"
-                                    for d in errors[:3]
-                                ],
-                            }
-                            if file_cat == "ok":
-                                file_cat = "parse_ok_rejected"
+                            _record_seg_failure(
+                                seg_idx,
+                                "parse_ok_rejected",
+                                {
+                                    "exit_code": rc,
+                                    "errors": len(errors),
+                                    "sample": [
+                                        f"@{d['line']}:{d['col']}: {d['message'][:100]}"
+                                        for d in errors[:3]
+                                    ],
+                                },
+                            )
             #Stash non-verify results on seg_results temporarily via dict
             seg_results[seg_idx]["_run_diags"] = seg_run_diags  # type: ignore[assignment]
 

@@ -35,6 +35,7 @@ from mo_v4.core_ir import (
     ConstraintSpec,
     CoreDecl,
     CoreDeclKind,
+    CoreDeclMeta,
     CoreDialect,
     CoreImportRecord,
     CoreModule,
@@ -76,6 +77,7 @@ from mo_v4.core_ir import (
     FlatConformanceIndexEntry,
     FlatConformanceRecord,
     FlatConstraintRecord,
+    FlatDeclMetaRecord,
     FlatDeclRecord,
     FlatFieldRecord,
     FlatImportRecord,
@@ -107,6 +109,7 @@ from mo_v4.core_ir import (
     ParamSpec,
     RegionId,
     SEC_DECLS,
+    SEC_DECL_META,
     SEC_IMPORTS,
     SEC_OPS,
     SEC_STRINGS,
@@ -718,9 +721,12 @@ def test_flat_format_sizes_checksum_and_validation() raises:
     assert_equal(size_of[FlatBlockRecord](), 16)
     assert_equal(size_of[CoreImportRecord](), 24)
     assert_equal(size_of[FlatImportRecord](), 24)
+    assert_equal(size_of[CoreDeclMeta](), 16)
+    assert_equal(size_of[FlatDeclMetaRecord](), 16)
     assert_equal(expected_section_elem_size(SEC_DECLS), 104)
     assert_equal(expected_section_elem_size(SEC_OPS), 64)
     assert_equal(expected_section_elem_size(SEC_IMPORTS), 24)
+    assert_equal(expected_section_elem_size(SEC_DECL_META), 16)
     assert_equal(expected_section_elem_size(UInt32(999)), 0)
     assert_equal(align_up_64(0), 0)
     assert_equal(align_up_64(1), 64)

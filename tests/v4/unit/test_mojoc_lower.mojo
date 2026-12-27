@@ -622,6 +622,38 @@ def test_lower_real_std_mojoc() raises:
     assert_true(saw_array_replace_meta, "expected pop.array.replace index metadata")
     assert_true(saw_shuffle_mask_meta, "expected pop.simd.shuffle mask metadata")
 
+    # Verify WS3D Track 3D: sparse SEC_DECL_META populated & zero corrupted path names.
+    assert_true(img.decl_meta_count() >= 100, "expected >= 100 SEC_DECL_META entries on std.mojoc")
+    var saw_acquire_dep_msg = False
+    var saw_anytype_since = False
+    var saw_corrupted_path = False
+    for di in range(img.decl_count()):
+        var dr_opt = img.decl_record(UInt32(di))
+        if not dr_opt:
+            continue
+        var dr = dr_opt.unsafe_value()
+        var fq = String(img.get_str(dr.qualified_name_sym))
+        if fq == "std.atomic.atomic.Ordering.ACQUIRE":
+            if case .some(dm) = img.decl_meta(dr.decl_id):
+                if dm.deprecated_sym != INVALID_RAW_ID:
+                    var dmsg = String(img.get_str(dm.deprecated_sym))
+                    if "ACQUIRE" in dmsg and "acquire" in dmsg:
+                        saw_acquire_dep_msg = True
+        elif fq == "std.traits.anytype.AnyType":
+            if case .some(dm) = img.decl_meta(dr.decl_id):
+                if dm.since_version_sym != INVALID_RAW_ID:
+                    if String(img.get_str(dm.since_version_sym)) == "1.0":
+                        saw_anytype_since = True
+        elif fq == "std.collections.type_dict.TypeDict":
+            var ps = img.decl_params(dr.decl_id)
+            for pi in range(len(ps)):
+                var pt = img.format_type(ps[pi].type_id)
+                if "Mojo/stdlib/" in pt:
+                    saw_corrupted_path = True
+    assert_true(saw_acquire_dep_msg, "expected Ordering.ACQUIRE deprecation message in SEC_DECL_META")
+    assert_true(saw_anytype_since, "expected AnyType since_version == '1.0' in SEC_DECL_META")
+    assert_false(saw_corrupted_path, "expected zero Mojo/stdlib/ corruption in TypeDict params")
+
     _ = posix_unlink(tmp_img)
 
 

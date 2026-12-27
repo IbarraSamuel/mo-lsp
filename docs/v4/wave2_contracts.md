@@ -1,5 +1,7 @@
 # Wave 2 Foundation Module Contracts (`src/mo_v4/`)
 
+> **Historical Milestone Snapshot (Wave 2 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 2 bring-up. Legacy `tools/layer_cache.py` has since been deleted (use `tools/v4_layer_cache.py`) and `src/mo_check/ir/line_index.mojo` was removed with v3 (now `src/mo_v4/base/line_index.mojo`). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
+
 All subpackages live under pure-namespace `src/mo_v4/` (NO `src/mo_v4/__init__.mojo`).
 Layer order: `base` -> `syntax`, `vfs`, `query_db`.
 

@@ -1,5 +1,7 @@
 # S0 Incremental Reparse & Lossless Green/Red CST Spike — Results
 
+> **Historical Milestone Snapshot (S0 Spike, 2026-12-23):** Point-in-time prototype results that informed `src/mo_v4/syntax/`. The `/home/antigravity/deps/modular` path below refers to the local `MO_V4_MODULAR_DIR` sparse-checkout oracle path. See [`docs/v4/correctness_delivery.md`](../../docs/v4/correctness_delivery.md), [`docs/v4/benchmarks.md`](../../docs/v4/benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 ## 1. Environment & Build Commands
 
 - **Toolchain**: `Mojo 1.3.0 (421b1046)` (`.pixi/envs/default/bin/mojo`)

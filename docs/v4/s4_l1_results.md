@@ -1,5 +1,7 @@
 # `mo-lsp` v4: S4 Resolve / Signatures / CLI & L1 Concurrent `perno` LSP
 
+> **Historical Milestone Snapshot (S4 / L1, 2026-12-23):** Point-in-time L1 milestone snapshot. Binaries named `bin/mo-check-v4` and `bin/mo-lsp-v4` below have since been promoted to `bin/mo-check` and `bin/mo-lsp` (`cmd/mo_{check,lsp}_cli.mojo`) after deleting legacy v3. See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 - **Date**: 2026-12-23
 - **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`)
 - **Zero warnings (`--Werror -O2`), ZERO `except: pass` in `src/mo_v4/lsp/`**

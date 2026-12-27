@@ -1,7 +1,0 @@
-@fieldwise_init
-struct BadNegated(not Movable, Copyable):
-    var x: Int
-
-
-def main():
-    pass

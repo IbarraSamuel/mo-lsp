@@ -1,5 +1,7 @@
 # `mo-lsp` v4: S0 Spikes, S1 Oracle Baseline & S2 Foundations
 
+> **Historical Milestone Snapshot (S0–S2, 2026-12-23):** Point-in-time baseline captured before legacy v3 (`src/mo_check/`) was removed and v4 was promoted to `bin/mo-check` and `bin/mo-lsp`. The `task-163` corpus rows below were superseded in S6/S7 (`max` and `kernels` both reached 0 errors). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+
 - **Date**: 2026-12-23
 - **Branch**: `v4` (from `main` `b929c71`)
 - **Toolchain**: `Mojo 1.3.0 (421b1046)` via `pixi 0.87.0` on Linux `6.18.65 x86_64` (4 vCPUs, 15 GiB RAM)
@@ -34,8 +36,8 @@
 | Trivial `var x: Int = "hi"; print(x.nope)` | `precision=0.0`, `recall=0.0`, `exact_loc_msg_matches=0` (prints `'StringLiteral' value to 'SIMD'`, drops `x.nope` error) | Exact 2/2 match |
 | Hello-world cold start | **207.6 ms** median (206.5–227.9 ms) | **≤ 50 ms** |
 | `mostra` 10-file diff vs `mojo 1.3.0` | `oracle_ok=6`, `oracle_err=4`, `checker_ok=10`, `diag_fn=167`, `recall=0.0` | 0 FP, ≥ 95% recall |
-| `max` (146 files, single-invoc w/ `-I`) | *pending `task-163` / tier4 manifest: 0 errors* | **0 errors** |
-| `kernels` (611 files, single-invoc w/ `-I`) | *pending `task-163` / tier4 manifest budget: ≤ 1,553 errors* | **0 errors** |
+| `max` (146 files, single-invoc w/ `-I`) | *not measured at S1 snapshot (`task-163` superseded; later 0 errors)* | **0 errors** |
+| `kernels` (611 files, single-invoc w/ `-I`) | *not measured at S1 snapshot (`task-163` superseded; later 0 errors)* | **0 errors** |
 
 ---
 

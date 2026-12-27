@@ -3,15 +3,15 @@
 
 Runs lifetime, exclusivity, origin, interior-invalidation, init/deinit, linear
 type, access-contract, and match-exhaustiveness fixtures from:
-  - `tests/e2e/tier1/t1_f15_*` (origin checks)
-  - `tests/e2e/tier1/t1_f16_*` (exclusivity & interior origins)
-  - `tests/e2e/tier1/t1_f17_*` (linear types, init/deinit, use-after-move, sum types)
-  - `tests/e2e/tier1/t1_f18_01/03` (match exhaustiveness)
+  - `tests/v4/conformance/fixtures/lifetimes/t1_f15_*` (origin checks)
+  - `tests/v4/conformance/fixtures/lifetimes/t1_f16_*` (exclusivity & interior origins)
+  - `tests/v4/conformance/fixtures/lifetimes/t1_f17_*` (linear types, init/deinit, use-after-move, sum types)
+  - `tests/v4/conformance/fixtures/lifetimes/t1_f18_01/03` (match exhaustiveness)
   - `$MODULAR_DIR/Mojo/test/mojo-parser/**` matching
     `lifetime|origin|exclusivity|match|uninit|move` (`mojo_parser_core`) plus
     extended ownership/destroy diagnostic tests (`mojo_parser_extended`)
 
-Compares `--bin bin/mo-check-v4` (`--output-format json`) against the cached
+Compares `--bin bin/mo-check` (`--output-format json`) against the cached
 `mojo 1.3.0` oracle (`mojo build --emit llvm`) and computes exact recall:
   - exact `(line, col, severity)` match
   - `(line, severity)` match
@@ -44,7 +44,7 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 DEFAULT_MODULAR_DIR = pathlib.Path("/home/antigravity/deps/modular")
-DEFAULT_BIN = REPO_ROOT / "bin" / "mo-check-v4"
+DEFAULT_BIN = REPO_ROOT / "bin" / "mo-check"
 DEFAULT_CACHE_DIR = pathlib.Path(
     os.environ.get("XDG_CACHE_HOME", str(pathlib.Path.home() / ".cache"))
 ) / "mo-lsp"
@@ -147,7 +147,13 @@ _LIFETIME_CAT_SET = frozenset(name for name, _ in _CATEGORY_PATTERNS)
 
 
 def classify_message(msg: str) -> str:
-    if "is deprecated" in msg.lower():
+    # Match singular/plural/passive deprecation phrasing so warnings mentioning
+    # keywords like 'guard' are not misclassified into lifetime categories.
+    if re.search(
+        r"\b(?:is|are|was|were)\s+deprecated\b|\b(?:has|have)\s+been\s+deprecated\b",
+        msg,
+        re.IGNORECASE,
+    ):
         return "other"
     for cat, pat in _CATEGORY_PATTERNS:
         if pat.search(msg):
@@ -240,7 +246,7 @@ def discover_fixtures(
     wanted_suites: set[str],
 ) -> list[FixtureSpec]:
     specs: list[FixtureSpec] = []
-    tier1 = repo_root / "tests" / "e2e" / "tier1"
+    tier1 = repo_root / "tests" / "v4" / "conformance" / "fixtures" / "lifetimes"
 
     def add_glob(suite: str, base_dir: pathlib.Path, pattern: str) -> None:
         if suite not in wanted_suites or not base_dir.is_dir():
@@ -822,9 +828,9 @@ def print_summary(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run negative lifetime/exclusivity/origin/init-deinit/match fixtures against mojo 1.3.0 and mo-check-v4"
+        description="Run negative lifetime/exclusivity/origin/init-deinit/match fixtures against mojo 1.3.0 and mo-check"
     )
-    parser.add_argument("--bin", type=pathlib.Path, default=DEFAULT_BIN, help="Path to mo-check-v4 binary")
+    parser.add_argument("--bin", type=pathlib.Path, default=DEFAULT_BIN, help="Path to mo-check binary")
     parser.add_argument(
         "--modular-dir",
         type=pathlib.Path,
@@ -845,14 +851,14 @@ def main() -> int:
     )
     parser.add_argument("--refresh-cache", action="store_true", help="Re-run mojo 1.3.0 oracle and overwrite cache entries")
     parser.add_argument("--no-cache", action="store_true", help="Disable reading and writing the oracle cache")
-    parser.add_argument("--strict-origins", action="store_true", help="Pass --strict-origins to mo-check-v4")
+    parser.add_argument("--strict-origins", action="store_true", help="Pass --strict-origins to mo-check")
     parser.add_argument(
         "--strict-generic-exclusivity",
         action="store_true",
-        help="Pass --strict-generic-exclusivity to mo-check-v4",
+        help="Pass --strict-generic-exclusivity to mo-check",
     )
     parser.add_argument("-I", "--extra-include", action="append", default=[], help="Extra -I include root (repeatable)")
-    parser.add_argument("--extra-arg", action="append", default=[], help="Extra CLI flag for mo-check-v4 (repeatable)")
+    parser.add_argument("--extra-arg", action="append", default=[], help="Extra CLI flag for mo-check (repeatable)")
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-file timeout in seconds")
     parser.add_argument("--oracle-jobs", type=int, default=4, help="Max concurrent mojo 1.3.0 oracle processes")
     parser.add_argument("--json-out", type=pathlib.Path, default=None, help="Write structured JSON report to path")
@@ -875,8 +881,39 @@ def main() -> int:
         print(f"error: unknown suite(s): {', '.join(unknown_suites)}", file=sys.stderr)
         return 2
 
+    parser_root = args.modular_dir / "Mojo" / "test" / "mojo-parser"
+    external_suites = wanted_suites & {"mojo_parser_core", "mojo_parser_extended"}
+    local_suites = wanted_suites - external_suites
+    if external_suites and not parser_root.is_dir():
+        print(
+            f"[SKIP] external suite(s) {', '.join(sorted(external_suites))}: "
+            f"modular parser dir not found: {parser_root}",
+            flush=True,
+        )
+
     specs = discover_fixtures(REPO_ROOT, args.modular_dir, wanted_suites)
     if not specs:
+        if external_suites and not local_suites and not parser_root.is_dir():
+            if args.json_out is not None:
+                skipped_report = {
+                    "bin": str(args.bin),
+                    "modular_dir": str(args.modular_dir),
+                    "suites": sorted(wanted_suites),
+                    "skipped_suites": sorted(external_suites),
+                    "summary": {
+                        "total": 0,
+                        "total_fixtures": 0,
+                        "crashes": 0,
+                        "positive_false_positives": 0,
+                        "all_skipped": True,
+                    },
+                    "by_suite": {},
+                    "by_category": {},
+                    "fixtures": [],
+                }
+                args.json_out.parent.mkdir(parents=True, exist_ok=True)
+                args.json_out.write_text(json.dumps(skipped_report, indent=2) + "\n", encoding="utf-8")
+            return 0
         print("error: no matching fixtures discovered", file=sys.stderr)
         return 2
 

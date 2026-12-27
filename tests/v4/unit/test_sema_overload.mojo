@@ -228,7 +228,7 @@ def test_operand_matching_pos_kw_defaults_variadics() raises:
     var po_res = match_call_operands(d_args, po_ops, sp)
     assert_false(po_res.ok)
     assert_true(Bool(po_res.error_diag))
-    assert_true("unexpected keyword argument a" in po_res.error_diag.value().message)
+    assert_true("unexpected keyword argument 'a'" in po_res.error_diag.value().message)
     assert_equal(len(po_res.error_diag.value().notes), 1)
     assert_true("positional-only" in po_res.error_diag.value().notes[0].message)
 
@@ -241,7 +241,7 @@ def test_operand_matching_pos_kw_defaults_variadics() raises:
     kw_ops.append(CallOperand(NodeId(31), span=sp))
     var kw_res = match_call_operands(kw_args, kw_ops, sp)
     assert_false(kw_res.ok)
-    assert_true("missing required argument: b" in kw_res.error_diag.value().message)
+    assert_true("missing required argument: 'b'" in kw_res.error_diag.value().message)
 
     # Combining ** unpack with another keyword arg must fail.
     var kk_args = List[ArgSig]()

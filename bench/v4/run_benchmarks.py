@@ -23,8 +23,8 @@ from typing import Any
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-DEFAULT_CHECK_BIN = REPO_ROOT / "bin" / "mo-check-v4"
-DEFAULT_LSP_BIN = REPO_ROOT / "bin" / "mo-lsp-v4"
+DEFAULT_CHECK_BIN = REPO_ROOT / "bin" / "mo-check"
+DEFAULT_LSP_BIN = REPO_ROOT / "bin" / "mo-lsp"
 DEFAULT_MODULAR_DIR = pathlib.Path(
     os.environ.get("MO_V4_MODULAR_DIR", "/home/antigravity/deps/modular")
 )
@@ -149,7 +149,7 @@ def count_files_and_loc(root: pathlib.Path) -> tuple[int, int]:
 
 
 def count_json_diagnostics(stdout: str, stderr: str) -> tuple[int, int, int]:
-    """Return (errors, warnings, parse_failures) from mo-check-v4 JSON output."""
+    """Return (errors, warnings, parse_failures) from mo-check JSON output."""
     text = stdout.strip()
     if not text:
         return 0, 0, 0
@@ -193,12 +193,12 @@ def count_json_diagnostics(stdout: str, stderr: str) -> tuple[int, int, int]:
 def check_opt_level(bin_path: pathlib.Path) -> str:
     opt_file = bin_path.parent / f".{bin_path.name}.opt"
     if opt_file.is_file():
-        return opt_file.read_text(encoding="utf-8", errors="replace").strip()
+        return opt_file.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
     return "unknown"
 
 
 # ---------------------------------------------------------------------------
-# Minimal Framed Stdio JSON-RPC Client for `bin/mo-lsp-v4`
+# Minimal Framed Stdio JSON-RPC Client for `bin/mo-lsp`
 # ---------------------------------------------------------------------------
 
 
@@ -314,7 +314,7 @@ class LspClient:
                     err_tail = self.proc.stderr.read().decode("utf-8", errors="replace")[-500:]
                 except Exception:
                     pass
-                raise RuntimeError(f"unexpected EOF from mo-lsp-v4 (stderr={err_tail!r})")
+                raise RuntimeError(f"unexpected EOF from mo-lsp (stderr={err_tail!r})")
             self._buf.extend(chunk)
 
     def wait_response(self, rid: int, timeout_s: float = 30.0) -> tuple[float, dict[str, Any]]:
@@ -546,7 +546,7 @@ def bench_2_open_10k(
     target_file: pathlib.Path,
     runs: int,
 ) -> dict[str, Any]:
-    """2. Open 10K-line file (infer_stmt.mojo, ~13.5K lines)."""
+    """2. Open 10K+-line file (check_body.mojo, ~34.4K lines)."""
     text = target_file.read_text(encoding="utf-8")
     uri = target_file.as_uri()
     line_count = len(text.splitlines())
@@ -564,7 +564,7 @@ def bench_2_open_10k(
     pub_counts: list[int] = []
 
     for _ in range(runs):
-        client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
+        client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
         try:
             init_ms.append(client.initialize())
             t0 = client.send_notification(
@@ -698,15 +698,15 @@ def bench_3_body_keystroke(
     target_file: pathlib.Path,
     edits: int,
 ) -> dict[str, Any]:
-    """3. Keystroke in a function body -> diagnostics (infer_stmt.mojo)."""
+    """3. Keystroke in a function body -> diagnostics (check_body.mojo)."""
     doc = DocTracker.from_file(target_file)
-    # Place marker inside `_check_expr_stmt` (right before its return).
-    body_idx = find_line_containing(doc.lines, "def _check_expr_stmt(")
-    insert_idx = find_line_containing(doc.lines, "return InferControlFlow.normal", start=body_idx)
+    # Place marker inside `_check_attr_on_type` (right before its error-base guard).
+    body_idx = find_line_containing(doc.lines, "def _check_attr_on_type(")
+    insert_idx = find_line_containing(doc.lines, "if base.is_error or base.type_id == ERROR_TYPE_ID:", start=body_idx)
     line_text = doc.lines[insert_idx]
     indent = line_text[: len(line_text) - len(line_text.lstrip(" "))]
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
     all_ms: list[float] = []
     ws_ms: list[float] = []
     stmt_ms: list[float] = []
@@ -727,7 +727,7 @@ def bench_3_body_keystroke(
             barrier_rtt_ms.append(t1 - t0)
             prev_rid = resp.get("result", {}).get("resultId", prev_rid)
 
-        # Insert a dedicated editable line inside `_check_expr_stmt` and warm up 2 edits.
+        # Insert a dedicated editable line inside `_check_attr_on_type` and warm up 2 edits.
         c0 = doc.make_insert_line_change(insert_idx, f"{indent}# bench marker")
         client.send_notification(
             "textDocument/didChange",
@@ -791,7 +791,7 @@ def bench_3_body_keystroke(
         "peak_rss_mib": round(rss_peak, 2),
         "status": "PASS" if passed else "MISS",
         "note": (
-            "incremental ranged didChange inside _check_expr_stmt; timed to completion "
+            "incremental ranged didChange inside _check_attr_on_type; timed to completion "
             "via pipelined textDocument/diagnostic barrier (since identical digest suppresses publishDiagnostics)"
         ),
     }
@@ -805,12 +805,12 @@ def bench_4_transient_syntax_error(
 ) -> dict[str, Any]:
     """4. Transient syntax-error keystroke inside one function body."""
     doc = DocTracker.from_file(target_file)
-    body_idx = find_line_containing(doc.lines, "def _check_expr_stmt(")
-    insert_idx = find_line_containing(doc.lines, "return InferControlFlow.normal", start=body_idx)
+    body_idx = find_line_containing(doc.lines, "def _check_attr_on_type(")
+    insert_idx = find_line_containing(doc.lines, "if base.is_error or base.type_id == ERROR_TYPE_ID:", start=body_idx)
     line_text = doc.lines[insert_idx]
     indent = line_text[: len(line_text) - len(line_text.lstrip(" "))]
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
     intro_ms: list[float] = []
     fix_ms: list[float] = []
     all_ms: list[float] = []
@@ -901,23 +901,23 @@ def bench_5_interactive_under_load(
 ) -> dict[str, Any]:
     """5. Completion / hover / signatureHelp under concurrent background load."""
     doc = DocTracker.from_file(target_file)
-    body_idx = find_line_containing(doc.lines, "def _check_expr_stmt(")
-    insert_idx = find_line_containing(doc.lines, "return InferControlFlow.normal", start=body_idx)
+    body_idx = find_line_containing(doc.lines, "def _check_attr_on_type(")
+    insert_idx = find_line_containing(doc.lines, "if base.is_error or base.type_id == ERROR_TYPE_ID:", start=body_idx)
     line_text = doc.lines[insert_idx]
     indent = line_text[: len(line_text) - len(line_text.lstrip(" "))]
 
-    # Positions inside `_check_expr_stmt` (shifted by +1 once marker line is inserted).
-    cursor_line = find_line_containing(doc.lines, "cursor.poisoned_exprs.add(")
+    # Positions inside `_check_attr_on_type` (shifted by +1 once marker line is inserted).
+    cursor_line = find_line_containing(doc.lines, "rv = self.body.ir.get_op_result(op_id, 0)")
     cursor_txt = doc.lines[cursor_line]
-    comp_col = cursor_txt.index("cursor.") + len("cursor.")
-    hover_col = cursor_txt.index("cursor.") + 2
-    sig_col = cursor_txt.index("add(") + len("add(")
+    comp_col = cursor_txt.index("self.body.ir.") + len("self.body.ir.")
+    hover_col = cursor_txt.index("self.") + 2
+    sig_col = cursor_txt.index("get_op_result(") + len("get_op_result(")
 
     # Shifted line index after inserting 1 line above `cursor_line` if `insert_idx <= cursor_line`.
     def adj(orig_line: int) -> int:
         return orig_line + (1 if insert_idx <= orig_line else 0)
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
     idle_comp: list[float] = []
     idle_hover: list[float] = []
     idle_sig: list[float] = []
@@ -1058,7 +1058,7 @@ def bench_6_batch_throughput(
     target_dir: pathlib.Path,
     reps: int,
 ) -> dict[str, Any]:
-    """6. Batch throughput on src/mo_check across -j 1, -j 4, and default (nproc)."""
+    """6. Batch throughput on src/mo_v4 across -j 1, -j 4, and default (nproc)."""
     files, loc = count_files_and_loc(target_dir)
     nproc = os.cpu_count() or 1
     configs: list[tuple[str, list[str], int]] = [
@@ -1080,6 +1080,8 @@ def bench_6_batch_throughput(
                 str(cache_dir),
                 "-I",
                 str(REPO_ROOT / "src"),
+                "-I",
+                str(REPO_ROOT / "third_party/perno"),
                 "--output-format",
                 "json",
                 *jflags,
@@ -1139,12 +1141,12 @@ def bench_7_memory_long_session(
 ) -> dict[str, Any]:
     """7. Memory over a long replayed edit session (>= 200 sequential didChange edits)."""
     paths = [
-        REPO_ROOT / "src/mo_check/sema/infer_stmt.mojo",
+        REPO_ROOT / "src/mo_v4/mojoc_base/lower.mojo",
         REPO_ROOT / "src/mo_v4/sema_expr/check_body.mojo",
         REPO_ROOT / "src/mo_v4/lsp/server.mojo",
     ]
     markers = [
-        ("def _check_expr_stmt(", "return InferControlFlow.normal"),
+        ("def _type_bit_width(", "return 64"),
         ("def _is_aug_assign(", "return ("),
         ("def _handle_cancel(", "var cid ="),
     ]
@@ -1328,8 +1330,8 @@ def bench_8_kernels_corpus(
 
 def print_summary(report: dict[str, Any]) -> None:
     print(f"=== mo-lsp v4 Opus §5 Benchmark Report (nproc={report['nproc']}) ===")
-    print(f"mo-check-v4: {report['check_bin']} ({report['check_opt']})")
-    print(f"mo-lsp-v4:   {report['lsp_bin']} ({report['lsp_opt']})")
+    print(f"mo-check:    {report['check_bin']} ({report['check_opt']})")
+    print(f"mo-lsp:      {report['lsp_bin']} ({report['lsp_opt']})")
     print()
     for b in report["benchmarks"]:
         bid = b["id"]
@@ -1448,17 +1450,17 @@ def main(argv: list[str]) -> int:
         cache_dir = base / "mo-lsp"
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-    infer_stmt = REPO_ROOT / "src" / "mo_check" / "sema" / "infer_stmt.mojo"
-    mo_check_dir = REPO_ROOT / "src" / "mo_check"
+    check_body = REPO_ROOT / "src" / "mo_v4" / "sema_expr" / "check_body.mojo"
+    mo_v4_dir = REPO_ROOT / "src" / "mo_v4"
 
     benchmarks: list[dict[str, Any]] = []
     runners = [
         (1, lambda: bench_1_cold_start(args.check_bin, cache_dir, args.cold_runs)),
-        (2, lambda: bench_2_open_10k(args.lsp_bin, cache_dir, infer_stmt, args.open_runs)),
-        (3, lambda: bench_3_body_keystroke(args.lsp_bin, cache_dir, infer_stmt, args.body_edits)),
-        (4, lambda: bench_4_transient_syntax_error(args.lsp_bin, cache_dir, infer_stmt, args.syntax_cycles)),
-        (5, lambda: bench_5_interactive_under_load(args.lsp_bin, cache_dir, infer_stmt, args.load_cycles)),
-        (6, lambda: bench_6_batch_throughput(args.check_bin, cache_dir, mo_check_dir, args.batch_reps)),
+        (2, lambda: bench_2_open_10k(args.lsp_bin, cache_dir, check_body, args.open_runs)),
+        (3, lambda: bench_3_body_keystroke(args.lsp_bin, cache_dir, check_body, args.body_edits)),
+        (4, lambda: bench_4_transient_syntax_error(args.lsp_bin, cache_dir, check_body, args.syntax_cycles)),
+        (5, lambda: bench_5_interactive_under_load(args.lsp_bin, cache_dir, check_body, args.load_cycles)),
+        (6, lambda: bench_6_batch_throughput(args.check_bin, cache_dir, mo_v4_dir, args.batch_reps)),
         (7, lambda: bench_7_memory_long_session(args.lsp_bin, cache_dir, args.mem_edits, args.mem_sample_every)),
         (8, lambda: bench_8_kernels_corpus(args.check_bin, cache_dir, args.modular_dir)),
     ]

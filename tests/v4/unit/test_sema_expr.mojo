@@ -4499,6 +4499,154 @@ def test_m2_2_fix1_soundness() raises:
     assert_equal(_count_errors(d_pbp), 6, _dump_diags(d_pbp))
 
 
+def test_ws3c_lit_fixes() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    # Tier 2 #7: explicit `[...]` instantiation substitutes params in fn-type values.
+    var fn_inst_src = String(
+        "def raises_func[T: AnyType](x: T) raises:\n    pass\n"
+        "def ok_inst():\n"
+        "    comptime f5: def(Int) thin raises -> None = raises_func[Int]\n"
+        "    _ = f5\n"
+        "def bad_inst():\n"
+        "    comptime f6: def(Int) thin raises -> None = raises_func[String]\n"
+        "    _ = f6\n"
+    )
+    var d_fi = _check_depth_snippet(ctx, "/ws/ws3c_fn_inst.mojo", fn_inst_src)
+    assert_equal(
+        _count_errors(d_fi),
+        1,
+        String(t"expected 1 error for raises_func[String] only, got: {_dump_diags(d_fi)}"),
+    )
+    assert_equal(
+        _count_diag_code(d_fi, String("E_IMPLICIT_CONVERT")),
+        1,
+        String(t"expected 1 E_IMPLICIT_CONVERT for raises_func[String], got: {_dump_diags(d_fi)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_fi, "def raises_func(x: String) raises thin -> None"),
+        String(t"expected substituted 'x: String' in diagnostic, got: {_dump_diags(d_fi)}"),
+    )
+
+    # Tier 2 #8: local comptime alias (`comptime rank = 4`) folded in fn-type param checking.
+    var alias_fold_src = String(
+        "comptime SIMDSize = Int\n"
+        "struct IndexList[r: Int](Movable where False):\n    pass\n"
+        "def target[\n"
+        "    rank: Int,\n"
+        "    dtype: DType,\n"
+        "    ComputeFnType: def[simd_width: SIMDSize](\n"
+        "        point: IndexList[rank],\n"
+        "        val: SIMD[dtype, simd_width],\n"
+        "    ) -> SIMD[dtype, simd_width],\n"
+        "](compute_func: ComputeFnType) raises:\n    pass\n"
+        "def ok_fold[dtype: DType]() raises:\n"
+        "    comptime rank = 4\n"
+        "    def compute_gpu[simd_width: SIMDSize](\n"
+        "        point: IndexList[rank],\n"
+        "        val: SIMD[dtype, simd_width],\n"
+        "    ) -> SIMD[dtype, simd_width]:\n"
+        "        _ = point\n"
+        "        return val\n"
+        "    target[rank, dtype, type_of(compute_gpu)](compute_gpu)\n"
+        "def bad_fold[dtype: DType]() raises:\n"
+        "    comptime rank = 5\n"
+        "    def compute_4[simd_width: SIMDSize](\n"
+        "        point: IndexList[4],\n"
+        "        val: SIMD[dtype, simd_width],\n"
+        "    ) -> SIMD[dtype, simd_width]:\n"
+        "        _ = point\n"
+        "        return val\n"
+        "    target[rank, dtype, type_of(compute_4)](compute_4)\n"
+    )
+    var d_af = _check_depth_snippet(ctx, "/ws/ws3c_alias_fold.mojo", alias_fold_src)
+    assert_equal(
+        _count_diag_code(d_af, String("E_FN_TYPE_MISMATCH")),
+        1,
+        String(t"expected only bad_fold E_FN_TYPE_MISMATCH, got: {_dump_diags(d_af)}"),
+    )
+
+    # Tier 2 #9A & #9B: enclosing struct where assumptions for @staticmethod and Self.<alias> deferral.
+    var struct_where_src = String(
+        "def need_positive_int[x: Int]() where x > 0:\n    pass\n"
+        "struct ConstraintStruct[a: Int](Movable where False) where a > 0:\n"
+        "    @staticmethod\n"
+        "    def static_use_known_assumption():\n"
+        "        need_positive_int[Self.a]()\n"
+        "def bin_pred(x: Int, y: Int) -> Bool:\n    return x > y\n"
+        "@fieldwise_init\n"
+        "struct BinStruct[x: Int, y: Int](Movable where False) where bin_pred(x, y):\n"
+        "    comptime xx = Self.x\n"
+        "    def get_with_z[z: Int](self) -> BinStruct[Self.xx, z] where bin_pred(Self.x, z):\n"
+        "        return {}\n"
+    )
+    var d_sw = _check_depth_snippet(ctx, "/ws/ws3c_struct_where.mojo", struct_where_src)
+    assert_equal(_count_errors(d_sw), 0, _dump_diags(d_sw))
+
+    # Tier 2 #10: implicit variable declaration emits E_IMPLICIT_VAR_DECL and binds recovery name.
+    var imp_bad_src = String(
+        "def use(x: Int):\n    pass\n"
+        "def bad_simple():\n"
+        "    x = 1\n"
+        "    x = 2\n"
+        "    use(x)\n"
+        "def bad_branch(c: Bool):\n"
+        "    if c:\n"
+        "        y = 1\n"
+        "    else:\n"
+        "        y = 2\n"
+        "    use(y)\n"
+        "struct StructWithField(ImplicitlyCopyable):\n"
+        "    var f: Int\n"
+        "    def set_it(mut self):\n"
+        "        f = 1\n"
+    )
+    var d_ib = _check_depth_snippet(ctx, "/ws/ws3c_imp_bad.mojo", imp_bad_src)
+    assert_equal(
+        _count_diag_code(d_ib, String("E_IMPLICIT_VAR_DECL")),
+        3,
+        String(t"expected 3 E_IMPLICIT_VAR_DECL, got: {_dump_diags(d_ib)}"),
+    )
+    assert_true(
+        not _has_diag_substr(d_ib, "use of unknown declaration"),
+        String(t"recovery binding must prevent unknown-decl cascade, got: {_dump_diags(d_ib)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_ib, "implicit declaration of 'x' is not allowed; add 'var' to declare a new name"),
+        _dump_diags(d_ib),
+    )
+
+    var imp_ok_src = String(
+        "def use(x: Int):\n    pass\n"
+        "def ok_forms(items: List[Int]) raises:\n"
+        "    var x = 1\n"
+        "    x = 2\n"
+        "    use(x)\n"
+        "    _ = x\n"
+        "    for i in items:\n"
+        "        use(i)\n"
+        "    try:\n"
+        "        pass\n"
+        "    except err:\n"
+        "        _ = err\n"
+    )
+    var d_io = _check_depth_snippet(ctx, "/ws/ws3c_imp_ok.mojo", imp_ok_src)
+    assert_equal(
+        _count_diag_code(d_io, String("E_IMPLICIT_VAR_DECL")),
+        0,
+        _dump_diags(d_io),
+    )
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -4625,6 +4773,10 @@ def main() raises:
     runner.run(
         "m2_2_fix1_soundness",
         test_m2_2_fix1_soundness,
+    )
+    runner.run(
+        "ws3c_lit_fixes",
+        test_ws3c_lit_fixes,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

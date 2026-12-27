@@ -20,7 +20,7 @@ from typing import Iterable
 
 NAMESPACE = "mo_v4"
 COMPILE_LOCK_PATH = Path("/tmp/mo_v4_compile.lock")
-CACHE_DIR = Path("/tmp/mo_v4_cache")
+CACHE_DIR = Path((os.environ.get("MO_V4_CACHE_DIR") or "").strip() or "/tmp/mo_v4_cache")
 CACHE_MAX_BYTES = 1024 * 1024 * 1024
 CACHE_KEEP_PER_LAYER = 4
 CACHE_KEEP_PER_PREFIX = 6
@@ -49,7 +49,7 @@ WARNING_RE = re.compile(r"(?im)(?:^|:\d+:\d+:\s*)warning:")
 MO_V4_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+mo_v4\.([A-Za-z0-9_]+)")
 PERNO_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+perno(?:\.|\s|$)")
 LAYER_ENTRY_RE = re.compile(r"^(layer_[A-Za-z0-9_]+-)")
-STATIC_PREFIXES = ("mo-check-v4-", "mo-lsp-v4-", "v4_unit_", "stage-", "perno-")
+STATIC_PREFIXES = ("mo-check-", "mo-lsp-", "v4_unit_", "stage-", "perno-")
 
 
 def open_compile_lock():

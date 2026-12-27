@@ -4,7 +4,7 @@
    - /home/antigravity/deps/modular/Mojo/stdlib
    - /home/antigravity/deps/modular/max/mojo
    - /home/antigravity/deps/modular/max/kernels/src
-   - src/mo_check
+   - src/mo_v4
    in all 3 modes: PARSE_FULL, PARSE_LAZY_DECL, and PARSE_TOP_SKIP.
 2. 1,500 deterministic randomized incremental edits across diverse corpus files,
    asserting `incremental_reparse == full_parse` byte-for-byte in BOTH PARSE_FULL
@@ -176,7 +176,7 @@ def main() raises:
     roots.append("/home/antigravity/deps/modular/Mojo/stdlib")
     roots.append("/home/antigravity/deps/modular/max/mojo")
     roots.append("/home/antigravity/deps/modular/max/kernels/src")
-    roots.append("src/mo_check")
+    roots.append("src/mo_v4")
 
     var all_paths = List[String]()
     var all_contents = List[String]()

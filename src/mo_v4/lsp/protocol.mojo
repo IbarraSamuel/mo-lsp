@@ -1819,6 +1819,7 @@ def encode_initialize_result(
     server_name: String = "mojo-lsp-server",
     server_version: String = "0.4.0",
     legend: SemanticTokensLegend = default_semantic_tokens_legend(),
+    include_extended_caps: Bool = False,
 ) -> String:
     var w = JsonWriter(capacity=1280)
     w.write_raw_lit('{"capabilities":{')
@@ -1848,6 +1849,10 @@ def encode_initialize_result(
     w.write_raw_lit(',"range":true},')
     w.write_raw_lit('"signatureHelpProvider":{"triggerCharacters":["(",","]},')
     w.write_raw_lit('"textDocumentSync":{"change":2,"openClose":true,"save":true}')
+    if include_extended_caps:
+        w.write_raw_lit(
+            ',"typeDefinitionProvider":true,"workspaceSymbolProvider":true'
+        )
     w.write_raw_lit('},"serverInfo":{"name":')
     w.write_str(server_name)
     w.write_raw_lit(',"version":')

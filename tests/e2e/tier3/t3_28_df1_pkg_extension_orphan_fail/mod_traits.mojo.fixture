@@ -1,3 +1,0 @@
-trait OrphanTrait:
-    def mark(self) -> Int:
-        ...

@@ -1,2 +1,0 @@
-fn legacy() -> Int:
-    return 1

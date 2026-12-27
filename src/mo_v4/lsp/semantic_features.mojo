@@ -143,6 +143,7 @@ from mo_v4.syntax import (
     PARSE_FULL,
     SyntaxKind,
     extract_item_tree_from_tree,
+    lex_source,
     lookup_keyword,
     parse_source,
 )
@@ -266,7 +267,14 @@ def _skip_string_literal(bs: Span[UInt8, _], start: Int, n: Int) -> Int:
     while i < n:
         var b = bs[i]
         if b == UInt8(ord("\\")) and i + 1 < n:
-            i += 2
+            if (
+                i + 2 < n
+                and bs[i + 1] == UInt8(ord("\r"))
+                and bs[i + 2] == UInt8(ord("\n"))
+            ):
+                i += 3
+            else:
+                i += 2
             continue
         if b == q:
             return i + 1
@@ -354,6 +362,54 @@ def _extract_ident_span_at_byte(
         if qlo < qhi:
             qual = String(src[byte = qlo : qhi])
     return (String(src[byte = lo : hi]), lo, hi, qual^)
+
+
+def _collect_dot_preceded_ident_offsets(
+    src: String, stop_after_byte: Int = -1
+) -> Set[Int]:
+    """Collect start byte offsets of identifiers preceded by a member-access `.`."""
+    var out = Set[Int]()
+    if src.byte_length() == 0:
+        return out^
+    var lexed = lex_source(src)
+    var last_sig_kind = SyntaxKind.TOK_EOF
+    var last_sig_is_member_dot = False
+    for i in range(len(lexed.tokens)):
+        ref tok = lexed.tokens[i]
+        var k = tok.kind
+        if k == SyntaxKind.TOK_EOF:
+            break
+        if (
+            k.is_trivia()
+            or k == SyntaxKind.TOK_INDENT
+            or k == SyntaxKind.TOK_DEDENT
+        ):
+            continue
+        var sb = Int(tok.start_byte)
+        if stop_after_byte >= 0 and sb > stop_after_byte:
+            break
+        if last_sig_is_member_dot:
+            if k == SyntaxKind.TOK_IDENT or k.is_keyword():
+                out.add(sb)
+            elif k == SyntaxKind.TOK_BACKTICK and sb + 1 < src.byte_length():
+                out.add(sb + 1)
+        if k == SyntaxKind.DOT:
+            # Consecutive dots (`..`, `...`, `....`) are range/ellipsis syntax, not member access.
+            last_sig_is_member_dot = (
+                last_sig_kind != SyntaxKind.DOT
+                and last_sig_kind != SyntaxKind.ELLIPSIS
+            )
+        else:
+            last_sig_is_member_dot = False
+        last_sig_kind = k
+    return out^
+
+
+def _is_preceded_by_dot(src: String, start_byte: Int) -> Bool:
+    """Return True if `start_byte` is preceded by a member-access `.` (not `..`/`...`/float)."""
+    if start_byte <= 0 or start_byte > src.byte_length():
+        return False
+    return start_byte in _collect_dot_preceded_ident_offsets(src, start_byte)
 
 
 def _item_name_range_with_offset(
@@ -1861,6 +1917,7 @@ def _find_token_occurrences_in_slice(
     target_name: String,
     member_only: Bool,
     exclude_member_access: Bool,
+    dot_offsets: Set[Int],
 ) -> List[Tuple[LspRange, Int]]:
     var out = List[Tuple[LspRange, Int]]()
     var bs = src.as_bytes()
@@ -1899,7 +1956,7 @@ def _find_token_occurrences_in_slice(
                         eq = False
                         break
                 if eq:
-                    var is_member = s > 0 and bs[s - 1] == UInt8(ord("."))
+                    var is_member = s in dot_offsets
                     if member_only and not is_member:
                         continue
                     if exclude_member_access and is_member:
@@ -1947,7 +2004,43 @@ def compute_document_highlight(
         return out^
 
     var binfo = extract_enclosing_block_slice(src, byte_off)
-    var is_member = qual.byte_length() > 0
+    var dot_offsets = _collect_dot_preceded_ident_offsets(src)
+    var item_offsets = compute_item_byte_offsets(tree, item_tree)
+    var member_decl_offsets = Set[Int]()
+    var member_decl_ranges = List[LspRange]()
+    var is_member_decl = False
+    for ii in range(len(item_tree.items)):
+        ref it = item_tree.items[ii]
+        if (
+            it.kind != ItemKind.IMPORT
+            and it.parent_idx >= 0
+            and Int(it.parent_idx) < len(item_tree.items)
+            and interner.resolve(it.name) == name
+        ):
+            var pk = item_tree.items[Int(it.parent_idx)].kind
+            if (
+                pk == ItemKind.STRUCT
+                or pk == ItemKind.TRAIT
+                or pk == ItemKind.ENUM
+                or pk == ItemKind.UNION
+                or pk == ItemKind.EXTENSION
+            ):
+                var decl_off = Int(item_offsets[ii] + it.anchor_rel_offset)
+                var dr = _item_name_range_with_offset(
+                    tree, item_tree, interner, src, line_index, ii, item_offsets[ii]
+                )
+                member_decl_offsets.add(decl_off)
+                member_decl_ranges.append(dr)
+                if (
+                    dr.start.line == pos.line
+                    and pos.col >= dr.start.col
+                    and pos.col <= dr.end.col
+                ):
+                    is_member_decl = True
+
+    var is_member = (
+        qual.byte_length() > 0 or is_member_decl or (info[1] in dot_offsets)
+    )
     var is_local = (
         not is_member
         and binfo[2].byte_length() > 0
@@ -1956,23 +2049,36 @@ def compute_document_highlight(
     var s_start = binfo[0] if is_local else 0
     var s_end = binfo[1] if is_local else src.byte_length()
     var occs = _find_token_occurrences_in_slice(
-        src, line_index, s_start, s_end, name, is_member, is_local
+        src,
+        line_index,
+        s_start,
+        s_end,
+        name,
+        is_member,
+        not is_member,
+        dot_offsets,
     )
     for i in range(len(occs)):
-        out.append(LspDocumentHighlight(occs[i][0], occs[i][1]))
-    # If member field `self.x`, also highlight `var x:` field declaration on enclosing struct!
+        var rng = occs[i][0]
+        var occ_off = Int(line_index.byte_offset_from_utf16(src, rng.start))
+        if not is_member and (occ_off in member_decl_offsets):
+            continue
+        if is_member and not is_local and not (
+            occ_off in dot_offsets or occ_off in member_decl_offsets
+        ):
+            continue
+        out.append(LspDocumentHighlight(rng, occs[i][1]))
+    # If member field/method, also highlight declaration range(s) on enclosing type.
     if is_member:
-        for i in range(len(item_tree.items)):
-            ref it = item_tree.items[i]
-            if it.parent_idx >= 0 and interner.resolve(it.name) == name:
-                var dr = _item_name_range(tree, item_tree, interner, src, line_index, i)
-                var dup = False
-                for oi in range(len(out)):
-                    if out[oi].range == dr:
-                        dup = True
-                        break
-                if not dup:
-                    out.append(LspDocumentHighlight(dr, LSP_HIGHLIGHT_WRITE))
+        for mi in range(len(member_decl_ranges)):
+            var dr = member_decl_ranges[mi]
+            var dup = False
+            for oi in range(len(out)):
+                if out[oi].range == dr:
+                    dup = True
+                    break
+            if not dup:
+                out.append(LspDocumentHighlight(dr, LSP_HIGHLIGHT_WRITE))
     return out^
 
 
@@ -2284,7 +2390,12 @@ def _compute_workspace_references_impl(
                     is_top_level_decl = True
                 break
 
-    var is_member = qual.byte_length() > 0 or is_member_decl
+    var cur_dot_offsets = _collect_dot_preceded_ident_offsets(cur_src)
+    var is_member = (
+        qual.byte_length() > 0
+        or is_member_decl
+        or info[1] in cur_dot_offsets
+    )
     var target_member_owner = decl_member_owner.copy()
     if is_member and target_member_owner.byte_length() == 0:
         target_member_owner = _resolve_member_owner_in_file(
@@ -2312,7 +2423,14 @@ def _compute_workspace_references_impl(
     # Local variable/parameter -> strictly scoped to enclosing function AND active shadowed binding!
     if is_local:
         var occs = _find_token_occurrences_in_slice(
-            cur_src, line_index, binfo[0], binfo[1], name, False, True
+            cur_src,
+            line_index,
+            binfo[0],
+            binfo[1],
+            name,
+            False,
+            True,
+            cur_dot_offsets,
         )
         for oi in range(len(occs)):
             var rng = occs[oi][0]
@@ -2479,8 +2597,16 @@ def _compute_workspace_references_impl(
                         )
                     )
 
+        var w_dot_offsets = _collect_dot_preceded_ident_offsets(wf.src)
         var occs = _find_token_occurrences_in_slice(
-            wf.src, wli, 0, wf.src.byte_length(), canon_name, False, False
+            wf.src,
+            wli,
+            0,
+            wf.src.byte_length(),
+            canon_name,
+            False,
+            False,
+            w_dot_offsets,
         )
         for oi in range(len(occs)):
             var rng = occs[oi][0]
@@ -2494,7 +2620,7 @@ def _compute_workspace_references_impl(
                 if include_declaration:
                     results.append(LspLocation(wf.uri, rng))
                 continue
-            var prev_is_dot = off > 0 and wf.src.as_bytes()[off - 1] == UInt8(ord("."))
+            var prev_is_dot = off in w_dot_offsets
             if is_member:
                 if prev_is_dot:
                     if target_member_owner.byte_length() > 0:
@@ -2539,7 +2665,14 @@ def _compute_workspace_references_impl(
             var local_aliases = _extract_import_alias_map(wf.src, canon_name)
             for ai in range(len(local_aliases)):
                 var aoccs = _find_token_occurrences_in_slice(
-                    wf.src, wli, 0, wf.src.byte_length(), local_aliases[ai], False, True
+                    wf.src,
+                    wli,
+                    0,
+                    wf.src.byte_length(),
+                    local_aliases[ai],
+                    False,
+                    True,
+                    w_dot_offsets,
                 )
                 for aoi in range(len(aoccs)):
                     results.append(LspLocation(wf.uri, aoccs[aoi][0]))
@@ -2611,6 +2744,150 @@ def compute_workspace_references_with_ctx(
 # ---------------------------------------------------------------------------
 
 
+def _local_type_has_member(
+    item_tree: ItemTree,
+    interner: StringInterner,
+    owner: String,
+    member_name: String,
+    sem_snapshot: Optional[LspSemanticSnapshot],
+) -> Bool:
+    for i in range(len(item_tree.items)):
+        ref it = item_tree.items[i]
+        if it.parent_idx >= 0 and interner.resolve(it.name) == member_name:
+            var p_owner = _unwrap_snap_alias_sem(
+                interner.resolve(item_tree.items[Int(it.parent_idx)].name),
+                sem_snapshot,
+            )
+            if p_owner == owner:
+                return True
+    return False
+
+
+def _prepare_rename_impl(
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    cur_module_name: String,
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
+) -> Optional[LspPrepareRenameResult]:
+    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var info = _extract_ident_span_at_byte(src, byte_off)
+    var name = info[0]
+    if name.byte_length() == 0 or _is_mojo_keyword(name):
+        return None
+    var is_member_access = (
+        info[3].byte_length() > 0 or _is_preceded_by_dot(src, info[1])
+    )
+    if is_member_access:
+        if info[3].byte_length() == 0:
+            return None
+        var owner = _resolve_member_owner_in_file(
+            src, byte_off, info[3], item_tree, interner, sem_snapshot
+        )
+        var in_ws_member = False
+        if owner.byte_length() > 0:
+            if _local_type_has_member(
+                item_tree, interner, owner, name, sem_snapshot
+            ):
+                in_ws_member = True
+            elif case .some(rcp) = rctx_opt:
+                var mname = (
+                    cur_module_name
+                    if cur_module_name.byte_length() > 0
+                    else String(PRELUDE_MODULE_NAME)
+                )
+                var sres = module_scope(rcp[], mname)
+                if sres.is_known():
+                    var rres = resolve_path(rcp[], sres.value.value(), owner)
+                    if rres.is_known():
+                        var syms = rres.value.value().copy()
+                        for si in range(len(syms)):
+                            ref sym = syms[si]
+                            if (
+                                sym.source_kind == SYMBOL_ORIGIN_SOURCE
+                                and sym.item_index >= 0
+                            ):
+                                var tres = load_module_item_tree(
+                                    rcp[], sym.file_id
+                                )
+                                if tres.is_known():
+                                    var tit = tres.value.value().copy()
+                                    var tidx = Int(sym.item_index)
+                                    if tidx < len(tit.items):
+                                        var kids = tit.children_of(tidx)
+                                        for ki in range(len(kids)):
+                                            if (
+                                                rcp[].sym_name(
+                                                    tit.items[kids[ki]].name
+                                                )
+                                                == name
+                                            ):
+                                                in_ws_member = True
+                                                break
+                            if in_ws_member:
+                                break
+            if not in_ws_member:
+                if case .some(img) = base_image:
+                    if len(img.lookup_decls_by_name_global(owner)) > 0:
+                        return None
+                    if len(img.lookup_decls_by_name_global(name)) > 0:
+                        return None
+                return None
+        else:
+            # Unresolved receiver type: never let top-level/local names mark a member renameable.
+            if case .some(img) = base_image:
+                if len(img.lookup_decls_by_name_global(name)) > 0:
+                    return None
+            var has_local_mem = False
+            for i in range(len(item_tree.items)):
+                ref it = item_tree.items[i]
+                if it.parent_idx >= 0 and interner.resolve(it.name) == name:
+                    has_local_mem = True
+                    break
+            if not has_local_mem:
+                return None
+    else:
+        var in_local_or_ws = False
+        for i in range(len(item_tree.items)):
+            if (
+                item_tree.items[i].kind != ItemKind.IMPORT
+                and interner.resolve(item_tree.items[i].name) == name
+            ):
+                in_local_or_ws = True
+                break
+        var binfo = extract_enclosing_block_slice(src, byte_off)
+        if not in_local_or_ws and binfo[2].byte_length() > 0:
+            if _is_fn_local_symbol(src, binfo[0], binfo[1], name):
+                in_local_or_ws = True
+        if not in_local_or_ws:
+            if case .some(rcp) = rctx_opt:
+                var mname = (
+                    cur_module_name
+                    if cur_module_name.byte_length() > 0
+                    else String(PRELUDE_MODULE_NAME)
+                )
+                var sres = module_scope(rcp[], mname)
+                if sres.is_known():
+                    var rres = resolve_path(rcp[], sres.value.value(), name)
+                    if rres.is_known():
+                        var syms = rres.value.value().copy()
+                        for si in range(len(syms)):
+                            if syms[si].source_kind == SYMBOL_ORIGIN_SOURCE:
+                                in_local_or_ws = True
+                                break
+        if not in_local_or_ws:
+            if case .some(img) = base_image:
+                if len(img.lookup_decls_by_name_global(name)) > 0:
+                    return None
+    var rng = line_index.utf16_range(src, UInt32(info[1]), UInt32(info[2]))
+    return Optional(LspPrepareRenameResult(rng, name^))
+
+
 def prepare_rename(
     src: String,
     line_index: FileLineIndex,
@@ -2619,28 +2896,49 @@ def prepare_rename(
     item_tree: ItemTree,
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage] = None,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> Optional[LspPrepareRenameResult]:
     """Validate cursor symbol is renameable and return its exact range + placeholder."""
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
-    var info = _extract_ident_span_at_byte(src, byte_off)
-    var name = info[0]
-    if name.byte_length() == 0 or _is_mojo_keyword(name):
-        return None
-    var in_local_or_ws = False
-    for i in range(len(item_tree.items)):
-        if item_tree.items[i].kind != ItemKind.IMPORT and interner.resolve(item_tree.items[i].name) == name:
-            in_local_or_ws = True
-            break
-    var binfo = extract_enclosing_block_slice(src, byte_off)
-    if not in_local_or_ws and binfo[2].byte_length() > 0:
-        if _is_fn_local_symbol(src, binfo[0], binfo[1], name):
-            in_local_or_ws = True
-    if not in_local_or_ws:
-        if case .some(img) = base_image:
-            if len(img.lookup_decls_by_name_global(name)) > 0:
-                return None
-    var rng = line_index.utf16_range(src, UInt32(info[1]), UInt32(info[2]))
-    return Optional(LspPrepareRenameResult(rng, name^))
+    return _prepare_rename_impl(
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        sem_snapshot,
+        String(""),
+        None,
+    )
+
+
+def prepare_rename_with_ctx(
+    src: String,
+    line_index: FileLineIndex,
+    pos: LspPosition,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut rctx: ResolverContext,
+    cur_module_name: String,
+    base_image: Optional[FrozenBaseImage] = None,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> Optional[LspPrepareRenameResult]:
+    """Validate cursor symbol is renameable using `ResolverContext` for workspace symbols/members."""
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    return _prepare_rename_impl(
+        src,
+        line_index,
+        pos,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        sem_snapshot,
+        cur_module_name,
+        Optional(rctx_ptr),
+    )
 
 
 def _compute_rename_impl(
@@ -2665,8 +2963,17 @@ def _compute_rename_impl(
     var cur_tree = parse_source(cur_src, PARSE_FULL)
     var cur_int = StringInterner()
     var cur_itree = extract_item_tree_from_tree(FileId(UInt32(0)), cur_tree, cur_int)
-    var prep = prepare_rename(
-        cur_src, line_index, pos, cur_tree, cur_itree, cur_int, base_image
+    var prep = _prepare_rename_impl(
+        cur_src,
+        line_index,
+        pos,
+        cur_tree,
+        cur_itree,
+        cur_int,
+        base_image,
+        sem_snapshot,
+        cur_module_name,
+        rctx_opt,
     )
     if not prep:
         return (None, String("symbol at cursor cannot be renamed"))
@@ -2698,7 +3005,13 @@ def _compute_rename_impl(
                 else:
                     is_top_level_decl = True
                 break
-    var is_member = info[3].byte_length() > 0 or is_member_decl
+    var is_member = (
+        info[3].byte_length() > 0
+        or _is_preceded_by_dot(cur_src, info[1])
+        or is_member_decl
+    )
+    if is_member and not is_member_decl and info[3].byte_length() == 0:
+        return (None, String("symbol at cursor cannot be renamed"))
     var target_owner = decl_member_owner.copy()
     if is_member and target_owner.byte_length() == 0:
         target_owner = _resolve_member_owner_in_file(
@@ -2733,6 +3046,7 @@ def _compute_rename_impl(
                 ),
             )
     elif is_member:
+        var found_mem_collision = False
         for i in range(len(cur_itree.items)):
             ref it = cur_itree.items[i]
             if it.parent_idx >= 0 and cur_int.resolve(it.name) == new_name:
@@ -2743,28 +3057,39 @@ def _compute_rename_impl(
                     )
                     if p_owner != target_owner:
                         continue
-                return (
-                    None,
-                    String(
-                        "name '",
-                        new_name,
-                        "' collides with an existing member declaration",
-                    ),
-                )
-    else:
-        for fi in range(len(workspace_files)):
-            var wt = parse_source(workspace_files[fi].src, PARSE_FULL)
-            var wi = StringInterner()
-            var wit = extract_item_tree_from_tree(FileId(UInt32(fi)), wt, wi)
-            if _is_top_level_decl_name(wit, wi, new_name):
-                return (
-                    None,
-                    String(
-                        "name '",
-                        new_name,
-                        "' collides with an existing top-level declaration",
-                    ),
-                )
+                found_mem_collision = True
+                break
+        if not found_mem_collision and target_owner.byte_length() > 0:
+            # Also check the declaring workspace file (and any extensions) for `target_owner`.
+            for fi in range(len(workspace_files)):
+                ref wf = workspace_files[fi]
+                if wf.uri == cur_uri:
+                    continue
+                if target_owner not in wf.src or new_name not in wf.src:
+                    continue
+                var wt = parse_source(wf.src, PARSE_FULL)
+                var wi = StringInterner()
+                var wit = extract_item_tree_from_tree(FileId(UInt32(fi)), wt, wi)
+                for i in range(len(wit.items)):
+                    ref it = wit.items[i]
+                    if it.parent_idx >= 0 and wi.resolve(it.name) == new_name:
+                        var p_owner = _strip_generic_args(
+                            wi.resolve(wit.items[Int(it.parent_idx)].name)
+                        )
+                        if p_owner == target_owner:
+                            found_mem_collision = True
+                            break
+                if found_mem_collision:
+                    break
+        if found_mem_collision:
+            return (
+                None,
+                String(
+                    "name '",
+                    new_name,
+                    "' collides with an existing member declaration",
+                ),
+            )
 
     var locs = _compute_workspace_references_impl(
         cur_uri,
@@ -2783,6 +3108,29 @@ def _compute_rename_impl(
     )
     if len(locs) == 0:
         return (None, String("no renameable occurrences found"))
+
+    if not is_local and not is_member:
+        # Scope top-level collision checks to the declaring file and files that import/reference it.
+        var affected_uris = Set[String]()
+        affected_uris.add(cur_uri.copy())
+        for i in range(len(locs)):
+            affected_uris.add(locs[i].file_path.copy())
+        for fi in range(len(workspace_files)):
+            ref wf = workspace_files[fi]
+            if wf.uri not in affected_uris or new_name not in wf.src:
+                continue
+            var wt = parse_source(wf.src, PARSE_FULL)
+            var wi = StringInterner()
+            var wit = extract_item_tree_from_tree(FileId(UInt32(fi)), wt, wi)
+            if _is_top_level_decl_name(wit, wi, new_name):
+                return (
+                    None,
+                    String(
+                        "name '",
+                        new_name,
+                        "' collides with an existing top-level declaration",
+                    ),
+                )
 
     var edit = LspWorkspaceEdit()
     for i in range(len(locs)):

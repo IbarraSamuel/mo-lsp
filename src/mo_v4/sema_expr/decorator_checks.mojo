@@ -19,6 +19,7 @@ warning-free.
 from std.collections import Dict, List, Optional, Set
 
 from mo_v4.base import DiagFixIt, DiagNote, FileLineIndex, TextSpan
+from mo_v4.core_ir import ArgConvention
 from mo_v4.sig import DeclSignature, ParamSig, PassingKind
 from mo_v4.syntax import GreenArena, GreenHandle, SyntaxKind
 
@@ -1215,7 +1216,12 @@ def _is_copy_init_sig(sig: DeclSignature) -> Bool:
     var has_kw_copy = False
     for ai in range(len(sig.args)):
         ref a = sig.args[ai]
-        if a.name == "self" or a.is_self or a.is_synthetic:
+        if (
+            a.name == "self"
+            or a.is_self
+            or a.is_synthetic
+            or a.convention == ArgConvention.OUT
+        ):
             continue
         non_self += 1
         if a.name == "copy" and (
@@ -1522,7 +1528,12 @@ def validate_fn_decorators_d2(
                     var eff_idxs = List[Int]()
                     for ai in range(len(sg.args)):
                         ref a = sg.args[ai]
-                        if a.name == "self" or a.is_self or a.is_synthetic:
+                        if (
+                            a.name == "self"
+                            or a.is_self
+                            or a.is_synthetic
+                            or a.convention == ArgConvention.OUT
+                        ):
                             continue
                         if a.passing_kind == PassingKind.IMPLICIT:
                             continue
@@ -2014,7 +2025,12 @@ def validate_type_decorators_d2(
                     var non_self_types = List[String]()
                     for ai in range(len(isig.args)):
                         ref a = isig.args[ai]
-                        if a.name == "self" or a.is_self or a.is_synthetic:
+                        if (
+                            a.name == "self"
+                            or a.is_self
+                            or a.is_synthetic
+                            or a.convention == ArgConvention.OUT
+                        ):
                             continue
                         if a.passing_kind == PassingKind.IMPLICIT:
                             continue

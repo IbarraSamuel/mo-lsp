@@ -266,7 +266,7 @@ def test_cli_json_schema_v1_and_exit_codes() raises:
         assert_equal(clean_out.exit_code, 0, clean_out.stdout_text)
         assert_true(
             clean_out.stdout_text.startswith(
-                '{"schema_version":1,"tool":"mo-check","exit_code":0,"summary":{"errors":0,"warnings":0},"diagnostics":[]}'
+                '{"schema_version":1,"tool":"mo-check","exit_code":0,"summary":{"errors":0,"warnings":0,"files":1},"diagnostics":[]}'
             ),
             clean_out.stdout_text,
         )
@@ -411,7 +411,7 @@ def test_base_image_cache_and_hello_world_timing() raises:
             "def main():\n    print(\"hello world\")\n",
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v7).
+        # 1. Cold build into fresh cache directory (schema mov4-base-v8).
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Incremental-vs-batch equivalence fuzzer for `mo-lsp-v4` and `mo-check-v4`.
+"""Incremental-vs-batch equivalence fuzzer for `mo-lsp` and `mo-check`.
 
 Replays:
 1. Real git commit histories (`.mojo` files with >=2 commits) from `mo-lsp`
-   (`src/mo_check/`, `src/mo_v4/`) and `/home/antigravity/deps/modular`
+   (`src/mo_v4/`) and `/home/antigravity/deps/modular`
    (when history has >1 commit on `.mojo` files).
 2. Deterministic seeded multi-edit sequences on real `.mojo` files from
    `Mojo/stdlib` and `src/mo_v4/`.
@@ -11,7 +11,7 @@ Replays:
 After every `didOpen` and `didChange`, drains `textDocument/publishDiagnostics`
 via a synchronous FIFO barrier and asserts exact normalized equivalence
 `(line, col, severity, message)` against a fresh batch
-`bin/mo-check-v4 --output-format json` run on the exact resulting file text.
+`bin/mo-check --output-format json` run on the exact resulting file text.
 On any mismatch, also checks `incremental_lsp` vs a fresh `didOpen` LSP session
 to classify `[INCREMENTAL_STATE_DRIFT]` vs `[LSP_VS_BATCH_DIFF]`.
 Also runs `python3 tools/v4_test.py --filter test_query_db` to verify
@@ -361,7 +361,7 @@ class LspClient:
                 self._handle_notification(msg)
 
     def sync_barrier(self) -> None:
-        """Guarantee prior notifications have been processed & published by mo-lsp-v4."""
+        """Guarantee prior notifications have been processed & published by mo-lsp."""
         # `LspServerV4.run_stdio` awaits each frame synchronously via `spawn_blocking`,
         # so a cheap unknown method returns `-32601` strictly after prior publishDiagnostics.
         _ = self.request("$/sync", {})
@@ -642,13 +642,12 @@ def build_sequences(
     }
 
     mo_v4_roots = [REPO_ROOT / "src", REPO_ROOT / "third_party" / "perno"]
-    mo_check_roots = [REPO_ROOT / "src"]
     stdlib_roots = [MODULAR_DIR / "Mojo" / "stdlib"]
 
-    # 1. Real git commit histories from mo-lsp (src/mo_check and src/mo_v4)
+    # 1. Real git commit histories from mo-lsp (src/mo_v4)
     mo_lsp_hist = collect_git_histories(
         REPO_ROOT,
-        ["src/mo_check", "src/mo_v4"],
+        ["src/mo_v4"],
         max_commits=25,
         max_bytes=55_000 if smoke else 120_000,
     )
@@ -676,8 +675,8 @@ def build_sequences(
     for rel_path, snapshots in mo_lsp_hist:
         if git_used >= git_budget:
             break
-        roots = mo_v4_roots if rel_path.startswith("src/mo_v4/") else mo_check_roots
-        group = "mo_v4" if rel_path.startswith("src/mo_v4/") else "mo_check"
+        roots = mo_v4_roots
+        group = "mo_v4"
         seq = ReplaySequence(
             group=group,
             source_name=f"mo-lsp:{rel_path}",
@@ -782,7 +781,7 @@ def build_sequences(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Incremental LSP vs fresh batch mo-check-v4 equivalence fuzzer"
+        description="Incremental LSP vs fresh batch mo-check equivalence fuzzer"
     )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
     parser.add_argument(
@@ -797,8 +796,8 @@ def main() -> int:
         action="store_true",
         help="Skip running tools/v4_test.py --filter test_query_db",
     )
-    parser.add_argument("--lsp-bin", default="bin/mo-lsp-v4", help="Path to mo-lsp-v4 binary")
-    parser.add_argument("--check-bin", default="bin/mo-check-v4", help="Path to mo-check-v4 binary")
+    parser.add_argument("--lsp-bin", default="bin/mo-lsp", help="Path to mo-lsp binary")
+    parser.add_argument("--check-bin", default="bin/mo-check", help="Path to mo-check binary")
     parser.add_argument("--cache-dir", default="", help="Override BaseImage cache directory")
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-request/run timeout (s)")
     parser.add_argument("--json-out", default="", help="Optional path to write JSON report")

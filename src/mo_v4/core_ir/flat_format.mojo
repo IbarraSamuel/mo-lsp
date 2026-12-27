@@ -58,6 +58,7 @@ comptime SEC_BLOCK_OPS: UInt32 = UInt32(27)
 comptime SEC_REGION_BLOCKS: UInt32 = UInt32(28)
 comptime SEC_OP_REGIONS: UInt32 = UInt32(29)
 comptime SEC_IMPORTS: UInt32 = UInt32(30)
+comptime SEC_DECL_META: UInt32 = UInt32(31)
 
 
 @always_inline
@@ -675,6 +676,22 @@ struct FlatImportRecord(Defaultable, Equatable, TrivialRegisterPassable):
         self.reserved = UInt32(0)
 
 
+@fieldwise_init
+struct FlatDeclMetaRecord(Defaultable, Equatable, TrivialRegisterPassable):
+    """16-byte sparse declaration metadata record sorted by `decl_id`."""
+
+    var decl_id: UInt32  # @0
+    var deprecated_sym: UInt32  # @4
+    var replacement_sym: UInt32  # @8
+    var since_version_sym: UInt32  # @12
+
+    def __init__(out self):
+        self.decl_id = INVALID_RAW_ID
+        self.deprecated_sym = INVALID_RAW_ID
+        self.replacement_sym = INVALID_RAW_ID
+        self.since_version_sym = INVALID_RAW_ID
+
+
 def expected_section_elem_size(kind: UInt32) -> Int:
     """Return canonical element byte size for `kind`, or 0 if unknown."""
     if kind == SEC_STRINGS:
@@ -728,6 +745,8 @@ def expected_section_elem_size(kind: UInt32) -> Int:
         return size_of[FlatBlockRecord]()
     if kind == SEC_IMPORTS:
         return size_of[FlatImportRecord]()
+    if kind == SEC_DECL_META:
+        return size_of[FlatDeclMetaRecord]()
     return 0
 
 
