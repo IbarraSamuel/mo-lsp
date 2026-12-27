@@ -4,6 +4,7 @@
 Runs:
   1. `tests/v4/invariants/lint_v4.py` (`--skip-codegen` in self-contained mode
      or when `modular` include/lib dirs are absent)
+  1b. `tests/v4/conformance/test_oracles_unit.py` (Python oracle/harness unit tests)
   2. `tools/v4_build.py --all` (or `--release`; skipped with `--skip-build`)
   3. `tools/v4_test.py` (supports `--unit-timeout`, `--unit-shard`, `--skip-unit`;
      sets `MO_V4_DUMP_GOLDEN_OUT` for step 4)
@@ -196,6 +197,37 @@ def step_lint(
         tail = (out + "\n" + err).strip().splitlines()[-12:]
         sys.stderr.write("\n".join(tail) + "\n")
     return StepResult("lint_v4", "PASS" if ok else "FAIL", rc, dt, summary, cmd, metrics)
+
+
+def step_oracles_unit(env: dict[str, str]) -> StepResult:
+    cmd = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "-v",
+        "tests/v4/conformance/test_oracles_unit.py",
+    ]
+    rc, out, err, dt = _run_cmd(cmd, env=env, timeout=120.0)
+    combined = out + "\n" + err
+    m = re.search(r"Ran\s+(\d+)\s+tests?\s+in\b", combined)
+    ran_n = int(m.group(1)) if m else 0
+    ok = rc == 0 and ran_n > 0
+    if ok:
+        summary = f"passed={ran_n}/{ran_n}"
+    else:
+        tail = combined.strip().splitlines()[-12:]
+        if tail:
+            sys.stderr.write("\n".join(tail) + "\n")
+        summary = f"rc={rc} ran={ran_n}"
+    return StepResult(
+        "oracles_unit",
+        "PASS" if ok else "FAIL",
+        rc if (rc != 0 or ok) else 1,
+        dt,
+        summary,
+        cmd,
+        {"tests": ran_n},
+    )
 
 
 def step_build(release: bool, skip_build: bool, env: dict[str, str]) -> StepResult:
@@ -989,6 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
                 env=child_env,
             )
         )
+        record(step_oracles_unit(child_env))
         build_res = record(step_build(args.release, args.skip_build, child_env))
 
         if build_res.status == "FAIL":

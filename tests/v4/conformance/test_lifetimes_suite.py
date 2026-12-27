@@ -146,14 +146,33 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _LIFETIME_CAT_SET = frozenset(name for name, _ in _CATEGORY_PATTERNS)
 
 
+_DEPRECATION_ADV = (
+    r"(?:now|soon|already|currently|recently|previously|since|"
+    r"officially|formally|effectively|permanently|softly|tentatively)"
+)
+_DEPRECATION_RE = re.compile(
+    rf"\b(?:"
+    rf"(?:is|are|was|were)(?:\s+{_DEPRECATION_ADV}){{0,3}}\s+"
+    rf"(?:(?:being|(?:going|scheduled|expected|planned|about)\s+to\s+be)(?:\s+{_DEPRECATION_ADV}){{0,3}}\s+)?"
+    rf"(?:marked\s+(?:as\s+)?)?deprecated"
+    rf"|(?:has|have|had)(?:\s+{_DEPRECATION_ADV}){{0,3}}\s+been(?:\s+{_DEPRECATION_ADV}){{0,3}}\s+"
+    rf"(?:marked\s+(?:as\s+)?)?deprecated"
+    rf"|(?:will|shall|may|might|should|would)(?:\s+{_DEPRECATION_ADV}){{0,3}}\s+be(?:\s+{_DEPRECATION_ADV}){{0,3}}\s+"
+    rf"(?:marked\s+(?:as\s+)?)?deprecated"
+    rf")\b",
+    re.IGNORECASE,
+)
+
+
+def is_deprecation_message(msg: str) -> bool:
+    return _DEPRECATION_RE.search(msg) is not None
+
+
 def classify_message(msg: str) -> str:
-    # Match singular/plural/passive deprecation phrasing so warnings mentioning
-    # keywords like 'guard' are not misclassified into lifetime categories.
-    if re.search(
-        r"\b(?:is|are|was|were)\s+deprecated\b|\b(?:has|have)\s+been\s+deprecated\b",
-        msg,
-        re.IGNORECASE,
-    ):
+    # Match deprecation phrasing (including adverbial, progressive/periphrastic,
+    # and modal-future forms) so warnings mentioning keywords like 'guard' are
+    # not misclassified into lifetime categories.
+    if is_deprecation_message(msg):
         return "other"
     for cat, pat in _CATEGORY_PATTERNS:
         if pat.search(msg):

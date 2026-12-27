@@ -40,6 +40,21 @@ SPLIT_EXPECTED_HEADER_RE = re.compile(
 )
 _SAFE_MULTI_FILE_SUBDIR_PREFIX = "mo_lit_mf_"
 
+_CAT_PRIORITY: dict[str, int] = {
+    "ok": 0,
+    "checker_timeout": 2,
+    "invalid_json": 3,
+    "checker_crash": 4,
+}
+
+
+def _cat_priority(cat: str) -> int:
+    return _CAT_PRIORITY.get(cat, 1)
+
+
+def _pick_higher_priority_cat(cur: str, new: str) -> bool:
+    return _cat_priority(new) > _cat_priority(cur)
+
 
 def normalize_message(msg: str) -> str:
     return " ".join(msg.split())
@@ -569,16 +584,34 @@ def run_one_test(
             combined_pos = 0
             combined_neg = 0
             combined_actual = 0
-            for r in runs:
+            best_fail_cat = "ok"
+            best_fail_details: dict[str, Any] = {}
+            run_results: list[dict[str, Any]] = []
+            for ri, r in enumerate(runs):
                 r_prefixes = set(r.get("filecheck_prefixes") or ["CHECK"])
                 r_checks = [
                     c for c in all_checks if (c.get("prefix") or "CHECK") in r_prefixes
                 ]
                 r_flags = _extract_raw_run_flags(r.get("raw") or "", r.get("compiler_flags") or [])
+                r_raw = (r.get("raw") or "")[:160]
                 cmd = _build_base_cmd(entry, args, suite_root, r_flags, test_path)
                 rc, r_diags, err_res = _run_checker_once(cmd, test_id, cls, test_path, args.timeout)
                 if err_res is not None:
-                    return err_res
+                    cat = err_res["category"]
+                    details = dict(err_res.get("details", {}))
+                    details["run_raw"] = r_raw
+                    run_results.append(
+                        {
+                            "run_index": ri,
+                            "status": "fail",
+                            "category": cat,
+                            "details": details,
+                        }
+                    )
+                    if _pick_higher_priority_cat(best_fail_cat, cat):
+                        best_fail_cat = cat
+                        best_fail_details = details
+                    continue
                 passed, cat, details = match_check_diagnostics(
                     r_checks,
                     r_diags,
@@ -589,14 +622,39 @@ def run_one_test(
                 combined_neg += details.get("negative_checks", 0)
                 combined_actual = max(combined_actual, details.get("actual_count", 0))
                 if not passed:
-                    details["run_raw"] = (r.get("raw") or "")[:160]
-                    return {
-                        "id": test_id,
-                        "classification": cls,
-                        "status": "fail",
-                        "category": cat,
-                        "details": details,
-                    }
+                    details = dict(details)
+                    details["run_raw"] = r_raw
+                    run_results.append(
+                        {
+                            "run_index": ri,
+                            "status": "fail",
+                            "category": cat,
+                            "details": details,
+                        }
+                    )
+                    if _pick_higher_priority_cat(best_fail_cat, cat):
+                        best_fail_cat = cat
+                        best_fail_details = details
+                else:
+                    run_results.append(
+                        {
+                            "run_index": ri,
+                            "status": "pass",
+                            "category": "ok",
+                            "details": dict(details),
+                        }
+                    )
+            if best_fail_cat != "ok":
+                out_details = dict(best_fail_details)
+                out_details["runs_executed"] = len(runs)
+                out_details["run_results"] = run_results
+                return {
+                    "id": test_id,
+                    "classification": cls,
+                    "status": "fail",
+                    "category": best_fail_cat,
+                    "details": out_details,
+                }
             return {
                 "id": test_id,
                 "classification": cls,
@@ -607,6 +665,7 @@ def run_one_test(
                     "negative_checks": combined_neg,
                     "actual_count": combined_actual,
                     "runs_executed": len(runs),
+                    "run_results": run_results,
                 },
             }
 
@@ -885,24 +944,37 @@ def run_one_split_test(
     seg_results: list[dict[str, Any]] = []
     file_cat = "ok"
     runs_exec = 0
-    _cat_priority = {
-        "ok": 0,
-        "checker_timeout": 2,
-        "invalid_json": 3,
-        "checker_crash": 4,
-    }
+    run_had_infra_err: set[int] = set()
+    filecheck_run_results: list[dict[str, Any]] = []
 
     def _record_seg_failure(
-        seg_idx: int, cat: str, details: dict[str, Any]
+        seg_idx: int,
+        cat: str,
+        details: dict[str, Any],
+        run_index: int | None = None,
+        run_raw: str = "",
     ) -> None:
         nonlocal file_cat
         seg_passed_flags[seg_idx] = False
-        seg_results[seg_idx]["status"] = "fail"
-        cur_seg_cat = str(seg_results[seg_idx].get("category") or "ok")
-        if _cat_priority.get(cat, 1) > _cat_priority.get(cur_seg_cat, 1):
-            seg_results[seg_idx]["category"] = cat
-            seg_results[seg_idx]["details"] = details
-        if _cat_priority.get(cat, 1) > _cat_priority.get(file_cat, 1):
+        seg = seg_results[seg_idx]
+        seg["status"] = "fail"
+        rec: dict[str, Any] = {
+            "status": "fail",
+            "category": cat,
+            "details": details,
+        }
+        if run_index is not None:
+            rec["run_index"] = run_index
+        if run_raw:
+            rec["run_raw"] = run_raw[:160]
+        seg["run_results"].append(rec)
+        if cat != "ok" and cat not in seg["failure_categories"]:
+            seg["failure_categories"].append(cat)
+        cur_seg_cat = str(seg.get("category") or "ok")
+        if _pick_higher_priority_cat(cur_seg_cat, cat):
+            seg["category"] = cat
+            seg["details"] = details
+        if _pick_higher_priority_cat(file_cat, cat):
             file_cat = cat
 
     for seg_idx, (start_line, seg_lines) in enumerate(segments):
@@ -914,6 +986,8 @@ def run_one_split_test(
                 "status": "pass",
                 "category": "ok",
                 "details": {},
+                "run_results": [],
+                "failure_categories": [],
             }
         )
         with tempfile.TemporaryDirectory(prefix="mo_lit_split_") as tmp_s:
@@ -941,10 +1015,13 @@ def run_one_split_test(
                         cmd, test_id, file_mode, seg_path, args.timeout
                     )
                     if err_res is not None:
+                        run_had_infra_err.add(ri)
                         _record_seg_failure(
                             seg_idx,
                             err_res["category"],
                             err_res.get("details", {}),
+                            run_index=ri,
+                            run_raw=r.get("raw") or "",
                         )
                         continue
                     exp = _extract_expected_diagnostics_split(seg_lines)
@@ -955,7 +1032,13 @@ def run_one_split_test(
                         target_file=str(seg_path),
                     )
                     if not ok:
-                        _record_seg_failure(seg_idx, cat, details)
+                        _record_seg_failure(
+                            seg_idx,
+                            cat,
+                            details,
+                            run_index=ri,
+                            run_raw=r.get("raw") or "",
+                        )
                 else:
                     inc_dirs = _resolve_run_include_dirs(
                         r.get("include_dirs_raw") or [], test_path.parent
@@ -975,10 +1058,13 @@ def run_one_split_test(
                         cmd, test_id, file_mode, seg_path, args.timeout
                     )
                     if err_res is not None:
+                        run_had_infra_err.add(ri)
                         _record_seg_failure(
                             seg_idx,
                             err_res["category"],
                             err_res.get("details", {}),
+                            run_index=ri,
+                            run_raw=r.get("raw") or "",
                         )
                         continue
                     seg_run_diags[ri] = (rc, diags)
@@ -1007,6 +1093,8 @@ def run_one_split_test(
                                         for d in errors[:3]
                                     ],
                                 },
+                                run_index=ri,
+                                run_raw=r.get("raw") or "",
                             )
             #Stash non-verify results on seg_results temporarily via dict
             seg_results[seg_idx]["_run_diags"] = seg_run_diags  # type: ignore[assignment]
@@ -1038,21 +1126,46 @@ def run_one_split_test(
                 concat_diags.extend(diags_s)
         if not concat_checks:
             continue
+        if ri in run_had_infra_err:
+            filecheck_run_results.append(
+                {
+                    "run_index": ri,
+                    "run_raw": (r.get("raw") or "")[:160],
+                    "status": "skip",
+                    "category": "skipped_due_to_infra_error",
+                    "details": {
+                        "reason": "skipped concatenated FileCheck after segment infra error"
+                    },
+                }
+            )
+            continue
         ok, cat, details = match_check_diagnostics(
             concat_checks,
             concat_diags,
             uses_not=bool(r.get("uses_not")),
             exit_code=any_rc,
         )
+        filecheck_run_results.append(
+            {
+                "run_index": ri,
+                "run_raw": (r.get("raw") or "")[:160],
+                "status": "pass" if ok else "fail",
+                "category": "ok" if ok else cat,
+                "details": details,
+            }
+        )
         if not ok:
-            if file_cat == "ok":
+            if _pick_higher_priority_cat(file_cat, cat):
                 file_cat = cat
             for seg_idx in range(len(segments)):
                 if seg_passed_flags[seg_idx]:
-                    seg_passed_flags[seg_idx] = False
-                    seg_results[seg_idx]["status"] = "fail"
-                    seg_results[seg_idx]["category"] = cat
-                    seg_results[seg_idx]["details"] = details
+                    _record_seg_failure(
+                        seg_idx,
+                        cat,
+                        details,
+                        run_index=ri,
+                        run_raw=r.get("raw") or "",
+                    )
                     break
 
     for sr in seg_results:
@@ -1071,6 +1184,7 @@ def run_one_split_test(
         "segments_fail": segs_fail,
         "runs_executed": runs_exec,
         "skipped_runs": skipped_runs,
+        "filecheck_run_results": filecheck_run_results,
         "segment_results": seg_results,
     }
 
@@ -1418,7 +1532,7 @@ def run_one_multi_file_test(
             if err_res is not None:
                 runs_fail += 1
                 cat = err_res["category"]
-                if file_cat == "ok":
+                if _pick_higher_priority_cat(file_cat, cat):
                     file_cat = cat
                 run_results.append(
                     {
@@ -1457,7 +1571,7 @@ def run_one_multi_file_test(
                 runs_pass += 1
             else:
                 runs_fail += 1
-                if file_cat == "ok":
+                if _pick_higher_priority_cat(file_cat, cat):
                     file_cat = cat
             run_results.append(
                 {

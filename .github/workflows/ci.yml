@@ -49,6 +49,11 @@ jobs:
           set -euo pipefail
           pixi run python3 tests/v4/invariants/lint_v4.py --strict-warnings --skip-codegen
 
+      - name: Run Python oracle and harness unit tests
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 pixi run python3 -m unittest -v tests/v4/conformance/test_oracles_unit.py
+
   build-and-selfhost:
     runs-on: ubuntu-latest
     timeout-minutes: 45
