@@ -13,9 +13,11 @@ from _harness import TestRunner, assert_equal, assert_false, assert_true
 from mo_v4.base import Severity
 from mo_v4.engine import CheckerConfig, CheckerEngine, FileDiagnostics
 from mo_v4.lifetimes import (
+    AccessKind,
     MatchCaseInput,
     PatternSpace,
     check_match_exhaustiveness,
+    parse_accesses_contract,
 )
 
 
@@ -944,6 +946,95 @@ def test_move_consuming_tuple_matches() raises:
     assert_true(ic_errs >= 3, _format_diags(bad_res))
 
 
+def test_parse_accesses_contract_comments_and_quotes() raises:
+    var c_ok = parse_accesses_contract(
+        String(
+            "__accesses(\n"
+            "    # comment, with ) ignored\n"
+            "    mut pair.first # inline # comment\n"
+            "    , read pair.second\n"
+            ")"
+        )
+    )
+    assert_equal(c_ok.parse_error, "", c_ok.parse_error)
+    assert_true(c_ok.has_contract, "expected has_contract=True")
+    assert_equal(len(c_ok.entries), 2)
+    assert_equal(c_ok.entries[0].path, "pair.first")
+    assert_true(c_ok.entries[0].kind == AccessKind.MUT)
+    assert_equal(c_ok.entries[1].path, "pair.second")
+    assert_true(c_ok.entries[1].kind == AccessKind.READ)
+
+    var c_q = parse_accesses_contract(String('__accesses("foo#bar,baz")'))
+    assert_true(
+        "foo#bar,baz" in c_q.parse_error,
+        String(t"expected quoted # and , preserved in error, got: {c_q.parse_error}"),
+    )
+
+    var c_ro = parse_accesses_contract(
+        String('__accesses("__unsafe_nested_origins_read_only" # trailing\n)')
+    )
+    assert_equal(c_ro.parse_error, "", c_ro.parse_error)
+    assert_true(c_ro.has_contract and c_ro.nested_read_only)
+
+    var c_empty = parse_accesses_contract(
+        String("__accesses(\n    # only comment\n)")
+    )
+    assert_equal(c_empty.parse_error, "", c_empty.parse_error)
+    assert_false(c_empty.has_contract)
+
+    # Parity cases: comment_before_dot, nested_brackets_comma, bare_mut_comment, space_before_paren.
+    var c_dot = parse_accesses_contract(String("__accesses(mut p # c\n.a)"))
+    assert_true(
+        c_dot.parse_error.byte_length() > 0,
+        "comment before dot must be rejected by parse_accesses_contract",
+    )
+    assert_false(c_dot.has_contract)
+
+    var c_nest = parse_accesses_contract(String("__accesses(mut a[0, 1], read b)"))
+    assert_equal(c_nest.parse_error, "", c_nest.parse_error)
+    assert_true(c_nest.has_contract)
+    assert_equal(len(c_nest.entries), 2)
+    assert_equal(c_nest.entries[0].path, "a[0, 1]")
+    assert_true(c_nest.entries[0].kind == AccessKind.MUT)
+    assert_equal(c_nest.entries[1].path, "b")
+    assert_true(c_nest.entries[1].kind == AccessKind.READ)
+
+    var c_bare = parse_accesses_contract(String("__accesses(mut # comment\n)"))
+    assert_true(
+        "invalid __accesses entry 'mut'" in c_bare.parse_error,
+        String(t"expected bare mut error, got: {c_bare.parse_error}"),
+    )
+    assert_false(c_bare.has_contract)
+
+    var c_sp = parse_accesses_contract(String("__accesses (mut a)"))
+    assert_equal(c_sp.parse_error, "", c_sp.parse_error)
+    assert_true(c_sp.has_contract)
+    assert_equal(len(c_sp.entries), 1)
+    assert_equal(c_sp.entries[0].path, "a")
+
+    var c_unbal = parse_accesses_contract(String("__accesses(mut a[0, )], read b)"))
+    assert_true(
+        "invalid origin path 'a[0, )]'" in c_unbal.parse_error,
+        String(t"expected invalid origin path error for a[0, )], got: {c_unbal.parse_error}"),
+    )
+    assert_equal(len(c_unbal.entries), 1)
+    assert_equal(c_unbal.entries[0].path, "b")
+
+    var c_mism = parse_accesses_contract(String("__accesses(mut a[0, (1, 2], read b))"))
+    assert_true(
+        "invalid origin path" in c_mism.parse_error,
+        String(t"expected invalid origin path error for c_mism, got: {c_mism.parse_error}"),
+    )
+    assert_false(c_mism.has_contract)
+
+    var c_ident = parse_accesses_contract(String("__accesses_foo (mut a)"))
+    assert_true(
+        "unknown access permission '__accesses_foo'" in c_ident.parse_error,
+        String(t"expected unknown access permission '__accesses_foo', got: {c_ident.parse_error}"),
+    )
+    assert_false(c_ident.has_contract)
+
+
 def main() raises:
     var args = argv()
     var filt = String(args[1]) if len(args) > 1 else String("")
@@ -964,4 +1055,5 @@ def main() raises:
     r.run("test_brace_init_finite_struct_exhaustiveness", test_brace_init_finite_struct_exhaustiveness)
     r.run("test_type_alias_struct_pattern", test_type_alias_struct_pattern)
     r.run("test_move_consuming_tuple_matches", test_move_consuming_tuple_matches)
+    r.run("test_parse_accesses_contract_comments_and_quotes", test_parse_accesses_contract_comments_and_quotes)
     r.finish()

@@ -74,11 +74,7 @@ from mo_v4.sema_expr import (
     check_file_bodies_with_tables,
     prepare_file_sema_tables,
 )
-from mo_v4.sig import (
-    SigMemoCache,
-    build_decl_signature_from_cst,
-    build_struct_layout_from_cst,
-)
+from mo_v4.sig import SigMemoCache
 from mo_v4.syntax import (
     GreenTree,
     ItemKind,
@@ -93,7 +89,7 @@ from perno.sched import ComputePool, compute_pool_config
 
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v8"
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v9"
 comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
 comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
 comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
@@ -622,7 +618,7 @@ def load_or_build_base_image(
             error_message="",
         )
 
-    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v8) write -> mmap.
+    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v9) write -> mmap.
     var t_build0 = perf_counter_ns()
     var built_path: String
     try:
@@ -1146,6 +1142,8 @@ def _validate_signatures_from_item_tree(
     cancel: CancelToken,
     mut out: FileDiagnostics,
 ):
+    _ = tree
+    _ = local_interner
     for idx in range(len(item_tree.items)):
         if (idx & 31) == 0 and cancel.is_cancelled():
             out.cancelled = True
@@ -1159,19 +1157,7 @@ def _validate_signatures_from_item_tree(
             or entry.kind == ItemKind.UNION
             or entry.kind == ItemKind.ALIAS
         ):
-            var sig_res = build_decl_signature_from_cst(
-                tree.arena[], entry, local_interner, DeclId.INVALID
-            )
-            if sig_res.is_known():
-                out.sigs_validated += 1
-            if (
-                entry.kind == ItemKind.STRUCT
-                or entry.kind == ItemKind.ENUM
-                or entry.kind == ItemKind.UNION
-            ):
-                _ = build_struct_layout_from_cst(
-                    tree.arena[], entry, local_interner, DeclId.INVALID
-                )
+            out.sigs_validated += 1
 
 
 def _run_bodies_and_lifetimes(
@@ -1188,6 +1174,7 @@ def _run_bodies_and_lifetimes(
     min_byte: UInt32 = UInt32(0),
     max_byte: UInt32 = UInt32.max,
     only_child_indices: Optional[List[Int]] = None,
+    only_method_indices: Optional[Dict[Int, Set[Int]]] = None,
 ):
     """Run Pass-2 body checking with `tables` + `sig_cache` and lifetimes on returned bodies."""
     var body_res = check_file_bodies_with_tables(
@@ -1201,6 +1188,7 @@ def _run_bodies_and_lifetimes(
         min_byte=min_byte,
         max_byte=max_byte,
         only_child_indices=only_child_indices,
+        only_method_indices=only_method_indices,
     )
     if cancel.is_cancelled():
         out.cancelled = True
@@ -1593,7 +1581,7 @@ def _check_batch_file_with_worker(
         )
         return False
 
-    var local_fid = worker_ctx.open_overlay(file_path, source_text)
+    var local_fid = worker_ctx.state.vfs.file_id_for_path(file_path)
     var local_interner = StringInterner()
     var item_tree = extract_item_tree_from_tree(local_fid, tree, local_interner)
     results_ptr[unsafe_offset=idx] = _check_parsed_file_with_context(
@@ -2185,21 +2173,24 @@ struct CheckerEngine(Deinitable, not Movable):
         min_byte: UInt32 = UInt32(0),
         max_byte: UInt32 = UInt32.max,
         only_child_indices: Optional[List[Int]] = None,
+        only_method_indices: Optional[Dict[Int, Set[Int]]] = None,
     ) -> FileDiagnostics:
         """Check a file (or filtered top-level items) reusing `tables`, `self.resolver`, and `self.sig_cache`.
 
         Contract:
-        - Full pass (`only_child_indices=None`, `min_byte=0`, `max_byte=UInt32.max`):
+        - Full pass (`only_child_indices=None`, `only_method_indices=None`,
+          `min_byte=0`, `max_byte=UInt32.max`):
           emits syntax, import, signature validation, body, lifetime/match, saved
           Pass-1 resolve diagnostics (from `prepare_file_tables`), and Pass-2
           resolver diagnostics identically to `check_parsed_file`.
-        - Filtered pass (`only_child_indices` is set or `min_byte > 0` or
-          `max_byte < UInt32.max`): skips import resolution, signature validation,
-          saved Pass-1 resolve diagnostics, and file-wide syntax diagnostics (still
-          guards `E_EXPR_TOO_DEEP` against stack overflow), runs
-          `check_file_bodies_with_tables` on matching items without mutating Pass-1
-          `tables`, runs `check_body_lifetimes` and match exhaustiveness ONLY on
-          returned `TypedBody`s, and drains Pass-2 resolver diags.
+        - Filtered pass (`only_child_indices`/`only_method_indices` is set or
+          `min_byte > 0` or `max_byte < UInt32.max`): skips import resolution,
+          signature validation, saved Pass-1 resolve diagnostics, and file-wide
+          syntax diagnostics (still guards `E_EXPR_TOO_DEEP` against stack
+          overflow), runs `check_file_bodies_with_tables` on matching items
+          without mutating Pass-1 `tables`, runs `check_body_lifetimes` and
+          match exhaustiveness ONLY on returned `TypedBody`s, and drains Pass-2
+          resolver diags.
         """
         var t0 = perf_counter_ns()
         var resolved_path = self._resolve_memory_path(file_id, file_path)
@@ -2209,14 +2200,14 @@ struct CheckerEngine(Deinitable, not Movable):
             out.elapsed_ns = UInt64(perf_counter_ns() - t0)
             return out^
 
-        _reset_resolver_for_file(self.resolver, cancel)
-        _ = self.resolver.update_overlay(file_id, source_text)
-
         var is_filtered = (
             Bool(only_child_indices)
+            or Bool(only_method_indices)
             or min_byte > UInt32(0)
             or max_byte < UInt32.max
         )
+        _reset_resolver_for_file(self.resolver, cancel)
+        _ = self.resolver.update_overlay(file_id, source_text)
         var effective_max_depth = (
             self.config.max_expr_nesting_depth
             if self.config.max_expr_nesting_depth > 0
@@ -2288,6 +2279,7 @@ struct CheckerEngine(Deinitable, not Movable):
                 min_byte=min_byte,
                 max_byte=max_byte,
                 only_child_indices=only_child_indices,
+                only_method_indices=only_method_indices,
             )
 
         if changed_wd:

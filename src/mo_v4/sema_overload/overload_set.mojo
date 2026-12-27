@@ -607,6 +607,40 @@ def _count_candidate_param_bindings(
     return count
 
 
+def _strip_ref_prefix_overload(raw: String) -> String:
+    """Strip leading `ref[...] ` or `ref ` qualifier from a return type name."""
+    var s = raw.strip()
+    var bs = s.as_bytes()
+    if (
+        len(bs) >= 4
+        and bs[0] == UInt8(ord("r"))
+        and bs[1] == UInt8(ord("e"))
+        and bs[2] == UInt8(ord("f"))
+    ):
+        var j = 3
+        while j < len(bs) and (
+            bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))
+        ):
+            j += 1
+        if j < len(bs) and bs[j] == UInt8(ord("[")):
+            var nest = 0
+            for i in range(j, len(bs)):
+                if bs[i] == UInt8(ord("[")):
+                    nest += 1
+                elif bs[i] == UInt8(ord("]")):
+                    nest -= 1
+                    if nest == 0:
+                        var rest = String(s[byte = i + 1 : len(bs)]).strip()
+                        if rest.byte_length() > 0:
+                            return String(rest)
+                        break
+        elif j > 3 and j < len(bs):
+            var rest = String(s[byte = j : len(bs)]).strip()
+            if rest.byte_length() > 0:
+                return String(rest)
+    return String(s)
+
+
 def _evaluate_candidate_impl(
     candidate: OverloadCandidate,
     operands: List[CallOperand],
@@ -634,7 +668,7 @@ def _evaluate_candidate_impl(
             src_name = _format_type_or_fallback(
                 operands[0].type_id, String(""), types, strings
             )
-        var dst_name = candidate.signature.return_type
+        var dst_name = _strip_ref_prefix_overload(candidate.signature.return_type)
         if dst_name.byte_length() == 0:
             dst_name = candidate.signature.owner_name
         if dst_name.byte_length() == 0:

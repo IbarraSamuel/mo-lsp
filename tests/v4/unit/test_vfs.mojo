@@ -642,6 +642,48 @@ def test_vfs_stat_kind_and_normalize_path_cache() raises:
         _cleanup_temp_dir(tmp, files, subdirs)
 
 
+def test_vfs_overlay_epoch_guards() raises:
+    var mem = InMemoryFileSystem()
+    var p_ov = String("/ws/ov.mojo")
+    var p_disk_fid = String("/ws/disk_fid.mojo")
+    var p_disk_path = String("/ws/disk_path.mojo")
+    var txt = String("def f() -> Int:\n    return 1\n")
+    mem.write_file(p_disk_fid, txt)
+    mem.write_file(p_disk_path, txt)
+    var vfs = VfsStore(mem^)
+
+    # 1. Unchanged active overlay via path and FileId overloads must not bump change_epoch.
+    var fid_ov = vfs.open_overlay(p_ov, txt)
+    var ep0 = vfs.change_epoch()
+    assert_false(vfs.update_overlay(p_ov, txt))
+    assert_equal(vfs.change_epoch(), ep0)
+    assert_false(vfs.update_overlay(fid_ov, txt))
+    assert_equal(vfs.change_epoch(), ep0)
+    assert_true(vfs.update_overlay(p_ov, String("def f() -> Int:\n    return 2\n")))
+    assert_true(vfs.change_epoch() > ep0)
+
+    # 2. Disk-backed file manually set to Durability.LOW must still bump epochs on first overlay.
+    var fid_d1 = vfs.file_id_for_path(p_disk_fid)
+    assert_equal(vfs.read(fid_d1).value().get().text(), txt)
+    vfs.set_durability(fid_d1, Durability.LOW)
+    var ep1 = vfs.change_epoch()
+    assert_false(vfs.update_overlay(fid_d1, txt))
+    assert_true(vfs.change_epoch() > ep1)
+    var ep1_after = vfs.change_epoch()
+    assert_false(vfs.update_overlay(fid_d1, txt))
+    assert_equal(vfs.change_epoch(), ep1_after)
+
+    var fid_d2 = vfs.file_id_for_path(p_disk_path)
+    assert_equal(vfs.read(fid_d2).value().get().text(), txt)
+    vfs.set_durability(fid_d2, Durability.LOW)
+    var ep2 = vfs.change_epoch()
+    assert_false(vfs.update_overlay(p_disk_path, txt))
+    assert_true(vfs.change_epoch() > ep2)
+    var ep2_after = vfs.change_epoch()
+    assert_false(vfs.update_overlay(p_disk_path, txt))
+    assert_equal(vfs.change_epoch(), ep2_after)
+
+
 def main() raises:
     var runner = TestRunner("mo_v4.vfs")
     runner.run("durability_constants_and_ordering", test_durability_constants_and_ordering)
@@ -666,4 +708,5 @@ def main() raises:
         "vfs_stat_kind_and_normalize_path_cache",
         test_vfs_stat_kind_and_normalize_path_cache,
     )
+    runner.run("vfs_overlay_epoch_guards", test_vfs_overlay_epoch_guards)
     runner.finish()

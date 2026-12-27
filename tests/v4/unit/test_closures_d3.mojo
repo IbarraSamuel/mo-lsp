@@ -541,6 +541,204 @@ def test_fn_type_arg_convention_subtyping() raises:
     )
 
 
+def test_accesses_comments_quotes_ws_and_spans() raises:
+    # 1. Comment-only __accesses(...) must emit E_ACCESSES_EMPTY.
+    var empty_src = String(
+        "def f(x: Int) __accesses(\n"
+        "    # just a comment, with ) inside\n"
+        "):\n"
+        "    _ = x\n"
+    )
+    var r_empty = _check_always_on(String("acc_empty.mojo"), empty_src)
+    assert_true(
+        _has_diag(r_empty, Severity.ERROR, String("'__accesses' requires at least one access specifier")),
+        "comment-only __accesses must emit E_ACCESSES_EMPTY",
+    )
+
+    # 2. Leading/trailing comments with ',' and ')' + newline ws after permission keyword.
+    var ok_src = String(
+        "struct Pair:\n"
+        "    var a: Int\n"
+        "    var b: Int\n"
+        "def g(mut p: Pair) __accesses(\n"
+        "    # leading comment, with ) paren\n"
+        "    mut\n"
+        "    p.a # trailing comment, with ) paren\n"
+        "    , read\n"
+        "    p.b\n"
+        "):\n"
+        "    p.a = p.b\n"
+    )
+    var r_ok = _check_always_on(String("acc_ok.mojo"), ok_src)
+    assert_true(
+        not _has_diag(r_ok, Severity.ERROR, String("access")),
+        "valid multiline commented __accesses must not emit access errors",
+    )
+
+    # 3. Span accuracy: leading/trailing comments must NOT widen E_ACCESSES_EXPAND span.
+    var span_src = String(
+        "def h(read a: Int) __accesses(\n"
+        "    # leading comment\n"
+        "    mut a # trailing comment\n"
+        "):\n"
+        "    _ = a\n"
+    )
+    var r_span = _check_always_on(String("acc_span.mojo"), span_src)
+    var target = String("mut a")
+    var expected_s_opt = span_src.find(target)
+    assert_true(Bool(expected_s_opt), "target substring missing")
+    var expected_s = UInt32(expected_s_opt.value())
+    var expected_e = expected_s + UInt32(target.byte_length())
+    var found_span_err = False
+    var idxs = r_span.diags.ordered_deduplicated_indices()
+    for i in range(len(idxs)):
+        ref d = r_span.diags.records[idxs[i]]
+        if d.code == "E_ACCESSES_EXPAND":
+            found_span_err = True
+            assert_true(
+                d.span.start_byte == expected_s and d.span.end_byte == expected_e,
+                String(
+                    t"expected E_ACCESSES_EXPAND span {expected_s}..{expected_e}, got {d.span.start_byte}..{d.span.end_byte}"
+                ),
+            )
+    assert_true(found_span_err, "expected E_ACCESSES_EXPAND diagnostic")
+
+    # 4. Quoted '#' and ',' must stay intact; unknown annotation reports exact text.
+    var q_src = String(
+        "def q(x: Int) __accesses(\"foo#bar,baz\"):\n"
+        "    _ = x\n"
+    )
+    var r_q = _check_always_on(String("acc_quote.mojo"), q_src)
+    assert_true(
+        _has_diag(r_q, Severity.ERROR, String('unsupported experimental access set "foo#bar,baz"')),
+        "quoted # and , in __accesses must not be stripped or split",
+    )
+
+    # 5. '__accesses()' inside comment or string before header must be ignored.
+    var str_src = String(
+        "# __accesses()\n"
+        "def s(x: Int) -> StaticString:\n"
+        "    return \"__accesses()\"\n"
+    )
+    var r_str = _check_always_on(String("acc_str.mojo"), str_src)
+    assert_true(
+        not _has_diag(r_str, Severity.ERROR, String("__accesses")),
+        "__accesses() inside comment/string must be ignored",
+    )
+
+    # 6. Parity cases: comment_before_dot, nested_brackets_comma, bare_mut_comment, space_before_paren.
+    var dot_src = String(
+        "struct Pair:\n"
+        "    var a: Int\n"
+        "def f_dot(mut p: Pair) __accesses(mut p # c\n"
+        ".a):\n"
+        "    p.a = 1\n"
+    )
+    var r_dot = _check_always_on(String("acc_dot.mojo"), dot_src)
+    assert_true(
+        _has_diag(r_dot, Severity.ERROR, String("access origin")),
+        "comment before dot in __accesses must emit E_ACCESSES_PATH",
+    )
+
+    var nest_src = String(
+        "def f_nest(read a: List[Int], mut b: Int) __accesses(mut a[0, 1], read b):\n"
+        "    _ = a\n"
+        "    _ = b\n"
+    )
+    var r_nest = _check_always_on(String("acc_nest.mojo"), nest_src)
+    assert_true(
+        _has_diag(r_nest, Severity.ERROR, String("expand")),
+        "nested bracket comma entry must still validate 'mut a[0, 1]'",
+    )
+    assert_true(
+        not _has_diag(r_nest, Severity.ERROR, String("access origin")),
+        "nested bracket comma entry must not trigger E_ACCESSES_PATH",
+    )
+
+    var bare_src = String(
+        "def f_bare(mut a: Int) __accesses(mut # comment\n"
+        "):\n"
+        "    a = 1\n"
+    )
+    var r_bare = _check_always_on(String("acc_bare.mojo"), bare_src)
+    assert_true(
+        _has_diag(r_bare, Severity.ERROR, String("invalid __accesses entry 'mut'")),
+        "bare mut followed by comment must be rejected",
+    )
+
+    var sp_src = String(
+        "def f_sp(read a: Int) __accesses (mut a):\n"
+        "    _ = a\n"
+    )
+    var r_sp = _check_always_on(String("acc_sp.mojo"), sp_src)
+    assert_true(
+        _has_diag(r_sp, Severity.ERROR, String("expand")),
+        "space before '(' in __accesses (mut a) must still be validated",
+    )
+
+    var unbal_src = String(
+        "def f_unbal(mut a: List[Int], read b: Int) __accesses(mut a[0, )], mut b):\n"
+        "    _ = a\n"
+        "    _ = b\n"
+    )
+    var r_unbal = _check_always_on(String("acc_unbal.mojo"), unbal_src)
+    assert_true(
+        _has_diag(r_unbal, Severity.ERROR, String("access origin")),
+        "unbalanced ')' inside brackets must be rejected by validate_accesses_clause",
+    )
+    assert_true(
+        _has_diag(r_unbal, Severity.ERROR, String("expand")),
+        "unbalanced ')' inside brackets must NOT truncate and drop sibling 'mut b'",
+    )
+
+    var brace_paren_src = String(
+        "def f_bp(mut a: List[Int], read b: Int) __accesses(mut a[0, {1: 2)], mut b):\n"
+        "    _ = a\n"
+        "    _ = b\n"
+    )
+    var r_bp = _check_always_on(String("acc_brace_paren.mojo"), brace_paren_src)
+    assert_true(
+        _has_diag(r_bp, Severity.ERROR, String("access origin")),
+        "mismatched '{1: 2)' inside brackets must emit E_ACCESSES_PATH",
+    )
+    assert_true(
+        _has_diag(r_bp, Severity.ERROR, String("expand")),
+        "mismatched '{1: 2)' inside brackets must NOT truncate and drop sibling 'mut b'",
+    )
+
+    var unbal_outer_src = String(
+        "def f_uo(mut a: List[Int], read b: Int) __accesses(mut a[0, (1, 2], read b:\n"
+        "    _ = a\n"
+        "    _ = b\n"
+    )
+    var r_uo = _check_always_on(String("acc_unbal_outer.mojo"), unbal_outer_src)
+    assert_true(
+        _has_diag(r_uo, Severity.ERROR, String("unclosed '(' in '__accesses' clause")),
+        "unclosed outer '(' in __accesses must emit E_ACCESSES_PATH",
+    )
+
+    var mism_src = String(
+        "def f_mism(mut a: List[Int], read b: Int) __accesses(mut a[0, (1, 2], read b)):\n"
+        "    _ = a\n"
+        "    _ = b\n"
+    )
+    var r_mism = _check_always_on(String("acc_mism.mojo"), mism_src)
+    assert_true(
+        _has_diag(r_mism, Severity.ERROR, String("access origin")),
+        "mismatched ']' closing '(' inside brackets must be rejected by validate_accesses_clause",
+    )
+
+    var ident_src = String(
+        "def __accesses_foo(mut a: Int):\n"
+        "    a = 1\n"
+    )
+    var r_ident = _check_always_on(String("acc_ident.mojo"), ident_src)
+    assert_true(
+        not _has_diag(r_ident, Severity.ERROR, String("__accesses")),
+        "__accesses_foo must not trigger __accesses diagnostics",
+    )
+
+
 def main() raises:
     var runner = TestRunner("test_closures_d3")
     runner.run("sig_fn_type_roundtrip", test_sig_fn_type_roundtrip)
@@ -553,4 +751,5 @@ def main() raises:
     runner.run("d3_fix2_soundness_and_fp_regressions", test_d3_fix2_soundness_and_fp_regressions)
     runner.run("d2_fn_with_decorator_carryover", test_d2_fn_with_decorator_carryover)
     runner.run("fn_type_arg_convention_subtyping", test_fn_type_arg_convention_subtyping)
+    runner.run("accesses_comments_quotes_ws_and_spans", test_accesses_comments_quotes_ws_and_spans)
     runner.finish()

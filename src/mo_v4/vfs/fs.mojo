@@ -1119,13 +1119,16 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.lock()
         var fid = self._get_or_alloc_id_locked(st, canon)
         var idx = Int(fid.raw)
+        var prev_dur = st[].entries[idx].durability
+        var prev_is_overlay = st[].entries[idx].is_overlay
         _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
-        st[].entries[idx].state_epoch += UInt64(1)
-        st[].change_epoch += UInt64(1)
         var changed = _set_entry_text_locked(
             st[].entries[idx], text, h[0], h[1], byte_len
         )
+        if changed or prev_dur != Durability.LOW or not prev_is_overlay:
+            st[].entries[idx].state_epoch += UInt64(1)
+            st[].change_epoch += UInt64(1)
         st[].lock.unlock()
         return changed
 
@@ -1145,13 +1148,16 @@ struct VfsStore(Deinitable, Movable, Sync):
         if idx >= len(st[].entries):
             st[].lock.unlock()
             return False
+        var prev_dur = st[].entries[idx].durability
+        var prev_is_overlay = st[].entries[idx].is_overlay
         _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
-        st[].entries[idx].state_epoch += UInt64(1)
-        st[].change_epoch += UInt64(1)
         var changed = _set_entry_text_locked(
             st[].entries[idx], text, h[0], h[1], byte_len
         )
+        if changed or prev_dur != Durability.LOW or not prev_is_overlay:
+            st[].entries[idx].state_epoch += UInt64(1)
+            st[].change_epoch += UInt64(1)
         st[].lock.unlock()
         return changed
 

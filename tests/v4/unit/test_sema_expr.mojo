@@ -1,11 +1,17 @@
 """Unit and real-stdlib integration tests for `mo_v4.sema_expr`."""
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional, Set
 from std.time import perf_counter_ns
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 from mo_v4.base import CancelToken, Diagnostic, FileLineIndex, Severity
-from mo_v4.core_ir import CoreOpKind, ERROR_TYPE_ID
+from mo_v4.core_ir import (
+    ArgConvention,
+    CoreOpKind,
+    ERROR_TYPE_ID,
+    OriginRef,
+    OriginTable,
+)
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
     FrozenBaseImage,
@@ -28,7 +34,13 @@ from mo_v4.sema_expr import (
     format_no_attribute_error,
     prepare_file_sema_tables,
 )
-from mo_v4.sig import SigMemoCache
+from mo_v4.sema_expr.origin_emit import (
+    extract_embedded_origins_from_type,
+    parse_ptr_or_span_type_args,
+    resolve_ref_param_mutability,
+)
+from mo_v4.sema_expr.where_checks import _wc_expand_self_aliases
+from mo_v4.sig import ArgSig, ParamSig, SigMemoCache
 from mo_v4.syntax import PARSE_FULL, SyntaxKind, parse_source
 from mo_v4.vfs import InMemoryFileSystem, VfsStore
 
@@ -4647,6 +4659,2114 @@ def test_ws3c_lit_fixes() raises:
     )
 
 
+def test_wave3_fn_kwargs_self_alias_cap_ref_and_only_method() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore(mem^),
+        Optional(img),
+        roots^,
+        working_dir="/ws",
+    )
+
+    # 1. `_d3_resolve_fn_type_from_str_diag`: unknown, POS_ONLY, dup, pos+kw, KW_ONLY, variadic, malformed, INFERRED.
+    var kw_bad_src = String(
+        "def g[T: Int](x: Int) -> Int:\n"
+        "    return x + T\n"
+        "def gp[T: Int, /](x: Int) -> Int:\n"
+        "    return x + T\n"
+        "def gk[*, T: Int](x: Int) -> Int:\n"
+        "    return x + T\n"
+        "def gv[*Ts: Int](x: Int) -> Int:\n"
+        "    return x\n"
+        "def gv_kw[*Ts: Int, K: Int](x: Int) -> Int:\n"
+        "    return x\n"
+        "def take[F: def(Int) thin -> Int]():\n"
+        "    pass\n"
+        "def test_bad():\n"
+        "    take[g[Bogus=1]]()\n"
+        "    take[gp[T=1]]()\n"
+        "    take[g[T=1, T=2]]()\n"
+        "    take[g[1, T=2]]()\n"
+        "    take[gk[1]]()\n"
+        "    take[gv[Ts=1, 2]]()\n"
+        "    take[gv_kw[Ts=1, K=3]]()\n"
+        "    take[g[T=]]()\n"
+        "    take[g[=1]]()\n"
+    )
+    var d_kw = _check_depth_snippet(ctx, "/ws/w3_fn_kw_bad.mojo", kw_bad_src)
+    assert_true(
+        _count_diag_code(d_kw, String("E_UNEXPECTED_ARG")) >= 7,
+        String(t"expected >=7 E_UNEXPECTED_ARG for bogus/pos-only/kw-only/variadic-kw/malformed kwargs, got: {_dump_diags(d_kw)}"),
+    )
+    assert_true(
+        _count_diag_code(d_kw, String("E_DUP_KWARG")) >= 2,
+        String(t"expected >=2 E_DUP_KWARG for dup & pos+kw kwargs, got: {_dump_diags(d_kw)}"),
+    )
+    # Valid variadic positional binding & INFERRED-by-keyword (per gap_remediation_plan.md:204).
+    var kw_ok_src = String(
+        "def gv[*Ts: Int](x: Int) -> Int:\n"
+        "    return x\n"
+        "def gi[T: Int, //](x: SIMD[DType.int32, T]) -> Int:\n"
+        "    return 0\n"
+        "def take[F: def(Int) thin -> Int]():\n"
+        "    pass\n"
+        "def take_gi[F: def(SIMD[DType.int32, 4]) thin -> Int]():\n"
+        "    pass\n"
+        "def test_ok():\n"
+        "    take[gv[1, 2]]()\n"
+        "    take_gi[gi[T=4]]()\n"
+    )
+    var d_kw_ok = _check_depth_snippet(ctx, "/ws/w3_fn_kw_ok.mojo", kw_ok_src)
+    assert_equal(
+        _count_errors(d_kw_ok),
+        0,
+        _dump_diags(d_kw_ok),
+    )
+    var kw_assign_bad_src = String(
+        "def g[T: Int](x: Int) -> Int:\n"
+        "    return x + T\n"
+        "def take[F: def(Int) thin -> Int]():\n"
+        "    pass\n"
+        "def test_bad_assign():\n"
+        "    take[g[T=1=2]]()\n"
+        "    take[g[T=x:=1]]()\n"
+    )
+    var d_kw_ab = _check_depth_snippet(ctx, "/ws/w3_fn_kw_assign_bad.mojo", kw_assign_bad_src)
+    assert_equal(
+        _count_diag_code(d_kw_ab, String("E_UNEXPECTED_ARG")),
+        2,
+        String(t"expected exactly 2 E_UNEXPECTED_ARG for T=1=2 and T=x:=1: {_dump_diags(d_kw_ab)}"),
+    )
+    # Comptime alias initializer path must emit E_UNEXPECTED_ARG directly.
+    var alias_bad_src = String(
+        "def g[T: Int](x: Int) -> Int:\n"
+        "    return x + T\n"
+        "def caller():\n"
+        "    comptime cb: def(Int) thin -> Int = g[Nope=1]\n"
+        "    _ = cb\n"
+    )
+    var d_ab = _check_depth_snippet(ctx, "/ws/w3_alias_kw_bad.mojo", alias_bad_src)
+    assert_true(
+        _count_diag_code(d_ab, String("E_UNEXPECTED_ARG")) >= 1,
+        String(t"expected E_UNEXPECTED_ARG on comptime fn alias bad kwarg, got: {_dump_diags(d_ab)}"),
+    )
+
+    # Real same-named struct/def shadowing must not emit bogus kwarg errors.
+    var shadow_src = String(
+        "struct Shadow[T: Int]:\n"
+        "    pass\n"
+        "def Shadow[U: Int](x: Int) -> Int:\n"
+        "    return x + U\n"
+        "def use_shadow(x: Shadow[1]):\n"
+        "    _ = x\n"
+    )
+    var d_sh = _check_depth_snippet(ctx, "/ws/w3_shadow.mojo", shadow_src)
+    assert_equal(
+        _count_diag_code(d_sh, String("E_UNEXPECTED_ARG")),
+        0,
+        _dump_diags(d_sh),
+    )
+
+    # 2. `_wc_expand_self_aliases` output-size cap (>4096B blowup) + quoted string skip.
+    var alias_map = Dict[String, String]()
+    alias_map["A"] = String("(Self.B + Self.B)")
+    alias_map["B"] = String("(Self.C + Self.C)")
+    alias_map["C"] = String("(Self.D + Self.D)")
+    alias_map["D"] = String("(Self.E + Self.E)")
+    alias_map["E"] = String("(Self.F + Self.F)")
+    alias_map["F"] = String("(Self.G + Self.G)")
+    alias_map["G"] = String("(Self.H + Self.H)")
+    alias_map["H"] = String("(Self.I + Self.I)")
+    alias_map["I"] = String("LEAF_TOKEN")
+    alias_map["Q"] = String("EXPANDED_Q")
+    var bomb_out = _wc_expand_self_aliases(String("Self.A == Self.A"), alias_map)
+    assert_true(
+        bomb_out.byte_length() <= 4096,
+        String(t"expected _wc_expand_self_aliases capped <= 4096 bytes, got {bomb_out.byte_length()}"),
+    )
+    assert_true(
+        "Self." in bomb_out,
+        "expected overflow cap to stop at last balanced pass containing unexpanded Self.*",
+    )
+    var quote_out = _wc_expand_self_aliases(
+        String('"Self.Q" + \'Self.Q\' + Self.Q'), alias_map
+    )
+    assert_equal(
+        quote_out,
+        String('"Self.Q" + \'Self.Q\' + EXPANDED_Q'),
+        "quoted Self.Q must stay untouched while unquoted Self.Q expands",
+    )
+    var cap_src = String(
+        "struct Bomb[T: Int]:\n"
+        "    comptime A = String(Self.B, Self.B)\n"
+        "    comptime B = String(Self.C, Self.C)\n"
+        "    comptime C = String(Self.D, Self.D)\n"
+        "    comptime D = String(Self.E, Self.E)\n"
+        "    comptime E = String(Self.F, Self.F)\n"
+        "    comptime F = String(Self.G, Self.G)\n"
+        "    comptime G = String(Self.H, Self.H)\n"
+        "    comptime H = String(Self.I, Self.I)\n"
+        "    comptime I = \"Self.A\"\n"
+        "    def run(self) where Self.A == Self.A:\n"
+        "        pass\n"
+    )
+    var d_cap = _check_depth_snippet(ctx, "/ws/w3_self_alias_cap.mojo", cap_src)
+    assert_equal(
+        _count_diag_code(d_cap, String("E_WHERE_CLAUSE")),
+        0,
+        _dump_diags(d_cap),
+    )
+
+    # 3. `ref[...]` alias->fn call, immutability, Span.unsafe_ptr()[], and binary dunder strip.
+    var ref_ok_src = String(
+        "def raw_ref(mut x: Int) -> ref[x] Int:\n"
+        "    return x\n"
+        "def pick_mut(mut a: Int, read b: Int) -> ref[a] Int:\n"
+        "    return a\n"
+        "comptime aliased_ref = raw_ref\n"
+        "def get_mut_ref(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pm[]\n"
+        "comptime a_mut = get_mut_ref\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def call_aliased(mut v: Int, read w: Int, pm: Pointer[Int, MutAnyOrigin], sp_m: Span[Int, MutAnyOrigin]):\n"
+        "    raw_ref(v) = 2\n"
+        "    aliased_ref(v) = 2\n"
+        "    pick_mut(v, w) = 2\n"
+        "    take_mut(raw_ref(v))\n"
+        "    take_mut(aliased_ref(v))\n"
+        "    take_mut(pick_mut(v, w))\n"
+        "    var r = aliased_ref(v)\n"
+        "    _ = r\n"
+        "    take_mut(a_mut(pm))\n"
+        "    take_mut(sp_m.unsafe_ptr()[])\n"
+        "def write_through_ptr(p: UnsafePointer[Int, MutExternalOrigin]):\n"
+        "    p[] = 7\n"
+    )
+    var d_ref_ok = _check_depth_snippet(ctx, "/ws/w3_ref_guards_ok.mojo", ref_ok_src)
+    assert_equal(
+        _count_errors(d_ref_ok),
+        0,
+        String(t"valid ref[...]/alias/unsafe_ptr[] must have 0 errors: {_dump_diags(d_ref_ok)}"),
+    )
+
+    var ref_bad_src = String(
+        "def get_mut_ref(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pm[]\n"
+        "def get_imm_ref(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime a_mut = get_mut_ref\n"
+        "comptime a_imm = get_imm_ref\n"
+        "struct MutBox:\n"
+        "    var v: Int\n"
+        "    def __add__(mut self, other: MutBox) -> ref[MutAnyOrigin] Int:\n"
+        "        return self.v\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def call_bad(pm: Pointer[Int, MutAnyOrigin], pi: Pointer[Int, ImmStaticOrigin], sp_i: Span[Int, ImmStaticOrigin], mut mb: MutBox):\n"
+        "    var bad1: String = a_mut(pm)\n"
+        "    take_mut(a_imm(pi))\n"
+        "    a_imm(pi) = 2\n"
+        "    take_mut(sp_i.unsafe_ptr()[])\n"
+        "    var bad_bin: String = mb + mb\n"
+        "    _ = bad1\n"
+        "    _ = bad_bin\n"
+    )
+    var d_ref_bad = _check_depth_snippet(ctx, "/ws/w3_ref_guards_bad.mojo", ref_bad_src)
+    assert_true(
+        _has_diag_substr(d_ref_bad, "cannot implicitly convert 'Int' value to 'String'"),
+        String(t"expected 'Int' (not 'get_mut_ref' or 'ref[...]') conversion error: {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        not _has_diag_substr(d_ref_bad, "'get_mut_ref'"),
+        String(t"alias->fn error must not report function name: {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        not _has_diag_substr(d_ref_bad, "'ref["),
+        String(t"ref[...] prefix must be stripped from conversion error: {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        _count_diag_code(d_ref_bad, String("E_IMPLICIT_CONVERT")) >= 2,
+        String(t"expected >=2 E_IMPLICIT_CONVERT (a_mut + MutBox.__add__): {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        _has_diag_substr(d_ref_bad, "cannot pass immutable value to 'mut' argument"),
+        String(t"expected immutable (not temporary rvalue) error: {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        not _has_diag_substr(d_ref_bad, "cannot pass temporary rvalue"),
+        String(t"immutable ref return must not be reported as temporary rvalue: {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        _count_diag_code(d_ref_bad, String("E_NOT_MUTABLE")) >= 1,
+        String(t"expected E_NOT_MUTABLE for a_imm(pi) = 2: {_dump_diags(d_ref_bad)}"),
+    )
+    assert_true(
+        _count_diag_code(d_ref_bad, String("E_NO_MATCHING_CALL")) >= 2,
+        String(t"expected >=2 E_NO_MATCHING_CALL (a_imm + sp_i.unsafe_ptr()[]): {_dump_diags(d_ref_bad)}"),
+    )
+    var imm_call_errs = 0
+    for di in range(len(d_ref_bad)):
+        if "cannot pass immutable value to 'mut' argument" in d_ref_bad[di].message:
+            imm_call_errs += 1
+    assert_equal(
+        imm_call_errs,
+        2,
+        String(t"expected exactly 2 immutable-value call errors (a_imm + sp_i.unsafe_ptr()[]): {_dump_diags(d_ref_bad)}"),
+    )
+
+    # 4. `only_method_indices` checks ONLY the requested struct method (zero leaked struct/field decorator diags).
+    var m_src = String(
+        "def bad_top() -> Int:\n"
+        '    var t: Int = "top_err"\n'
+        "    return t\n"
+        "\n"
+        "@nonexistent_dec\n"
+        "struct Multi:\n"
+        "    @nonexistent_field_dec\n"
+        "    var v: Int\n"
+        "    def bad_m0(self) -> Int:\n"
+        '        var a: Int = "m0_err"\n'
+        "        return a\n"
+        "    def good_m1(self) -> Int:\n"
+        "        return self.v\n"
+        "    def bad_m2(self) -> Int:\n"
+        '        var b: Int = "m2_err"\n'
+        "        return b\n"
+    )
+    var m_path = String("/ws/w3_only_method.mojo")
+    var m_fid = ctx.open_overlay(m_path, m_src)
+    var m_tree = parse_source(m_src, PARSE_FULL)
+    var m_li = FileLineIndex(m_src)
+    var m_opts = CheckBodyOptions()
+    m_opts.file_path = m_path
+    m_opts.enable_lints = True
+    m_opts.lint_config.enable_lints = True
+    m_opts.lint_config.check_decorator_syntax = True
+    var m_sig_cache = SigMemoCache()
+    var m_tables = prepare_file_sema_tables(
+        ctx, m_fid, m_tree, m_li, CancelToken.none(), m_opts, m_sig_cache
+    )
+    var s_idx = -1
+    for ci in range(m_tree.arena[].node_child_count(m_tree.root)):
+        var ch = m_tree.arena[].node_child_at(m_tree.root, ci)
+        if m_tree.arena[].child_kind(ch) == SyntaxKind.DECL_STRUCT:
+            s_idx = ci
+    assert_true(s_idx >= 0, "expected DECL_STRUCT index")
+    var m2_opt = m_src.find("m2_err")
+    assert_true(Bool(m2_opt))
+    var m2_start = UInt32(m2_opt.value())
+    var m2_end = m2_start + UInt32(64)
+
+    # Clean method 1 -> 0 leaked diagnostics.
+    var m_clean_set = Set[Int]()
+    m_clean_set.add(1)
+    var m_clean_map = Dict[Int, Set[Int]]()
+    m_clean_map[s_idx] = m_clean_set^
+    var m_clean_res = check_file_bodies_with_tables(
+        ctx, m_tables, m_sig_cache, m_tree, m_li, CancelToken.none(), m_opts, only_method_indices=Optional(m_clean_map^)
+    )
+    assert_equal(len(m_clean_res[1]), 0, _dump_diags(m_clean_res[1]))
+
+    # Empty method set -> 0 leaked diagnostics.
+    var m_empty_map = Dict[Int, Set[Int]]()
+    m_empty_map[s_idx] = Set[Int]()
+    var m_empty_res = check_file_bodies_with_tables(
+        ctx, m_tables, m_sig_cache, m_tree, m_li, CancelToken.none(), m_opts, only_method_indices=Optional(m_empty_map^)
+    )
+    assert_equal(len(m_empty_res[1]), 0, _dump_diags(m_empty_res[1]))
+
+    # OOB method index 99 -> 0 leaked diagnostics.
+    var m_oob_set = Set[Int]()
+    m_oob_set.add(99)
+    var m_oob_map = Dict[Int, Set[Int]]()
+    m_oob_map[s_idx] = m_oob_set^
+    var m_oob_res = check_file_bodies_with_tables(
+        ctx, m_tables, m_sig_cache, m_tree, m_li, CancelToken.none(), m_opts, only_method_indices=Optional(m_oob_map^)
+    )
+    assert_equal(len(m_oob_res[1]), 0, _dump_diags(m_oob_res[1]))
+
+    # Dirty method 2 -> ONLY method 2's error (no struct/field decorator leaks).
+    var m_set = Set[Int]()
+    m_set.add(2)
+    var m_map = Dict[Int, Set[Int]]()
+    m_map[s_idx] = m_set^
+    var m_res = check_file_bodies_with_tables(
+        ctx, m_tables, m_sig_cache, m_tree, m_li, CancelToken.none(), m_opts, only_method_indices=Optional(m_map^)
+    )
+    assert_true(
+        _count_errors(m_res[1]) >= 1,
+        String(t"expected method 2 error, got: {_dump_diags(m_res[1])}"),
+    )
+    for di in range(len(m_res[1])):
+        var sb = m_res[1][di].span.start_byte
+        assert_true(
+            sb >= m2_start - UInt32(40) and sb <= m2_end,
+            String(t"unexpected diag outside method 2: {_dump_diags(m_res[1])}"),
+        )
+    # Full check sees all errors + leaked decorator checks.
+    var full_res = check_file_bodies_with_tables(
+        ctx, m_tables, m_sig_cache, m_tree, m_li, CancelToken.none(), m_opts
+    )
+    assert_true(
+        _count_errors(full_res[1]) >= 4,
+        String(t"expected >=4 errors in full check, got: {_dump_diags(full_res[1])}"),
+    )
+    assert_true(
+        _has_diag_substr(full_res[1], "nonexistent_dec"),
+        String(t"expected full check to emit @nonexistent_dec error, got: {_dump_diags(full_res[1])}"),
+    )
+    assert_true(
+        len(m_res[0]) < len(full_res[0]),
+        "only_method_indices must skip untouched sibling bodies",
+    )
+
+    # 5. Nested struct `_cur_root_child_idx` collision guard.
+    var nest_src = String(
+        "trait MustHave:\n"
+        "    def req(self) -> Int: ...\n"
+        "struct S0(MustHave):\n"
+        "    struct S1:\n"
+        "        var f1: Int\n"
+        "        def get_f1(self) -> Int:\n"
+        "            return self.f1\n"
+    )
+    var d_nest = _check_depth_snippet(ctx, "/ws/w3_nested_root_idx.mojo", nest_src)
+    assert_true(
+        not _has_diag_substr(d_nest, "'S0' value has no attribute 'f1'"),
+        String(t"nested S1 must not impersonate parent S0: {_dump_diags(d_nest)}"),
+    )
+    assert_equal(
+        _count_diag_code(d_nest, String("E_TRAIT_CONFORMANCE")),
+        1,
+        String(t"expected E_TRAIT_CONFORMANCE exactly once (not duplicated): {_dump_diags(d_nest)}"),
+    )
+
+    # 6. `raw_imm` / `aliased_imm` / `pick_imm` / generic `a_igen(pi)` rejection.
+    var ref_arg_imm_src = String(
+        "def raw_imm(read x: Int) -> ref[x] Int:\n"
+        "    return x\n"
+        "def pick_imm(mut a: Int, read b: Int) -> ref[b] Int:\n"
+        "    return b\n"
+        "def get_imm_gen[T: AnyType](read x: T) -> ref[x] T:\n"
+        "    return x\n"
+        "comptime aliased_imm = raw_imm\n"
+        "comptime a_igen = get_imm_gen\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def bad_arg_refs(mut v: Int, read w: Int, pi: Int):\n"
+        "    raw_imm(v) = 2\n"
+        "    aliased_imm(v) = 2\n"
+        "    pick_imm(v, w) = 2\n"
+        "    take_mut(raw_imm(v))\n"
+        "    take_mut(aliased_imm(v))\n"
+        "    take_mut(a_igen(pi))\n"
+    )
+    var d_ref_ai = _check_depth_snippet(ctx, "/ws/w3_ref_arg_imm.mojo", ref_arg_imm_src)
+    assert_equal(
+        _count_diag_code(d_ref_ai, String("E_NOT_MUTABLE")),
+        3,
+        String(t"expected 3 E_NOT_MUTABLE (raw_imm/aliased_imm/pick_imm): {_dump_diags(d_ref_ai)}"),
+    )
+    var ai_imm_calls = 0
+    for di in range(len(d_ref_ai)):
+        if "cannot pass immutable value to 'mut' argument" in d_ref_ai[di].message:
+            ai_imm_calls += 1
+    assert_equal(
+        ai_imm_calls,
+        3,
+        String(t"expected 3 immutable-value errors (raw_imm/aliased_imm/a_igen): {_dump_diags(d_ref_ai)}"),
+    )
+    assert_equal(_count_errors(d_ref_ai), 6, _dump_diags(d_ref_ai))
+
+    # 7. Cross-file imported source alias->fn (`from lib_ref import ...` and `import lib_ref; lib_ref.a_mut`).
+    var lib_ref_src = String(
+        "def get_mut_ref(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pm[]\n"
+        "def get_imm_ref(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "def make_int() -> Int:\n"
+        "    return 1\n"
+        "def raw_ref(mut x: Int) -> ref[x] Int:\n"
+        "    return x\n"
+        "comptime a_mut = get_mut_ref\n"
+        "comptime a_mut2 = a_mut\n"
+        "comptime a_imm = get_imm_ref\n"
+        "comptime a_val = make_int\n"
+        "comptime a_raw = raw_ref\n"
+    )
+    _ = ctx.open_overlay("/ws/lib_ref.mojo", lib_ref_src)
+    var use_from_src = String(
+        "from lib_ref import a_mut, a_mut2, a_imm, a_val, a_raw\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_from(mut v: Int, pm: Pointer[Int, MutAnyOrigin], pi: Pointer[Int, ImmStaticOrigin]):\n"
+        "    take_mut(a_mut(pm))\n"
+        "    take_mut(a_mut2(pm))\n"
+        "    a_mut(pm) = 3\n"
+        "    a_raw(v) = 4\n"
+        "    take_mut(a_raw(v))\n"
+        "    take_mut(a_imm(pi))\n"
+        "    var bad1: String = a_mut(pm)\n"
+        "    var bad2: String = a_imm(pi)\n"
+        "    a_imm(pi) = 2\n"
+        "    take_mut(a_val())\n"
+        "    a_val() = 2\n"
+        "    _ = bad1\n"
+        "    _ = bad2\n"
+    )
+    var d_uf = _check_depth_snippet(ctx, "/ws/w3_use_ref_from.mojo", use_from_src)
+    assert_equal(_count_errors(d_uf), 6, String(t"use_ref_from expected 6 errors: {_dump_diags(d_uf)}"))
+    assert_equal(_count_diag_code(d_uf, String("E_IMPLICIT_CONVERT")), 2, _dump_diags(d_uf))
+    assert_equal(_count_diag_code(d_uf, String("E_NOT_MUTABLE")), 2, _dump_diags(d_uf))
+    assert_true(_has_diag_substr(d_uf, "cannot implicitly convert 'Int' value to 'String'"), _dump_diags(d_uf))
+    assert_true(_has_diag_substr(d_uf, "cannot pass immutable value to 'mut' argument"), _dump_diags(d_uf))
+    assert_true(_has_diag_substr(d_uf, "cannot pass temporary rvalue to 'mut' argument"), _dump_diags(d_uf))
+
+    var use_mod_src = String(
+        "import lib_ref\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_mod(mut v: Int, pm: Pointer[Int, MutAnyOrigin], pi: Pointer[Int, ImmStaticOrigin]):\n"
+        "    take_mut(lib_ref.a_mut(pm))\n"
+        "    take_mut(lib_ref.a_mut2(pm))\n"
+        "    lib_ref.a_mut(pm) = 3\n"
+        "    lib_ref.a_raw(v) = 4\n"
+        "    take_mut(lib_ref.a_raw(v))\n"
+        "    take_mut(lib_ref.a_imm(pi))\n"
+        "    var bad1: String = lib_ref.a_mut(pm)\n"
+        "    var bad2: String = lib_ref.a_imm(pi)\n"
+        "    lib_ref.a_imm(pi) = 2\n"
+        "    take_mut(lib_ref.a_val())\n"
+        "    lib_ref.a_val() = 2\n"
+        "    _ = bad1\n"
+        "    _ = bad2\n"
+    )
+    var d_um = _check_depth_snippet(ctx, "/ws/w3_use_ref_mod.mojo", use_mod_src)
+    assert_equal(_count_errors(d_um), 6, String(t"use_ref_mod expected 6 errors: {_dump_diags(d_um)}"))
+    assert_equal(_count_diag_code(d_um, String("E_IMPLICIT_CONVERT")), 2, _dump_diags(d_um))
+    assert_equal(_count_diag_code(d_um, String("E_NOT_MUTABLE")), 2, _dump_diags(d_um))
+    assert_true(_has_diag_substr(d_um, "cannot implicitly convert 'Int' value to 'String'"), _dump_diags(d_um))
+    assert_true(_has_diag_substr(d_um, "cannot pass immutable value to 'mut' argument"), _dump_diags(d_um))
+    assert_true(_has_diag_substr(d_um, "cannot pass temporary rvalue to 'mut' argument"), _dump_diags(d_um))
+
+    # 8. Span/ImmSpan/MutSpan/StringSpan/String/MyImmAlias/MyMutAlias `.unsafe_ptr()[]` and `Pointer[]`.
+    var span_ok_src = String(
+        "comptime MyMutAlias = MutAnyOrigin\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_ok(\n"
+        "    sp_mut_a: Span[Int, MyMutAlias],\n"
+        "    mut sp_mut_var: Span[Int, MyMutAlias],\n"
+        "    p_mut_a: Pointer[Int, MyMutAlias],\n"
+        "    sp_kw_m: Span[T=Int, origin=MutAnyOrigin],\n"
+        "    msp_mut: MutSpan[Int, MutAnyOrigin],\n"
+        "):\n"
+        "    take_mut(sp_mut_a.unsafe_ptr()[])\n"
+        "    take_mut(sp_mut_var[0])\n"
+        "    take_mut(p_mut_a[])\n"
+        "    take_mut(sp_kw_m.unsafe_ptr()[])\n"
+        "    take_mut(msp_mut.unsafe_ptr()[])\n"
+    )
+    var d_sp_ok = _check_depth_snippet(ctx, "/ws/w3_span_alias_ok.mojo", span_ok_src)
+    assert_equal(_count_errors(d_sp_ok), 0, _dump_diags(d_sp_ok))
+
+    var span_bad_src = String(
+        "comptime MyImmAlias = ImmStaticOrigin\n"
+        "comptime MyMutAlias = MutAnyOrigin\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def take_mut_b(mut x: Byte):\n"
+        "    x = 1\n"
+        "def test_bad(\n"
+        "    sp_imm_a: Span[Int, MyImmAlias],\n"
+        "    mut sp_imm_var: Span[Int, MyImmAlias],\n"
+        "    p_imm_a: Pointer[Int, MyImmAlias],\n"
+        "    sp_kw: Span[T=Int, origin=ImmStaticOrigin],\n"
+        "    isp_imm: ImmSpan[Int, ImmStaticOrigin],\n"
+        "    isp_m: ImmSpan[Int, MyMutAlias],\n"
+        "    ss_i: StringSpan[ImmStaticOrigin],\n"
+        "    ss_m: StringSpan[MutAnyOrigin],\n"
+        "    s: String,\n"
+        "):\n"
+        "    take_mut(sp_imm_a.unsafe_ptr()[])\n"
+        "    take_mut(sp_imm_var[0])\n"
+        "    take_mut(p_imm_a[])\n"
+        "    take_mut(sp_kw.unsafe_ptr()[])\n"
+        "    take_mut(isp_imm.unsafe_ptr()[])\n"
+        "    take_mut(isp_m.unsafe_ptr()[])\n"
+        "    take_mut_b(ss_i.unsafe_ptr()[])\n"
+        "    take_mut_b(ss_m.unsafe_ptr()[])\n"
+        "    take_mut_b(s.unsafe_ptr()[])\n"
+    )
+    var d_sp_bad = _check_depth_snippet(ctx, "/ws/w3_span_alias_bad.mojo", span_bad_src)
+    assert_equal(
+        _count_diag_code(d_sp_bad, String("E_NO_MATCHING_CALL")),
+        9,
+        String(t"expected all 9 immutable pointer/span derefs rejected: {_dump_diags(d_sp_bad)}"),
+    )
+    assert_equal(_count_errors(d_sp_bad), 9, _dump_diags(d_sp_bad))
+
+    # 9. Word-bounded/quote-aware `__accesses` caller search (span accuracy & zero false errors).
+    var acc_caller_src = String(
+        "def ok_sub(my__accesses_foo: Int, x: def(my__accesses_foo: Int) -> Int __accesses(mut my__accesses_foo)):\n"
+        "    _ = my__accesses_foo\n"
+        "    _ = x\n"
+    )
+    var d_ac = _check_depth_snippet(ctx, "/ws/w3_acc_span.mojo", acc_caller_src)
+    var ac_cnt = _count_diag_code(d_ac, String("E_ACCESSES_EXPAND"))
+    assert_true(
+        ac_cnt >= 1,
+        String(t"expected >=1 E_ACCESSES_EXPAND (pre-dedup), got: {_dump_diags(d_ac)}"),
+    )
+    var mut_pos = acc_caller_src.find("mut my__accesses_foo")
+    assert_true(Bool(mut_pos))
+    for di in range(len(d_ac)):
+        if d_ac[di].code == "E_ACCESSES_EXPAND":
+            assert_equal(
+                Int(d_ac[di].span.start_byte),
+                mut_pos.value(),
+                String(t"E_ACCESSES_EXPAND span shifted by my__accesses_foo: {_dump_diags(d_ac)}"),
+            )
+            assert_equal(
+                Int(d_ac[di].span.end_byte),
+                mut_pos.value() + String("mut my__accesses_foo").byte_length(),
+                String(t"E_ACCESSES_EXPAND end_byte mismatch: {_dump_diags(d_ac)}"),
+            )
+
+    var acc_fp_src = String(
+        "def my__accesses(x: Int) -> Int:\n"
+        "    return x\n"
+        "def ok_abi(f: def(Int) abi(\"__accesses()\") -> Int):\n"
+        "    _ = f\n"
+        "def ok_call(my__accesses_foo: Int):\n"
+        "    var y = my__accesses(my__accesses_foo)\n"
+        "    _ = y\n"
+    )
+    var d_ac_fp = _check_depth_snippet(ctx, "/ws/w3_acc_nofp.mojo", acc_fp_src)
+    assert_equal(_count_errors(d_ac_fp), 0, _dump_diags(d_ac_fp))
+
+
+def test_wave3_r4_adversarial_fixes() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots.copy(),
+    )
+
+    # 1. Local & module-level alias shadow must NOT hijack qualified `lib_ref.*` or imported 2-hop `lib_h3.*`.
+    var lib_ref_src = String(
+        "def get_mut_ref(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pm[]\n"
+        "def get_imm_ref(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "def forward_ref(ref x: Int) -> ref[x] Int:\n"
+        "    return x\n"
+        "comptime a_mut = get_mut_ref\n"
+        "comptime a_imm = get_imm_ref\n"
+        "comptime a_fwd = forward_ref\n"
+    )
+    _ = ctx.open_overlay("/ws/lib_ref_r4.mojo", lib_ref_src)
+
+    var shadow_q_src = String(
+        "import lib_ref_r4\n"
+        "def dummy_imm(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_shadow(pm: Pointer[Int, MutAnyOrigin], pi: Pointer[Int, ImmStaticOrigin]):\n"
+        "    comptime a_mut = dummy_imm\n"
+        "    comptime a_imm = take_mut\n"
+        "    take_mut(lib_ref_r4.a_mut(pm))\n"
+        "    take_mut(lib_ref_r4.a_imm(pi))\n"
+        "    var s1: String = lib_ref_r4.a_mut(pm)\n"
+        "    var s2: String = lib_ref_r4.a_imm(pi)\n"
+        "    lib_ref_r4.a_imm(pi) = 2\n"
+        "    _ = s1\n"
+        "    _ = s2\n"
+    )
+    var d_sq = _check_depth_snippet(ctx, "/ws/r4_shadow_q.mojo", shadow_q_src)
+    assert_equal(_count_errors(d_sq), 4, _dump_diags(d_sq))
+    assert_equal(_count_diag_code(d_sq, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_sq))
+    assert_equal(_count_diag_code(d_sq, String("E_IMPLICIT_CONVERT")), 2, _dump_diags(d_sq))
+    assert_equal(_count_diag_code(d_sq, String("E_NOT_MUTABLE")), 1, _dump_diags(d_sq))
+
+    var lib_h3_src = String(
+        "def get_mut_h(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pm[]\n"
+        "def get_imm_h(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime mid_fn = get_mut_h\n"
+        "comptime top_mut_fn = mid_fn\n"
+        "comptime mid_i = get_imm_h\n"
+        "comptime top_imm_fn = mid_i\n"
+    )
+    _ = ctx.open_overlay("/ws/lib_h3_r4.mojo", lib_h3_src)
+
+    var hijack_local_src = String(
+        "from lib_h3_r4 import top_mut_fn, top_imm_fn\n"
+        "def local_imm(pm: Pointer[Int, MutAnyOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pm[]\n"
+        "def local_mut(pi: Pointer[Int, ImmStaticOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pi[]\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_local_hijack(pm: Pointer[Int, MutAnyOrigin], pi: Pointer[Int, ImmStaticOrigin]):\n"
+        "    comptime mid_fn = local_imm\n"
+        "    comptime mid_i = local_mut\n"
+        "    top_mut_fn(pm) = 1\n"
+        "    take_mut(top_mut_fn(pm))\n"
+        "    top_imm_fn(pi) = 2\n"
+        "    take_mut(top_imm_fn(pi))\n"
+    )
+    var d_hl = _check_depth_snippet(ctx, "/ws/r4_hijack_local.mojo", hijack_local_src)
+    assert_equal(_count_errors(d_hl), 2, _dump_diags(d_hl))
+    assert_equal(_count_diag_code(d_hl, String("E_NOT_MUTABLE")), 1, _dump_diags(d_hl))
+    assert_equal(_count_diag_code(d_hl, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_hl))
+
+    var hijack_mod_src = String(
+        "from lib_h3_r4 import top_mut_fn, top_imm_fn\n"
+        "def shadow_imm(pm: Pointer[Int, MutAnyOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pm[]\n"
+        "def shadow_mut(pi: Pointer[Int, ImmStaticOrigin]) -> ref[MutAnyOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime mid_fn = shadow_imm\n"
+        "comptime mid_i = shadow_mut\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_mod_hijack(pm: Pointer[Int, MutAnyOrigin], pi: Pointer[Int, ImmStaticOrigin]):\n"
+        "    top_mut_fn(pm) = 1\n"
+        "    take_mut(top_mut_fn(pm))\n"
+        "    top_imm_fn(pi) = 2\n"
+        "    take_mut(top_imm_fn(pi))\n"
+    )
+    var d_hm = _check_depth_snippet(ctx, "/ws/r4_hijack_mod.mojo", hijack_mod_src)
+    assert_equal(_count_errors(d_hm), 2, _dump_diags(d_hm))
+    assert_equal(_count_diag_code(d_hm, String("E_NOT_MUTABLE")), 1, _dump_diags(d_hm))
+    assert_equal(_count_diag_code(d_hm, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_hm))
+
+    # 2. `forward_ref(ref x: Int) -> ref[x] Int` (same-file + cross-file `from` and `import`).
+    var fwd_src = String(
+        "from lib_ref_r4 import a_fwd\n"
+        "import lib_ref_r4\n"
+        "def forward_ref(ref x: Int) -> ref[x] Int:\n"
+        "    return x\n"
+        "comptime local_fwd = forward_ref\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_fwd(mut v: Int, read pi: Int, mut pm: Int):\n"
+        "    forward_ref(v) = 2\n"
+        "    take_mut(forward_ref(v))\n"
+        "    take_mut(local_fwd(pm))\n"
+        "    take_mut(a_fwd(pm))\n"
+        "    take_mut(lib_ref_r4.a_fwd(pm))\n"
+        "    a_fwd(pm) = 3\n"
+        "    lib_ref_r4.a_fwd(pm) = 4\n"
+        "    forward_ref(pi) = 2\n"
+        "    take_mut(forward_ref(pi))\n"
+        "    take_mut(local_fwd(pi))\n"
+        "    take_mut(a_fwd(pi))\n"
+        "    a_fwd(pi) = 2\n"
+        "    take_mut(lib_ref_r4.a_fwd(pi))\n"
+        "    lib_ref_r4.a_fwd(pi) = 2\n"
+    )
+    var d_fwd = _check_depth_snippet(ctx, "/ws/r4_fwd.mojo", fwd_src)
+    assert_equal(_count_errors(d_fwd), 7, _dump_diags(d_fwd))
+    assert_equal(_count_diag_code(d_fwd, String("E_NOT_MUTABLE")), 3, _dump_diags(d_fwd))
+    assert_equal(_count_diag_code(d_fwd, String("E_NO_MATCHING_CALL")), 4, _dump_diags(d_fwd))
+
+    # Direct `resolve_ref_param_mutability` checks (`ref[MutAnyOrigin]`, `ref[y]`, inferred `ref`).
+    var p_empty = List[ParamSig]()
+    var c_om = Dict[String, Bool]()
+    var sa_test = List[ArgSig]()
+    var a_mut_y = ArgSig(String("y"), convention=ArgConvention.MUT)
+    sa_test.append(a_mut_y^)
+    var a_ry = ArgSig(
+        String("x_ry"),
+        convention=ArgConvention.REF,
+        ref_prefix=String("[y]"),
+    )
+    sa_test.append(a_ry^)
+    var a_mao = ArgSig(
+        String("x_mao"),
+        convention=ArgConvention.REF,
+        ref_prefix=String("ref[MutAnyOrigin]"),
+    )
+    sa_test.append(a_mao^)
+    var a_inf = ArgSig(String("x_inf"), convention=ArgConvention.REF)
+    sa_test.append(a_inf^)
+    var cam = List[Int]()
+    cam.append(-1)
+    cam.append(-1)
+    cam.append(-1)
+    cam.append(1)
+    assert_equal(resolve_ref_param_mutability(String("x_ry"), p_empty, c_om, sa_test, cam), 1)
+    assert_equal(resolve_ref_param_mutability(String("x_mao"), p_empty, c_om, sa_test, cam), 1)
+    assert_equal(resolve_ref_param_mutability(String("x_inf"), p_empty, c_om, sa_test, cam), 1)
+    cam[3] = 0
+    assert_equal(resolve_ref_param_mutability(String("x_inf"), p_empty, c_om, sa_test, cam), 0)
+
+    # 3. Reversed kwargs `Pointer[origin=..., T=...]` / `Span[origin=..., T=...]` & 5-arg `Pointer` / `Span[mut=False, ...]`.
+    var a5 = List[String]()
+    a5.append(String("False"))
+    a5.append(String("__mlir_origin"))
+    a5.append(String("UInt8"))
+    a5.append(String("ImmStaticOrigin"))
+    a5.append(String("AddressSpace.GENERIC"))
+    var p5 = parse_ptr_or_span_type_args(String("Pointer"), a5)
+    assert_equal(p5[0], String("UInt8"))
+    assert_equal(p5[1], String("ImmStaticOrigin"))
+    assert_equal(p5[2], 0)
+    var a_sm = List[String]()
+    a_sm.append(String("mut=False"))
+    a_sm.append(String("Int"))
+    a_sm.append(String("UnknownOrigin"))
+    var p_sm = parse_ptr_or_span_type_args(String("Span"), a_sm)
+    assert_equal(p_sm[0], String("Int"))
+    assert_equal(p_sm[1], String("UnknownOrigin"))
+    assert_equal(p_sm[2], 0)
+
+    var rev_src = String(
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_rev(\n"
+        "    p_m: Pointer[origin=MutAnyOrigin, T=Int],\n"
+        "    p_i: Pointer[origin=ImmStaticOrigin, T=Int],\n"
+        "    s_m: Span[origin=MutAnyOrigin, T=Int],\n"
+        "    s_i: Span[origin=ImmStaticOrigin, T=Int],\n"
+        "):\n"
+        "    var a: String = p_m[]\n"
+        "    var b: String = p_i[]\n"
+        "    var c: String = s_m[0]\n"
+        "    var d: String = s_i[0]\n"
+        "    take_mut(p_m[])\n"
+        "    take_mut(s_m[0])\n"
+        "    take_mut(p_i[])\n"
+        "    take_mut(s_i[0])\n"
+        "    p_i[] = 1\n"
+        "    s_i[0] = 1\n"
+        "    _ = a\n"
+        "    _ = b\n"
+        "    _ = c\n"
+        "    _ = d\n"
+    )
+    var d_rev = _check_depth_snippet(ctx, "/ws/r4_rev_kw.mojo", rev_src)
+    assert_equal(_count_errors(d_rev), 8, _dump_diags(d_rev))
+    assert_equal(_count_diag_code(d_rev, String("E_IMPLICIT_CONVERT")), 4, _dump_diags(d_rev))
+    assert_true(
+        not _has_diag_substr(d_rev, "origin="),
+        String(t"elem type corrupted with origin= kwarg: {_dump_diags(d_rev)}"),
+    )
+    assert_equal(_count_diag_code(d_rev, String("E_NO_MATCHING_CALL")), 2, _dump_diags(d_rev))
+    assert_equal(_count_diag_code(d_rev, String("E_NOT_MUTABLE")), 2, _dump_diags(d_rev))
+
+    # 4. Direct `= 1` assignments on all 8 immutable `Span`/`StringSpan`/`String`/`Pointer` forms + mutable OK.
+    var ptr_assign_src = String(
+        "comptime MyImmAlias = ImmStaticOrigin\n"
+        "comptime MyMutAlias = MutAnyOrigin\n"
+        "def test_assign(\n"
+        "    sp_imm: Span[Int, ImmStaticOrigin],\n"
+        "    sp_ma_imm: Span[Int, MyImmAlias],\n"
+        "    p_imm: Pointer[Int, ImmStaticOrigin],\n"
+        "    p_imm_a: Pointer[Int, MyImmAlias],\n"
+        "    ss_m: StringSpan[MutAnyOrigin],\n"
+        "    s: String,\n"
+        "    sp_m: Span[Int, MutAnyOrigin],\n"
+        "    sp_mut_a: Span[Int, MyMutAlias],\n"
+        "):\n"
+        "    sp_imm.unsafe_ptr()[] = 1\n"
+        "    sp_ma_imm.unsafe_ptr()[] = 1\n"
+        "    sp_imm[0] = 1\n"
+        "    sp_ma_imm[0] = 1\n"
+        "    p_imm[] = 1\n"
+        "    p_imm_a[] = 1\n"
+        "    ss_m.unsafe_ptr()[] = 1\n"
+        "    s.unsafe_ptr()[] = 1\n"
+        "    sp_m[0] = 1\n"
+        "    sp_mut_a.unsafe_ptr()[] = 1\n"
+    )
+    var d_pa = _check_depth_snippet(ctx, "/ws/r4_ptr_assign.mojo", ptr_assign_src)
+    assert_equal(_count_errors(d_pa), 8, _dump_diags(d_pa))
+    assert_equal(_count_diag_code(d_pa, String("E_NOT_MUTABLE")), 8, _dump_diags(d_pa))
+
+    # 5. `MutSpan[Int, MyImmAlias]` not forced mutable + cyclic origin aliases rejected (no hang).
+    var cyc_lib_src = String(
+        "comptime OA = OB\n"
+        "comptime OB = OA\n"
+    )
+    _ = ctx.open_overlay("/ws/lib_cyc_r4.mojo", cyc_lib_src)
+    var mutspan_cyc_src = String(
+        "from lib_cyc_r4 import OA\n"
+        "comptime MyImmAlias = ImmStaticOrigin\n"
+        "comptime LocalOA = LocalOB\n"
+        "comptime LocalOB = LocalOA\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_ms_cyc(\n"
+        "    ms_imm: MutSpan[Int, MyImmAlias],\n"
+        "    p_loc: Pointer[Int, LocalOA],\n"
+        "    s_loc: Span[Int, LocalOA],\n"
+        "    p_imp: Pointer[Int, OA],\n"
+        "    s_imp: Span[Int, OA],\n"
+        "):\n"
+        "    take_mut(ms_imm.unsafe_ptr()[])\n"
+        "    ms_imm[0] = 1\n"
+        "    take_mut(p_loc[])\n"
+        "    take_mut(s_loc[0])\n"
+        "    take_mut(p_imp[])\n"
+        "    take_mut(s_imp[0])\n"
+    )
+    var d_mc = _check_depth_snippet(ctx, "/ws/r4_mutspan_cyc.mojo", mutspan_cyc_src)
+    assert_equal(_count_errors(d_mc), 6, _dump_diags(d_mc))
+    assert_equal(_count_diag_code(d_mc, String("E_NOT_MUTABLE")), 1, _dump_diags(d_mc))
+    assert_equal(_count_diag_code(d_mc, String("E_NO_MATCHING_CALL")), 5, _dump_diags(d_mc))
+
+    # 6. 20-hop origin & fn alias chains (rejected at hops 16 and 20).
+    var hops20_src = String(
+        "comptime O0 = ImmStaticOrigin\n"
+        "comptime O1 = O0\n"
+        "comptime O2 = O1\n"
+        "comptime O3 = O2\n"
+        "comptime O4 = O3\n"
+        "comptime O5 = O4\n"
+        "comptime O6 = O5\n"
+        "comptime O7 = O6\n"
+        "comptime O8 = O7\n"
+        "comptime O9 = O8\n"
+        "comptime O10 = O9\n"
+        "comptime O11 = O10\n"
+        "comptime O12 = O11\n"
+        "comptime O13 = O12\n"
+        "comptime O14 = O13\n"
+        "comptime O15 = O14\n"
+        "comptime O16 = O15\n"
+        "comptime O17 = O16\n"
+        "comptime O18 = O17\n"
+        "comptime O19 = O18\n"
+        "comptime O20 = O19\n"
+        "def gi(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime F0 = gi\n"
+        "comptime F1 = F0\n"
+        "comptime F2 = F1\n"
+        "comptime F3 = F2\n"
+        "comptime F4 = F3\n"
+        "comptime F5 = F4\n"
+        "comptime F6 = F5\n"
+        "comptime F7 = F6\n"
+        "comptime F8 = F7\n"
+        "comptime F9 = F8\n"
+        "comptime F10 = F9\n"
+        "comptime F11 = F10\n"
+        "comptime F12 = F11\n"
+        "comptime F13 = F12\n"
+        "comptime F14 = F13\n"
+        "comptime F15 = F14\n"
+        "comptime F16 = F15\n"
+        "comptime F17 = F16\n"
+        "comptime F18 = F17\n"
+        "comptime F19 = F18\n"
+        "comptime F20 = F19\n"
+    )
+    _ = ctx.open_overlay("/ws/lib_20_r4.mojo", hops20_src)
+    var use20_src = String(
+        "from lib_20_r4 import O16, O20, F16, F20\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_20(\n"
+        "    p16: Pointer[Int, O16],\n"
+        "    p20: Pointer[Int, O20],\n"
+        "    s16: Span[Int, O16],\n"
+        "    s20: Span[Int, O20],\n"
+        "    pi: Pointer[Int, ImmStaticOrigin],\n"
+        "):\n"
+        "    take_mut(p16[])\n"
+        "    take_mut(p20[])\n"
+        "    take_mut(s16[0])\n"
+        "    take_mut(s20[0])\n"
+        "    F16(pi) = 1\n"
+        "    F20(pi) = 1\n"
+        "    take_mut(F16(pi))\n"
+        "    take_mut(F20(pi))\n"
+    )
+    var d_20 = _check_depth_snippet(ctx, "/ws/r4_use_20.mojo", use20_src)
+    assert_equal(_count_errors(d_20), 8, _dump_diags(d_20))
+    assert_equal(_count_diag_code(d_20, String("E_NOT_MUTABLE")), 2, _dump_diags(d_20))
+    assert_equal(_count_diag_code(d_20, String("E_NO_MATCHING_CALL")), 6, _dump_diags(d_20))
+
+    # 7. `===`, `!==`, `<==`, `>==` rejected in fn-type kwarg param args (`1 == 2` remains valid).
+    var kw_eq3_src = String(
+        "def g[T: Bool](x: Int) -> Int:\n"
+        "    return x\n"
+        "def call_it[f: def(Int) -> Int]():\n"
+        "    _ = f(1)\n"
+        "def bad():\n"
+        "    call_it[g[T=1===2]]()\n"
+        "    call_it[g[T=1!==2]]()\n"
+        "    call_it[g[T=1<==2]]()\n"
+        "    call_it[g[T=1>==2]]()\n"
+        "    call_it[g[T=1 == 2]]()\n"
+    )
+    var d_eq3 = _check_depth_snippet(ctx, "/ws/r4_kw_eq3.mojo", kw_eq3_src)
+    assert_equal(_count_diag_code(d_eq3, String("E_UNEXPECTED_ARG")), 4, _dump_diags(d_eq3))
+    assert_equal(_count_errors(d_eq3), 4, _dump_diags(d_eq3))
+
+    # 8. Stale shifted `root_child_idx` must NOT replay `BadS` diagnostics onto `GoodS`.
+    var shift_v1 = String(
+        "trait MustHave:\n"
+        "    def req(self) -> Int: ...\n"
+        "struct BadS(MustHave):\n"
+        "    var x: Int\n"
+    )
+    var shift_v2 = String(
+        "trait MustHave:\n"
+        "    def req(self) -> Int: ...\n"
+        "struct GoodS:\n"
+        "    var y: Int\n"
+    )
+    var sh_fid = ctx.open_overlay("/ws/r4_shift.mojo", shift_v1)
+    var sh_t1 = parse_source(shift_v1, PARSE_FULL)
+    var sh_li1 = FileLineIndex(shift_v1)
+    var sh_sig = SigMemoCache()
+    var sh_opts = CheckBodyOptions()
+    sh_opts.file_path = String("/ws/r4_shift.mojo")
+    var sh_tables = prepare_file_sema_tables(
+        ctx,
+        sh_fid,
+        sh_t1,
+        sh_li1,
+        CancelToken.none(),
+        sh_opts,
+        sh_sig,
+    )
+    _ = ctx.open_overlay("/ws/r4_shift.mojo", shift_v2)
+    var sh_t2 = parse_source(shift_v2, PARSE_FULL)
+    var sh_li2 = FileLineIndex(shift_v2)
+    var sh_res = check_file_bodies_with_tables(
+        ctx, sh_tables, sh_sig, sh_t2, sh_li2, CancelToken.none(), sh_opts
+    )
+    assert_true(
+        not _has_diag_substr(sh_res[1], "BadS"),
+        String(t"stale BadS diagnostic replayed onto GoodS: {_dump_diags(sh_res[1])}"),
+    )
+    assert_equal(_count_errors(sh_res[1]), 0, _dump_diags(sh_res[1]))
+
+
+def test_wave3_r5_fixes() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots.copy(),
+    )
+
+    # 1. Explicit `mut=False` / 5-arg `False` must NOT be overridden by `MutAnyOrigin`.
+    var mf_src = String(
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_mf(\n"
+        "    sp1: Span[mut=False, Int, MutAnyOrigin],\n"
+        "    p1: Pointer[mut=False, Int, MutAnyOrigin],\n"
+        "    sp2: Span[origin=MutAnyOrigin, T=Int, mut=False],\n"
+        "    p2: Pointer[False, __mlir_origin, Int, MutAnyOrigin, AddressSpace.GENERIC],\n"
+        "):\n"
+        "    take_mut(sp1[0])\n"
+        "    sp1[0] = 1\n"
+        "    take_mut(p1[])\n"
+        "    p1[] = 1\n"
+        "    take_mut(sp2[0])\n"
+        "    sp2[0] = 1\n"
+        "    take_mut(p2[])\n"
+        "    p2[] = 1\n"
+    )
+    var d_mf = _check_depth_snippet(ctx, "/ws/r5_mf.mojo", mf_src)
+    assert_equal(_count_errors(d_mf), 8, _dump_diags(d_mf))
+    assert_equal(_count_diag_code(d_mf, String("E_NO_MATCHING_CALL")), 4, _dump_diags(d_mf))
+    assert_equal(_count_diag_code(d_mf, String("E_NOT_MUTABLE")), 4, _dump_diags(d_mf))
+
+    # 2. `MutSpan`/`MutPointer` with resolved immutable origin (`ImmStaticOrigin`, `O: ImmOrigin`).
+    var mimm_src = String(
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_ms_imm(ms: MutSpan[Int, ImmStaticOrigin]):\n"
+        "    take_mut(ms[0])\n"
+        "    ms[0] = 1\n"
+        "def test_mp_imm(mp: MutPointer[Int, ImmStaticOrigin]):\n"
+        "    take_mut(mp[])\n"
+        "    mp[] = 1\n"
+        "def test_ms_gen[O: ImmOrigin](ms: MutSpan[Int, O]):\n"
+        "    take_mut(ms[0])\n"
+        "    ms[0] = 1\n"
+    )
+    var d_mimm = _check_depth_snippet(ctx, "/ws/r5_mimm.mojo", mimm_src)
+    assert_equal(_count_errors(d_mimm), 6, _dump_diags(d_mimm))
+    assert_equal(_count_diag_code(d_mimm, String("E_NO_MATCHING_CALL")), 3, _dump_diags(d_mimm))
+    assert_equal(_count_diag_code(d_mimm, String("E_NOT_MUTABLE")), 3, _dump_diags(d_mimm))
+
+    # 3. Valid mutable controls -> 0 errors.
+    var mut_ok_src = String(
+        "struct Box:\n"
+        "    var a: Int\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_ok[O: MutOrigin](\n"
+        "    ms: MutSpan[Int, MutAnyOrigin],\n"
+        "    sp_mut: Span[Int, MutAnyOrigin],\n"
+        "    sp_o: Span[Int, O],\n"
+        "    sp_box: Span[Box, MutAnyOrigin],\n"
+        "    p_mut: Pointer[Int, MutAnyOrigin],\n"
+        "    p_box: Pointer[Box, MutAnyOrigin],\n"
+        "):\n"
+        "    take_mut(ms[0])\n"
+        "    ms[0] = 1\n"
+        "    take_mut(sp_mut[0])\n"
+        "    sp_mut[0] += 1\n"
+        "    take_mut(sp_o[0])\n"
+        "    sp_o[0] = 1\n"
+        "    sp_box[0].a = 1\n"
+        "    p_mut[] += 1\n"
+        "    p_box[].a = 1\n"
+        "    sp_mut.unsafe_ptr()[0] = 1\n"
+    )
+    var d_ok = _check_depth_snippet(ctx, "/ws/r5_mut_ok.mojo", mut_ok_src)
+    assert_equal(_count_errors(d_ok), 0, _dump_diags(d_ok))
+
+    # 4. Immutable handle `+=`, `.a = 1`, `unsafe_ptr()[].a = 1`, `p_imm[0] = 1`, `unsafe_ptr()[0] = 1`.
+    var imm_w_src = String(
+        "struct Box:\n"
+        "    var a: Int\n"
+        "def test_imm_w(\n"
+        "    sp_imm: Span[Int, ImmStaticOrigin],\n"
+        "    p_imm: Pointer[Int, ImmStaticOrigin],\n"
+        "    sp_box: Span[Box, ImmStaticOrigin],\n"
+        "    p_box: Pointer[Box, ImmStaticOrigin],\n"
+        "):\n"
+        "    sp_imm[0] += 1\n"
+        "    p_imm[] += 1\n"
+        "    sp_box[0].a = 1\n"
+        "    p_box[].a = 1\n"
+        "    sp_box.unsafe_ptr()[].a = 1\n"
+        "    p_imm[0] = 1\n"
+        "    sp_imm.unsafe_ptr()[0] = 1\n"
+    )
+    var d_iw = _check_depth_snippet(ctx, "/ws/r5_imm_w.mojo", imm_w_src)
+    assert_equal(_count_errors(d_iw), 7, _dump_diags(d_iw))
+    assert_equal(_count_diag_code(d_iw, String("E_NOT_MUTABLE")), 7, _dump_diags(d_iw))
+
+    # 5. 1-hop self-referential origin aliases (`SelfC = SelfC`, `SelfO = SelfO`) rejected.
+    var self_src = String(
+        "comptime SelfO = SelfO\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_self(\n"
+        "    p_o: Pointer[Int, SelfO],\n"
+        "    sp_o: Span[Int, SelfO],\n"
+        "):\n"
+        "    comptime SelfC = SelfC\n"
+        "    var p_c: Pointer[Int, SelfC] = p_o\n"
+        "    var sp_c: Span[Int, SelfC] = sp_o\n"
+        "    var ms_c: MutSpan[Int, SelfC] = sp_o\n"
+        "    _ = p_c\n"
+        "    p_o[] = 1\n"
+        "    take_mut(p_o[])\n"
+        "    sp_o[0] = 1\n"
+        "    take_mut(sp_o[0])\n"
+        "    p_c[] = 1\n"
+        "    take_mut(p_c[])\n"
+        "    sp_c[0] = 1\n"
+        "    take_mut(sp_c[0])\n"
+        "    ms_c[0] = 1\n"
+        "    take_mut(ms_c[0])\n"
+    )
+    var d_self = _check_depth_snippet(ctx, "/ws/r5_self.mojo", self_src)
+    assert_equal(_count_errors(d_self), 10, _dump_diags(d_self))
+    assert_equal(_count_diag_code(d_self, String("E_NOT_MUTABLE")), 5, _dump_diags(d_self))
+    assert_equal(_count_diag_code(d_self, String("E_NO_MATCHING_CALL")), 5, _dump_diags(d_self))
+
+    # 6. 255/256/260-hop fn & origin alias chains (same-file + cross-file `from` and qualified).
+    var lib260 = String(
+        "def get_imm(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime FI_0 = get_imm\n"
+        "comptime OI_0 = ImmStaticOrigin\n"
+        "comptime OM_0 = MutAnyOrigin\n"
+    )
+    for hi in range(1, 261):
+        lib260 += String(t"comptime FI_{hi} = FI_{hi - 1}\n")
+        lib260 += String(t"comptime OI_{hi} = OI_{hi - 1}\n")
+        lib260 += String(t"comptime OM_{hi} = OM_{hi - 1}\n")
+    _ = ctx.open_overlay("/ws/lib_260_r5.mojo", lib260)
+
+    var use260_src = String(
+        "from lib_260_r5 import FI_255, FI_256, FI_260, OI_254, OI_255, OI_256, OI_260, OM_255, OM_256, OM_260\n"
+        "import lib_260_r5\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_260(\n"
+        "    r: Pointer[Int, ImmStaticOrigin],\n"
+        "    sm255: Span[Int, OM_255],\n"
+        "    sm256: Span[Int, OM_256],\n"
+        "    sm260: Span[Int, OM_260],\n"
+        "    si254: Span[Int, OI_254],\n"
+        "    si255: Span[Int, OI_255],\n"
+        "    si256: Span[Int, OI_256],\n"
+        "    si260: Span[Int, OI_260],\n"
+        "):\n"
+        "    sm255[0] = 1\n"
+        "    sm256[0] = 1\n"
+        "    sm260[0] = 1\n"
+        "    take_mut(sm255[0])\n"
+        "    take_mut(sm256[0])\n"
+        "    take_mut(sm260[0])\n"
+        "    si254[0] = 1\n"
+        "    si255[0] = 1\n"
+        "    si256[0] = 1\n"
+        "    si260[0] = 1\n"
+        "    take_mut(si254[0])\n"
+        "    take_mut(si255[0])\n"
+        "    take_mut(si256[0])\n"
+        "    take_mut(si260[0])\n"
+        "    FI_255(r) = 1\n"
+        "    FI_256(r) = 1\n"
+        "    FI_260(r) = 1\n"
+        "    take_mut(FI_255(r))\n"
+        "    take_mut(FI_256(r))\n"
+        "    take_mut(FI_260(r))\n"
+        "    lib_260_r5.FI_255(r) = 1\n"
+        "    lib_260_r5.FI_256(r) = 1\n"
+        "    lib_260_r5.FI_260(r) = 1\n"
+        "    take_mut(lib_260_r5.FI_255(r))\n"
+        "    take_mut(lib_260_r5.FI_256(r))\n"
+        "    take_mut(lib_260_r5.FI_260(r))\n"
+    )
+    var d_260 = _check_depth_snippet(ctx, "/ws/r5_use_260.mojo", use260_src)
+    assert_equal(_count_errors(d_260), 20, _dump_diags(d_260))
+    assert_equal(_count_diag_code(d_260, String("E_NOT_MUTABLE")), 10, _dump_diags(d_260))
+    assert_equal(_count_diag_code(d_260, String("E_NO_MATCHING_CALL")), 10, _dump_diags(d_260))
+
+    var same260 = lib260 + String(
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_same(\n"
+        "    r: Pointer[Int, ImmStaticOrigin],\n"
+        "    sm255: Span[Int, OM_255],\n"
+        "    sm256: Span[Int, OM_256],\n"
+        "    sm260: Span[Int, OM_260],\n"
+        "    si254: Span[Int, OI_254],\n"
+        "    si255: Span[Int, OI_255],\n"
+        "    si256: Span[Int, OI_256],\n"
+        "    si260: Span[Int, OI_260],\n"
+        "):\n"
+        "    sm255[0] = 1\n"
+        "    sm256[0] = 1\n"
+        "    sm260[0] = 1\n"
+        "    take_mut(sm255[0])\n"
+        "    take_mut(sm256[0])\n"
+        "    take_mut(sm260[0])\n"
+        "    si254[0] = 1\n"
+        "    si255[0] = 1\n"
+        "    si256[0] = 1\n"
+        "    si260[0] = 1\n"
+        "    take_mut(si254[0])\n"
+        "    take_mut(si255[0])\n"
+        "    take_mut(si256[0])\n"
+        "    take_mut(si260[0])\n"
+        "    FI_255(r) = 1\n"
+        "    FI_256(r) = 1\n"
+        "    FI_260(r) = 1\n"
+        "    take_mut(FI_255(r))\n"
+        "    take_mut(FI_256(r))\n"
+        "    take_mut(FI_260(r))\n"
+    )
+    var d_s260 = _check_depth_snippet(ctx, "/ws/r5_same_260.mojo", same260)
+    assert_equal(_count_errors(d_s260), 14, _dump_diags(d_s260))
+    assert_equal(_count_diag_code(d_s260, String("E_NOT_MUTABLE")), 7, _dump_diags(d_s260))
+    assert_equal(_count_diag_code(d_s260, String("E_NO_MATCHING_CALL")), 7, _dump_diags(d_s260))
+
+    # 7. `g[T=1<<=2]`, `g[T=1>>=2]`, and nested `g[T=(1<<=2)]` rejected (`1<<2==4` valid).
+    var kw_sh_src = String(
+        "def g[T: Bool](x: Int) -> Int:\n"
+        "    return x\n"
+        "def call_it[f: def(Int) -> Int]():\n"
+        "    _ = f(1)\n"
+        "def bad():\n"
+        "    call_it[g[T=1<<=2]]()\n"
+        "    call_it[g[T=1>>=2]]()\n"
+        "    call_it[g[T=(1<<=2)]]()\n"
+        "    call_it[g[T=(1<<2==4)]]()\n"
+        "    call_it[g[T=1 << 2 == 4]]()\n"
+    )
+    var d_sh = _check_depth_snippet(ctx, "/ws/r5_kw_sh.mojo", kw_sh_src)
+    assert_equal(_count_diag_code(d_sh, String("E_UNEXPECTED_ARG")), 3, _dump_diags(d_sh))
+    assert_equal(_count_errors(d_sh), 3, _dump_diags(d_sh))
+
+    # 8. Nested reversed `extract_embedded_origins_from_type` & mixed 5-arg `parse_ptr_or_span_type_args`.
+    var otbl = OriginTable()
+    var n_origs = Dict[String, OriginRef]()
+    var n_mut = Dict[String, Bool]()
+    var emb_res = extract_embedded_origins_from_type(
+        String("Pointer[origin=ImmStaticOrigin, T=Pointer[Int, MutAnyOrigin]]"),
+        otbl,
+        n_origs,
+        n_mut,
+        List[ParamSig](),
+    )
+    assert_true(emb_res.is_known(), "nested reversed extract should succeed")
+    ref embs = emb_res.value.value()
+    assert_equal(len(embs), 2, "expected 2 embedded origins")
+    assert_false(embs[0].is_mut, "outer ImmStaticOrigin should be immutable")
+    assert_true(embs[1].is_mut, "inner MutAnyOrigin should be mutable")
+
+    var a5kw = List[String]()
+    a5kw.append(String("True"))
+    a5kw.append(String("mlir_orig"))
+    a5kw.append(String("UInt8"))
+    a5kw.append(String("ImmStaticOrigin"))
+    a5kw.append(String("address_space=0"))
+    var p5kw = parse_ptr_or_span_type_args(String("Pointer"), a5kw)
+    assert_equal(p5kw[0], String("UInt8"))
+    assert_equal(p5kw[1], String("ImmStaticOrigin"))
+    assert_equal(p5kw[2], 1)
+
+    # 9. Same-name `decl_kind` change (`struct BadS(MustHave)` -> `union BadS`) must not replay stale D4b.
+    var dk_v1 = String(
+        "trait MustHave:\n"
+        "    def req(self) -> Int: ...\n"
+        "struct BadS(MustHave):\n"
+        "    var x: Int\n"
+    )
+    var dk_v2 = String(
+        "trait MustHave:\n"
+        "    def req(self) -> Int: ...\n"
+        "union BadS:\n"
+        "    case A(Int)\n"
+    )
+    var dk_fid = ctx.open_overlay("/ws/r5_dk.mojo", dk_v1)
+    var dk_t1 = parse_source(dk_v1, PARSE_FULL)
+    var dk_li1 = FileLineIndex(dk_v1)
+    var dk_sig = SigMemoCache()
+    var dk_opts = CheckBodyOptions()
+    dk_opts.file_path = String("/ws/r5_dk.mojo")
+    var dk_tables = prepare_file_sema_tables(
+        ctx, dk_fid, dk_t1, dk_li1, CancelToken.none(), dk_opts, dk_sig
+    )
+    var dk_res1 = check_file_bodies_with_tables(
+        ctx, dk_tables, dk_sig, dk_t1, dk_li1, CancelToken.none(), dk_opts
+    )
+    assert_equal(
+        _count_diag_code(dk_res1[1], String("E_TRAIT_CONFORMANCE")),
+        1,
+        _dump_diags(dk_res1[1]),
+    )
+    _ = ctx.open_overlay("/ws/r5_dk.mojo", dk_v2)
+    var dk_t2 = parse_source(dk_v2, PARSE_FULL)
+    var dk_li2 = FileLineIndex(dk_v2)
+    var dk_res = check_file_bodies_with_tables(
+        ctx, dk_tables, dk_sig, dk_t2, dk_li2, CancelToken.none(), dk_opts
+    )
+    assert_equal(
+        _count_diag_code(dk_res[1], String("E_TRAIT_CONFORMANCE")),
+        0,
+        _dump_diags(dk_res[1]),
+    )
+    assert_equal(_count_errors(dk_res[1]), 0, _dump_diags(dk_res[1]))
+
+    # 10. `mut=True` / 5-arg `True` with imm origin alias or cycle must NOT drop `ptr_origin_mut_hint == 0`.
+    var mt_alias_src = String(
+        "comptime MyImm = ImmStaticOrigin\n"
+        "comptime MyMut = MutAnyOrigin\n"
+        "comptime CycO = CycO\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_mt_alias(\n"
+        "    sp_i: Span[mut=True, Int, MyImm],\n"
+        "    p_i: Pointer[mut=True, Int, MyImm],\n"
+        "    p5_i: Pointer[True, __mlir_origin, Int, MyImm, AddressSpace.GENERIC],\n"
+        "    sp_c: Span[mut=True, Int, CycO],\n"
+        "    p_c: Pointer[mut=True, Int, CycO],\n"
+        "    sp_ok: Span[mut=True, Int, MyMut],\n"
+        "    p_ok: Pointer[mut=True, Int, MyMut],\n"
+        "):\n"
+        "    sp_i[0] = 1\n"
+        "    take_mut(sp_i[0])\n"
+        "    p_i[] = 1\n"
+        "    take_mut(p_i[])\n"
+        "    p5_i[] = 1\n"
+        "    take_mut(p5_i[])\n"
+        "    sp_c[0] = 1\n"
+        "    take_mut(sp_c[0])\n"
+        "    p_c[] = 1\n"
+        "    take_mut(p_c[])\n"
+        "    sp_ok[0] = 1\n"
+        "    take_mut(sp_ok[0])\n"
+        "    p_ok[] = 1\n"
+        "    take_mut(p_ok[])\n"
+    )
+    var d_mta = _check_depth_snippet(ctx, "/ws/r6_mt_alias.mojo", mt_alias_src)
+    assert_equal(_count_errors(d_mta), 10, _dump_diags(d_mta))
+    assert_equal(_count_diag_code(d_mta, String("E_NOT_MUTABLE")), 5, _dump_diags(d_mta))
+    assert_equal(_count_diag_code(d_mta, String("E_NO_MATCHING_CALL")), 5, _dump_diags(d_mta))
+
+    # 11. Body-local `comptime` alias must NOT hijack param-signature origins, while body-local `var` annotations still resolve local aliases.
+    _ = ctx.open_overlay(
+        "/ws/r6_imm_lib.mojo",
+        String("comptime ImmLib = ImmStaticOrigin\n"),
+    )
+    var sh_src = String(
+        "from r6_imm_lib import ImmLib\n"
+        "comptime ModImm = ImmStaticOrigin\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_shadow(\n"
+        "    sp: Span[Int, ImmLib],\n"
+        "    p: Pointer[Int, ImmLib],\n"
+        "    ms: MutSpan[Int, ImmLib],\n"
+        "    mp: MutPointer[Int, ImmLib],\n"
+        "    sp_mod: Span[Int, ModImm],\n"
+        "    src_mut: Span[Int, MutAnyOrigin],\n"
+        "):\n"
+        "    comptime ImmLib = MutAnyOrigin\n"
+        "    comptime ModImm = MutAnyOrigin\n"
+        "    comptime LocalMut = MutAnyOrigin\n"
+        "    var sp_loc: Span[Int, LocalMut] = src_mut\n"
+        "    sp_loc[0] = 1\n"
+        "    take_mut(sp_loc[0])\n"
+        "    var sp_copy = sp\n"
+        "    sp[0] = 1\n"
+        "    take_mut(sp[0])\n"
+        "    sp_copy[0] = 1\n"
+        "    p[] = 1\n"
+        "    ms[0] = 1\n"
+        "    mp[] = 1\n"
+        "    sp_mod[0] = 1\n"
+    )
+    var d_sh_loc = _check_depth_snippet(ctx, "/ws/r6_shadow_param.mojo", sh_src)
+    assert_equal(_count_errors(d_sh_loc), 7, _dump_diags(d_sh_loc))
+    assert_equal(_count_diag_code(d_sh_loc, String("E_NOT_MUTABLE")), 6, _dump_diags(d_sh_loc))
+    assert_equal(_count_diag_code(d_sh_loc, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_sh_loc))
+
+    # 12. Imported 1-hop self-referential origin alias (`ModSelf = ModSelf`, `A1 = ModSelf`, `r6_mod_self.ModSelf`).
+    _ = ctx.open_overlay(
+        "/ws/r6_mod_self.mojo",
+        String("comptime ModSelf = ModSelf\ncomptime A1 = ModSelf\n"),
+    )
+    var mod_self_src = String(
+        "from r6_mod_self import ModSelf, A1\n"
+        "import r6_mod_self\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_ms(\n"
+        "    p_s: Pointer[Int, ModSelf],\n"
+        "    ms_s: MutSpan[Int, ModSelf],\n"
+        "    p_a1: Pointer[Int, A1],\n"
+        "    p_q: Pointer[Int, r6_mod_self.ModSelf],\n"
+        "):\n"
+        "    p_s[] = 1\n"
+        "    take_mut(p_s[])\n"
+        "    ms_s[0] = 1\n"
+        "    take_mut(ms_s[0])\n"
+        "    p_a1[] = 1\n"
+        "    take_mut(p_a1[])\n"
+        "    p_q[] = 1\n"
+        "    take_mut(p_q[])\n"
+    )
+    var d_ms = _check_depth_snippet(ctx, "/ws/r6_use_mod_self.mojo", mod_self_src)
+    assert_equal(_count_errors(d_ms), 8, _dump_diags(d_ms))
+    assert_equal(_count_diag_code(d_ms, String("E_NOT_MUTABLE")), 4, _dump_diags(d_ms))
+    assert_equal(_count_diag_code(d_ms, String("E_NO_MATCHING_CALL")), 4, _dump_diags(d_ms))
+
+    # 13. 3-file qualified alias inside foreign owner (`mid.mojo`: `leaf.LEAF_*`).
+    _ = ctx.open_overlay(
+        "/ws/r6_leaf.mojo",
+        String(
+            "def get_imm(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+            "    return pi[]\n"
+            "def get_mut(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+            "    return pm[]\n"
+            "comptime LEAF_OI1 = ImmStaticOrigin\n"
+            "comptime LEAF_OM1 = MutAnyOrigin\n"
+            "comptime LEAF_FI1 = get_imm\n"
+            "comptime LEAF_FM1 = get_mut\n"
+        ),
+    )
+    _ = ctx.open_overlay(
+        "/ws/r6_mid.mojo",
+        String(
+            "import r6_leaf\n"
+            "comptime MID_Q_OI = r6_leaf.LEAF_OI1\n"
+            "comptime MID_Q_OM = r6_leaf.LEAF_OM1\n"
+            "comptime MID_Q_FI = r6_leaf.LEAF_FI1\n"
+            "comptime MID_Q_FM = r6_leaf.LEAF_FM1\n"
+        ),
+    )
+    var use3_src = String(
+        "from r6_mid import MID_Q_OI, MID_Q_OM, MID_Q_FI, MID_Q_FM\n"
+        "import r6_mid\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_3f(\n"
+        "    ri: Pointer[Int, ImmStaticOrigin],\n"
+        "    rm: Pointer[Int, MutAnyOrigin],\n"
+        "    s_q_oi: Span[Int, MID_Q_OI],\n"
+        "    p_q_oi: Pointer[Int, MID_Q_OI],\n"
+        "    s_q_om: Span[Int, MID_Q_OM],\n"
+        "    s_qm_oi: Span[Int, r6_mid.MID_Q_OI],\n"
+        "):\n"
+        "    s_q_oi[0] = 1\n"
+        "    p_q_oi[] = 1\n"
+        "    take_mut(p_q_oi[])\n"
+        "    s_qm_oi[0] = 1\n"
+        "    MID_Q_FI(ri) = 1\n"
+        "    take_mut(MID_Q_FI(ri))\n"
+        "    r6_mid.MID_Q_FI(ri) = 1\n"
+        "    s_q_om[0] = 1\n"
+        "    take_mut(s_q_om[0])\n"
+        "    MID_Q_FM(rm) = 1\n"
+        "    take_mut(r6_mid.MID_Q_FM(rm))\n"
+    )
+    var d_3f = _check_depth_snippet(ctx, "/ws/r6_use3.mojo", use3_src)
+    assert_equal(_count_errors(d_3f), 7, _dump_diags(d_3f))
+    assert_equal(_count_diag_code(d_3f, String("E_NOT_MUTABLE")), 5, _dump_diags(d_3f))
+    assert_equal(_count_diag_code(d_3f, String("E_NO_MATCHING_CALL")), 2, _dump_diags(d_3f))
+
+    # 14. 5th field-return site in `_check_attr_on_type` (aliased local struct `ImpToLocal`).
+    _ = ctx.open_overlay(
+        "/ws/r6_local_box_lib.mojo",
+        String("comptime ImpToLocal = LocalBox\n"),
+    )
+    var lbox_src = String(
+        "from r6_local_box_lib import ImpToLocal\n"
+        "struct LocalBox:\n"
+        "    var a: Int\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_lbox(\n"
+        "    sp: Span[ImpToLocal, ImmStaticOrigin],\n"
+        "    p: Pointer[ImpToLocal, ImmStaticOrigin],\n"
+        "    ms: MutSpan[ImpToLocal, MutAnyOrigin],\n"
+        "):\n"
+        "    sp[0].a = 1\n"
+        "    sp[0].a += 1\n"
+        "    take_mut(sp[0].a)\n"
+        "    p[].a = 1\n"
+        "    ms[0].a = 1\n"
+        "    ms[0].a += 1\n"
+        "    take_mut(ms[0].a)\n"
+    )
+    var d_lb = _check_depth_snippet(ctx, "/ws/r6_lbox.mojo", lbox_src)
+    assert_equal(_count_errors(d_lb), 4, _dump_diags(d_lb))
+    assert_equal(_count_diag_code(d_lb, String("E_NOT_MUTABLE")), 3, _dump_diags(d_lb))
+    assert_equal(_count_diag_code(d_lb, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_lb))
+
+    # 15. Deep fn alias chains (N=1000 `from`-import, N=1250 same-file): no SIGSEGV, exact error counts.
+    var lib1250 = String(
+        "def get_imm(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime FI_0 = get_imm\n"
+    )
+    for hi in range(1, 1251):
+        lib1250 += String(t"comptime FI_{hi} = FI_{hi - 1}\n")
+    _ = ctx.open_overlay("/ws/r6_lib_1250.mojo", lib1250)
+    var use1000_src = String(
+        "from r6_lib_1250 import FI_1000\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_1000(ri: Pointer[Int, ImmStaticOrigin]):\n"
+        "    _ = FI_1000\n"
+        "    FI_1000(ri) = 1\n"
+        "    take_mut(FI_1000(ri))\n"
+    )
+    var d_1000 = _check_depth_snippet(ctx, "/ws/r6_use_1000.mojo", use1000_src)
+    assert_equal(_count_errors(d_1000), 2, _dump_diags(d_1000))
+    assert_equal(_count_diag_code(d_1000, String("E_NOT_MUTABLE")), 1, _dump_diags(d_1000))
+    assert_equal(_count_diag_code(d_1000, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_1000))
+
+    var same1250_src = lib1250 + String(
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_same_1250(ri: Pointer[Int, ImmStaticOrigin]):\n"
+        "    _ = FI_1250\n"
+        "    FI_1250(ri) = 1\n"
+        "    take_mut(FI_1250(ri))\n"
+    )
+    var d_s1250 = _check_depth_snippet(ctx, "/ws/r6_same_1250.mojo", same1250_src)
+    assert_equal(_count_errors(d_s1250), 2, _dump_diags(d_s1250))
+    assert_equal(_count_diag_code(d_s1250, String("E_NOT_MUTABLE")), 1, _dump_diags(d_s1250))
+    assert_equal(_count_diag_code(d_s1250, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_s1250))
+
+    # 16. R7: LocalImm `.unsafe_ptr()` / `LocalImm2` / unannotated ctor + `LocalMut` positive control.
+    var loc_imm_src = String(
+        "struct BoxA:\n"
+        "    var a: Int\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def test_loc_imm(\n"
+        "    src_imm: Span[Int, ImmStaticOrigin],\n"
+        "    src_box: Span[BoxA, ImmStaticOrigin],\n"
+        "    src_mut: Span[Int, MutAnyOrigin],\n"
+        "    src_box_mut: Span[BoxA, MutAnyOrigin],\n"
+        "):\n"
+        "    comptime LocalImm = ImmStaticOrigin\n"
+        "    comptime LocalImm2 = LocalImm\n"
+        "    comptime LocalMut = MutAnyOrigin\n"
+        "    var sp_loc: Span[Int, LocalImm] = src_imm\n"
+        "    sp_loc.unsafe_ptr()[0] = 1\n"
+        "    var p_loc = sp_loc.unsafe_ptr()\n"
+        "    p_loc[0] = 1\n"
+        "    sp_loc.unsafe_ptr()[] = 1\n"
+        "    var sb_loc: Span[BoxA, LocalImm] = src_box\n"
+        "    sb_loc.unsafe_ptr()[].a = 1\n"
+        "    var sp2: Span[Int, LocalImm2] = src_imm\n"
+        "    sp2.unsafe_ptr()[0] = 1\n"
+        "    var sp_ctor = Span[Int, LocalImm](src_imm)\n"
+        "    sp_ctor[0] = 1\n"
+        "    var p_loc_ann: Pointer[Int, _] = sp_loc.unsafe_ptr()\n"
+        "    p_loc_ann[] = 1\n"
+        "    var s2_ann: Span[Int, _] = Span[Int, LocalImm](src_imm)\n"
+        "    s2_ann[0] = 1\n"
+        "    var sp_ok: Span[Int, LocalMut] = src_mut\n"
+        "    sp_ok.unsafe_ptr()[0] = 1\n"
+        "    var p_ok = sp_ok.unsafe_ptr()\n"
+        "    p_ok[] = 1\n"
+        "    var p_ok_ann: Pointer[Int, _] = sp_ok.unsafe_ptr()\n"
+        "    p_ok_ann[] = 1\n"
+        "    take_mut(sp_ok[0])\n"
+        "    var sp_ok_ctor = Span[Int, LocalMut](src_mut)\n"
+        "    sp_ok_ctor[0] = 1\n"
+        "    var sb_ok: Span[BoxA, LocalMut] = src_box_mut\n"
+        "    sb_ok.unsafe_ptr()[].a = 1\n"
+    )
+    var d_li = _check_depth_snippet(ctx, "/ws/r7_loc_imm.mojo", loc_imm_src)
+    assert_equal(_count_errors(d_li), 8, _dump_diags(d_li))
+    assert_equal(_count_diag_code(d_li, String("E_NOT_MUTABLE")), 8, _dump_diags(d_li))
+
+    # 17. R7: Enclosing-fn aliases visible in nested `def inner(...)` param signatures.
+    _ = ctx.open_overlay(
+        "/ws/r7_orig_lib.mojo",
+        String("comptime ImmLib = ImmStaticOrigin\ncomptime MutLib = MutAnyOrigin\n"),
+    )
+    var ne0_src = String(
+        "from r7_orig_lib import ImmLib\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def outer():\n"
+        "    comptime ImmLib = MutAnyOrigin\n"
+        "    def inner(sp_now_mut: Span[Int, ImmLib], ms_now_mut: MutSpan[Int, ImmLib]):\n"
+        "        sp_now_mut[0] = 1\n"
+        "        take_mut(sp_now_mut[0])\n"
+        "        ms_now_mut[0] = 1\n"
+        "        take_mut(ms_now_mut[0])\n"
+    )
+    var d_ne0 = _check_depth_snippet(ctx, "/ws/r7_ne0.mojo", ne0_src)
+    assert_equal(_count_errors(d_ne0), 0, _dump_diags(d_ne0))
+
+    var nes_src = String(
+        "from r7_orig_lib import MutLib\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def outer():\n"
+        "    comptime MutLib = ImmStaticOrigin\n"
+        "    def inner(sp_now_imm: Span[Int, MutLib]):\n"
+        "        sp_now_imm[0] = 1\n"
+        "        take_mut(sp_now_imm[0])\n"
+    )
+    var d_nes = _check_depth_snippet(ctx, "/ws/r7_nes.mojo", nes_src)
+    assert_equal(_count_errors(d_nes), 2, _dump_diags(d_nes))
+    assert_equal(_count_diag_code(d_nes, String("E_NOT_MUTABLE")), 1, _dump_diags(d_nes))
+    assert_equal(_count_diag_code(d_nes, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_nes))
+
+    var le_src = String(
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def outer():\n"
+        "    comptime LocalImm = ImmStaticOrigin\n"
+        "    comptime LocalMut = MutAnyOrigin\n"
+        "    def inner(si: Span[Int, LocalImm], sm: Span[Int, LocalMut]):\n"
+        "        si[0] = 1\n"
+        "        take_mut(si[0])\n"
+        "        sm[0] = 1\n"
+        "        take_mut(sm[0])\n"
+    )
+    var d_le = _check_depth_snippet(ctx, "/ws/r7_le.mojo", le_src)
+    assert_equal(_count_errors(d_le), 2, _dump_diags(d_le))
+    assert_equal(_count_diag_code(d_le, String("E_NOT_MUTABLE")), 1, _dump_diags(d_le))
+    assert_equal(_count_diag_code(d_le, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_le))
+
+    var lems_src = String(
+        "def outer():\n"
+        "    comptime LocalImm = ImmStaticOrigin\n"
+        "    def inner(ms: MutSpan[Int, LocalImm]):\n"
+        "        ms[0] = 1\n"
+    )
+    var d_lems = _check_depth_snippet(ctx, "/ws/r7_lems.mojo", lems_src)
+    assert_equal(_count_errors(d_lems), 1, _dump_diags(d_lems))
+    assert_equal(_count_diag_code(d_lems, String("E_NOT_MUTABLE")), 1, _dump_diags(d_lems))
+
+    # 18. R7: Pre-declared `var x: Span[Int, ModImm]` before `comptime ModImm = MutAnyOrigin` / `Int`, plus `var ModImm = 1`.
+    var ba_src = String(
+        "from r7_orig_lib import ImmLib\n"
+        "comptime ModImm = ImmStaticOrigin\n"
+        "def f1(sp_mod: Span[Int, ModImm]):\n"
+        "    var x: Span[Int, ModImm] = sp_mod\n"
+        "    comptime ModImm = MutAnyOrigin\n"
+        "    x[0] = 1\n"
+        "    var y = x\n"
+        "    y[0] = 1\n"
+        "def f2(sp_imm: Span[Int, ImmLib]):\n"
+        "    var x: Span[Int, ImmLib] = sp_imm\n"
+        "    comptime ImmLib = MutAnyOrigin\n"
+        "    x[0] = 1\n"
+        "    var y = x\n"
+        "    y[0] = 1\n"
+        "def f3(sp_mod: Span[Int, ModImm]):\n"
+        "    var x: Span[Int, ModImm] = sp_mod\n"
+        "    comptime ModImm = Int\n"
+        "    x[0] = 1\n"
+        "def f4(sp: Span[Int, ModImm]):\n"
+        "    var ModImm = 1\n"
+        "    sp[0] = 1\n"
+    )
+    var d_ba = _check_depth_snippet(ctx, "/ws/r7_ba_mod.mojo", ba_src)
+    assert_equal(_count_errors(d_ba), 6, _dump_diags(d_ba))
+    assert_equal(_count_diag_code(d_ba, String("E_NOT_MUTABLE")), 6, _dump_diags(d_ba))
+
+    # 19. R7: Compound iterative alias chains (N=1200) and diamond DAGs (24 levels).
+    var tern1200 = String("comptime FLAG: Bool = (1 == 1)\ndef get_imm(p: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n    return p[]\ncomptime T_0 = get_imm\n")
+    var tup1200 = String("comptime T_0 = 1\n")
+    var lst1200 = String("comptime T_0 = 1\n")
+    var ari1200 = String("comptime T_0 = 1\n")
+    var una1200 = String("comptime T_0 = 1\n")
+    for ci in range(1, 1201):
+        tern1200 += String(t"comptime T_{ci} = T_{ci - 1} if FLAG else get_imm\n")
+        tup1200 += String(t"comptime T_{ci} = (T_{ci - 1}, 1)\n")
+        lst1200 += String(t"comptime T_{ci} = [T_{ci - 1}]\n")
+        ari1200 += String(t"comptime T_{ci} = T_{ci - 1} + 1\n")
+        una1200 += String(t"comptime T_{ci} = -T_{ci - 1}\n")
+    tern1200 += String("def f():\n    _ = T_1200\n")
+    tup1200 += String("def f():\n    _ = T_1200\n")
+    lst1200 += String("def f():\n    _ = T_1200\n")
+    ari1200 += String("def f():\n    _ = T_1200\n")
+    una1200 += String("def f():\n    _ = T_1200\n")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_tern1200.mojo", tern1200)), 0, "tern1200")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_tup1200.mojo", tup1200)), 0, "tup1200")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_lst1200.mojo", lst1200)), 0, "lst1200")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_ari1200.mojo", ari1200)), 0, "ari1200")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_una1200.mojo", una1200)), 0, "una1200")
+
+    var dm_indet = String("comptime FLAG: Bool = (1 == 1)\ncomptime D_0 = FLAG\n")
+    var dm_unk = String("comptime FLAG: Bool = (1 == 1)\ncomptime D_0 = NO_SUCH\n")
+    for di in range(1, 25):
+        dm_indet += String(t"comptime D_{di} = D_{di - 1} if FLAG else D_{di - 1}\n")
+        dm_unk += String(t"comptime D_{di} = D_{di - 1} if FLAG else D_{di - 1}\n")
+    dm_indet += String("def f():\n    _ = D_24\n")
+    dm_unk += String("def f():\n    _ = D_24\n")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_dm_indet.mojo", dm_indet)), 0, "dm_indet_24")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r7_dm_unk.mojo", dm_unk)), 1, "dm_unk_24")
+
+    var dm_tup_conc = String("comptime D_0 = 1\n")
+    var dm_tup_indet = String("comptime FLAG: Bool = (1 == 1)\ncomptime D_0 = FLAG\n")
+    for di in range(1, 31):
+        dm_tup_conc += String(t"comptime D_{di} = (D_{di - 1}, D_{di - 1})\n")
+        if di <= 24:
+            dm_tup_indet += String(t"comptime D_{di} = (D_{di - 1}, D_{di - 1})\n")
+    var dm_tup_conc_24 = String("comptime D_0 = 1\n")
+    for di in range(1, 25):
+        dm_tup_conc_24 += String(t"comptime D_{di} = (D_{di - 1}, D_{di - 1})\n")
+    dm_tup_conc_24 += String("def f():\n    _ = D_24\n")
+    dm_tup_conc += String("def f():\n    _ = D_30\n")
+    dm_tup_indet += String("def f():\n    _ = D_24\n")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r8_diam_tup_conc_24.mojo", dm_tup_conc_24)), 0, "diam_tup_conc_24")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r8_diam_tup_conc_30.mojo", dm_tup_conc)), 0, "diam_tup_conc_30")
+    assert_equal(_count_errors(_check_depth_snippet(ctx, "/ws/r8_diam_tup_indet_24.mojo", dm_tup_indet)), 0, "diam_tup_indet_24")
+
+    # 20. R7: `HAlias = Holder; MID_HA_OI = HAlias.IMM; MID_HA_FI = HAlias.fi` in 3-file probe.
+    _ = ctx.open_overlay(
+        "/ws/r7_ha_leaf.mojo",
+        String(
+            "struct Holder:\n"
+            "    comptime IMM = ImmStaticOrigin\n"
+            "    comptime MUT = MutAnyOrigin\n"
+            "    @staticmethod\n"
+            "    def fi(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+            "        return pi[]\n"
+            "    @staticmethod\n"
+            "    def fm(pm: Pointer[Int, MutAnyOrigin]) -> ref[MutAnyOrigin] Int:\n"
+            "        return pm[]\n"
+        ),
+    )
+    _ = ctx.open_overlay(
+        "/ws/r7_ha_mid.mojo",
+        String(
+            "from r7_ha_leaf import Holder\n"
+            "comptime HAlias = Holder\n"
+            "comptime MID_HA_OI = HAlias.IMM\n"
+            "comptime MID_HA_OM = HAlias.MUT\n"
+            "comptime MID_HA_FI = HAlias.fi\n"
+            "comptime MID_HA_FM = HAlias.fm\n"
+        ),
+    )
+    var ha_src = String(
+        "from r7_ha_mid import MID_HA_OI, MID_HA_OM, MID_HA_FI, MID_HA_FM\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def f(\n"
+        "    ri: Pointer[Int, ImmStaticOrigin],\n"
+        "    rm: Pointer[Int, MutAnyOrigin],\n"
+        "    si: Span[Int, MID_HA_OI],\n"
+        "    sm: Span[Int, MID_HA_OM],\n"
+        "):\n"
+        "    comptime Holder = MutAnyOrigin\n"
+        "    comptime r7_ha_leaf = MutAnyOrigin\n"
+        "    si[0] = 1\n"
+        "    take_mut(si[0])\n"
+        "    MID_HA_FI(ri) = 1\n"
+        "    take_mut(MID_HA_FI(ri))\n"
+        "    sm[0] = 1\n"
+        "    take_mut(sm[0])\n"
+        "    MID_HA_FM(rm) = 1\n"
+        "    take_mut(MID_HA_FM(rm))\n"
+    )
+    var d_ha = _check_depth_snippet(ctx, "/ws/r7_ha_use.mojo", ha_src)
+    assert_equal(_count_errors(d_ha), 4, _dump_diags(d_ha))
+    assert_equal(_count_diag_code(d_ha, String("E_NOT_MUTABLE")), 2, _dump_diags(d_ha))
+    assert_equal(_count_diag_code(d_ha, String("E_NO_MATCHING_CALL")), 2, _dump_diags(d_ha))
+
+    # 21. R7: Parameterized 1-hop self-cycle `P_SELF[T: AnyType] = P_SELF[T]` & const-ternary `FI_10`.
+    _ = ctx.open_overlay("/ws/r7_plib.mojo", String("comptime P_SELF[T: AnyType] = P_SELF[T]\n"))
+    var ps_src = String(
+        "from r7_plib import P_SELF\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def f(s3: Span[Int, P_SELF[Int]]):\n"
+        "    s3[0] = 1\n"
+        "    take_mut(s3[0])\n"
+    )
+    var d_ps = _check_depth_snippet(ctx, "/ws/r7_p_use.mojo", ps_src)
+    assert_equal(_count_errors(d_ps), 2, _dump_diags(d_ps))
+    assert_equal(_count_diag_code(d_ps, String("E_NOT_MUTABLE")), 1, _dump_diags(d_ps))
+    assert_equal(_count_diag_code(d_ps, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_ps))
+
+    var t10_lib = String(
+        "def get_imm(pi: Pointer[Int, ImmStaticOrigin]) -> ref[ImmStaticOrigin] Int:\n"
+        "    return pi[]\n"
+        "comptime FI_0 = get_imm\n"
+    )
+    for ti in range(1, 11):
+        t10_lib += String(t"comptime FI_{ti} = FI_{ti - 1} if True else FI_{ti - 1}\n")
+    _ = ctx.open_overlay("/ws/r7_t10_lib.mojo", t10_lib)
+    var t10_src = String(
+        "from r7_t10_lib import FI_10\n"
+        "def take_mut(mut x: Int):\n"
+        "    x = 1\n"
+        "def f(ri: Pointer[Int, ImmStaticOrigin]):\n"
+        "    FI_10(ri) = 1\n"
+        "    take_mut(FI_10(ri))\n"
+    )
+    var d_t10 = _check_depth_snippet(ctx, "/ws/r7_t10_use.mojo", t10_src)
+    assert_equal(_count_errors(d_t10), 2, _dump_diags(d_t10))
+    assert_equal(_count_diag_code(d_t10, String("E_NOT_MUTABLE")), 1, _dump_diags(d_t10))
+    assert_equal(_count_diag_code(d_t10, String("E_NO_MATCHING_CALL")), 1, _dump_diags(d_t10))
+
+    # 22. R7: Non-shift invalid ops inside parens (`<==`, `>==`, `!==`, `===`, `+=`) vs valid `h(x=1)`.
+    var kw2_src = String(
+        "def g[T: Bool](x: Int) -> Int:\n"
+        "    return x\n"
+        "def h(x: Int = 1) -> Bool:\n"
+        "    return x == 1\n"
+        "def call_it[f: def(Int) -> Int]():\n"
+        "    _ = f(1)\n"
+        "def test_kw2():\n"
+        "    call_it[g[T=(1<==2)]]()\n"
+        "    call_it[g[T=(1>==2)]]()\n"
+        "    call_it[g[T=(1!==2)]]()\n"
+        "    call_it[g[T=(1===2)]]()\n"
+        "    call_it[g[T=(1+=2)]]()\n"
+        "    call_it[g[T=h(x=1)]]()\n"
+        "    call_it[g[T=(1==2)]]()\n"
+    )
+    var d_kw2 = _check_depth_snippet(ctx, "/ws/r7_kw2.mojo", kw2_src)
+    assert_equal(_count_errors(d_kw2), 5, _dump_diags(d_kw2))
+    assert_equal(_count_diag_code(d_kw2, String("E_UNEXPECTED_ARG")), 5, _dump_diags(d_kw2))
+
+    # 23. R8: Overloaded cross-file `from`/`*`/`as` imports yield 0 FP after reverting R7 L18723-18751.
+    # Note: pre-existing cross-file non-overloaded `from m import take_mut; take_mut(1)` is
+    # intentionally left unflagged (documented out-of-scope Wave 5 gap) so truncated
+    # cross-file overload lookup cannot cause false positives on valid Mojo 1.3.0 code.
+    _ = ctx.open_overlay(
+        "/ws/r8_ov_lib.mojo",
+        String(
+            "struct Foo:\n"
+            "    var v: Int\n"
+            "    def __init__(out self, v: Int):\n"
+            "        self.v = v\n"
+            "struct ImpWrap:\n"
+            "    var v: Int\n"
+            "    @implicit\n"
+            "    def __init__(out self, x: Int):\n"
+            "        self.v = x\n"
+            "def ov_str(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_str(x: String):\n"
+            "    _ = x\n"
+            "def ov_foo(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_foo(x: Foo):\n"
+            "    _ = x\n"
+            "def ov_arity(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_arity(x: Int, y: Int):\n"
+            "    _ = x\n"
+            "    _ = y\n"
+            "def ov_two_strs(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_two_strs(x: Int, y: String):\n"
+            "    _ = x\n"
+            "    _ = y\n"
+            "def ov_int_float(mut x: Float64):\n"
+            "    x = 1.0\n"
+            "def ov_int_float(x: Int):\n"
+            "    _ = x\n"
+            "def ov_bool(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_bool(a: Bool):\n"
+            "    _ = a\n"
+            "def ov_default(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_default(a: String, b: Int = 0):\n"
+            "    _ = a\n"
+            "    _ = b\n"
+            "def g(mut x: Int):\n"
+            "    x = 1\n"
+            "def g[T: Copyable](x: T):\n"
+            "    _ = x\n"
+            "def ov_imp(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_imp(x: ImpWrap):\n"
+            "    _ = x\n"
+            "def ov_kw(mut x: Int):\n"
+            "    x = 1\n"
+            "def ov_kw(*, y: Int):\n"
+            "    _ = y\n"
+            "def ov_rev(x: String):\n"
+            "    _ = x\n"
+            "def ov_rev(mut x: Int):\n"
+            "    x = 1\n"
+            "def take_mut(mut x: Int):\n"
+            "    x = 1\n"
+            "def take_mut_two(a: Int, mut x: Int):\n"
+            "    x = a\n"
+        ),
+    )
+    var ov_from_src = String(
+        "from r8_ov_lib import Foo, ov_str, ov_foo, ov_arity, ov_two_strs, ov_int_float, ov_bool, ov_default, g, ov_imp, ov_kw, ov_rev\n"
+        "def use_read_str(s: String):\n"
+        "    ov_str(s)\n"
+        "def use_read_foo(foo: Foo):\n"
+        "    ov_foo(foo)\n"
+        "def f():\n"
+        "    ov_str(\"hi\")\n"
+        "    use_read_str(\"hi\")\n"
+        "    use_read_foo(Foo(1))\n"
+        "    ov_arity(1, 2)\n"
+        "    ov_two_strs(1, \"a\")\n"
+        "    ov_int_float(1)\n"
+        "    ov_bool(True)\n"
+        "    ov_default(\"a\")\n"
+        "    ov_default(\"a\", 1)\n"
+        "    g(\"hello\")\n"
+        "    g(1.5)\n"
+        "    g(True)\n"
+        "    ov_imp(1)\n"
+        "    ov_kw(y=1)\n"
+        "    ov_rev(\"ok\")\n"
+    )
+    var d_ov_from = _check_depth_snippet(ctx, "/ws/r8_ov_from.mojo", ov_from_src)
+    assert_equal(_count_errors(d_ov_from), 0, _dump_diags(d_ov_from))
+
+    var ov_star_src = String(
+        "from r8_ov_lib import *\n"
+        "def use_read_str(s: String):\n"
+        "    ov_str(s)\n"
+        "def use_read_foo(foo: Foo):\n"
+        "    ov_foo(foo)\n"
+        "def f():\n"
+        "    ov_str(\"hi\")\n"
+        "    use_read_str(\"hi\")\n"
+        "    use_read_foo(Foo(1))\n"
+        "    ov_arity(1, 2)\n"
+        "    ov_two_strs(1, \"a\")\n"
+        "    ov_int_float(1)\n"
+        "    ov_bool(True)\n"
+        "    ov_default(\"a\")\n"
+        "    ov_default(\"a\", 1)\n"
+        "    g(\"hello\")\n"
+        "    g(1.5)\n"
+        "    g(True)\n"
+        "    ov_imp(1)\n"
+        "    ov_kw(y=1)\n"
+        "    ov_rev(\"ok\")\n"
+    )
+    var d_ov_star = _check_depth_snippet(ctx, "/ws/r8_ov_star.mojo", ov_star_src)
+    assert_equal(_count_errors(d_ov_star), 0, _dump_diags(d_ov_star))
+
+    var ov_alias_src = String(
+        "from r8_ov_lib import Foo, ov_str as os_a, ov_foo as of_a, ov_arity as oa_a, ov_two_strs as ots_a, ov_int_float as oif_a, ov_bool as ob_a, ov_default as od_a, g as g_a, ov_imp as oi_a, ov_kw as ok_a, ov_rev as or_a\n"
+        "def use_read_str(s: String):\n"
+        "    os_a(s)\n"
+        "def use_read_foo(foo: Foo):\n"
+        "    of_a(foo)\n"
+        "def f():\n"
+        "    os_a(\"hi\")\n"
+        "    use_read_str(\"hi\")\n"
+        "    use_read_foo(Foo(1))\n"
+        "    oa_a(1, 2)\n"
+        "    ots_a(1, \"a\")\n"
+        "    oif_a(1)\n"
+        "    ob_a(True)\n"
+        "    od_a(\"a\")\n"
+        "    od_a(\"a\", 1)\n"
+        "    g_a(\"hello\")\n"
+        "    g_a(1.5)\n"
+        "    g_a(True)\n"
+        "    oi_a(1)\n"
+        "    ok_a(y=1)\n"
+        "    or_a(\"ok\")\n"
+    )
+    var d_ov_alias = _check_depth_snippet(ctx, "/ws/r8_ov_alias.mojo", ov_alias_src)
+    assert_equal(_count_errors(d_ov_alias), 0, _dump_diags(d_ov_alias))
+
+    var tm_u_src = String(
+        "from r8_ov_lib import take_mut, take_mut_two\n"
+        "import r8_ov_lib\n"
+        "struct BoxM:\n"
+        "    var a: Int\n"
+        "    def __init__(out self, a: Int):\n"
+        "        self.a = a\n"
+        "def f(ri: Pointer[Int, ImmStaticOrigin], mp: Pointer[Int, MutAnyOrigin]):\n"
+        "    var y = 0\n"
+        "    var s = BoxM(0)\n"
+        "    var lst = List[Int]()\n"
+        "    lst.append(0)\n"
+        "    take_mut(y)\n"
+        "    take_mut(s.a)\n"
+        "    take_mut(lst[0])\n"
+        "    take_mut(mp[])\n"
+        "    r8_ov_lib.take_mut(y)\n"
+        "    take_mut(\"wrong\")\n"
+        "    take_mut(1, 2)\n"
+        "    take_mut(1.5)\n"
+        "    take_mut(1)\n"
+        "    take_mut(ri[])\n"
+        "    take_mut_two(0, 1)\n"
+        "    r8_ov_lib.take_mut(1)\n"
+    )
+    var d_tm = _check_depth_snippet(ctx, "/ws/r7_tm_u.mojo", tm_u_src)
+    var d_tm_dump = _dump_diags(d_tm)
+    assert_equal(_count_errors(d_tm), 0, d_tm_dump)
+    assert_equal(not ("to 'mut' argument" in d_tm_dump), True, d_tm_dump)
+
+    # 24. R9: Subscript projection `s[0].unsafe_ptr()` / `.as_ref()` must NOT inherit outer
+    # container's `_local_ptr_orig_mut` hint; direct outer `s2[0] = ...`, `s_bad.unsafe_ptr()`,
+    # `s_bad.as_ref()`, and `p_loc_ann[] = 1` must still emit E_NOT_MUTABLE.
+    var r9_nested_pos_src = String(
+        "def f_no_any[M: MutOrigin](s: Span[Span[Int, M], ImmStaticOrigin]):\n"
+        "    s[0].unsafe_ptr()[] = 1\n"
+        "    s[0].as_ref()[] = 1\n"
+        "def f_local_imm(src_im: Span[Span[Int, MutAnyOrigin], ImmStaticOrigin]):\n"
+        "    comptime LocalImm = ImmStaticOrigin\n"
+        "    var s2: Span[Span[Int, MutAnyOrigin], _] = Span[Span[Int, MutAnyOrigin], LocalImm](src_im)\n"
+        "    s2[0].unsafe_ptr()[] = 1\n"
+        "    s2[0].as_ref()[] = 1\n"
+    )
+    var d_r9_pos = _check_depth_snippet(ctx, "/ws/r9_nested_pos.mojo", r9_nested_pos_src)
+    assert_equal(_count_errors(d_r9_pos), 0, _dump_diags(d_r9_pos))
+
+    var r9_outer_neg_src = String(
+        "def f_neg(\n"
+        "    src_imm: Span[Int, ImmStaticOrigin],\n"
+        "    src_im: Span[Span[Int, MutAnyOrigin], ImmStaticOrigin],\n"
+        "    inner_mut: Span[Int, MutAnyOrigin],\n"
+        "):\n"
+        "    comptime LocalImm = ImmStaticOrigin\n"
+        "    var s2: Span[Span[Int, MutAnyOrigin], _] = Span[Span[Int, MutAnyOrigin], LocalImm](src_im)\n"
+        "    s2[0] = inner_mut\n"
+        "    var s_bad: Span[Int, _] = Span[Int, LocalImm](src_imm)\n"
+        "    s_bad.unsafe_ptr()[] = 1\n"
+        "    s_bad.as_ref()[] = 1\n"
+        "    var p_loc_ann: Pointer[Int, _] = s_bad.unsafe_ptr()\n"
+        "    p_loc_ann[] = 1\n"
+    )
+    var d_r9_neg = _check_depth_snippet(ctx, "/ws/r9_outer_neg.mojo", r9_outer_neg_src)
+    assert_equal(_count_errors(d_r9_neg), 4, _dump_diags(d_r9_neg))
+    assert_equal(_count_diag_code(d_r9_neg, String("E_NOT_MUTABLE")), 4, _dump_diags(d_r9_neg))
+
+    # 24b. R10: Indexed Pointer projections (`p_im[unsafe_offset=0]`, `p_im[unsafe_offset=i]`,
+    # `src_pp[unsafe_offset=0][unsafe_offset=0]`) and dynamic-index `Tuple` (`t[i]`) must have
+    # `receiver_is_direct_local == False` so they never inherit outer `_local_ptr_orig_mut`.
+    var r10_ptr_idx_pos_src = String(
+        "def take_mut_r10(mut x: Int):\n"
+        "    pass\n"
+        "def f_r10_p_im[M: MutOrigin](p_im: Pointer[Span[Int, M], ImmStaticOrigin], i: Int):\n"
+        "    var w: Pointer[Int, _] = p_im[unsafe_offset=0].unsafe_ptr()\n"
+        "    w[] = 1\n"
+        "    take_mut_r10(w[])\n"
+        "    var w_m: Pointer[Int, M] = p_im[unsafe_offset=0].unsafe_ptr()\n"
+        "    w_m[] = 1\n"
+        "    take_mut_r10(w_m[])\n"
+        "    var r: Pointer[Int, _] = p_im[unsafe_offset=0].as_ref()\n"
+        "    r[] = 1\n"
+        "    take_mut_r10(r[])\n"
+        "    var w_dyn: Pointer[Int, _] = p_im[unsafe_offset=i].unsafe_ptr()\n"
+        "    w_dyn[] = 1\n"
+        "def f_r10_p_im_ref[O: Origin](ref[O] src_p: Pointer[Span[Int, MutAnyOrigin], ImmStaticOrigin], i: Int):\n"
+        "    var q0: Pointer[Int, _] = src_p[unsafe_offset=0].unsafe_ptr()\n"
+        "    q0[] = 1\n"
+        "    var qi: Pointer[Int, _] = src_p[unsafe_offset=i].unsafe_ptr()\n"
+        "    qi[] = 1\n"
+        "def f_r10_span_to_ptr[M: MutOrigin](s: Span[Span[Int, M], ImmStaticOrigin]):\n"
+        "    var p = s.unsafe_ptr()\n"
+        "    var w: Pointer[Int, M] = p[unsafe_offset=0].unsafe_ptr()\n"
+        "    w[] = 1\n"
+        "def f_r10_localimm_ptr(src_im: Span[Span[Int, MutAnyOrigin], ImmStaticOrigin]):\n"
+        "    comptime LocalImm = ImmStaticOrigin\n"
+        "    var s2: Span[Span[Int, MutAnyOrigin], _] = Span[Span[Int, MutAnyOrigin], LocalImm](src_im)\n"
+        "    var p2: Pointer[Span[Int, MutAnyOrigin], _] = s2.unsafe_ptr()\n"
+        "    var q2: Pointer[Int, _] = p2[unsafe_offset=0].unsafe_ptr()\n"
+        "    q2[] = 1\n"
+        "    var r2: Pointer[Int, _] = p2[unsafe_offset=0].as_ref()\n"
+        "    r2[] = 1\n"
+        "def f_r10_nested_pp(src_pp: Pointer[Pointer[Span[Int, MutAnyOrigin], ImmStaticOrigin], ImmStaticOrigin]):\n"
+        "    var q3: Pointer[Int, _] = src_pp[unsafe_offset=0][unsafe_offset=0].unsafe_ptr()\n"
+        "    q3[] = 1\n"
+        "def f_r10_tuple_dyn(t: Tuple[Int, Int], i: Int):\n"
+        "    var _x = t[i]\n"
+    )
+    var d_r10_pos = _check_depth_snippet(ctx, "/ws/r10_ptr_idx_pos.mojo", r10_ptr_idx_pos_src)
+    assert_equal(_count_errors(d_r10_pos), 0, _dump_diags(d_r10_pos))
+
+    var r10_ptr_idx_neg_src = String(
+        "def f_r10_neg(\n"
+        "    p_im_bad: Pointer[Span[Int, ImmStaticOrigin], ImmStaticOrigin],\n"
+        "    inner_imm: Span[Int, ImmStaticOrigin],\n"
+        "):\n"
+        "    p_im_bad[unsafe_offset=0] = inner_imm\n"
+        "    p_im_bad[] = inner_imm\n"
+    )
+    var d_r10_neg = _check_depth_snippet(ctx, "/ws/r10_ptr_idx_neg.mojo", r10_ptr_idx_neg_src)
+    assert_equal(_count_errors(d_r10_neg), 2, _dump_diags(d_r10_neg))
+    assert_equal(_count_diag_code(d_r10_neg, String("E_NOT_MUTABLE")), 2, _dump_diags(d_r10_neg))
+
+
 def main() raises:
     var t0 = perf_counter_ns()
     var runner = TestRunner("sema_expr")
@@ -4777,6 +6897,18 @@ def main() raises:
     runner.run(
         "ws3c_lit_fixes",
         test_ws3c_lit_fixes,
+    )
+    runner.run(
+        "wave3_fn_kwargs_self_alias_cap_ref_and_only_method",
+        test_wave3_fn_kwargs_self_alias_cap_ref_and_only_method,
+    )
+    runner.run(
+        "wave3_r4_adversarial_fixes",
+        test_wave3_r4_adversarial_fixes,
+    )
+    runner.run(
+        "wave3_r5_fixes",
+        test_wave3_r5_fixes,
     )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")

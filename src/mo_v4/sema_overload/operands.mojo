@@ -200,6 +200,7 @@ struct CallOperand(Copyable, Movable):
     var is_self: Bool
     var is_rvalue: Bool
     var is_mutable: Bool
+    var is_mut_unknown: Bool
     var is_mvalue: Bool
     var is_initialized: Bool
     var is_register_passable: Bool
@@ -220,6 +221,7 @@ struct CallOperand(Copyable, Movable):
         is_self: Bool = False,
         is_rvalue: Bool = True,
         is_mutable: Bool = False,
+        is_mut_unknown: Bool = False,
         is_mvalue: Bool = False,
         is_initialized: Bool = True,
         is_register_passable: Bool = False,
@@ -245,6 +247,7 @@ struct CallOperand(Copyable, Movable):
         self.is_self = is_self
         self.is_rvalue = is_rvalue
         self.is_mutable = is_mutable
+        self.is_mut_unknown = is_mut_unknown
         self.is_mvalue = is_mvalue
         self.is_initialized = is_initialized
         self.is_register_passable = is_register_passable
@@ -264,6 +267,7 @@ struct CallOperand(Copyable, Movable):
         self.is_self = copy.is_self
         self.is_rvalue = copy.is_rvalue
         self.is_mutable = copy.is_mutable
+        self.is_mut_unknown = copy.is_mut_unknown
         self.is_mvalue = copy.is_mvalue
         self.is_initialized = copy.is_initialized
         self.is_register_passable = copy.is_register_passable
@@ -387,6 +391,8 @@ def check_operand_convention(
 
     # `mut`: requires a mutable memory location (cannot bind rvalue or immutable).
     if expected == ArgConvention.MUT:
+        if operand.is_mut_unknown and not operand.is_rvalue:
+            return None
         var is_mut_ok = operand.convention == ArgConvention.MUT or (
             operand.convention == ArgConvention.MUT_REF
         ) or (operand.is_mutable and not operand.is_rvalue)
@@ -497,6 +503,8 @@ def check_operand_convention(
                     operand.span,
                 )
             )
+        if operand.is_mut_unknown:
+            return None
         if not (
             operand.is_mutable
             or operand.convention == ArgConvention.MUT

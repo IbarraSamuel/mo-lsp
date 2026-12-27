@@ -3168,20 +3168,63 @@ def _wc_strip_self_dot(raw: String) -> String:
     return out^
 
 
+comptime _WC_SELF_ALIAS_MAX_BYTES: Int = 4096
+comptime _WC_SELF_ALIAS_HARD_CAP: Int = 16384
+
+
+def _wc_skip_quoted(bs: Span[UInt8, _], start: Int) -> Int:
+    var n = len(bs)
+    var q = bs[start]
+    if start + 2 < n and bs[start + 1] == q and bs[start + 2] == q:
+        var i = start + 3
+        while i < n:
+            if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if i + 2 < n and bs[i] == q and bs[i + 1] == q and bs[i + 2] == q:
+                return i + 3
+            i += 1
+        return n
+    var i = start + 1
+    while i < n:
+        if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+            i += 2
+            continue
+        if bs[i] == q:
+            return i + 1
+        i += 1
+    return n
+
+
 def _wc_expand_self_aliases(
     raw: String, owner_alias_rhs: Dict[String, String]
 ) -> String:
-    """Expand `Self.<alias>` references using enclosing struct alias RHS bindings (cycle-safe)."""
+    """Expand `Self.<alias>` references using enclosing struct alias RHS bindings (cycle- & size-safe)."""
     if len(owner_alias_rhs) == 0 or raw.byte_length() == 0:
         return raw
+    var max_bytes = max(
+        _WC_SELF_ALIAS_MAX_BYTES,
+        min(raw.byte_length() * 4, _WC_SELF_ALIAS_HARD_CAP),
+    )
     var cur = raw
     for _ in range(8):
         var bs = cur.as_bytes()
         var n = len(bs)
         var out = String("")
         var changed = False
+        var overflow = False
         var i = 0
         while i < n:
+            var c = bs[i]
+            if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+                var q_end = _wc_skip_quoted(bs, i)
+                var q_len = q_end - i
+                if out.byte_length() + q_len > max_bytes:
+                    overflow = True
+                    break
+                out.write(StringSpan(unsafe_from_utf8=bs[i:q_end]))
+                i = q_end
+                continue
             if i + 5 <= n and StringSpan(unsafe_from_utf8=bs[i : i + 5]) == "Self.":
                 var prev_ok = i == 0 or not _wc_is_ident_byte(bs[i - 1])
                 if prev_ok:
@@ -3196,12 +3239,23 @@ def _wc_expand_self_aliases(
                                 r_clean.byte_length() > 0
                                 and r_clean != String("Self.", mem)
                             ):
+                                if (
+                                    out.byte_length() + r_clean.byte_length()
+                                    > max_bytes
+                                ):
+                                    overflow = True
+                                    break
                                 out.write(r_clean)
                                 i = j
                                 changed = True
                                 continue
+            if out.byte_length() + 1 > max_bytes:
+                overflow = True
+                break
             out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
             i += 1
+        if overflow:
+            return cur^
         cur = out^
         if not changed:
             break

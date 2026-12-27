@@ -174,6 +174,16 @@ def _contains_str(s: String, needle: StaticString) -> Bool:
 def _skip_quoted(b: Span[UInt8, _], start: Int) -> Int:
     var n = len(b)
     var q = b[start]
+    if start + 2 < n and b[start + 1] == q and b[start + 2] == q:
+        var i = start + 3
+        while i < n:
+            if b[i] == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if i + 2 < n and b[i] == q and b[i + 1] == q and b[i + 2] == q:
+                return i + 3
+            i += 1
+        return n
     var i = start + 1
     while i < n:
         if b[i] == UInt8(ord("\\")) and i + 1 < n:
@@ -183,6 +193,58 @@ def _skip_quoted(b: Span[UInt8, _], start: Int) -> Int:
             return i + 1
         i += 1
     return n
+
+
+def _strip_comments_quote_aware(s: String) -> String:
+    var b = s.as_bytes()
+    var n = len(b)
+    var out = String("")
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q_end = _skip_quoted(b, i)
+            out.write(StringSpan(unsafe_from_utf8=b[i:q_end]))
+            i = q_end
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+        i += 1
+    return out^
+
+
+def _trim_ws_and_comments_span(
+    b: Span[UInt8, _], start: Int, end: Int
+) -> Tuple[Int, Int]:
+    var first_s = -1
+    var last_e = start
+    var i = start
+    while i < end:
+        var c = b[i]
+        if _is_ws(c):
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < end and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if first_s < 0:
+            first_s = i
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q_end = _skip_quoted(b, i)
+            if q_end > end:
+                q_end = end
+            last_e = q_end
+            i = q_end
+            continue
+        last_e = i + 1
+        i += 1
+    if first_s < 0:
+        return (start, start)
+    return (first_s, last_e)
 
 
 def _find_matching(
@@ -225,9 +287,7 @@ def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
     var out = List[Tuple[String, Int, Int]]()
     var b = s.as_bytes()
     var n = len(b)
-    var pd = 0
-    var bd = 0
-    var cd = 0
+    var stack = List[UInt8]()
     var seg_s = 0
     var i = 0
     while i < n:
@@ -240,18 +300,23 @@ def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
             i = _skip_quoted(b, i)
             continue
         if c == UInt8(ord("(")):
-            pd += 1
-        elif c == UInt8(ord(")")) and pd > 0:
-            pd -= 1
+            stack.append(UInt8(ord(")")))
         elif c == UInt8(ord("[")):
-            bd += 1
-        elif c == UInt8(ord("]")) and bd > 0:
-            bd -= 1
+            stack.append(UInt8(ord("]")))
         elif c == UInt8(ord("{")):
-            cd += 1
-        elif c == UInt8(ord("}")) and cd > 0:
-            cd -= 1
-        elif c == UInt8(ord(",")) and pd == 0 and bd == 0 and cd == 0:
+            stack.append(UInt8(ord("}")))
+        elif c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}")):
+            var match_idx = -1
+            var si = len(stack) - 1
+            while si >= 0:
+                if stack[si] == c:
+                    match_idx = si
+                    break
+                si -= 1
+            if match_idx >= 0:
+                while len(stack) > match_idx:
+                    _ = stack.pop()
+        elif c == UInt8(ord(",")) and len(stack) == 0:
             var lo = seg_s
             var hi = i
             while lo < hi and _is_ws(b[lo]):
@@ -271,6 +336,51 @@ def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
     if lo < hi:
         out.append((String(StringSpan(unsafe_from_utf8=b[lo:hi])), lo, hi))
     return out^
+
+
+def _find_matching_clause_close(b: Span[UInt8, _], start: Int) -> Int:
+    """Find outer `)` matching `(` at `start`, tracking nested `()`/`[]`/`{}`, quotes, and `#` comments."""
+    var n = len(b)
+    var stack = List[UInt8]()
+    var i = start
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted(b, i)
+            continue
+        if c == UInt8(ord("(")):
+            stack.append(UInt8(ord(")")))
+        elif c == UInt8(ord("[")):
+            stack.append(UInt8(ord("]")))
+        elif c == UInt8(ord("{")):
+            stack.append(UInt8(ord("}")))
+        elif c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}")):
+            if len(stack) == 0:
+                return -1
+            if stack[len(stack) - 1] == c:
+                _ = stack.pop()
+                if len(stack) == 0:
+                    return i
+            else:
+                # Ignore stray `)` inside nested `[...]`/`{...}` so sibling args stay intact;
+                # for mismatched `]`/`}` matching an enclosing nested opener, unwind to it.
+                if c != UInt8(ord(")")):
+                    var match_idx = -1
+                    var si = len(stack) - 1
+                    while si >= 1:
+                        if stack[si] == c:
+                            match_idx = si
+                            break
+                        si -= 1
+                    if match_idx >= 1:
+                        while len(stack) > match_idx:
+                            _ = stack.pop()
+        i += 1
+    return -1
 
 
 def _strip_type_head(t: String) -> String:
@@ -1531,10 +1641,41 @@ def _is_valid_access_path(path: String) -> Bool:
         while i < n and _is_ident_cont(b[i]):
             i += 1
         while i < n and b[i] == UInt8(ord("[")):
-            var close = _find_matching(b, i, UInt8(ord("[")), UInt8(ord("]")))
-            if close < 0:
+            var delim_stack = List[UInt8]()
+            var closed = False
+            while i < n:
+                var ch = b[i]
+                if ch == UInt8(ord("#")):
+                    while i < n and b[i] != UInt8(ord("\n")):
+                        i += 1
+                    continue
+                if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+                    i = _skip_quoted(b, i)
+                    continue
+                if ch == UInt8(ord("[")):
+                    delim_stack.append(UInt8(ord("]")))
+                elif ch == UInt8(ord("(")):
+                    delim_stack.append(UInt8(ord(")")))
+                elif ch == UInt8(ord("{")):
+                    delim_stack.append(UInt8(ord("}")))
+                elif (
+                    ch == UInt8(ord("]"))
+                    or ch == UInt8(ord(")"))
+                    or ch == UInt8(ord("}"))
+                ):
+                    if (
+                        len(delim_stack) == 0
+                        or delim_stack[len(delim_stack) - 1] != ch
+                    ):
+                        break
+                    _ = delim_stack.pop()
+                    if len(delim_stack) == 0:
+                        i += 1
+                        closed = True
+                        break
+                i += 1
+            if not closed:
                 return False
-            i = close + 1
         if i == n:
             return True
         if b[i] != UInt8(ord(".")):
@@ -1601,25 +1742,47 @@ def validate_accesses_clause(
     mut body: TypedBody,
 ):
     """Validate every `__accesses(...)` clause in a `def` header or function type."""
-    if "__accesses(" not in hdr_or_type_text:
+    if "__accesses" not in hdr_or_type_text:
         return
     var b = hdr_or_type_text.as_bytes()
     var n = len(b)
     var i = 0
     var seen_paths = List[Tuple[String, UInt32, UInt32]]()
-    while i + 11 <= n:
+    while i + 10 <= n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted(b, i)
+            continue
         var prev_id = i > 0 and _is_ident_cont(b[i - 1])
         if (
             not prev_id
-            and StringSpan(unsafe_from_utf8=b[i : i + 11]) == "__accesses("
+            and StringSpan(unsafe_from_utf8=b[i : i + 10]) == "__accesses"
+            and (i + 10 >= n or not _is_ident_cont(b[i + 10]))
         ):
-            var close_p = _find_matching(b, i + 10, UInt8(ord("(")), UInt8(ord(")")))
+            var open_p = i + 10
+            while open_p < n and _is_ws(b[open_p]):
+                open_p += 1
+            if open_p >= n or b[open_p] != UInt8(ord("(")):
+                i += 10
+                continue
+            var close_p = _find_matching_clause_close(b, open_p)
             if close_p < 0:
+                _ = body.emit_error(
+                    String("E_ACCESSES_PATH"),
+                    String("unclosed '(' in '__accesses' clause"),
+                    base_abs_off + UInt32(i),
+                    base_abs_off + UInt32(n),
+                    line_index,
+                )
                 return
             var clause_s = base_abs_off + UInt32(i)
             var clause_e = base_abs_off + UInt32(close_p + 1)
-            var inner_raw = String(StringSpan(unsafe_from_utf8=b[i + 11 : close_p]))
-            var inner = _trim_s(inner_raw)
+            var inner_raw = String(StringSpan(unsafe_from_utf8=b[open_p + 1 : close_p]))
+            var inner = _trim_s(_strip_comments_quote_aware(inner_raw))
             if inner.byte_length() == 0:
                 _ = body.emit_error(
                     String("E_ACCESSES_EMPTY"),
@@ -1631,10 +1794,21 @@ def validate_accesses_clause(
                 i = close_p + 1
                 continue
             var parts = _split_top_level_comma(inner_raw)
+            var inner_bytes = inner_raw.as_bytes()
             for pi in range(len(parts)):
-                var item = _trim_s(parts[pi][0])
-                var p_s = base_abs_off + UInt32(i + 11 + parts[pi][1])
-                var p_e = base_abs_off + UInt32(i + 11 + parts[pi][2])
+                var span_trim = _trim_ws_and_comments_span(
+                    inner_bytes, parts[pi][1], parts[pi][2]
+                )
+                if span_trim[1] <= span_trim[0]:
+                    continue
+                var p_s = base_abs_off + UInt32(open_p + 1 + span_trim[0])
+                var p_e = base_abs_off + UInt32(open_p + 1 + span_trim[1])
+                var part_raw = String(
+                    StringSpan(
+                        unsafe_from_utf8=inner_bytes[span_trim[0] : span_trim[1]]
+                    )
+                )
+                var item = _trim_s(_strip_comments_quote_aware(part_raw))
                 if item.byte_length() == 0:
                     continue
                 # Quoted experimental access set strings.
@@ -1662,18 +1836,37 @@ def validate_accesses_clause(
                     continue
                 var spec_kind = ACCESS_IMMUTABLE
                 var path = item
-                if _starts_with(item, "mut ") or _starts_with(item, "mut\t"):
+                var ib = item.as_bytes()
+                if _starts_with(item, "mut") and len(ib) > 3 and _is_ws(ib[3]):
                     spec_kind = ACCESS_MUTABLE
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[4:]))
-                elif _starts_with(item, "imm ") or _starts_with(item, "imm\t"):
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[4:]))
+                elif _starts_with(item, "imm") and len(ib) > 3 and _is_ws(ib[3]):
                     spec_kind = ACCESS_IMMUTABLE
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[4:]))
-                elif _starts_with(item, "read ") or _starts_with(item, "read\t"):
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[4:]))
+                elif _starts_with(item, "read") and len(ib) > 4 and _is_ws(ib[4]):
                     spec_kind = ACCESS_IMMUTABLE
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[5:]))
-                elif _starts_with(item, "none ") or _starts_with(item, "none\t"):
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[5:]))
+                elif _starts_with(item, "none") and len(ib) > 4 and _is_ws(ib[4]):
                     spec_kind = ACCESS_NONE_SPEC
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[5:]))
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[5:]))
+                elif (
+                    item == "mut"
+                    or item == "imm"
+                    or item == "read"
+                    or item == "none"
+                ):
+                    _ = body.emit_error(
+                        String("E_ACCESSES_PATH"),
+                        String(
+                            "invalid __accesses entry '",
+                            item,
+                            "'; expected '<perm> <origin>'",
+                        ),
+                        p_s,
+                        p_e,
+                        line_index,
+                    )
+                    continue
 
                 if not _is_valid_access_path(path):
                     _ = body.emit_error(

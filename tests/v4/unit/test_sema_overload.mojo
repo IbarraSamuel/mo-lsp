@@ -1311,6 +1311,88 @@ def test_m2_2_arg_implicit_from_per_arg_and_ranking() raises:
     )
 
 
+def test_implicit_convert_diag_strips_ref_prefix() raises:
+    var types = CoreTypeStore()
+    var params = ParamExprStore()
+    var strings = StringInterner()
+    var base = InferenceState()
+    var sp = TextSpan("test.mojo", UInt32(0), UInt32(1), UInt32(1), UInt32(1))
+    var src_ty = types.struct_type(DeclId(901), strings.intern("Src"))
+    var sig = DeclSignature("make", decl_id=DeclId(902))
+    sig.return_type = String("ref[origin] Target")
+    sig.args.append(ArgSig("x", "Src", type_id=src_ty))
+    var cands = List[OverloadCandidate]()
+    cands.append(OverloadCandidate(sig^, is_implicit=False))
+    var ops = List[CallOperand]()
+    ops.append(CallOperand(NodeId(1), type_id=src_ty, span=sp))
+    var res = resolve_overload_set(
+        "make",
+        cands,
+        ops,
+        base,
+        types,
+        params,
+        strings,
+        sp,
+        syntax=CallSyntax.IMPLICIT_CONVERT,
+    )
+    assert_true(res.kind == OverloadResolutionKind.NO_VIABLE)
+    var saw_target = False
+    for i in range(len(res.diags)):
+        ref msg = res.diags[i].message
+        if "cannot implicitly convert" in msg:
+            assert_true("'Target'" in msg, msg)
+            assert_false("ref[" in msg, msg)
+            saw_target = True
+    if not saw_target:
+        for ci in range(len(res.candidates)):
+            for di in range(len(res.candidates[ci].diags)):
+                ref msg = res.candidates[ci].diags[di].message
+                if "cannot implicitly convert" in msg:
+                    assert_true("'Target'" in msg, msg)
+                    assert_false("ref[" in msg, msg)
+                    saw_target = True
+    assert_true(saw_target, "expected E_IMPLICIT_CONVERT diagnostic")
+
+    var sig_tab = DeclSignature("make_tab", decl_id=DeclId(903))
+    sig_tab.return_type = String("ref\t[origin] Target")
+    sig_tab.args.append(ArgSig("x", "Src", type_id=src_ty))
+    var cands_tab = List[OverloadCandidate]()
+    cands_tab.append(OverloadCandidate(sig_tab^, is_implicit=False))
+    var ops_tab = List[CallOperand]()
+    ops_tab.append(CallOperand(NodeId(2), type_id=src_ty, span=sp))
+    var res_tab = resolve_overload_set(
+        "make_tab",
+        cands_tab,
+        ops_tab,
+        base,
+        types,
+        params,
+        strings,
+        sp,
+        syntax=CallSyntax.IMPLICIT_CONVERT,
+    )
+    assert_true(res_tab.kind == OverloadResolutionKind.NO_VIABLE)
+    var saw_tab_target = False
+    for i in range(len(res_tab.diags)):
+        ref msg = res_tab.diags[i].message
+        if "cannot implicitly convert" in msg:
+            assert_true("'Target'" in msg, msg)
+            assert_false("[origin]" in msg, msg)
+            assert_false("ref\t" in msg, msg)
+            saw_tab_target = True
+    if not saw_tab_target:
+        for ci in range(len(res_tab.candidates)):
+            for di in range(len(res_tab.candidates[ci].diags)):
+                ref msg = res_tab.candidates[ci].diags[di].message
+                if "cannot implicitly convert" in msg:
+                    assert_true("'Target'" in msg, msg)
+                    assert_false("[origin]" in msg, msg)
+                    assert_false("ref\t" in msg, msg)
+                    saw_tab_target = True
+    assert_true(saw_tab_target, "expected E_IMPLICIT_CONVERT diagnostic for ref\\t[origin] Target")
+
+
 def main() raises:
     var runner = TestRunner("sema_overload")
     runner.run("test_fitness_tier_ordering", test_fitness_tier_ordering)
@@ -1343,5 +1425,9 @@ def main() raises:
     runner.run(
         "test_m2_2_arg_implicit_from_per_arg_and_ranking",
         test_m2_2_arg_implicit_from_per_arg_and_ranking,
+    )
+    runner.run(
+        "test_implicit_convert_diag_strips_ref_prefix",
+        test_implicit_convert_diag_strips_ref_prefix,
     )
     runner.finish()

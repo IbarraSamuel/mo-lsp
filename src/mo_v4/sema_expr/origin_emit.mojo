@@ -17,6 +17,7 @@ from std.collections import Dict, List, Optional
 
 from mo_v4.base import AnalysisResult, IndeterminateReason, SymId
 from mo_v4.core_ir import (
+    ArgConvention,
     ORIGIN_FLAG_FIELD_PROJECTION,
     OriginKind,
     OriginMutability,
@@ -24,7 +25,7 @@ from mo_v4.core_ir import (
     OriginRef,
     OriginTable,
 )
-from mo_v4.sig import ParamSig
+from mo_v4.sig import ArgSig, ParamSig
 
 
 # ===-----------------------------------------------------------------------===#
@@ -281,20 +282,26 @@ def extract_return_ref_origin_expr(ret_type_name: String) -> Tuple[Bool, String]
     """Extract `(is_ref_ret, origin_expr)` from `ref[origin_expr] T` or `ref T`."""
     var s = _trim_str(ret_type_name)
     var bs = s.as_bytes()
-    if len(bs) >= 4 and StringSpan(unsafe_from_utf8=bs[0:4]) == "ref[":
-        var d = 0
-        for i in range(3, len(bs)):
-            var c = bs[i]
-            if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
-                d += 1
-            elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
-                d -= 1
-                if d == 0:
-                    var oexpr = _trim_str(StringSpan(unsafe_from_utf8=bs[4:i]))
-                    return (True, oexpr^)
-        return (True, String(""))
-    if len(bs) >= 4 and StringSpan(unsafe_from_utf8=bs[0:4]) == "ref ":
-        return (True, String(""))
+    if len(bs) >= 4 and StringSpan(unsafe_from_utf8=bs[0:3]) == "ref":
+        var j = 3
+        while j < len(bs) and (
+            bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))
+        ):
+            j += 1
+        if j < len(bs) and bs[j] == UInt8(ord("[")):
+            var d = 0
+            for i in range(j, len(bs)):
+                var c = bs[i]
+                if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
+                    d += 1
+                elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
+                    d -= 1
+                    if d == 0:
+                        var oexpr = _trim_str(StringSpan(unsafe_from_utf8=bs[j + 1 : i]))
+                        return (True, oexpr^)
+            return (True, String(""))
+        if j > 3:
+            return (True, String(""))
     return (False, String(""))
 
 
@@ -545,17 +552,25 @@ def resolve_ref_param_mutability(
     raw_origin_expr: String,
     sig_params: List[ParamSig],
     caller_origin_mut: Dict[String, Bool],
+    sig_args: List[ArgSig] = List[ArgSig](),
+    caller_arg_muts: List[Int] = List[Int](),
 ) -> Int:
     """Resolve `ref[...]` parameter mutability: 1=MUT_REF, 0=IMM_REF, -1=unknown.
 
     Handles `AnyOrigin[mut=True]`, `MutOrigin`, `ImmOrigin`, `Origin[mut=...]`,
-    callee origin parameters (`O: MutOrigin`), and in-scope caller origin params.
+    callee origin parameters (`O: MutOrigin`), callee formal arguments (`mut x` /
+    `read x` / `ref[y]` / inferred `ref x` via `caller_arg_muts`), and in-scope
+    caller origin params.
 
     # upstream: Mojo/lib/LITDialect/OriginTrackable.cpp:347-357
     """
     var trimmed = _trim_str(raw_origin_expr)
     if trimmed.byte_length() == 0:
         return -1
+    if trimmed.startswith("Self."):
+        trimmed = _trim_str(String(trimmed[byte=5:]))
+        if trimmed.byte_length() == 0:
+            return -1
     var direct = _origin_mut_flag_from_expr(trimmed)
     if direct >= 0:
         return direct
@@ -565,9 +580,212 @@ def resolve_ref_param_mutability(
             if bound_res >= 0:
                 return bound_res
             break
+    for ai in range(len(sig_args)):
+        if sig_args[ai].name == trimmed:
+            var conv = sig_args[ai].convention
+            if conv == ArgConvention.MUT or conv == ArgConvention.MUT_REF:
+                return 1
+            if conv == ArgConvention.READ or conv == ArgConvention.IMM_REF:
+                return 0
+            if conv == ArgConvention.REF:
+                if sig_args[ai].ref_prefix.byte_length() > 0:
+                    var rp = _trim_str(sig_args[ai].ref_prefix)
+                    if (
+                        rp.startswith("ref[")
+                        or rp.startswith("ref ")
+                        or rp.startswith("ref\t")
+                    ):
+                        rp = _trim_str(String(rp[byte=3:]))
+                    if (
+                        rp.startswith("[")
+                        and rp.endswith("]")
+                        and rp.byte_length() >= 2
+                    ):
+                        rp = _trim_str(String(rp[byte = 1 : rp.byte_length() - 1]))
+                    var rp_res = _origin_mut_flag_from_expr(rp)
+                    if rp_res >= 0:
+                        return rp_res
+                    for pi2 in range(len(sig_params)):
+                        if sig_params[pi2].name == rp:
+                            var br2 = _origin_mut_flag_from_expr(
+                                sig_params[pi2].type_name
+                            )
+                            if br2 >= 0:
+                                return br2
+                            break
+                    if rp != trimmed:
+                        for ai2 in range(len(sig_args)):
+                            if sig_args[ai2].name == rp:
+                                var c2 = sig_args[ai2].convention
+                                if (
+                                    c2 == ArgConvention.MUT
+                                    or c2 == ArgConvention.MUT_REF
+                                ):
+                                    return 1
+                                if (
+                                    c2 == ArgConvention.READ
+                                    or c2 == ArgConvention.IMM_REF
+                                ):
+                                    return 0
+                                if (
+                                    c2 == ArgConvention.REF
+                                    and sig_args[ai2].ref_prefix.byte_length() == 0
+                                    and ai2 < len(caller_arg_muts)
+                                ):
+                                    return caller_arg_muts[ai2]
+                                break
+                elif ai < len(caller_arg_muts):
+                    return caller_arg_muts[ai]
+            return -1
     if case .some(is_m) = caller_origin_mut.find(trimmed):
         return 1 if is_m else 0
     return -1
+
+
+def _find_kw_eq(raw: String) -> Int:
+    """Return index of top-level keyword `=` (excluding ==, !=, <=, >=, :=), or -1."""
+    var bs = raw.as_bytes()
+    var n = len(bs)
+    var i = 0
+    var nest = 0
+    while i < n:
+        var c = bs[i]
+        if c == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q = c
+            if i + 2 < n and bs[i + 1] == q and bs[i + 2] == q:
+                i += 3
+                var closed_t = False
+                while i + 2 < n:
+                    if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                        i += 2
+                        continue
+                    if bs[i] == q and bs[i + 1] == q and bs[i + 2] == q:
+                        i += 3
+                        closed_t = True
+                        break
+                    i += 1
+                if not closed_t:
+                    return -1
+                continue
+            i += 1
+            while i < n:
+                if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                    i += 2
+                    continue
+                if bs[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == UInt8(ord("[")) or c == UInt8(ord("(")) or c == UInt8(ord("{")):
+            nest += 1
+        elif c == UInt8(ord("]")) or c == UInt8(ord(")")) or c == UInt8(ord("}")):
+            if nest > 0:
+                nest -= 1
+        elif c == UInt8(ord("=")) and nest == 0:
+            var prev_c = bs[i - 1] if i > 0 else UInt8(0)
+            var prev_is_cmp = (
+                prev_c == UInt8(ord("!"))
+                or prev_c == UInt8(ord("<"))
+                or prev_c == UInt8(ord(">"))
+                or prev_c == UInt8(ord(":"))
+            )
+            var eq_end = i
+            while eq_end < n and bs[eq_end] == UInt8(ord("=")):
+                eq_end += 1
+            if eq_end - i == 1 and not prev_is_cmp:
+                return i
+            i = eq_end
+            continue
+        i += 1
+    return -1
+
+
+def parse_ptr_or_span_type_args(
+    head: String, args: List[String]
+) -> Tuple[String, String, Int]:
+    """Extract `(elem_type_name, origin_expr, explicit_mut_flag)` from Pointer/Span args.
+
+    Supports positional `[T, origin]`, keyword `[origin=..., T=..., mut=...]`,
+    3-arg `[mut, T, origin]`, and raw 5-arg `Pointer[mut, mlir_orig, T, origin, addr]`.
+    `explicit_mut_flag` is `1`=True, `0`=False, `-1`=unspecified.
+    """
+    var has_kw = False
+    for i in range(len(args)):
+        if _find_kw_eq(_trim_str(args[i])) >= 0:
+            has_kw = True
+            break
+    var is_ptr_head = (
+        head == "Pointer"
+        or head == "MutPointer"
+        or head == "ImmPointer"
+        or head == "UnsafePointer"
+    )
+    if is_ptr_head and len(args) >= 5:
+        var m0 = _trim_str(args[0])
+        if (
+            _find_kw_eq(m0) < 0
+            and _find_kw_eq(_trim_str(args[1])) < 0
+            and _find_kw_eq(_trim_str(args[2])) < 0
+            and _find_kw_eq(_trim_str(args[3])) < 0
+        ):
+            var mf5 = (
+                1
+                if (m0 == "True" or m0 == "Bool(True)")
+                else (0 if (m0 == "False" or m0 == "Bool(False)") else -1)
+            )
+            return (_trim_str(args[2]), _trim_str(args[3]), mf5)
+    if not has_kw and len(args) >= 3:
+        var a0 = _trim_str(args[0])
+        if a0 == "True" or a0 == "False" or a0 == "Bool(True)" or a0 == "Bool(False)":
+            var mf3 = 1 if (a0 == "True" or a0 == "Bool(True)") else 0
+            return (_trim_str(args[1]), _trim_str(args[2]), mf3)
+    var elem_nm = String("")
+    var orig_nm = String("")
+    var mut_flag = -1
+    var pos_idx = 0
+    for i in range(len(args)):
+        var a = _trim_str(args[i])
+        var eq_i = _find_kw_eq(a)
+        if eq_i >= 0:
+            var kw = _trim_str(String(a[byte=0:eq_i]))
+            var kv = _trim_str(String(a[byte = eq_i + 1 :]))
+            if kw == "T":
+                elem_nm = kv
+            elif kw == "origin":
+                orig_nm = kv
+            elif kw == "mut":
+                if kv == "True" or kv == "Bool(True)":
+                    mut_flag = 1
+                elif kv == "False" or kv == "Bool(False)":
+                    mut_flag = 0
+        else:
+            if (
+                pos_idx == 0
+                and elem_nm.byte_length() == 0
+                and mut_flag < 0
+                and len(args) >= 3
+                and (
+                    a == "True"
+                    or a == "False"
+                    or a == "Bool(True)"
+                    or a == "Bool(False)"
+                )
+            ):
+                mut_flag = 1 if (a == "True" or a == "Bool(True)") else 0
+                continue
+            if pos_idx == 0:
+                if elem_nm.byte_length() == 0:
+                    elem_nm = a
+            elif pos_idx == 1:
+                if orig_nm.byte_length() == 0:
+                    orig_nm = a
+            pos_idx += 1
+    return (elem_nm^, orig_nm^, mut_flag)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -727,28 +945,34 @@ def extract_embedded_origins_from_type(
             if (head == "MutPointer" or head == "MutSpan")
             else (0 if (head == "ImmPointer" or head == "ImmSpan") else -1)
         )
-        var orig_idx = 1
-        if len(args) > orig_idx:
+        var pa_emb = parse_ptr_or_span_type_args(head, args)
+        var orig_expr_emb = pa_emb[1]
+        var has_formal_needed = (
+            orig_expr_emb.byte_length() > 0 or pa_emb[0].byte_length() > 0
+        )
+        var pa_formal = (String(""), String(""), -1)
+        if has_formal_needed:
+            var formal_head = (
+                strip_type_head(formal_type_name)
+                if formal_type_name.byte_length() > 0
+                else head
+            )
+            pa_formal = parse_ptr_or_span_type_args(formal_head, formal_args)
+        if orig_expr_emb.byte_length() > 0:
             var res = resolve_origin_expr_to_ref(
-                args[orig_idx], table, named_origins, named_mut
+                orig_expr_emb, table, named_origins, named_mut
             )
             if res[0].is_valid():
                 var eff_mut = res[1]
-                if forced_mut == 1:
-                    eff_mut = True
-                elif forced_mut == 0:
+                if forced_mut == 0 or pa_emb[2] == 0:
                     eff_mut = False
-                var fp = (
-                    formal_args[orig_idx]
-                    if orig_idx < len(formal_args)
-                    else String("")
-                )
+                var fp = pa_formal[1]
                 out.append(EmbeddedOriginEntry(res[0], eff_mut, res[2], fp))
         # Also recurse into element type `T` for nested wrappers like `Pointer[Pointer[Int, O2], O1]`.
-        if len(args) > 0:
-            var inner_formal = formal_args[0] if len(formal_args) > 0 else String("")
+        if pa_emb[0].byte_length() > 0:
+            var inner_formal = pa_formal[0]
             var nested_res = extract_embedded_origins_from_type(
-                args[0],
+                pa_emb[0],
                 table,
                 named_origins,
                 named_mut,
@@ -882,6 +1106,7 @@ def resolve_subscript_origin_and_type(
     user_getitem_ret_type: String = "",
     user_getitem_is_mut_self: Bool = False,
     user_struct_params: List[ParamSig] = List[ParamSig](),
+    ptr_origin_mut_hint: Int = -1,
 ) -> SubscriptOriginInfo:
     """Resolve element type and CoreIR origin for subscript expressions.
 
@@ -894,22 +1119,48 @@ def resolve_subscript_origin_and_type(
     var head = strip_type_head(base_type_name)
     var args = split_type_args_balanced(base_type_name)
 
-    # 1. Pointer dereference `ptr[]`.
-    if seg_count == 0 and (
-        head == "Pointer"
-        or head == "MutPointer"
-        or head == "ImmPointer"
-        or head == "ArcPointer"
-        or head == "UnsafePointer"
+    # 1. Pointer dereference `ptr[]` and indexed pointer access `ptr[i]`.
+    if (seg_count == 0 and head == "ArcPointer") or (
+        (seg_count == 0 or (seg_count == 1 and not first_seg_is_slice))
+        and (
+            head == "Pointer"
+            or head == "MutPointer"
+            or head == "ImmPointer"
+            or head == "UnsafePointer"
+        )
     ):
         if len(args) > 0:
+            var pa_p = parse_ptr_or_span_type_args(head, args)
+            var elem_ty_p = pa_p[0] if pa_p[0].byte_length() > 0 else args[0]
             var eff_orig = base_embedded_origin
             var eff_mut = head != "ImmPointer"
             if eff_orig.is_valid():
                 eff_mut = base_embedded_mut and (head != "ImmPointer")
+            if head != "ImmPointer":
+                var om = (
+                    _origin_mut_flag_from_expr(pa_p[1])
+                    if pa_p[1].byte_length() > 0
+                    else -1
+                )
+                if pa_p[2] == 0 or ptr_origin_mut_hint == 0:
+                    om = 0
+                elif om < 0:
+                    if ptr_origin_mut_hint >= 0:
+                        om = ptr_origin_mut_hint
+                    elif pa_p[2] >= 0:
+                        om = pa_p[2]
+                if (
+                    head == "Pointer"
+                    or head == "UnsafePointer"
+                    or head == "MutPointer"
+                ):
+                    if om == 0:
+                        eff_mut = False
+                    elif om == 1 and not eff_orig.is_valid():
+                        eff_mut = True
             return SubscriptOriginInfo(
                 resolved=True,
-                elem_type_name=args[0],
+                elem_type_name=elem_ty_p,
                 elem_origin=eff_orig,
                 elem_is_mut=eff_mut,
                 is_owned_interior=False,
@@ -956,17 +1207,45 @@ def resolve_subscript_origin_and_type(
             )
 
         if head == "Span" or head == "MutSpan" or head == "ImmSpan":
-            var elem_ty = args[0] if len(args) > 0 else String("")
+            var pa_s = parse_ptr_or_span_type_args(head, args)
+            var elem_ty = (
+                pa_s[0]
+                if pa_s[0].byte_length() > 0
+                else (args[0] if len(args) > 0 else String(""))
+            )
             var parent_o = (
                 base_embedded_origin if base_embedded_origin.is_valid() else base_origin
             )
+            var om_s = (
+                _origin_mut_flag_from_expr(pa_s[1])
+                if pa_s[1].byte_length() > 0
+                else -1
+            )
+            if pa_s[2] == 0 or ptr_origin_mut_hint == 0:
+                om_s = 0
+            elif om_s < 0:
+                if ptr_origin_mut_hint >= 0:
+                    om_s = ptr_origin_mut_hint
+                elif pa_s[2] >= 0:
+                    om_s = pa_s[2]
             var i_mut = (
-                base_embedded_mut
+                (base_embedded_mut and om_s != 0)
                 if base_embedded_origin.is_valid()
-                else base_is_mut
+                else (
+                    (om_s == 1)
+                    if (head == "Span" and om_s >= 0)
+                    else base_is_mut
+                )
             )
             if head == "MutSpan":
-                i_mut = True
+                i_mut = (
+                    False
+                    if (
+                        om_s == 0
+                        or (base_embedded_origin.is_valid() and not base_embedded_mut)
+                    )
+                    else True
+                )
             elif head == "ImmSpan":
                 i_mut = False
             var m = OriginMutability.MUT if i_mut else OriginMutability.IMM

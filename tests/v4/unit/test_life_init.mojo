@@ -1865,6 +1865,59 @@ def _test_temp_decl_span_anchor() raises:
     assert_equal(r.diagnostics[0].span.line, UInt32(2), "discarded temp must anchor on decl_span line 2")
 
 
+def _test_init_bitvector_state_over_64_bits() raises:
+    var a = InitBitvectorState(130, reachable=True)
+    var b = InitBitvectorState(130, reachable=True)
+    assert_true(a == b, "fresh states must be equal")
+
+    a.mark_range_init(60, 70)
+    assert_true(a.is_all_init(60, 70))
+    assert_false(a.is_all_init(59, 70))
+    assert_true(a.is_any_may_live(58, 61))
+    assert_false(a.is_any_may_live(0, 60))
+    assert_false(a.is_any_may_live(70, 130))
+
+    # Word boundary joins across 0, 63, 64, 65, 127, 129.
+    a.mark_init(0)
+    b.mark_uninit(0)
+    a.mark_init(63)
+    b.mark_moved(63)
+    a.mark_uninit(64)
+    b.mark_deinited(64)
+    a.mark_deinited(65)
+    b.mark_moved(65)
+    a.mark_init(127)
+    b.mark_init(127)
+    a.mark_init(129)
+    b.mark_moved(129)
+
+    assert_true(a.join_from(b))
+    assert_equal(a.state_at(0), SlotLifeState.UNINIT)
+    assert_equal(a.state_at(63), SlotLifeState.MOVED)
+    assert_equal(a.state_at(64), SlotLifeState.DEINITED)
+    assert_equal(a.state_at(65), SlotLifeState.MOVED)
+    assert_equal(a.state_at(127), SlotLifeState.INIT)
+    assert_equal(a.state_at(129), SlotLifeState.MOVED)
+    assert_true(a.is_any_moved(62, 66))
+    assert_true(a.is_any_deinited(62, 66))
+    assert_true(a.is_may_live(63))
+    assert_true(a.is_may_live(129))
+    assert_false(a.join_from(b), "second join must be idempotent")
+    assert_true(a != b)
+
+    # Mismatched widths: joining 65-bit state (bit 63 INIT, bit 64 MOVED) into 63-bit
+    # state must mask tail bits past bit 62 so __eq__ invariant holds.
+    var s63 = InitBitvectorState(63, reachable=True)
+    var s65 = InitBitvectorState(65, reachable=True)
+    s65.mark_init(63)
+    s65.mark_moved(64)
+    _ = s63.join_from(s65)
+    assert_equal(s63.lo_words[0], UInt64(0))
+    assert_equal(s63.hi_words[0], UInt64(0))
+    assert_equal(s63.may_live_words[0], UInt64(0))
+    assert_true(s63 == InitBitvectorState(63, reachable=True), "tail bits must stay zeroed")
+
+
 def main() raises:
     var r = TestRunner("lifetimes_init")
     r.run("use_before_init", _test_use_before_init)
@@ -1886,4 +1939,5 @@ def main() raises:
     r.run("sv2_fields_truncated_uniform_vs_mixed", _test_sv2_fields_truncated_uniform_vs_mixed)
     r.run("b2_implicit_drop_states", _test_b2_implicit_drop_states)
     r.run("temp_decl_span_anchor", _test_temp_decl_span_anchor)
+    r.run("init_bitvector_state_over_64_bits", _test_init_bitvector_state_over_64_bits)
     r.finish()

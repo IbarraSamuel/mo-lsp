@@ -160,19 +160,24 @@ def _strip_quotes(s: String) -> Tuple[String, Bool]:
     return (s, False)
 
 
+def _is_valid_ident_start_byte(b: UInt8) -> Bool:
+    return (
+        (b >= 0x61 and b <= 0x7A)
+        or (b >= 0x41 and b <= 0x5A)
+        or b == 0x5F
+    )
+
+
+def _is_valid_ident_cont_byte(b: UInt8) -> Bool:
+    return _is_valid_ident_start_byte(b) or (b >= 0x30 and b <= 0x39)
+
+
 def _is_valid_ident_part(s: String) -> Bool:
     var bs = s.as_bytes()
     if len(bs) == 0:
         return False
     for i in range(len(bs)):
-        var b = bs[i]
-        var ok = (
-            (b >= 0x61 and b <= 0x7A)
-            or (b >= 0x41 and b <= 0x5A)
-            or (b >= 0x30 and b <= 0x39)
-            or b == 0x5F
-        )
-        if not ok:
+        if not _is_valid_ident_cont_byte(bs[i]):
             return False
     return True
 
@@ -332,17 +337,63 @@ def _strip_accesses_wrapper(text: String) -> String:
     var inner = _str_from_slice(bs, tr[0], tr[1])
     var prefix = String("__accesses")
     if inner.startswith(prefix):
-        var rest = _str_from_slice(
-            inner.as_bytes(), prefix.byte_length(), len(inner.as_bytes())
-        )
-        var rbs = rest.as_bytes()
-        var rtr = _trim_slice(rbs, 0, len(rbs))
-        inner = _str_from_slice(rbs, rtr[0], rtr[1])
+        var ibs_pre = inner.as_bytes()
+        var plen = prefix.byte_length()
+        if plen == len(ibs_pre) or not _is_valid_ident_cont_byte(ibs_pre[plen]):
+            var rest = _str_from_slice(ibs_pre, plen, len(ibs_pre))
+            var rbs = rest.as_bytes()
+            var rtr = _trim_slice(rbs, 0, len(rbs))
+            inner = _str_from_slice(rbs, rtr[0], rtr[1])
     var ibs = inner.as_bytes()
     if len(ibs) >= 2 and ibs[0] == 0x28 and ibs[len(ibs) - 1] == 0x29:
         var ptr = _trim_slice(ibs, 1, len(ibs) - 1)
         return _str_from_slice(ibs, ptr[0], ptr[1])
     return inner
+
+
+def _skip_quoted_bytes(bs: Span[UInt8, _], start: Int) -> Int:
+    var n = len(bs)
+    var q = bs[start]
+    if start + 2 < n and bs[start + 1] == q and bs[start + 2] == q:
+        var i = start + 3
+        while i < n:
+            if bs[i] == 0x5C and i + 1 < n:  # '\\'
+                i += 2
+                continue
+            if i + 2 < n and bs[i] == q and bs[i + 1] == q and bs[i + 2] == q:
+                return i + 3
+            i += 1
+        return n
+    var i = start + 1
+    while i < n:
+        if bs[i] == 0x5C and i + 1 < n:  # '\\'
+            i += 2
+            continue
+        if bs[i] == q:
+            return i + 1
+        i += 1
+    return n
+
+
+def _strip_comments_quote_aware(text: String) -> String:
+    var bs = text.as_bytes()
+    var n = len(bs)
+    var out = String("")
+    var i = 0
+    while i < n:
+        var c = bs[i]
+        if c == 0x22 or c == 0x27:  # '"' or "'"
+            var q_end = _skip_quoted_bytes(bs, i)
+            out.write(StringSpan(unsafe_from_utf8=bs[i:q_end]))
+            i = q_end
+            continue
+        if c == 0x23:  # '#'
+            while i < n and bs[i] != 0x0A:  # '\n'
+                i += 1
+            continue
+        out.write(StringSpan(unsafe_from_utf8=bs[i : i + 1]))
+        i += 1
+    return out^
 
 
 def parse_accesses_contract(
@@ -360,19 +411,38 @@ def parse_accesses_contract(
     # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:1439-1466
     """
     var contract = AccessContract(has_contract=False, clause_span=clause_span)
-    var body = _strip_accesses_wrapper(clause_text)
+    var stripped = _strip_comments_quote_aware(clause_text)
+    var body = _strip_accesses_wrapper(stripped)
     if body.byte_length() == 0:
         return contract^
 
     var bs = body.as_bytes()
     var n = len(bs)
     var item_start = 0
-    for i in range(n + 1):
+    var nest = 0
+    var i = 0
+    while i <= n:
         var at_end = i == n
-        if not at_end and bs[i] != 0x2C:  # ','
+        if not at_end and (bs[i] == 0x22 or bs[i] == 0x27):  # '"' or "'"
+            i = _skip_quoted_bytes(bs, i)
             continue
+        if not at_end:
+            var cb = bs[i]
+            if cb == 0x28 or cb == 0x5B or cb == 0x7B:  # '(', '[', '{'
+                nest += 1
+                i += 1
+                continue
+            if cb == 0x29 or cb == 0x5D or cb == 0x7D:  # ')', ']', '}'
+                if nest > 0:
+                    nest -= 1
+                i += 1
+                continue
+            if cb != 0x2C or nest > 0:  # ','
+                i += 1
+                continue
         var tr = _trim_slice(bs, item_start, i)
         item_start = i + 1
+        i += 1
         if tr[1] <= tr[0]:
             continue
         var item = _str_from_slice(bs, tr[0], tr[1])
@@ -413,17 +483,63 @@ def parse_accesses_contract(
                 t"unknown access permission '{perm_str}' in '__accesses'"
             )
             continue
-        var segs = _split_dotted_path(path_str)
-        if len(segs) == 0:
+        if path_str.byte_length() == 0:
             contract.parse_error = String(
                 t"missing origin path after '{perm_str}' in '__accesses'"
             )
             continue
-        var valid_segs = True
-        for si in range(len(segs)):
-            if not _is_valid_ident_part(segs[si]):
+        # Validate dotted identifier / element path strictly without trimming around '.'.
+        var pbs = path_str.as_bytes()
+        var pn = len(pbs)
+        var pi = 0
+        var valid_segs = False
+        while pi < pn:
+            if not _is_valid_ident_start_byte(pbs[pi]):
                 valid_segs = False
                 break
+            pi += 1
+            while pi < pn and _is_valid_ident_cont_byte(pbs[pi]):
+                pi += 1
+            while pi < pn and pbs[pi] == 0x5B:  # '['
+                var delim_stack = List[UInt8]()
+                var closed = False
+                while pi < pn:
+                    if pbs[pi] == 0x22 or pbs[pi] == 0x27:
+                        pi = _skip_quoted_bytes(pbs, pi)
+                        continue
+                    var cb = pbs[pi]
+                    if cb == 0x5B:  # '['
+                        delim_stack.append(UInt8(0x5D))
+                    elif cb == 0x28:  # '('
+                        delim_stack.append(UInt8(0x29))
+                    elif cb == 0x7B:  # '{'
+                        delim_stack.append(UInt8(0x7D))
+                    elif cb == 0x5D or cb == 0x29 or cb == 0x7D:
+                        if (
+                            len(delim_stack) == 0
+                            or delim_stack[len(delim_stack) - 1] != cb
+                        ):
+                            break
+                        _ = delim_stack.pop()
+                        if len(delim_stack) == 0:
+                            pi += 1
+                            closed = True
+                            break
+                    pi += 1
+                if not closed:
+                    pi = pn + 1
+                    break
+            if pi > pn:
+                valid_segs = False
+                break
+            if pi == pn:
+                valid_segs = True
+                break
+            if pbs[pi] != 0x2E:  # '.'
+                valid_segs = False
+                break
+            pi += 1
+            valid_segs = False
         if not valid_segs:
             contract.parse_error = String(
                 t"invalid origin path '{path_str}' in '__accesses'"

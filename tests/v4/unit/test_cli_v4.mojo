@@ -14,10 +14,14 @@ from _harness import (
 from mo_v4.base import (
     CancelToken,
     Diagnostic,
+    FNV1A_64_OFFSET_BASIS,
     FileLineIndex,
     INVALID_RAW_ID,
     StringInterner,
     TextSpan,
+    fnv1a_64_extend,
+    fnv1a_64_u32,
+    fnv1a_64_u64,
 )
 from mo_v4.cli import (
     CliConfig,
@@ -26,6 +30,7 @@ from mo_v4.cli import (
     usage_text,
 )
 from mo_v4.core_ir import (
+    FLAT_FORMAT_VERSION,
     IMPORT_FLAG_MODULE,
     IMPORT_FLAG_RESOLVED,
     IMPORT_FLAG_WILDCARD,
@@ -39,14 +44,23 @@ from mo_v4.engine import (
     load_or_build_base_image,
 )
 from mo_v4.engine.driver import (
+    _BASE_IMAGE_SCHEMA_SALT,
     _has_sibling_import_conflict,
     _resolve_file_working_dir,
     _resolve_include_roots,
 )
-from mo_v4.mojoc_base import posix_getenv, posix_getpid
+from mo_v4.mojoc_base import (
+    MODULAR_SOURCE_TAG,
+    base_image_cache_path,
+    detect_active_std_mojoc_header,
+    find_default_std_mojoc_path,
+    posix_getenv,
+    posix_getpid,
+)
 from mo_v4.resolve import parse_imports_from_cst
 from mo_v4.syntax import (
     PARSE_FULL,
+    SyntaxKind,
     extract_item_tree_from_tree,
     parse_source,
 )
@@ -411,13 +425,34 @@ def test_base_image_cache_and_hello_world_timing() raises:
             "def main():\n    print(\"hello world\")\n",
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v8).
+        # 1. Cold build into fresh cache directory (schema mov4-base-v9), ignoring stale v8.
+        assert_equal(String(_BASE_IMAGE_SCHEMA_SALT), "mov4-base-v9")
+        var std_p_opt = find_default_std_mojoc_path()
+        var hdr_opt = detect_active_std_mojoc_header()
+        assert_true(Bool(std_p_opt) and Bool(hdr_opt))
+        var hdr = hdr_opt.value().copy()
+        var ver_s = hdr.mojo_version.display()
+        if ver_s.byte_length() == 0 or ver_s == "0.0.0":
+            ver_s = String(MODULAR_SOURCE_TAG)
+        var v8_h = FNV1A_64_OFFSET_BASIS
+        v8_h = fnv1a_64_extend(v8_h, String("mov4-base-v8").as_bytes())
+        v8_h = fnv1a_64_u32(v8_h, FLAT_FORMAT_VERSION)
+        v8_h = fnv1a_64_extend(v8_h, MODULAR_SOURCE_TAG.as_bytes())
+        v8_h = fnv1a_64_u32(v8_h, UInt32(hdr.format_version))
+        v8_h = fnv1a_64_u64(v8_h, hdr.uncompressed_size)
+        v8_h = fnv1a_64_extend(v8_h, hdr.mlir_checksum.as_bytes())
+        v8_h = fnv1a_64_extend(v8_h, hdr.mojo_version.display().as_bytes())
+        v8_h = fnv1a_64_extend(v8_h, std_p_opt.value().as_bytes())
+        var stale_v8 = base_image_cache_path(ver_s, v8_h, cache_dir)
+        _mkdir_p(cache_dir)
+        _write_text(stale_v8, "STALE_V8")
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")
         assert_false(cold.cache_hit)
         assert_true(exists(cold.cache_path), "expected .moimg file written")
         assert_true(cold.cache_path.endswith(".moimg"), cold.cache_path)
+        assert_true(cold.cache_path != stale_v8, "must not reuse stale v8 cache salt")
 
         # Verify v2 cache image carries populated body operands/callee_decl/param_expr/sub-regions.
         ref cold_img = cold.image.value()
@@ -1275,6 +1310,82 @@ def test_prepare_and_check_file_with_tables() raises:
         fid, path, src, tree, lidx, it, intern, tables, UInt64(7), cancel=tok
     )
     assert_true(can.cancelled)
+
+    # Filtered check_file_with_tables with edited src_v2 growing past old length
+    # and enable_lints=True must refresh VFS overlay and avoid OOB on blank-line check.
+    var lcfg = CheckerConfig()
+    lcfg.enable_lints = True
+    var leng = CheckerEngine(lcfg^)
+    var d_path = String("/mem/dec_grow.mojo")
+    var d_v1 = String(
+        "struct DecS:\n"
+        "    @always_inline\n"
+        "    def m0(self):\n"
+        "        pass\n"
+        "    @always_inline\n"
+        "    def m1(self):\n"
+        "        pass\n"
+    )
+    var d_fid = leng.resolver.open_overlay(d_path, d_v1)
+    var d_tree1 = parse_source(d_v1, PARSE_FULL)
+    var d_li1 = FileLineIndex(d_v1)
+    var d_int1 = StringInterner()
+    var d_it1 = extract_item_tree_from_tree(d_fid, d_tree1, d_int1)
+    var d_tables = leng.prepare_file_tables(d_fid, d_path, d_v1, d_tree1, d_li1)
+    var d_full1 = leng.check_file_with_tables(
+        d_fid, d_path, d_v1, d_tree1, d_li1, d_it1, d_int1, d_tables, UInt64(1)
+    )
+    assert_equal(d_full1.errors, 0, _dump_diags(d_full1.diags.records))
+
+    var d_v2 = String(
+        "struct DecS:\n"
+        "    @always_inline\n"
+        "    def m0(self):\n"
+        "        var pad = 123456789\n"
+        "        _ = pad\n"
+        "        var more_pad = 987654321\n"
+        "        _ = more_pad\n"
+        "        var even_more = 111222333\n"
+        "        _ = even_more\n"
+        "    @always_inline\n"
+        "\n"
+        "    def m1(self):\n"
+        "        pass\n"
+    )
+    var d_tree2 = parse_source(d_v2, PARSE_FULL)
+    var d_li2 = FileLineIndex(d_v2)
+    var d_int2 = StringInterner()
+    var d_it2 = extract_item_tree_from_tree(d_fid, d_tree2, d_int2)
+    var dec_idx = -1
+    for ci in range(d_tree2.arena[].node_child_count(d_tree2.root)):
+        var ch = d_tree2.arena[].node_child_at(d_tree2.root, ci)
+        if d_tree2.arena[].child_kind(ch) == SyntaxKind.DECL_STRUCT:
+            dec_idx = ci
+    assert_true(dec_idx >= 0)
+    var only_dec = List[Int]()
+    only_dec.append(dec_idx)
+    var d_res2 = leng.check_file_with_tables(
+        d_fid,
+        d_path,
+        d_v2,
+        d_tree2,
+        d_li2,
+        d_it2,
+        d_int2,
+        d_tables,
+        UInt64(2),
+        only_child_indices=Optional(only_dec^),
+    )
+    assert_equal(
+        leng.resolver.state.vfs.read(d_fid).value().get().text(),
+        d_v2,
+        "filtered check_file_with_tables must update VFS overlay to edited source",
+    )
+    var saw_dec_blank = False
+    for di in range(len(d_res2.diags.records)):
+        if d_res2.diags.records[di].code == "E_DECORATOR":
+            saw_dec_blank = True
+    assert_true(saw_dec_blank, _dump_diags(d_res2.diags.records))
 
     # Pass-1 resolve diagnostics (e.g. invalid relative import) are preserved
     # for full passes of `check_file_with_tables` without leaking to other files.
