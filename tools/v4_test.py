@@ -60,6 +60,7 @@ TEST_CACHE_KEEP_PER_STEM = 2
 TEST_RUN_TIMEOUT_S = 120
 
 SHARD_RE = re.compile(r"^(\d+)/(\d+)$", re.ASCII)
+TARGET_CPU_RE = re.compile(r"^[A-Za-z0-9._-]+$", re.ASCII)
 LOCAL_IMPORT_RE = re.compile(
     r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
 )
@@ -146,6 +147,17 @@ _ENGINE_DRIVER_IMPORT_RE = re.compile(
 def get_cache_dir() -> Path:
     raw = (os.environ.get("MO_V4_CACHE_DIR") or "").strip()
     return Path(raw) if raw else v4_layer_cache.CACHE_DIR
+
+
+def resolve_target_cpu() -> str:
+    raw = (os.environ.get("MO_V4_TARGET_CPU") or "").strip()
+    if not raw:
+        return ""
+    if not TARGET_CPU_RE.fullmatch(raw) or raw.startswith("-"):
+        raise ValueError(
+            f"invalid MO_V4_TARGET_CPU '{raw}': expected ^[A-Za-z0-9._-]+$ without leading '-'"
+        )
+    return raw
 
 
 def parse_shard_spec(spec: str) -> tuple[int, int]:
@@ -269,13 +281,18 @@ def compute_test_cache_key(
     compiler_flags: tuple[str, ...],
     mojo_ver: str,
     env_dir: str,
+    target_cpu: str = "",
 ) -> str:
     """Compute a content-addressed SHA-256 key independent of runtime env vars and shard layout."""
     unit_resolved = unit_dir.resolve()
     target_arch = f"{sys.platform}:{platform.machine()}"
     h = hashlib.sha256()
     h.update(f"schema={TEST_CACHE_SCHEMA_VERSION}\n".encode("utf-8"))
-    h.update(f"mojo={mojo_ver}\nenv={env_dir}\narch={target_arch}\n".encode("utf-8"))
+    h.update(
+        f"mojo={mojo_ver}\nenv={env_dir}\narch={target_arch}\ncpu={target_cpu}\n".encode(
+            "utf-8"
+        )
+    )
     h.update(f"opt=-O{opt_level}\nflags={','.join(compiler_flags)}\n".encode("utf-8"))
     h.update(f"perno={perno_name}\n".encode("utf-8"))
     for layer in sorted(test_layer_order):
@@ -673,6 +690,12 @@ def main() -> int:
             print(str(exc), file=sys.stderr)
             return 2
 
+    try:
+        target_cpu = resolve_target_cpu()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     repo_root = TOOLS_DIR.parent
     unit_dir = repo_root / "tests" / "v4" / "unit"
     if not unit_dir.is_dir():
@@ -761,7 +784,11 @@ def main() -> int:
     )
 
     opt_level = 3 if args.release else 2
-    compiler_flags = (f"-O{opt_level}", "--Werror")
+    compiler_flags = (
+        (f"-O{opt_level}", "--Werror", "--target-cpu", target_cpu)
+        if target_cpu
+        else (f"-O{opt_level}", "--Werror")
+    )
     cpu_count = os.cpu_count() or 4
     inner_j = (
         min(4, cpu_count)
@@ -783,6 +810,7 @@ def main() -> int:
             compiler_flags,
             mojo_ver,
             env_dir,
+            target_cpu=target_cpu,
         )
         plan.append((t, test_cache_dir / f"{t.stem}-{key[:24]}"))
 

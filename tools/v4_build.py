@@ -10,8 +10,22 @@ sys.dont_write_bytecode = True
 import argparse
 import fcntl
 import os
+import re
 import subprocess
 from pathlib import Path
+
+TARGET_CPU_RE = re.compile(r"^[A-Za-z0-9._-]+$", re.ASCII)
+
+
+def resolve_target_cpu() -> str:
+    raw = (os.environ.get("MO_V4_TARGET_CPU") or "").strip()
+    if not raw:
+        return ""
+    if not TARGET_CPU_RE.fullmatch(raw) or raw.startswith("-"):
+        raise ValueError(
+            f"invalid MO_V4_TARGET_CPU '{raw}': expected ^[A-Za-z0-9._-]+$ without leading '-'"
+        )
+    return raw
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -35,6 +49,7 @@ def build_target(
     opt_level: int,
     force: bool,
     force_layers: bool,
+    target_cpu: str = "",
 ) -> int:
     entry = repo_root / entry_rel
     if not entry.is_file():
@@ -74,12 +89,18 @@ def build_target(
                 "--Werror",
                 "-j",
                 "4",
-                "-I",
-                str(stage_dir),
-                str(entry),
-                "-o",
-                str(tmp_bin),
             ]
+            if target_cpu:
+                cmd.extend(["--target-cpu", target_cpu])
+            cmd.extend(
+                [
+                    "-I",
+                    str(stage_dir),
+                    str(entry),
+                    "-o",
+                    str(tmp_bin),
+                ]
+            )
             proc = subprocess.run(
                 cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=False
             )
@@ -102,7 +123,8 @@ def build_target(
             if tmp_opt.exists():
                 tmp_opt.unlink()
 
-    print(f"Built {out_bin} (-O{opt_level})")
+    cpu_note = f", target-cpu={target_cpu}" if target_cpu else ""
+    print(f"Built {out_bin} (-O{opt_level}{cpu_note})")
     return 0
 
 
@@ -114,6 +136,12 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--force-layers", action="store_true")
     args = parser.parse_args()
+
+    try:
+        target_cpu = resolve_target_cpu()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     repo_root = TOOLS_DIR.parent
     opt_level = 3 if args.release else 2
@@ -130,7 +158,15 @@ def main() -> int:
         targets = [("mo-check", "cmd/mo_check_cli.mojo")]
 
     for name, entry in targets:
-        rc = build_target(repo_root, name, entry, opt_level, args.force, args.force_layers)
+        rc = build_target(
+            repo_root,
+            name,
+            entry,
+            opt_level,
+            args.force,
+            args.force_layers,
+            target_cpu=target_cpu,
+        )
         if rc != 0:
             return rc
     return 0

@@ -14,6 +14,7 @@ concurrency:
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
+  MO_V4_TARGET_CPU: "x86-64-v2"
 
 jobs:
   oracles:
@@ -54,10 +55,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.MO_V4_CACHE_DIR }}
-          key: mo-v4-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-${{ hashFiles('src/mo_v4/**', 'cmd/**', 'tools/v4_build.py', 'tools/v4_layer_cache.py') }}
+          key: mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-${{ hashFiles('src/mo_v4/**', 'cmd/**', 'tools/v4_build.py', 'tools/v4_layer_cache.py') }}
           restore-keys: |
-            mo-v4-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-
-            mo-v4-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
 
       - name: Sparse-checkout modular at mojo/v1.3.0
         run: |
