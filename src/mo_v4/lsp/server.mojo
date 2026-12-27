@@ -221,7 +221,9 @@ comptime MO_LSP_V4_VERSION: StaticString = "0.4.0"
 # ---------------------------------------------------------------------------
 
 
-def _log_stderr(level: StaticString, method: String, req_id: String, detail: String):
+def _log_stderr(
+    level: StaticString, method: String, req_id: String, detail: String
+):
     print(
         "[mo-lsp] level=",
         level,
@@ -238,7 +240,8 @@ def _log_stderr(level: StaticString, method: String, req_id: String, detail: Str
 
 
 struct _TranscriptRecorder(Deinitable, not Movable):
-    """Records inbound LSP framed messages verbatim for deterministic `--replay`."""
+    """Records inbound LSP framed messages verbatim for deterministic `--replay`.
+    """
 
     var fd: c_int
     var path: String
@@ -252,9 +255,13 @@ struct _TranscriptRecorder(Deinitable, not Movable):
         self.path = path
         if path.byte_length() == 0:
             return
-        var fd = posix_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, c_int(0o644))
+        var fd = posix_open(
+            path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, c_int(0o644)
+        )
         if fd < 0:
-            raise Error(String("failed to open transcript file for write: ", path))
+            raise Error(
+                String("failed to open transcript file for write: ", path)
+            )
         self.fd = fd
 
     def close(mut self):
@@ -302,7 +309,9 @@ def _read_file_bytes(path: String) raises -> List[UInt8]:
         var addr = Int(chunk.unsafe_ptr())
         var n = posix_read(
             fd,
-            MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=addr),
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](
+                unsafe_from_address=addr
+            ),
             len(chunk),
         )
         if n < 0:
@@ -331,7 +340,9 @@ struct _PollFd(Copyable, Movable, TrivialRegisterPassable):
 
 comptime _POLLOUT: Int16 = Int16(4)
 comptime _EINTR: Int32 = Int32(4)
-comptime _EAGAIN: Int32 = Int32(35) if CompilationTarget.is_macos() else Int32(11)
+comptime _EAGAIN: Int32 = Int32(35) if CompilationTarget.is_macos() else Int32(
+    11
+)
 comptime _MAX_FILE_ENGINES: Int = 8
 comptime MAX_VIRTUAL_DOCS: Int = 256
 
@@ -485,7 +496,8 @@ struct _PtCond(Defaultable, Deinitable, not Movable):
 
 
 def _write_all_fd1(payload: String) -> Bool:
-    """Write one framed LSP payload to stdout (FD 1), handling `EAGAIN`/`EINTR`."""
+    """Write one framed LSP payload to stdout (FD 1), handling `EAGAIN`/`EINTR`.
+    """
     var frame = encode_lsp_frame_bytes(payload.as_bytes())
     var total = len(frame)
     var off = 0
@@ -540,7 +552,8 @@ def _write_all_fd1(payload: String) -> Bool:
 
 
 def _resolve_file_working_dir_lsp(vfs: VfsStore, file_path: String) -> String:
-    """Return canonical parent directory of `file_path`, matching `driver.mojo`."""
+    """Return canonical parent directory of `file_path`, matching `driver.mojo`.
+    """
     if file_path.byte_length() == 0 or file_path.startswith("<"):
         return String("")
     var fdir = dirname(file_path)
@@ -556,13 +569,16 @@ def _apply_content_changes_tracked(
     line_index: FileLineIndex,
     changes: List[TextDocumentContentChange],
 ) -> Tuple[String, Bool, Int, Int, String]:
-    """Apply LSP edits, preserving byte range when there is a single ranged edit."""
+    """Apply LSP edits, preserving byte range when there is a single ranged edit.
+    """
     if len(changes) == 1:
         ref ch = changes[0]
         if case .some(rng) = ch.range:
             var cur_bs = source.as_bytes()
             var cur_len = len(cur_bs)
-            var start_b = Int(line_index.byte_offset_from_utf16(source, rng.start))
+            var start_b = Int(
+                line_index.byte_offset_from_utf16(source, rng.start)
+            )
             var end_b = Int(line_index.byte_offset_from_utf16(source, rng.end))
             if start_b < 0:
                 start_b = 0
@@ -582,17 +598,15 @@ def _apply_content_changes_tracked(
                 out.extend(ins_bs)
             if end_b < cur_len:
                 out.extend(cur_bs[end_b:cur_len])
-            var start_on_boundary = (
-                start_b == cur_len or (cur_bs[start_b] & UInt8(0xC0)) != UInt8(0x80)
-            )
-            var end_on_boundary = (
-                end_b == cur_len or (cur_bs[end_b] & UInt8(0xC0)) != UInt8(0x80)
-            )
-            var updated = (
-                String(unsafe_from_utf8=out)
-                if (start_on_boundary and end_on_boundary)
-                else bytes_to_lossy_utf8(ImmSpan(out))
-            )
+            var start_on_boundary = start_b == cur_len or (
+                cur_bs[start_b] & UInt8(0xC0)
+            ) != UInt8(0x80)
+            var end_on_boundary = end_b == cur_len or (
+                cur_bs[end_b] & UInt8(0xC0)
+            ) != UInt8(0x80)
+            var updated = String(unsafe_from_utf8=out) if (
+                start_on_boundary and end_on_boundary
+            ) else bytes_to_lossy_utf8(ImmSpan(out))
             return (
                 updated^,
                 True,
@@ -697,7 +711,11 @@ def _header_name_is_dunder(arena: GreenArena, hdr: GreenHandle) -> Bool:
             continue
         if k.is_ident_like():
             var txt = arena.token_text(ch)
-            return txt.byte_length() >= 4 and txt.startswith("__") and txt.endswith("__")
+            return (
+                txt.byte_length() >= 4
+                and txt.startswith("__")
+                and txt.endswith("__")
+            )
         return False
     return False
 
@@ -741,7 +759,9 @@ def _inspect_fn_node(
             body_indent = Int(arena.node_indent_cols(ch))
             blk_count += 1
         elif hash_skel:
-            skel_hash = fnv1a_64_extend(skel_hash, bs[Int(cur) : Int(cur + tlen)])
+            skel_hash = fnv1a_64_extend(
+                skel_hash, bs[Int(cur) : Int(cur + tlen)]
+            )
         cur += tlen
 
     var hdr_ok = (
@@ -752,21 +772,21 @@ def _inspect_fn_node(
         and (arena.child_flags(hdr) & FLAG_HAS_ERROR) == 0
         and _node_ends_with_newline(arena, bs, Int(hdr_start), Int(hdr_end))
     )
-    var hhash = (
-        compute_header_hash(arena, hdr) if hdr.is_valid() else UInt64(0)
-    )
+    var hhash = compute_header_hash(arena, hdr) if hdr.is_valid() else UInt64(0)
     var is_dunder = (
-        container_idx >= 0 and hdr.is_valid() and _header_name_is_dunder(arena, hdr)
+        container_idx >= 0
+        and hdr.is_valid()
+        and _header_name_is_dunder(arena, hdr)
     )
     var can_stub = hdr_ok and not is_dunder and blk_end > blk_start
     var b_flags = arena.child_flags(blk) if blk.is_valid() else UInt16(0)
     var b_err = (b_flags & (FLAG_HAS_LEX_ERROR | FLAG_UNCLOSED_STR)) != 0
-    var bhash = (
-        fnv1a_64(bs[Int(blk_start) : Int(blk_end)])
-        if blk.is_valid()
-        else UInt64(0)
+    var bhash = fnv1a_64(
+        bs[Int(blk_start) : Int(blk_end)]
+    ) if blk.is_valid() else UInt64(0)
+    var blk_nl = _node_ends_with_newline(
+        arena, bs, Int(blk_start), Int(blk_end)
     )
-    var blk_nl = _node_ends_with_newline(arena, bs, Int(blk_start), Int(blk_end))
     if hash_skel:
         if hdr.is_valid():
             skel_hash = fnv1a_64_extend(
@@ -789,7 +809,8 @@ def _inspect_fn_node(
             blk_end_byte=blk_end,
             start_line=s_line,
             end_line=e_line,
-            body_indent=body_indent if body_indent > 0 else (4 if container_idx < 0 else 8),
+            body_indent=body_indent if body_indent
+            > 0 else (4 if container_idx < 0 else 8),
             header_hash=hhash,
             body_hash=bhash,
             hdr_handle=hdr,
@@ -877,7 +898,16 @@ def _collect_stub_snapshot(
             _hash_u32_mix(skel, UInt32(ck.value))
             if ck == SyntaxKind.DECL_FUNC:
                 _inspect_fn_node(
-                    arena, ch, off, end_off, i, -1, bs, line_index, snap.slots, skel
+                    arena,
+                    ch,
+                    off,
+                    end_off,
+                    i,
+                    -1,
+                    bs,
+                    line_index,
+                    snap.slots,
+                    skel,
                 )
             elif (
                 ck == SyntaxKind.DECL_STRUCT
@@ -894,7 +924,10 @@ def _collect_stub_snapshot(
                 for j in range(cn):
                     var cch = arena.node_child_at(ch, j)
                     var ctlen = arena.child_text_len(cch)
-                    if cch.is_node() and arena.child_kind(cch) == SyntaxKind.BLOCK:
+                    if (
+                        cch.is_node()
+                        and arena.child_kind(cch) == SyntaxKind.BLOCK
+                    ):
                         var boff = coff
                         var bn = arena.node_child_count(cch)
                         for k in range(bn):
@@ -903,8 +936,10 @@ def _collect_stub_snapshot(
                             if (
                                 mch.is_node()
                                 and (
-                                    arena.child_kind(mch) == SyntaxKind.TRIVIA_GROUP
-                                    or arena.child_kind(mch) == SyntaxKind.STMT_LINE
+                                    arena.child_kind(mch)
+                                    == SyntaxKind.TRIVIA_GROUP
+                                    or arena.child_kind(mch)
+                                    == SyntaxKind.STMT_LINE
                                 )
                                 and _is_blank_span(
                                     bs, Int(boff), Int(boff + mtlen)
@@ -914,7 +949,8 @@ def _collect_stub_snapshot(
                                 continue
                             if (
                                 mch.is_node()
-                                and arena.child_kind(mch) == SyntaxKind.DECL_FUNC
+                                and arena.child_kind(mch)
+                                == SyntaxKind.DECL_FUNC
                             ):
                                 _inspect_fn_node(
                                     arena,
@@ -981,7 +1017,9 @@ def _collect_stub_snapshot_same_lineage(
     for si in range(len(prev.slots)):
         var li_key = prev.slots[si].container_idx
         if li_key >= 0:
-            prev_cnt_by_root[li_key] = prev_cnt_by_root.get(li_key).or_else(0) + 1
+            prev_cnt_by_root[li_key] = (
+                prev_cnt_by_root.get(li_key).or_else(0) + 1
+            )
 
     var prev_slot_cursor = 0
     var off = UInt32(0)
@@ -1019,7 +1057,9 @@ def _collect_stub_snapshot_same_lineage(
                     sl.root_child_idx = i
                     sl.item_start_byte = off
                     sl.item_end_byte = end_off
-                    sl.blk_start_byte = UInt32(Int64(sl.blk_start_byte) + bdelta)
+                    sl.blk_start_byte = UInt32(
+                        Int64(sl.blk_start_byte) + bdelta
+                    )
                     sl.blk_end_byte = UInt32(Int64(sl.blk_end_byte) + bdelta)
                     sl.start_line = line_index.line_col_0based(off)[0]
                     var e_b = end_off - UInt32(1) if end_off > off else off
@@ -1034,7 +1074,9 @@ def _collect_stub_snapshot_same_lineage(
                     var c_sline = line_index.line_col_0based(off)[0]
                     var c_eb = end_off - UInt32(1) if end_off > off else off
                     var c_eline = line_index.line_col_0based(c_eb)[0]
-                    var old_coff = prev.container_offsets.get(logical_idx).or_else(off)
+                    var old_coff = prev.container_offsets.get(
+                        logical_idx
+                    ).or_else(off)
                     var bdelta = Int64(off) - Int64(old_coff)
                     snap.container_offsets[logical_idx] = off
                     snap.container_ranges[logical_idx] = (c_sline, c_eline)
@@ -1044,15 +1086,24 @@ def _collect_stub_snapshot_same_lineage(
                             return (False, snap^, changed^)
                         var sl = prev.slots[prev_slot_cursor].copy()
                         sl.root_child_idx = i
-                        sl.item_start_byte = UInt32(Int64(sl.item_start_byte) + bdelta)
-                        sl.item_end_byte = UInt32(Int64(sl.item_end_byte) + bdelta)
-                        sl.blk_start_byte = UInt32(Int64(sl.blk_start_byte) + bdelta)
-                        sl.blk_end_byte = UInt32(Int64(sl.blk_end_byte) + bdelta)
-                        sl.start_line = line_index.line_col_0based(sl.item_start_byte)[0]
+                        sl.item_start_byte = UInt32(
+                            Int64(sl.item_start_byte) + bdelta
+                        )
+                        sl.item_end_byte = UInt32(
+                            Int64(sl.item_end_byte) + bdelta
+                        )
+                        sl.blk_start_byte = UInt32(
+                            Int64(sl.blk_start_byte) + bdelta
+                        )
+                        sl.blk_end_byte = UInt32(
+                            Int64(sl.blk_end_byte) + bdelta
+                        )
+                        sl.start_line = line_index.line_col_0based(
+                            sl.item_start_byte
+                        )[0]
                         var me_b = (
-                            sl.item_end_byte - UInt32(1)
-                            if sl.item_end_byte > sl.item_start_byte
-                            else sl.item_start_byte
+                            sl.item_end_byte - UInt32(1) if sl.item_end_byte
+                            > sl.item_start_byte else sl.item_start_byte
                         )
                         sl.end_line = line_index.line_col_0based(me_b)[0]
                         snap.slots.append(sl^)
@@ -1113,7 +1164,10 @@ def _collect_stub_snapshot_same_lineage(
                         var och = arena.node_child_at(old_ch, j)
                         var cch = arena.node_child_at(ch, j)
                         var ctlen = arena.child_text_len(cch)
-                        if cch.is_node() and arena.child_kind(cch) == SyntaxKind.BLOCK:
+                        if (
+                            cch.is_node()
+                            and arena.child_kind(cch) == SyntaxKind.BLOCK
+                        ):
                             old_blk = och
                             new_blk = cch
                             new_blk_off = coff
@@ -1125,9 +1179,15 @@ def _collect_stub_snapshot_same_lineage(
                     var old_m_handles = List[GreenHandle]()
                     for oi in range(obn):
                         var om = arena.node_child_at(old_blk, oi)
-                        if om.is_node() and arena.child_kind(om) == SyntaxKind.TRIVIA_GROUP:
+                        if (
+                            om.is_node()
+                            and arena.child_kind(om) == SyntaxKind.TRIVIA_GROUP
+                        ):
                             continue
-                        if om.is_node() and arena.child_kind(om) == SyntaxKind.STMT_LINE:
+                        if (
+                            om.is_node()
+                            and arena.child_kind(om) == SyntaxKind.STMT_LINE
+                        ):
                             # Conservative: fall back if STMT_LINE layout could differ.
                             return (False, snap^, changed^)
                         old_m_handles.append(om)
@@ -1136,38 +1196,62 @@ def _collect_stub_snapshot_same_lineage(
                     for ki in range(nbn):
                         var mch = arena.node_child_at(new_blk, ki)
                         var mtlen = arena.child_text_len(mch)
-                        if mch.is_node() and arena.child_kind(mch) == SyntaxKind.TRIVIA_GROUP:
+                        if (
+                            mch.is_node()
+                            and arena.child_kind(mch) == SyntaxKind.TRIVIA_GROUP
+                        ):
                             boff += mtlen
                             continue
-                        if mch.is_node() and arena.child_kind(mch) == SyntaxKind.STMT_LINE:
+                        if (
+                            mch.is_node()
+                            and arena.child_kind(mch) == SyntaxKind.STMT_LINE
+                        ):
                             return (False, snap^, changed^)
                         if m_idx >= len(old_m_handles):
                             return (False, snap^, changed^)
                         var omch = old_m_handles[m_idx]
                         m_idx += 1
-                        if mch.is_node() and arena.child_kind(mch) == SyntaxKind.DECL_FUNC:
+                        if (
+                            mch.is_node()
+                            and arena.child_kind(mch) == SyntaxKind.DECL_FUNC
+                        ):
                             if prev_slot_cursor >= len(prev.slots):
                                 return (False, snap^, changed^)
                             if mch == omch:
                                 var sl = prev.slots[prev_slot_cursor].copy()
-                                var bdelta = Int64(boff) - Int64(sl.item_start_byte)
+                                var bdelta = Int64(boff) - Int64(
+                                    sl.item_start_byte
+                                )
                                 sl.root_child_idx = i
                                 sl.item_start_byte = boff
                                 sl.item_end_byte = boff + mtlen
-                                sl.blk_start_byte = UInt32(Int64(sl.blk_start_byte) + bdelta)
-                                sl.blk_end_byte = UInt32(Int64(sl.blk_end_byte) + bdelta)
-                                sl.start_line = line_index.line_col_0based(boff)[0]
-                                var me_b = (
-                                    boff + mtlen - UInt32(1)
-                                    if mtlen > UInt32(0)
-                                    else boff
+                                sl.blk_start_byte = UInt32(
+                                    Int64(sl.blk_start_byte) + bdelta
                                 )
-                                sl.end_line = line_index.line_col_0based(me_b)[0]
+                                sl.blk_end_byte = UInt32(
+                                    Int64(sl.blk_end_byte) + bdelta
+                                )
+                                sl.start_line = line_index.line_col_0based(
+                                    boff
+                                )[0]
+                                var me_b = (
+                                    boff + mtlen - UInt32(1) if mtlen
+                                    > UInt32(0) else boff
+                                )
+                                sl.end_line = line_index.line_col_0based(me_b)[
+                                    0
+                                ]
                                 snap.slots.append(sl^)
                             else:
-                                if not omch.is_node() or arena.child_kind(omch) != SyntaxKind.DECL_FUNC:
+                                if (
+                                    not omch.is_node()
+                                    or arena.child_kind(omch)
+                                    != SyntaxKind.DECL_FUNC
+                                ):
                                     return (False, snap^, changed^)
-                                if not _non_block_children_match(arena, omch, mch):
+                                if not _non_block_children_match(
+                                    arena, omch, mch
+                                ):
                                     return (False, snap^, changed^)
                                 var dummy_skel = UInt64(0)
                                 var new_si = len(snap.slots)
@@ -1216,7 +1300,9 @@ def _collect_stub_snapshot_same_lineage(
             logical_idx += 1
         off = end_off
 
-    if logical_idx != len(prev.root_handles) or prev_slot_cursor != len(prev.slots):
+    if logical_idx != len(prev.root_handles) or prev_slot_cursor != len(
+        prev.slots
+    ):
         return (False, snap^, changed^)
     snap.skeleton_hash = prev.skeleton_hash
     snap.valid = True
@@ -1246,7 +1332,8 @@ def _advance_line_col(text: String, mut cur_line: Int, mut cur_col: Int):
 def _lex_nontrivia_sig(
     bs: ImmSpan[UInt8, _], start: Int, end: Int
 ) -> Tuple[Bool, List[UInt16], List[String], List[Int], List[Int], List[Int]]:
-    """Return `(ok, token_kinds, token_texts, line_indents, token_lines, token_cols)` for a function BLOCK."""
+    """Return `(ok, token_kinds, token_texts, line_indents, token_lines, token_cols)` for a function BLOCK.
+    """
     var arena = GreenArena()
     var out = List[GreenHandle]()
     var diags = List[SyntaxDiagnostic]()
@@ -1429,7 +1516,9 @@ def _free_checker_engine(
     p: MutPointer[CheckerEngine, MutUnsafeUntrackedOrigin]
 ):
     p.unsafe_deinit_pointee()
-    dealloc(Allocation(unsafe_owned_ptr=p, layout=Layout[CheckerEngine](length=1)))
+    dealloc(
+        Allocation(unsafe_owned_ptr=p, layout=Layout[CheckerEngine](length=1))
+    )
 
 
 def _alloc_prepared_sema_tables(
@@ -1457,11 +1546,11 @@ def _alloc_prepared_sema_tables(
     return p
 
 
-def _free_sema_tables(
-    p: MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin]
-):
+def _free_sema_tables(p: MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin]):
     p.unsafe_deinit_pointee()
-    dealloc(Allocation(unsafe_owned_ptr=p, layout=Layout[FileSemaTables](length=1)))
+    dealloc(
+        Allocation(unsafe_owned_ptr=p, layout=Layout[FileSemaTables](length=1))
+    )
 
 
 def _collect_syntax_lsp_diags(
@@ -1528,10 +1617,9 @@ def _try_shift_other_diag_delta(
     dline: UInt32,
 ) -> Tuple[Bool, Int64]:
     """Return `(ok, line_delta)` for a cached `other` diagnostic on `dline`."""
-    if (
-        len(old_snap.root_line_ranges) != len(new_snap.root_line_ranges)
-        or len(old_snap.root_line_ranges) != len(old_snap.root_handles)
-    ):
+    if len(old_snap.root_line_ranges) != len(new_snap.root_line_ranges) or len(
+        old_snap.root_line_ranges
+    ) != len(old_snap.root_handles):
         return (False, Int64(0))
     for li in range(len(old_snap.root_line_ranges)):
         var orng = old_snap.root_line_ranges[li]
@@ -1589,13 +1677,13 @@ def _compute_visible_phase_a_boundary(
     line_index: FileLineIndex,
     visible_lines: Int = 120,
 ) -> Tuple[UInt32, UInt32, UInt32]:
-    """Return `(visible_end_byte, phase_a_end_byte, phase_a_end_line)` snapped to a top-level item boundary."""
+    """Return `(visible_end_byte, phase_a_end_byte, phase_a_end_line)` snapped to a top-level item boundary.
+    """
     var n_lines = len(line_index.line_starts)
     var tlen = UInt32(text.byte_length())
     var vis_end = (
-        line_index.line_starts[visible_lines]
-        if visible_lines < n_lines
-        else tlen
+        line_index.line_starts[visible_lines] if visible_lines
+        < n_lines else tlen
     )
     if not tree.root.is_node():
         return (vis_end, vis_end, UInt32(visible_lines))
@@ -1613,12 +1701,14 @@ def _compute_visible_phase_a_boundary(
     # Ensure boundary sits at column 0 (snapping forward to next '\n' + 1 if needed).
     if off < tlen:
         var bs = text.as_bytes()
-        while off < tlen and off > UInt32(0) and bs[Int(off) - 1] != UInt8(ord("\n")):
+        while (
+            off < tlen
+            and off > UInt32(0)
+            and bs[Int(off) - 1] != UInt8(ord("\n"))
+        ):
             off += UInt32(1)
-    var end_line = (
-        line_index.line_col_0based(off)[0]
-        if off < tlen
-        else UInt32(n_lines)
+    var end_line = line_index.line_col_0based(off)[0] if off < tlen else UInt32(
+        n_lines
     )
     return (vis_end, off, end_line)
 
@@ -1654,7 +1744,8 @@ def _summarize_decl_sig(sig: DeclSignature) -> LspFnSigSummary:
 def _extract_lsp_semantic_snapshot(
     tables: FileSemaTables, rev: UInt64
 ) -> LspSemanticSnapshot:
-    """Copy a compact, pointer-free semantic snapshot while owning `tables` exclusively."""
+    """Copy a compact, pointer-free semantic snapshot while owning `tables` exclusively.
+    """
     var snap = LspSemanticSnapshot()
     snap.valid = True
     snap.mod_name = tables.mod_name.copy()
@@ -1723,7 +1814,8 @@ def _snapshot_extra_locals(
 
 
 struct _FileDiagSession(Deinitable, not Movable):
-    """Per-URI isolated `CheckerEngine` and cached `FileSemaTables` diagnostic state."""
+    """Per-URI isolated `CheckerEngine` and cached `FileSemaTables` diagnostic state.
+    """
 
     var uri: String
     var file_path: String
@@ -1859,22 +1951,16 @@ struct _FileDiagSession(Deinitable, not Movable):
                 var pos = line_index.utf16_pos(text, rec.span.start_byte)
                 rng = LspRange(pos, pos)
             else:
-                var ln = (
-                    rec.span.line - UInt32(1)
-                    if rec.span.line > UInt32(0)
-                    else UInt32(0)
-                )
-                var cl = (
-                    rec.span.col - UInt32(1)
-                    if rec.span.col > UInt32(0)
-                    else UInt32(0)
-                )
+                var ln = rec.span.line - UInt32(1) if rec.span.line > UInt32(
+                    0
+                ) else UInt32(0)
+                var cl = rec.span.col - UInt32(1) if rec.span.col > UInt32(
+                    0
+                ) else UInt32(0)
                 rng = LspRange(LspPosition(ln, cl), LspPosition(ln, cl))
-            var cat = (
-                String("Parse Error")
-                if rec.severity == Severity.ERROR
-                else String("Warning")
-            )
+            var cat = String(
+                "Parse Error"
+            ) if rec.severity == Severity.ERROR else String("Warning")
             out.append(
                 LspDiagnostic(
                     self.file_path,
@@ -2020,7 +2106,9 @@ struct _FileDiagSession(Deinitable, not Movable):
             self.file_path, tree, text, line_index
         )
         for oi in range(len(self.last_other_diags)):
-            _append_diag_if_not_dup_line_msg(combined, self.last_other_diags[oi])
+            _append_diag_if_not_dup_line_msg(
+                combined, self.last_other_diags[oi]
+            )
         for si in range(len(self.last_slot_diags)):
             for di in range(len(self.last_slot_diags[si])):
                 _append_diag_if_not_dup_line_msg(
@@ -2044,7 +2132,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         rev: UInt64,
         cancel: CancelToken,
     ) -> Tuple[Bool, LspDiagnosticsResult, UInt32, UInt32, List[LspDiagnostic]]:
-        """Phase A for large `didOpen`: Pass 1 (`FileSemaTables`) + visible lines `0..120`."""
+        """Phase A for large `didOpen`: Pass 1 (`FileSemaTables`) + visible lines `0..120`.
+        """
         if cancel.is_cancelled():
             return (
                 False,
@@ -2163,7 +2252,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         phase_a_match_diags: List[LspDiagnostic],
         cancel: CancelToken,
     ) -> Tuple[Bool, LspDiagnosticsResult]:
-        """Phase B for large `didOpen`: complete full check reusing Phase-A `FileSemaTables`."""
+        """Phase B for large `didOpen`: complete full check reusing Phase-A `FileSemaTables`.
+        """
         if cancel.is_cancelled() or not self._tables_ptr:
             return (
                 False,
@@ -2248,7 +2338,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         cancel: CancelToken,
         arena_lineage_id: UInt64 = UInt64(0),
     ) -> Tuple[Bool, LspDiagnosticsResult]:
-        """Compute exact diagnostics using cached `FileSemaTables` + filtered item checking."""
+        """Compute exact diagnostics using cached `FileSemaTables` + filtered item checking.
+        """
         if cancel.is_cancelled():
             return (
                 False,
@@ -2402,7 +2493,11 @@ struct _FileDiagSession(Deinitable, not Movable):
                     var cid = refreshed_containers[ci]
                     var old_off = self.tables_container_offsets.get(cid)
                     var new_off = new_snap.container_offsets.get(cid)
-                    if not old_off or not new_off or old_off.value() != new_off.value():
+                    if (
+                        not old_off
+                        or not new_off
+                        or old_off.value() != new_off.value()
+                    ):
                         offsets_match = False
                         break
 
@@ -2474,9 +2569,9 @@ struct _FileDiagSession(Deinitable, not Movable):
                     var in_refreshed_container = False
                     for ci in range(len(refreshed_containers)):
                         var cid = refreshed_containers[ci]
-                        if case .some(old_rng) = self.last_snapshot.container_ranges.find(
-                            cid
-                        ):
+                        if case .some(
+                            old_rng
+                        ) = self.last_snapshot.container_ranges.find(cid):
                             if dline >= old_rng[0] and dline <= old_rng[1]:
                                 in_refreshed_container = True
                                 break
@@ -2501,9 +2596,12 @@ struct _FileDiagSession(Deinitable, not Movable):
                         var si = changed[i]
                         ref sl = new_snap.slots[si]
                         var sl_start_b = (
-                            line_index.line_starts[Int(sl.start_line)]
-                            if Int(sl.start_line) < len(line_index.line_starts)
-                            else sl.item_start_byte
+                            line_index.line_starts[Int(sl.start_line)] if Int(
+                                sl.start_line
+                            )
+                            < len(
+                                line_index.line_starts
+                            ) else sl.item_start_byte
                         )
                         if sl_start_b > sl.item_start_byte:
                             sl_start_b = sl.item_start_byte
@@ -2523,7 +2621,9 @@ struct _FileDiagSession(Deinitable, not Movable):
                     # Replace refreshed semantic slots and shift unaffected cached diags.
                     for si in range(len(new_snap.slots)):
                         if is_refresh_slot[si]:
-                            self.last_slot_diags[si] = fresh_slot_diags[si].copy()
+                            self.last_slot_diags[si] = fresh_slot_diags[
+                                si
+                            ].copy()
                         else:
                             var delta = Int64(
                                 new_snap.slots[si].start_line
@@ -2537,7 +2637,8 @@ struct _FileDiagSession(Deinitable, not Movable):
                                     len(self.last_slot_match_diags[si])
                                 ):
                                     _shift_diag_lines(
-                                        self.last_slot_match_diags[si][mi], delta
+                                        self.last_slot_match_diags[si][mi],
+                                        delta,
                                     )
                         if not is_ch_slot[si] and is_refresh_slot[si]:
                             # Unchanged sibling method inside a refreshed container:
@@ -2550,7 +2651,8 @@ struct _FileDiagSession(Deinitable, not Movable):
                                     len(self.last_slot_match_diags[si])
                                 ):
                                     _shift_diag_lines(
-                                        self.last_slot_match_diags[si][mi], delta
+                                        self.last_slot_match_diags[si][mi],
+                                        delta,
                                     )
 
                     self.last_other_diags = kept_other^
@@ -2755,7 +2857,9 @@ struct _FileDiagSessionCache(Deinitable, not Movable):
         var dis = self.disable_prebuilt_packages
         var img = self.base_image
 
-        def _mk() {imm u, imm fp, imm roots, imm dis, imm img} -> _FileDiagSession:
+        def _mk() {
+            imm u, imm fp, imm roots, imm dis, imm img
+        } -> _FileDiagSession:
             return _FileDiagSession(u, fp, roots, dis, img)
 
         p.unsafe_write(init_with=_mk)
@@ -3147,7 +3251,9 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                         if still_live:
                             # Publish Phase-A visible-range diagnostics immediately,
                             # keeping `_uri_done_gen < job.generation` until Phase B completes.
-                            self._last_push_digest[job.uri] = vis_res.diag_digest
+                            self._last_push_digest[
+                                job.uri
+                            ] = vis_res.diag_digest
                             vis_payload = encode_publish_diagnostics(
                                 job.uri, vis_res.diagnostics, job.version
                             )
@@ -3209,11 +3315,15 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                         )
                         var prev_d = UInt64(0)
                         var had_prev = False
-                        if case .some(pd) = self._last_push_digest.find(job.uri):
+                        if case .some(pd) = self._last_push_digest.find(
+                            job.uri
+                        ):
                             prev_d = pd
                             had_prev = True
                         if not had_prev or prev_d != diag_res.diag_digest:
-                            self._last_push_digest[job.uri] = diag_res.diag_digest
+                            self._last_push_digest[
+                                job.uri
+                            ] = diag_res.diag_digest
                             pub_payload = encode_publish_diagnostics(
                                 job.uri, diag_res.diagnostics, job.version
                             )
@@ -3233,7 +3343,6 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                     self._active_uri = String("")
                     self._cv_done.broadcast()
                     self._mu.unlock()
-
 
 
 # ---------------------------------------------------------------------------
@@ -3293,16 +3402,16 @@ struct LspV4CliParseResult(Copyable, Movable):
 
 def lsp_v4_usage_text() -> String:
     return (
-        "Usage: mo-lsp [options]\n\n"
-        "Options:\n"
-        "  -I <dir>                      Add module search root (repeatable)\n"
-        "  --cache-dir <dir>             Override BaseImage mmap cache directory\n"
-        "  --record-transcript <path>    Record framed stdio requests for replay\n"
-        "  --replay <path>               Replay recorded transcript deterministically\n"
-        "  --disable-prebuilt-packages   Disable precompiled .mojoc/.moimg loading\n"
-        "  --extended-capabilities       Advertise typeDefinitionProvider and workspaceSymbolProvider\n"
-        "  -V, --version                 Print version and exit\n"
-        "  -h, --help                    Show this help message and exit\n"
+        "Usage: mo-lsp [options]\n\nOptions:\n  -I <dir>                     "
+        " Add module search root (repeatable)\n  --cache-dir <dir>            "
+        " Override BaseImage mmap cache directory\n  --record-transcript <path>"
+        "    Record framed stdio requests for replay\n  --replay <path>        "
+        "       Replay recorded transcript deterministically\n "
+        " --disable-prebuilt-packages   Disable precompiled .mojoc/.moimg"
+        " loading\n  --extended-capabilities       Advertise"
+        " typeDefinitionProvider and workspaceSymbolProvider\n  -V, --version  "
+        "               Print version and exit\n  -h, --help                   "
+        " Show this help message and exit\n"
     )
 
 
@@ -3327,7 +3436,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "-I" or arg.startswith("-I"):
             var val: String
             if arg.byte_length() > 2:
-                val = String(arg[byte = 2 :])
+                val = String(arg[byte=2:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3343,7 +3452,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "--cache-dir" or arg.startswith("--cache-dir="):
             var val: String
             if arg.startswith("--cache-dir="):
-                val = String(arg[byte = 12 :])
+                val = String(arg[byte=12:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3356,10 +3465,12 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
                     LspV4CliConfig(),
                 )
             cfg.cache_dir = val^
-        elif arg == "--record-transcript" or arg.startswith("--record-transcript="):
+        elif arg == "--record-transcript" or arg.startswith(
+            "--record-transcript="
+        ):
             var val: String
             if arg.startswith("--record-transcript="):
-                val = String(arg[byte = 20 :])
+                val = String(arg[byte=20:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3375,7 +3486,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "--replay" or arg.startswith("--replay="):
             var val: String
             if arg.startswith("--replay="):
-                val = String(arg[byte = 9 :])
+                val = String(arg[byte=9:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3472,7 +3583,8 @@ def _try_patch_item_tree_for_body_edit(
     old_tree: GreenTree,
     new_tree: GreenTree,
 ) -> Bool:
-    """Patch `ItemEntry.node_handle` in place for pure body-only `reparse_edit` updates."""
+    """Patch `ItemEntry.node_handle` in place for pure body-only `reparse_edit` updates.
+    """
     if not old_tree.root.is_node() or not new_tree.root.is_node():
         return False
     ref arena = new_tree.arena[]
@@ -3529,7 +3641,10 @@ def _try_patch_item_tree_for_body_edit(
             var om = List[GreenHandle]()
             for j in range(arena.node_child_count(old_blk)):
                 var m = arena.node_child_at(old_blk, j)
-                if m.is_node() and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP:
+                if (
+                    m.is_node()
+                    and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP
+                ):
                     continue
                 if m.is_node() and arena.child_kind(m) == SyntaxKind.STMT_LINE:
                     return False
@@ -3537,7 +3652,10 @@ def _try_patch_item_tree_for_body_edit(
             var nm = List[GreenHandle]()
             for j in range(arena.node_child_count(new_blk)):
                 var m = arena.node_child_at(new_blk, j)
-                if m.is_node() and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP:
+                if (
+                    m.is_node()
+                    and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP
+                ):
                     continue
                 if m.is_node() and arena.child_kind(m) == SyntaxKind.STMT_LINE:
                     return False
@@ -3622,7 +3740,9 @@ struct OpenDocV4(Copyable, Movable):
         self.version = version
         self.tree = parse_source(text, PARSE_FULL)
         var interner = StringInterner()
-        self.item_tree = extract_item_tree_from_tree(file_id, self.tree, interner)
+        self.item_tree = extract_item_tree_from_tree(
+            file_id, self.tree, interner
+        )
         self.interner = interner^
         self.line_index = FileLineIndex(text)
         var init_diags = _collect_syntax_lsp_diags(
@@ -3630,15 +3750,22 @@ struct OpenDocV4(Copyable, Movable):
         )
         if not skip_init_match_diags:
             var mdiags = collect_match_diagnostics(
-                file_path, text, self.line_index, self.tree, self.item_tree, self.interner
+                file_path,
+                text,
+                self.line_index,
+                self.tree,
+                self.item_tree,
+                self.interner,
             )
             for mi in range(len(mdiags)):
                 init_diags.append(mdiags[mi].copy())
         _sort_and_dedup_diags(init_diags)
-        self.last_diag_result = build_diagnostics_result(file_path, text, init_diags)
+        self.last_diag_result = build_diagnostics_result(
+            file_path, text, init_diags
+        )
         self.last_push_digest = UInt64(0)
         self.has_published = False
-        self.base_arena_nodes = len(self.tree.arena[].nodes)
+        self.base_arena_nodes = self.tree.arena[].node_count()
         self.diag_gen = UInt64(0)
         self.tree_has_full_diags = True
         self.arena_lineage_id = UInt64(1)
@@ -3676,7 +3803,7 @@ struct OpenDocV4(Copyable, Movable):
         )
         self.interner = interner^
         self.line_index = FileLineIndex(new_text)
-        self.base_arena_nodes = len(self.tree.arena[].nodes)
+        self.base_arena_nodes = self.tree.arena[].node_count()
         self.tree_has_full_diags = True
         self.arena_lineage_id += UInt64(1)
         var sdiags = collect_syntax_diagnostics(
@@ -3700,7 +3827,7 @@ struct OpenDocV4(Copyable, Movable):
         var arena_cap = self.base_arena_nodes * 2 + 4096
         var used_incremental = False
         var did_fb = True
-        if single_ranged and len(self.tree.arena[].nodes) <= arena_cap:
+        if single_ranged and self.tree.arena[].node_count() <= arena_cap:
             # Keep `reparse_edit` rather than `reparse_edit_in_place` because:
             # 1. `GreenTree.copy()` shares `ArcPointer[GreenArena]` with `_AsyncDiagWorker`.
             # 2. `InPlaceIncrementalResult` discards spliced `SyntaxDiagnostic`s.
@@ -3712,12 +3839,12 @@ struct OpenDocV4(Copyable, Movable):
             # `reparse_edit` splices all `SyntaxDiagnostic`s to match `parse_source`.
             self.tree_has_full_diags = True
             if did_fb:
-                self.base_arena_nodes = len(self.tree.arena[].nodes)
+                self.base_arena_nodes = self.tree.arena[].node_count()
                 self.arena_lineage_id += UInt64(1)
             used_incremental = True
         if not used_incremental:
             self.tree = parse_source(new_text, PARSE_FULL)
-            self.base_arena_nodes = len(self.tree.arena[].nodes)
+            self.base_arena_nodes = self.tree.arena[].node_count()
             self.tree_has_full_diags = True
             self.arena_lineage_id += UInt64(1)
         self.text = new_text
@@ -3736,7 +3863,12 @@ struct OpenDocV4(Copyable, Movable):
         if not (
             single_ranged
             and _try_update_line_index_single_line(
-                self.line_index, old_text, new_text, edit_start, edit_end, replacement
+                self.line_index,
+                old_text,
+                new_text,
+                edit_start,
+                edit_end,
+                replacement,
             )
         ):
             self.line_index = FileLineIndex(new_text)
@@ -3947,9 +4079,9 @@ struct LspServerV4(Deinitable, not Movable):
             return p
         # upstream: Mojo/tools/mojo-lsp-server/MojoServer.cpp:2569 (accept `test://` URIs)
         if uri.startswith("test:///"):
-            return String(uri[byte = 7 :])
+            return String(uri[byte=7:])
         if uri.startswith("test://"):
-            return String(uri[byte = 7 :])
+            return String(uri[byte=7:])
         return uri
 
     def _resolve_doc_uri(self, req_uri: String) -> Optional[String]:
@@ -4001,8 +4133,12 @@ struct LspServerV4(Deinitable, not Movable):
                 if rr.uri in self.docs:
                     try:
                         if rr.generation >= self.docs[rr.uri].diag_gen:
-                            self.docs[rr.uri].last_diag_result = rr.diag_result.copy()
-                            self.docs[rr.uri].last_push_digest = rr.diag_result.diag_digest
+                            self.docs[
+                                rr.uri
+                            ].last_diag_result = rr.diag_result.copy()
+                            self.docs[
+                                rr.uri
+                            ].last_push_digest = rr.diag_result.diag_digest
                             self.docs[rr.uri].has_published = True
                         if case .some(ref snap) = rr.sem_snapshot:
                             if snap.valid:
@@ -4090,7 +4226,9 @@ struct LspServerV4(Deinitable, not Movable):
         for ri in range(len(self.include_roots)):
             if len(out) >= limit:
                 break
-            var discovered = list_module_files(self.rctx, self.include_roots[ri])
+            var discovered = list_module_files(
+                self.rctx, self.include_roots[ri]
+            )
             for fi in range(len(discovered)):
                 if len(out) >= limit:
                     break
@@ -4137,14 +4275,16 @@ struct LspServerV4(Deinitable, not Movable):
             if not rng_opt:
                 continue
             var sev_i = doc.obj_get_int(item, "severity").or_else(Int64(1))
-            var sev = (
-                Severity.ERROR
-                if sev_i == 1
-                else (Severity.WARNING if sev_i == 2 else Severity.NOTE)
+            var sev = Severity.ERROR if sev_i == 1 else (
+                Severity.WARNING if sev_i == 2 else Severity.NOTE
             )
             var code = doc.obj_get_string(item, "code").or_else(String(""))
-            var source = doc.obj_get_string(item, "source").or_else(String("mojo"))
-            var category = doc.obj_get_string(item, "category").or_else(String(""))
+            var source = doc.obj_get_string(item, "source").or_else(
+                String("mojo")
+            )
+            var category = doc.obj_get_string(item, "category").or_else(
+                String("")
+            )
             out.append(
                 LspDiagnostic(
                     fallback_path,
@@ -4158,7 +4298,9 @@ struct LspServerV4(Deinitable, not Movable):
             )
         return out^
 
-    def _maybe_push_diagnostics(mut self, uri: String, mut outgoing: List[String]):
+    def _maybe_push_diagnostics(
+        mut self, uri: String, mut outgoing: List[String]
+    ):
         if uri not in self.docs:
             return
         try:
@@ -4178,7 +4320,9 @@ struct LspServerV4(Deinitable, not Movable):
                 )
             )
         except err:
-            _log_stderr("error", String("publishDiagnostics"), String("-"), String(err))
+            _log_stderr(
+                "error", String("publishDiagnostics"), String("-"), String(err)
+            )
 
     def _handle_did_open(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4186,7 +4330,10 @@ struct LspServerV4(Deinitable, not Movable):
         var params_opt = decode_did_open_params(msg.doc, msg.params_node)
         if not params_opt:
             _log_stderr(
-                "warn", msg.method, String("-"), String("invalid didOpen params")
+                "warn",
+                msg.method,
+                String("-"),
+                String("invalid didOpen params"),
             )
             return
         var p = params_opt.value().copy()
@@ -4209,7 +4356,9 @@ struct LspServerV4(Deinitable, not Movable):
         _ = self.scheduler.publish_snapshot(
             p.uri, fid, p.version.or_else(Int64(0)), p.text
         )
-        self._enqueue_or_run_diagnostics(p.uri, force_full=True, outgoing=outgoing)
+        self._enqueue_or_run_diagnostics(
+            p.uri, force_full=True, outgoing=outgoing
+        )
 
     def _handle_did_change(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4217,7 +4366,10 @@ struct LspServerV4(Deinitable, not Movable):
         var params_opt = decode_did_change_params(msg.doc, msg.params_node)
         if not params_opt:
             _log_stderr(
-                "warn", msg.method, String("-"), String("invalid didChange params")
+                "warn",
+                msg.method,
+                String("-"),
+                String("invalid didChange params"),
             )
             return
         var p = params_opt.value().copy()
@@ -4240,7 +4392,9 @@ struct LspServerV4(Deinitable, not Movable):
         else:
             self.comp_cache.clear_imported_members()
         _ = self.scheduler.publish_snapshot(doc_uri, fid, ver_i64, updated)
-        self._enqueue_or_run_diagnostics(doc_uri, force_full=False, outgoing=outgoing)
+        self._enqueue_or_run_diagnostics(
+            doc_uri, force_full=False, outgoing=outgoing
+        )
         if self._diag_worker_ptr:
             _ = self.scheduler.schedule_diag_debounce(doc_uri, ver_i64)
 
@@ -4293,11 +4447,16 @@ struct LspServerV4(Deinitable, not Movable):
             if self.doc_order[i] != uri:
                 kept.append(self.doc_order[i])
         self.doc_order = kept^
-        if self.last_completion_uri == uri or self.last_completion_uri == raw_uri:
+        if (
+            self.last_completion_uri == uri
+            or self.last_completion_uri == raw_uri
+        ):
             self.last_completion_uri = String("")
         self.sem_cache.remove_uri(uri)
         if case .some(cfid) = closed_fid:
-            self.comp_cache.invalidate_imported_for_file(cfid, include_owner=True)
+            self.comp_cache.invalidate_imported_for_file(
+                cfid, include_owner=True
+            )
         self.scheduler.remove_snapshot(uri)
         self.rctx.db.diagnostics.records.clear()
         var empty_pub = encode_publish_diagnostics(
@@ -4343,7 +4502,9 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 else:
                     var wpath = self._uri_to_path(ev.uri)
-                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
+                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(
+                        wpath
+                    ):
                         if not any_structural:
                             self.comp_cache.invalidate_imported_for_file(
                                 wfid, include_owner=True
@@ -4360,7 +4521,9 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 else:
                     var wpath = self._uri_to_path(ev.uri)
-                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
+                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(
+                        wpath
+                    ):
                         if not any_structural:
                             self.comp_cache.invalidate_imported_for_file(wfid)
                         _ = self.rctx.state.vfs.reload_from_disk(wfid)
@@ -4473,7 +4636,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not td:
                 outgoing.append(
                     encode_response_error(
-                        msg.id, ERR_INVALID_PARAMS, String("invalid hover params")
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid hover params"),
                     )
                 )
                 return
@@ -4569,11 +4734,9 @@ struct LspServerV4(Deinitable, not Movable):
             var duri = duri_opt.value()
             var ws_files = self._collect_workspace_file_docs()
             ref doc = self.docs[duri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var extra_locals = doc.cached_extra_locals.copy()
             var def_opt = compute_type_definition_with_ctx(
                 doc.text,
@@ -4621,11 +4784,9 @@ struct LspServerV4(Deinitable, not Movable):
             var duri = duri_opt.value()
             var ws_files = self._collect_workspace_file_docs()
             ref doc = self.docs[duri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var impls = compute_implementation_with_ctx(
                 doc.text,
                 doc.line_index,
@@ -4715,7 +4876,9 @@ struct LspServerV4(Deinitable, not Movable):
                 query, entries, self.base_image
             )
             outgoing.append(
-                encode_response_result(msg.id, encode_workspace_symbols(matched))
+                encode_response_result(
+                    msg.id, encode_workspace_symbols(matched)
+                )
             )
             return
 
@@ -4800,7 +4963,11 @@ struct LspServerV4(Deinitable, not Movable):
             var doc_uri = resolved_opt.value()
             ref doc = self.docs[doc_uri]
             var dres = self.sem_cache.compute_delta(
-                doc_uri, dp.previous_result_id, doc.tree, doc.text, doc.line_index
+                doc_uri,
+                dp.previous_result_id,
+                doc.tree,
+                doc.text,
+                doc.line_index,
             )
             if dres[0]:
                 outgoing.append(
@@ -4884,10 +5051,7 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             ref doc = self.docs[doc_uri]
             var rid = doc.last_diag_result.result_id
-            if (
-                dp.previous_result_id
-                and dp.previous_result_id.value() == rid
-            ):
+            if dp.previous_result_id and dp.previous_result_id.value() == rid:
                 outgoing.append(
                     encode_response_result(
                         msg.id, encode_document_diagnostic_unchanged(rid)
@@ -5051,9 +5215,7 @@ struct LspServerV4(Deinitable, not Movable):
                         msg.id, encode_completion_item(resolved)
                     )
                 )
-            elif (
-                data_src == "base" or data_src == "field" or data_src == "mod"
-            ):
+            elif data_src == "base" or data_src == "field" or data_src == "mod":
                 var resolved = resolve_completion_item_base_only(
                     item, self.base_image
                 )
@@ -5121,11 +5283,9 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             var doc_uri = resolved_opt.value()
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var extra_locals = doc.cached_extra_locals.copy()
             var hints = compute_inlay_hints(
                 doc.text,
@@ -5163,11 +5323,9 @@ struct LspServerV4(Deinitable, not Movable):
             var ws_files = self._collect_workspace_file_docs()
             var mentions = build_mention_index_snapshot(ws_files)
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var locs = compute_workspace_references_with_ctx(
                 doc_uri,
                 doc.text,
@@ -5223,11 +5381,9 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             var doc_uri = resolved_opt.value()
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var pr_opt = prepare_rename_with_ctx(
                 doc.text,
                 doc.line_index,
@@ -5253,7 +5409,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not rn_opt:
                 outgoing.append(
                     encode_response_error(
-                        msg.id, ERR_INVALID_PARAMS, String("invalid rename params")
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid rename params"),
                     )
                 )
                 return
@@ -5266,11 +5424,9 @@ struct LspServerV4(Deinitable, not Movable):
             var ws_files = self._collect_workspace_file_docs()
             var mentions = build_mention_index_snapshot(ws_files)
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var rres = compute_rename_with_ctx(
                 doc_uri,
                 doc.text,
@@ -5310,32 +5466,28 @@ struct LspServerV4(Deinitable, not Movable):
                 msg.doc, msg.params_node, self.docs[doc_uri].file_path
             )
             ref doc = self.docs[doc_uri]
-            var actions = (
-                compute_code_actions(
-                    doc_uri,
-                    doc.text,
-                    doc.line_index,
-                    ca.range,
-                    client_diags,
-                    doc.tree,
-                    doc.item_tree,
-                    doc.interner,
-                    ca.only_kinds,
-                    match_client_diags_any_range=True,
-                )
-                if len(client_diags) > 0
-                else compute_code_actions(
-                    doc_uri,
-                    doc.text,
-                    doc.line_index,
-                    ca.range,
-                    doc.last_diag_result.diagnostics,
-                    doc.tree,
-                    doc.item_tree,
-                    doc.interner,
-                    ca.only_kinds,
-                    match_client_diags_any_range=False,
-                )
+            var actions = compute_code_actions(
+                doc_uri,
+                doc.text,
+                doc.line_index,
+                ca.range,
+                client_diags,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                ca.only_kinds,
+                match_client_diags_any_range=True,
+            ) if len(client_diags) > 0 else compute_code_actions(
+                doc_uri,
+                doc.text,
+                doc.line_index,
+                ca.range,
+                doc.last_diag_result.diagnostics,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                ca.only_kinds,
+                match_client_diags_any_range=False,
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_code_actions(actions))
@@ -5366,15 +5518,13 @@ struct LspServerV4(Deinitable, not Movable):
             or msg.kind == RpcMessageKind.invalid_request
         ):
             var emsg = (
-                msg.error_message
-                if msg.error_message.byte_length() > 0
-                else String("invalid JSON-RPC message")
+                msg.error_message if msg.error_message.byte_length()
+                > 0 else String("invalid JSON-RPC message")
             )
             _log_stderr("error", String("<decode>"), String("-"), emsg)
             var code = (
-                ERR_PARSE_ERROR
-                if msg.kind == RpcMessageKind.parse_error
-                else ERR_INVALID_REQUEST
+                ERR_PARSE_ERROR if msg.kind
+                == RpcMessageKind.parse_error else ERR_INVALID_REQUEST
             )
             outgoing.append(encode_response_error(msg.id, code, emsg))
             return outgoing^
@@ -5435,7 +5585,8 @@ struct LspServerV4(Deinitable, not Movable):
         return outgoing^
 
     def run_stdio(mut self, record_path: String = "") raises -> Int:
-        """Run the non-blocking `perno` `AsyncPipe` stdio JSON-RPC event loop."""
+        """Run the non-blocking `perno` `AsyncPipe` stdio JSON-RPC event loop.
+        """
         self.scheduler.start()
         var recorder = _TranscriptRecorder(record_path)
         var diag_worker = _AsyncDiagWorker(
@@ -5472,7 +5623,10 @@ struct LspServerV4(Deinitable, not Movable):
                             "error",
                             String("transport"),
                             String("-"),
-                            String("Transport error: unexpected EOF before shutdown"),
+                            String(
+                                "Transport error: unexpected EOF before"
+                                " shutdown"
+                            ),
                         )
                     srv_ptr[].exit_code = (
                         0 if srv_ptr[].shutdown_requested else 1

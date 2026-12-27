@@ -1710,6 +1710,7 @@ def dump_base_image_golden_json(
         if not include_private and aval.byte_length() > 0:
             atype = String("")
         var sig = String("comptime ", name)
+        _write_sig_params(sig, img, params, include_private)
         var dep_s = String("")
         var since_s = String("")
         if case .some(dm) = img.decl_meta(d.decl_id):

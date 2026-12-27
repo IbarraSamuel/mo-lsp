@@ -21,9 +21,11 @@ from std.collections import List
 
 from .green import GreenArena, GreenHandle, GreenTree, SyntaxDiagnostic
 from .lexer import (
-    find_body_end,
+    LineInfo,
+    _is_method_recovery_starter,
     is_col0_top_level_decl_starter,
     peek_next_code_indent,
+    scan_indent,
     scan_logical_line,
     skip_indented_body,
     tokenize_range,
@@ -64,7 +66,9 @@ from .syntax_kind import (
 
 comptime MAX_EXPR_NEST_DEPTH: Int = 1000
 comptime EXPR_TOO_DEEP_CODE: StaticString = "E_EXPR_TOO_DEEP"
-comptime EXPR_TOO_DEEP_MSG: StaticString = "expression is nested too deeply; split it into smaller expressions"
+comptime EXPR_TOO_DEEP_MSG: StaticString = (
+    "expression is nested too deeply; split it into smaller expressions"
+)
 
 
 @always_inline
@@ -244,7 +248,9 @@ def _is_ident_byte(b: UInt8) -> Bool:
 
 def _line_first_code_pos(bytes: Span[UInt8, _], start: Int, end: Int) -> Int:
     var p = start
-    while p < end and (bytes[p] == UInt8(ord(" ")) or bytes[p] == UInt8(ord("\t"))):
+    while p < end and (
+        bytes[p] == UInt8(ord(" ")) or bytes[p] == UInt8(ord("\t"))
+    ):
         p += 1
     return p
 
@@ -267,7 +273,8 @@ def _starts_with_kw(
 def _scan_header_line_tail(
     bytes: Span[UInt8, _], start: Int, end: Int
 ) -> Tuple[Bool, Bool, Bool, UInt8, Bool]:
-    """Scan a logical header line returning `(has_block_colon, has_inline_suite, has_d0_eq, last_sig_byte, ends_with_arrow)`."""
+    """Scan a logical header line returning `(has_block_colon, has_inline_suite, has_d0_eq, last_sig_byte, ends_with_arrow)`.
+    """
     var p = start
     var depth = 0
     var in_quote: UInt8 = 0
@@ -301,13 +308,23 @@ def _scan_header_line_tail(
             p += 1
             continue
         if b == UInt8(ord("#")):
-            while p < end and bytes[p] != UInt8(ord("\n")) and bytes[p] != UInt8(ord("\r")):
+            while (
+                p < end
+                and bytes[p] != UInt8(ord("\n"))
+                and bytes[p] != UInt8(ord("\r"))
+            ):
                 p += 1
             continue
-        if b == UInt8(ord(" ")) or b == UInt8(ord("\t")) or b == UInt8(ord("\n")) or b == UInt8(ord("\r")) or b == UInt8(ord("\\")):
+        if (
+            b == UInt8(ord(" "))
+            or b == UInt8(ord("\t"))
+            or b == UInt8(ord("\n"))
+            or b == UInt8(ord("\r"))
+            or b == UInt8(ord("\\"))
+        ):
             p += 1
             continue
-        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
             in_quote = b
             if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
                 triple = True
@@ -370,10 +387,16 @@ def _scan_header_line_tail(
         saw_d0_colon and not saw_tok_after_colon and last_sig == UInt8(ord(":"))
     )
     var has_inline_suite = saw_d0_colon and saw_tok_after_colon
-    var ends_with_arrow = (
-        prev_sig == UInt8(ord("-")) and last_sig == UInt8(ord(">"))
+    var ends_with_arrow = prev_sig == UInt8(ord("-")) and last_sig == UInt8(
+        ord(">")
     )
-    return (has_block_colon, has_inline_suite, has_d0_eq, last_sig, ends_with_arrow)
+    return (
+        has_block_colon,
+        has_inline_suite,
+        has_d0_eq,
+        last_sig,
+        ends_with_arrow,
+    )
 
 
 def _is_decl_header_continuation(
@@ -399,10 +422,7 @@ def _is_decl_header_continuation(
     if nxt_indent > hdr_indent:
         if prev_ends_arrow:
             return True
-        if (
-            bytes[p] == UInt8(ord("("))
-            and last_sig_byte == UInt8(ord("]"))
-        ):
+        if bytes[p] == UInt8(ord("(")) and last_sig_byte == UInt8(ord("]")):
             return True
         if (
             p + 1 < nxt_end
@@ -439,7 +459,8 @@ def _find_group_end(
     open_k: SyntaxKind,
     close_k: SyntaxKind,
 ) -> Int:
-    """Return index of matching `close_k`, or `-1` if unclosed within `[open_idx, end_idx)`."""
+    """Return index of matching `close_k`, or `-1` if unclosed within `[open_idx, end_idx)`.
+    """
     var depth = 0
     for i in range(open_idx, end_idx):
         var k = arena.child_kind(tokens[i])
@@ -467,7 +488,8 @@ def _structure_header_tokens(
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
     suppress_missing_colon: Bool = False,
 ):
-    """Wrap decl header `[...]`/`(...)` into `PARAM_LIST` with missing-delim/colon recovery."""
+    """Wrap decl header `[...]`/`(...)` into `PARAM_LIST` with missing-delim/colon recovery.
+    """
     var i = start_idx
     var off = base_offset
     var line = base_line
@@ -500,7 +522,10 @@ def _structure_header_tokens(
                 var pk = i + 1
                 while pk < end_idx and arena.child_kind(tokens[pk]).is_trivia():
                     pk += 1
-                if pk < end_idx and arena.child_kind(tokens[pk]) == SyntaxKind.L_PAREN:
+                if (
+                    pk < end_idx
+                    and arena.child_kind(tokens[pk]) == SyntaxKind.L_PAREN
+                ):
                     stopped_params = True
 
         if (
@@ -532,7 +557,9 @@ def _structure_header_tokens(
                     SyntaxKind.MISSING, FLAG_IS_MISSING | FLAG_HAS_ERROR
                 )
                 kids.append(miss)
-                extra_flags |= FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                extra_flags |= (
+                    FLAG_UNCLOSED_DELIM | FLAG_IS_MISSING | FLAG_HAS_ERROR
+                )
                 diags.append(
                     SyntaxDiagnostic(
                         "E-PARSE-UNCLOSED-DELIM",
@@ -610,7 +637,9 @@ def _structure_header_tokens(
         var insert_pos = len(out)
         var diag_off = off
         var diag_line = line
-        while insert_pos > 0 and arena.child_kind(out[insert_pos - 1]).is_trivia():
+        while (
+            insert_pos > 0 and arena.child_kind(out[insert_pos - 1]).is_trivia()
+        ):
             insert_pos -= 1
             diag_off -= arena.child_text_len(out[insert_pos])
             diag_line -= arena.child_nl_count(out[insert_pos])
@@ -626,16 +655,16 @@ def _structure_header_tokens(
                     _nt_cnt += 1
             if _nt_cnt <= 1:
                 miss_code = String("E-PARSE-EXPECTED-NAME")
-                miss_msg = (
-                    String("expected union name")
-                    if hdr_kind == HDR_DECL_UNION
-                    else String("expected enum name")
+                miss_msg = String(
+                    "expected union name"
+                ) if hdr_kind == HDR_DECL_UNION else String(
+                    "expected enum name"
                 )
             else:
-                miss_msg = (
-                    String("expected ':' in union definition")
-                    if hdr_kind == HDR_DECL_UNION
-                    else String("expected ':' in enum definition")
+                miss_msg = String(
+                    "expected ':' in union definition"
+                ) if hdr_kind == HDR_DECL_UNION else String(
+                    "expected ':' in enum definition"
                 )
         if miss_code == "E-PARSE-EXPECTED-COLON":
             out.insert(insert_pos, miss_col)
@@ -664,7 +693,8 @@ def _structure_expr_tokens(
     mut out: List[GreenHandle],
     mut diags: List[SyntaxDiagnostic],
 ):
-    """Build CALL_EXPR / ARG_LIST / SUBSCRIPT_LIST / ATTR_EXPR with v3-parity recovery."""
+    """Build CALL_EXPR / ARG_LIST / SUBSCRIPT_LIST / ATTR_EXPR with v3-parity recovery.
+    """
     var i = start_idx
     var off = base_offset
     var line = base_line
@@ -696,7 +726,9 @@ def _structure_expr_tokens(
             if local_brace_depth > 0:
                 local_brace_depth -= 1
             expr_depth = 0
-        elif _is_binary_expr_op(tk) and _is_postfix_receiver_kind(prev_sig_kind):
+        elif _is_binary_expr_op(tk) and _is_postfix_receiver_kind(
+            prev_sig_kind
+        ):
             expr_depth += 1
             if (
                 depth + expr_depth + local_brace_depth + 1
@@ -816,12 +848,8 @@ def _structure_expr_tokens(
                     )
                     diags.append(
                         SyntaxDiagnostic(
-                            "E-PARSE-UNCLOSED-CALL"
-                            if is_call
-                            else "E-PARSE-UNCLOSED-DELIM",
-                            "expected ')' in call argument list"
-                            if is_call
-                            else "expected ')' to close delimiter",
+                            "E-PARSE-UNCLOSED-CALL" if is_call else "E-PARSE-UNCLOSED-DELIM",
+                            "expected ')' in call argument list" if is_call else "expected ')' to close delimiter",
                             off,
                             off,
                             line,
@@ -960,9 +988,7 @@ def _build_trivia_group(
 ) -> GreenHandle:
     var kids = List[GreenHandle]()
     tokenize_range(arena, bytes, start, end, kids, diags, 0, False)
-    return arena.intern_node(
-        SyntaxKind.TRIVIA_GROUP, indent_cols, kids, flags
-    )
+    return arena.intern_node(SyntaxKind.TRIVIA_GROUP, indent_cols, kids, flags)
 
 
 def _build_decorator_node(
@@ -1053,7 +1079,9 @@ def _build_header_node(
             0,
             kids,
             diags,
-            structure_inline_fn_body=(mode == PARSE_FULL and hdr_kind == HDR_DECL_FUNC),
+            structure_inline_fn_body=(
+                mode == PARSE_FULL and hdr_kind == HDR_DECL_FUNC
+            ),
             max_expr_nesting_depth=eff_max,
             suppress_missing_colon=suppress_missing_colon,
         )
@@ -1113,10 +1141,9 @@ def _build_stmt_node(
     return arena.intern_node(SyntaxKind.STMT_LINE, indent_cols, raw, flags)
 
 
-def _is_bare_return_line(
-    bytes: Span[UInt8, _], start: Int, end: Int
-) -> Bool:
-    """Return True iff the logical line `[start, end)` contains only `return` (and trivia/comment)."""
+def _is_bare_return_line(bytes: Span[UInt8, _], start: Int, end: Int) -> Bool:
+    """Return True iff the logical line `[start, end)` contains only `return` (and trivia/comment).
+    """
     var p = _line_first_code_pos(bytes, start, end)
     if not _starts_with_kw(bytes, p, end, "return"):
         return False
@@ -1140,7 +1167,8 @@ def _is_bare_return_line(
 def _has_top_level_assign_or_semi(
     bytes: Span[UInt8, _], start: Int, end: Int
 ) -> Bool:
-    """Return True iff `[start, end)` has a depth-0 assignment (`=`, `+=`, ...) or `;`."""
+    """Return True iff `[start, end)` has a depth-0 assignment (`=`, `+=`, ...) or `;`.
+    """
     var p = start
     var depth = 0
     var in_quote: UInt8 = 0
@@ -1176,7 +1204,7 @@ def _has_top_level_assign_or_semi(
             ):
                 p += 1
             continue
-        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
             in_quote = b
             if p + 2 < end and bytes[p + 1] == b and bytes[p + 2] == b:
                 triple = True
@@ -1214,10 +1242,9 @@ def _has_top_level_assign_or_semi(
     return False
 
 
-def _is_fn_decl_start(
-    bytes: Span[UInt8, _], p: Int, end: Int
-) -> Bool:
-    """Return True for `fn name...` / `def name...`, False for `fn(...)` / `fn[...](...)` / `def(...)` / `def[...](...)` type expressions."""
+def _is_fn_decl_start(bytes: Span[UInt8, _], p: Int, end: Int) -> Bool:
+    """Return True for `fn name...` / `def name...`, False for `fn(...)` / `fn[...](...)` / `def(...)` / `def[...](...)` type expressions.
+    """
     var kw_len: Int
     if _starts_with_kw(bytes, p, end, "fn"):
         kw_len = 2
@@ -1315,7 +1342,8 @@ def _ends_with_kw_at(
 def _line_ends_with_continuation_op(
     bytes: Span[UInt8, _], start: Int, end: Int, flags: UInt16
 ) -> Bool:
-    """Return True if a logical line ends with an incomplete operator or unclosed delimiter."""
+    """Return True if a logical line ends with an incomplete operator or unclosed delimiter.
+    """
     if (flags & _FLAG_DELIM_IMBALANCE) != 0:
         return True
     var last_end = -1
@@ -1519,32 +1547,135 @@ def _parse_block_contents(
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
     parent_hdr_kind: UInt8 = HDR_NONE,
 ) -> GreenHandle:
+    var out_end = end
+    return _parse_block_contents_bounded(
+        arena,
+        bytes,
+        start,
+        end,
+        block_kind,
+        block_indent,
+        mode,
+        diags,
+        max_expr_nesting_depth,
+        parent_hdr_kind,
+        -1,
+        out_end,
+    )
+
+
+def _parse_block_contents_bounded(
+    mut arena: GreenArena,
+    bytes: Span[UInt8, _],
+    start: Int,
+    end: Int,
+    block_kind: SyntaxKind,
+    block_indent: Int16,
+    mode: UInt8,
+    mut diags: List[SyntaxDiagnostic],
+    max_expr_nesting_depth: Int,
+    parent_hdr_kind: UInt8,
+    parent_indent: Int,
+    mut out_end: Int,
+) -> GreenHandle:
     var eff_max = _effective_max_expr_depth(max_expr_nesting_depth)
     var children = List[GreenHandle]()
     var pos = start
+    var cur_min_indent = Int(block_indent)
+    var exited_early = False
+    var has_pending_line = False
+    var pending_line = LineInfo(
+        start, start, LINE_BLANK, 0, False, HDR_NONE, False, False, 0
+    )
 
     while pos < end:
-        var line = scan_logical_line(bytes, pos, end)
+        var line: LineInfo
+        if has_pending_line and pending_line.start == pos:
+            line = pending_line.copy()
+            has_pending_line = False
+        else:
+            has_pending_line = False
+            line = scan_logical_line(bytes, pos, end)
         if line.kind == LINE_BLANK or line.kind == LINE_COMMENT:
             var t_start = line.start
             var t_end = line.end
             var t_flags = line.flags
             var t_ind = line.indent_cols
+            var last_in_blk_end = line.end if (
+                line.kind == LINE_COMMENT and line.indent_cols >= cur_min_indent
+            ) else -1
+            var last_in_blk_flags = t_flags
             pos = line.end
+            var hit_code = False
+            var code_line = line.copy()
             while pos < end:
                 var nxt = scan_logical_line(bytes, pos, end)
                 if nxt.kind == LINE_BLANK or nxt.kind == LINE_COMMENT:
                     t_end = nxt.end
                     t_flags |= nxt.flags
+                    if (
+                        nxt.kind == LINE_COMMENT
+                        and nxt.indent_cols >= cur_min_indent
+                    ):
+                        last_in_blk_end = nxt.end
+                        last_in_blk_flags = t_flags
                     pos = nxt.end
                 else:
+                    hit_code = True
+                    code_line = nxt.copy()
                     break
+            if parent_indent >= 0:
+                if not hit_code or code_line.indent_cols <= parent_indent:
+                    if last_in_blk_end > t_start:
+                        children.append(
+                            _build_trivia_group(
+                                arena,
+                                bytes,
+                                t_start,
+                                last_in_blk_end,
+                                Int16(t_ind),
+                                last_in_blk_flags,
+                                diags,
+                            )
+                        )
+                        out_end = last_in_blk_end
+                    else:
+                        out_end = t_start
+                    exited_early = True
+                    break
+                pending_line = code_line.copy()
+                has_pending_line = True
+            elif hit_code:
+                pending_line = code_line.copy()
+                has_pending_line = True
             children.append(
                 _build_trivia_group(
                     arena, bytes, t_start, t_end, Int16(t_ind), t_flags, diags
                 )
             )
             continue
+
+        if parent_indent >= 0:
+            if line.indent_cols <= parent_indent:
+                out_end = pos
+                exited_early = True
+                break
+            if line.indent_cols < cur_min_indent:
+                var _bad_s = _line_first_code_pos(bytes, line.start, line.end)
+                diags.append(
+                    SyntaxDiagnostic(
+                        "E-PARSE-INDENT",
+                        (
+                            "statement indentation must match the rest of the"
+                            " block; adjust to align"
+                        ),
+                        UInt32(_bad_s),
+                        UInt32(min(line.end, _bad_s + 1)),
+                        0,
+                        0,
+                    )
+                )
+                cur_min_indent = line.indent_cols
 
         var dec_spans = List[Tuple[Int, Int, Int, UInt16]]()
         var hdr_indent = line.indent_cols
@@ -1631,18 +1762,14 @@ def _parse_block_contents(
                 var cont_flags = hdr_flags
                 var saw_cont = False
                 while cont_pos < end:
-                    if (
-                        _is_decl_with_param_lists(eff_hdr_kind)
-                        and (hdr_has_block_colon or hdr_has_inline_suite)
+                    if _is_decl_with_param_lists(eff_hdr_kind) and (
+                        hdr_has_block_colon or hdr_has_inline_suite
                     ):
                         break
                     if (
-                        (
-                            eff_hdr_kind == HDR_DECL_COMPTIME
-                            or eff_hdr_kind == HDR_DECL_ALIAS
-                        )
-                        and has_d0_eq
-                    ):
+                        eff_hdr_kind == HDR_DECL_COMPTIME
+                        or eff_hdr_kind == HDR_DECL_ALIAS
+                    ) and has_d0_eq:
                         break
                     var p2 = cont_pos
                     var pending_flags = cont_flags
@@ -1689,28 +1816,26 @@ def _parse_block_contents(
 
             # upstream: Mojo/lib/MojoParser/ParserStmts.cpp:6005-6015
             var suppress_missing_colon = False
-            if (
-                parent_hdr_kind == HDR_DECL_TRAIT
-                and (
-                    eff_hdr_kind == HDR_DECL_STRUCT
-                    or eff_hdr_kind == HDR_DECL_ENUM
-                    or eff_hdr_kind == HDR_DECL_UNION
-                )
+            if parent_hdr_kind == HDR_DECL_TRAIT and (
+                eff_hdr_kind == HDR_DECL_STRUCT
+                or eff_hdr_kind == HDR_DECL_ENUM
+                or eff_hdr_kind == HDR_DECL_UNION
             ):
-                var n_kind_str = (
-                    String("union")
-                    if eff_hdr_kind == HDR_DECL_UNION
-                    else (
-                        String("enum")
-                        if eff_hdr_kind == HDR_DECL_ENUM
-                        else String("struct")
-                    )
+                var n_kind_str = String(
+                    "union"
+                ) if eff_hdr_kind == HDR_DECL_UNION else (
+                    String("enum") if eff_hdr_kind
+                    == HDR_DECL_ENUM else String("struct")
                 )
                 var kw_pos = _line_first_code_pos(bytes, cur.start, cur.end)
                 diags.append(
                     SyntaxDiagnostic(
                         "E-PARSE-NESTED-IN-TRAIT",
-                        String("nested ", n_kind_str, " in a trait not supported here"),
+                        String(
+                            "nested ",
+                            n_kind_str,
+                            " in a trait not supported here",
+                        ),
                         UInt32(kw_pos),
                         UInt32(kw_pos + n_kind_str.byte_length()),
                         0,
@@ -1719,24 +1844,21 @@ def _parse_block_contents(
                 )
                 suppress_missing_colon = True
             elif (
-                (
-                    parent_hdr_kind == HDR_DECL_STRUCT
-                    or parent_hdr_kind == HDR_DECL_ENUM
-                    or parent_hdr_kind == HDR_DECL_UNION
-                    or parent_hdr_kind == HDR_DECL_FUNC
-                )
-                and (eff_hdr_kind == HDR_DECL_ENUM or eff_hdr_kind == HDR_DECL_UNION)
+                parent_hdr_kind == HDR_DECL_STRUCT
+                or parent_hdr_kind == HDR_DECL_ENUM
+                or parent_hdr_kind == HDR_DECL_UNION
+                or parent_hdr_kind == HDR_DECL_FUNC
+            ) and (
+                eff_hdr_kind == HDR_DECL_ENUM or eff_hdr_kind == HDR_DECL_UNION
             ):
-                var n_kind_str = (
-                    String("union")
-                    if eff_hdr_kind == HDR_DECL_UNION
-                    else String("enum")
-                )
+                var n_kind_str = String(
+                    "union"
+                ) if eff_hdr_kind == HDR_DECL_UNION else String("enum")
                 var kw_pos = _line_first_code_pos(bytes, cur.start, cur.end)
-                var n_msg = (
-                    String(n_kind_str, " inside a function not supported here")
-                    if parent_hdr_kind == HDR_DECL_FUNC
-                    else String("nested ", n_kind_str, " not supported here")
+                var n_msg = String(
+                    n_kind_str, " inside a function not supported here"
+                ) if parent_hdr_kind == HDR_DECL_FUNC else String(
+                    "nested ", n_kind_str, " not supported here"
                 )
                 diags.append(
                     SyntaxDiagnostic(
@@ -1797,19 +1919,35 @@ def _parse_block_contents(
                 while _i_d < hdr_end:
                     var _b_d = bytes[_i_d]
                     if _b_d == UInt8(ord("#")):
-                        while _i_d < hdr_end and bytes[_i_d] != UInt8(ord("\n")) and bytes[_i_d] != UInt8(ord("\r")):
+                        while (
+                            _i_d < hdr_end
+                            and bytes[_i_d] != UInt8(ord("\n"))
+                            and bytes[_i_d] != UInt8(ord("\r"))
+                        ):
                             _i_d += 1
                         continue
                     if _b_d == UInt8(ord('"')) or _b_d == UInt8(ord("'")):
                         var _q_d = _b_d
-                        var _tri_d = _i_d + 2 < hdr_end and bytes[_i_d + 1] == _q_d and bytes[_i_d + 2] == _q_d
+                        var _tri_d = (
+                            _i_d + 2 < hdr_end
+                            and bytes[_i_d + 1] == _q_d
+                            and bytes[_i_d + 2] == _q_d
+                        )
                         _i_d += 3 if _tri_d else 1
                         while _i_d < hdr_end:
-                            if bytes[_i_d] == UInt8(ord("\\")) and _i_d + 1 < hdr_end:
+                            if (
+                                bytes[_i_d] == UInt8(ord("\\"))
+                                and _i_d + 1 < hdr_end
+                            ):
                                 _i_d += 2
                                 continue
                             if _tri_d:
-                                if _i_d + 2 < hdr_end and bytes[_i_d] == _q_d and bytes[_i_d + 1] == _q_d and bytes[_i_d + 2] == _q_d:
+                                if (
+                                    _i_d + 2 < hdr_end
+                                    and bytes[_i_d] == _q_d
+                                    and bytes[_i_d + 1] == _q_d
+                                    and bytes[_i_d + 2] == _q_d
+                                ):
                                     _i_d += 3
                                     break
                             elif bytes[_i_d] == _q_d:
@@ -1819,7 +1957,12 @@ def _parse_block_contents(
                         continue
                     if _b_d == UInt8(ord("`")):
                         _i_d += 1
-                        while _i_d < hdr_end and bytes[_i_d] != UInt8(ord("`")) and bytes[_i_d] != UInt8(ord("\n")) and bytes[_i_d] != UInt8(ord("\r")):
+                        while (
+                            _i_d < hdr_end
+                            and bytes[_i_d] != UInt8(ord("`"))
+                            and bytes[_i_d] != UInt8(ord("\n"))
+                            and bytes[_i_d] != UInt8(ord("\r"))
+                        ):
                             _i_d += 1
                         if _i_d < hdr_end and bytes[_i_d] == UInt8(ord("`")):
                             _i_d += 1
@@ -1836,7 +1979,12 @@ def _parse_block_contents(
                         _cd_d += 1
                     elif _b_d == UInt8(ord("}")) and _cd_d > 0:
                         _cd_d -= 1
-                    elif _b_d == UInt8(ord(":")) and _pd_d == 0 and _bd_d == 0 and _cd_d == 0:
+                    elif (
+                        _b_d == UInt8(ord(":"))
+                        and _pd_d == 0
+                        and _bd_d == 0
+                        and _cd_d == 0
+                    ):
                         _cp_d = _i_d
                         break
                     _i_d += 1
@@ -1901,52 +2049,22 @@ def _parse_block_contents(
                             )
                             pos = body_end
                     else:
-                        var body_end = find_body_end(
-                            bytes, pos, end, body_indent
+                        var body_end = pos
+                        var blk = _parse_block_contents_bounded(
+                            arena,
+                            bytes,
+                            pos,
+                            end,
+                            SyntaxKind.BLOCK,
+                            Int16(body_indent),
+                            mode,
+                            diags,
+                            eff_max,
+                            eff_hdr_kind,
+                            hdr_indent,
+                            body_end,
                         )
-                        while body_end < end:
-                            var _pk = peek_next_code_indent(bytes, body_end, end)
-                            if not _pk[0] or _pk[1] <= hdr_indent or _pk[1] >= body_indent:
-                                break
-                            var _scan_p = body_end
-                            var _bad_s = -1
-                            var _bad_e = -1
-                            while _scan_p < end:
-                                var _ln = scan_logical_line(bytes, _scan_p, end)
-                                if _ln.kind == LINE_BLANK or _ln.kind == LINE_COMMENT:
-                                    _scan_p = _ln.end
-                                    continue
-                                _bad_s = _line_first_code_pos(bytes, _ln.start, _ln.end)
-                                _bad_e = _ln.end
-                                _scan_p = _ln.end
-                                break
-                            if _bad_s < 0:
-                                break
-                            diags.append(
-                                SyntaxDiagnostic(
-                                    "E-PARSE-INDENT",
-                                    "statement indentation must match the rest of the block; adjust to align",
-                                    UInt32(_bad_s),
-                                    UInt32(min(_bad_e, _bad_s + 1)),
-                                    0,
-                                    0,
-                                )
-                            )
-                            var _next_end = find_body_end(bytes, _scan_p, end, _pk[1])
-                            body_end = _next_end if _next_end > body_end else _scan_p
                         if body_end > pos:
-                            var blk = _parse_block_contents(
-                                arena,
-                                bytes,
-                                pos,
-                                body_end,
-                                SyntaxKind.BLOCK,
-                                Int16(body_indent),
-                                mode,
-                                diags,
-                                eff_max,
-                                eff_hdr_kind,
-                            )
                             item_kids.append(blk)
                             pos = body_end
 
@@ -2026,6 +2144,8 @@ def _parse_block_contents(
         )
         pos = stmt_end
 
+    if not exited_early:
+        out_end = pos
     return arena.intern_node(block_kind, block_indent, children)
 
 
@@ -2055,7 +2175,8 @@ def parse_source(
     mode: UInt8 = PARSE_FULL,
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenTree:
-    """Parse `source` into an immutable, lossless `GreenTree` in the requested mode."""
+    """Parse `source` into an immutable, lossless `GreenTree` in the requested mode.
+    """
     var arena = GreenArena()
     var diags = List[SyntaxDiagnostic]()
     var root = parse_into_arena(
@@ -2070,7 +2191,9 @@ def parse_source(
 
 
 @fieldwise_init
-struct _PathFrame(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
+struct _PathFrame(
+    Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable
+):
     var node: GreenHandle
     var child_idx: Int
     var abs_offset: UInt32
@@ -2171,7 +2294,7 @@ comptime _FLAG_UNRECOVERABLE_LEX_ERROR: UInt16 = (
 comptime _FLAG_DELIM_IMBALANCE: UInt16 = (
     FLAG_UNCLOSED_DELIM | FLAG_COL0_RECOVERY
 )
-comptime _DECL_STARTER_LOOKAHEAD_BYTES: Int = 16
+comptime _DECL_STARTER_LOOKAHEAD_BYTES: Int = 64
 
 
 @always_inline
@@ -2182,7 +2305,8 @@ def _is_eol_byte(b: UInt8) -> Bool:
 def _has_col0_code_in_logical_line(
     bytes: Span[UInt8, _], start: Int, end: Int
 ) -> Bool:
-    """Return True if any continuation physical line starts at col 0 with non-comment code."""
+    """Return True if any continuation physical line starts at col 0 with non-comment code.
+    """
     var p = start
     var at_line_start = False
     var in_quote: UInt8 = 0
@@ -2203,8 +2327,10 @@ def _has_col0_code_in_logical_line(
                         or bytes[p + 1] == UInt8(ord("\\"))
                     ):
                         p += 2
-                    elif not is_triple and p + 1 < end and _is_eol_byte(
-                        bytes[p + 1]
+                    elif (
+                        not is_triple
+                        and p + 1 < end
+                        and _is_eol_byte(bytes[p + 1])
                     ):
                         var adv = 2 if (
                             bytes[p + 1] == UInt8(ord("\r"))
@@ -2275,40 +2401,33 @@ def _has_col0_code_in_logical_line(
             while p < end and not _is_eol_byte(bytes[p]):
                 p += 1
             continue
-        if b == UInt8(ord("\"")) or b == UInt8(ord("'")):
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
             var raw_here = False
             var interp_here = False
             if p > start:
                 var prev = bytes[p - 1]
-                if (
-                    (prev == UInt8(ord("r")) or prev == UInt8(ord("R")))
-                    and (p == start + 1 or not _is_ident_byte(bytes[p - 2]))
+                if (prev == UInt8(ord("r")) or prev == UInt8(ord("R"))) and (
+                    p == start + 1 or not _is_ident_byte(bytes[p - 2])
                 ):
                     raw_here = True
                 elif (
-                    (
-                        prev == UInt8(ord("f"))
-                        or prev == UInt8(ord("F"))
-                        or prev == UInt8(ord("t"))
-                        or prev == UInt8(ord("T"))
-                    )
-                    and (p == start + 1 or not _is_ident_byte(bytes[p - 2]))
-                ):
+                    prev == UInt8(ord("f"))
+                    or prev == UInt8(ord("F"))
+                    or prev == UInt8(ord("t"))
+                    or prev == UInt8(ord("T"))
+                ) and (p == start + 1 or not _is_ident_byte(bytes[p - 2])):
                     interp_here = True
                 if p > start + 1 and (
                     p == start + 2 or not _is_ident_byte(bytes[p - 3])
                 ):
                     var p2 = bytes[p - 2]
-                    if (
-                        (p2 == UInt8(ord("r")) or p2 == UInt8(ord("R")))
-                        and (
-                            prev == UInt8(ord("b"))
-                            or prev == UInt8(ord("B"))
-                            or prev == UInt8(ord("f"))
-                            or prev == UInt8(ord("F"))
-                            or prev == UInt8(ord("t"))
-                            or prev == UInt8(ord("T"))
-                        )
+                    if (p2 == UInt8(ord("r")) or p2 == UInt8(ord("R"))) and (
+                        prev == UInt8(ord("b"))
+                        or prev == UInt8(ord("B"))
+                        or prev == UInt8(ord("f"))
+                        or prev == UInt8(ord("F"))
+                        or prev == UInt8(ord("t"))
+                        or prev == UInt8(ord("T"))
                     ):
                         raw_here = True
                         if (
@@ -2319,17 +2438,11 @@ def _has_col0_code_in_logical_line(
                         ):
                             interp_here = True
                     elif (
-                        (
-                            p2 == UInt8(ord("f"))
-                            or p2 == UInt8(ord("F"))
-                            or p2 == UInt8(ord("t"))
-                            or p2 == UInt8(ord("T"))
-                        )
-                        and (
-                            prev == UInt8(ord("r"))
-                            or prev == UInt8(ord("R"))
-                        )
-                    ):
+                        p2 == UInt8(ord("f"))
+                        or p2 == UInt8(ord("F"))
+                        or p2 == UInt8(ord("t"))
+                        or p2 == UInt8(ord("T"))
+                    ) and (prev == UInt8(ord("r")) or prev == UInt8(ord("R"))):
                         raw_here = True
                         interp_here = True
             in_quote = b
@@ -2373,15 +2486,39 @@ def _validate_region_text(
     while p < end:
         var line = scan_logical_line(bytes, p, end)
         if (line.flags & _FLAG_UNRECOVERABLE_LEX_ERROR) != 0:
-            return (False, flags | line.flags, saw_unbalanced, "lex_or_bracket_crossing")
+            return (
+                False,
+                flags | line.flags,
+                saw_unbalanced,
+                "lex_or_bracket_crossing",
+            )
         if (line.flags & _FLAG_DELIM_IMBALANCE) != 0:
             if not allow_unbalanced:
-                return (False, flags | line.flags, saw_unbalanced, "lex_or_bracket_crossing")
-            if _has_col0_code_in_logical_line(bytes, line.start, line.end):
-                return (False, flags | line.flags, True, "col0_line_in_unclosed")
+                return (
+                    False,
+                    flags | line.flags,
+                    saw_unbalanced,
+                    "lex_or_bracket_crossing",
+                )
+            if (
+                line.flags & FLAG_COL0_RECOVERY
+            ) != 0 or _has_col0_code_in_logical_line(
+                bytes, line.start, line.end
+            ):
+                return (
+                    False,
+                    flags | line.flags,
+                    True,
+                    "col0_line_in_unclosed",
+                )
             saw_unbalanced = True
         if (line.flags & FLAG_TRAILING_CONTINUATION) != 0:
-            return (False, flags | line.flags, saw_unbalanced, "trailing_continuation")
+            return (
+                False,
+                flags | line.flags,
+                saw_unbalanced,
+                "trailing_continuation",
+            )
         if line.kind == LINE_BLANK:
             pending_blank_flags |= line.flags
             last_kind = LINE_BLANK
@@ -2397,13 +2534,23 @@ def _validate_region_text(
                 last_kind = LINE_COMMENT
                 p = line.end
                 continue
-            return (False, flags | line.flags, saw_unbalanced, "dedent_below_block")
+            return (
+                False,
+                flags | line.flags,
+                saw_unbalanced,
+                "dedent_below_block",
+            )
         if in_trailing_trivia:
             if line.kind == LINE_COMMENT:
                 last_kind = LINE_COMMENT
                 p = line.end
                 continue
-            return (False, flags | line.flags, saw_unbalanced, "dedent_below_block")
+            return (
+                False,
+                flags | line.flags,
+                saw_unbalanced,
+                "dedent_below_block",
+            )
         if (line.flags & FLAG_MIXED_INDENT) != 0:
             return (False, flags | line.flags, saw_unbalanced, "mixed_indent")
         flags |= pending_blank_flags | line.flags
@@ -2605,7 +2752,9 @@ def _splice_diagnostics(
     `col` are already node-relative; only byte offsets shift by `old_blk_start` /
     `delta_bytes` to match `parse_source(full_src, mode)` byte-for-byte.
     """
-    var out = List[SyntaxDiagnostic](capacity=len(old_diags) + len(new_blk_diags))
+    var out = List[SyntaxDiagnostic](
+        capacity=len(old_diags) + len(new_blk_diags)
+    )
     var inserted = False
     for i in range(len(old_diags)):
         ref d = old_diags[i]
@@ -2743,8 +2892,9 @@ def _find_valid_candidate(
         var old_blk_len = Int(arena.child_text_len(cand_node))
         var old_blk_end = old_blk_start + old_blk_len
 
-        # Contained unbalanced-delimiter recovery is only sound for indented
-        # top-level `DECL_FUNC` bodies followed by EOF or a col-0 top-level decl starter.
+        # Contained unbalanced-delimiter recovery is sound for indented
+        # top-level `DECL_FUNC` bodies and type-member `DECL_FUNC` bodies
+        # followed by EOF or a matching declaration starter.
         var can_unbalanced = False
         var mod_decl_idx = -1
         var mod_end_child_idx = -1
@@ -2754,9 +2904,22 @@ def _find_valid_candidate(
             var gp_frame = path[splice_depth - 1]
             var parent_node = parent_frame.node
             var gp_node = gp_frame.node
+            var gp_kind = arena.child_kind(gp_node)
+            var is_top_fn = gp_kind == SyntaxKind.MODULE
+            var is_member_fn = False
+            var ggp_idx = splice_depth - 2
+            if not is_top_fn and gp_kind == SyntaxKind.BLOCK and ggp_idx >= 0:
+                var ggp_kind = arena.child_kind(path[ggp_idx].node)
+                is_member_fn = (
+                    ggp_kind == SyntaxKind.DECL_STRUCT
+                    or ggp_kind == SyntaxKind.DECL_TRAIT
+                    or ggp_kind == SyntaxKind.DECL_ENUM
+                    or ggp_kind == SyntaxKind.DECL_UNION
+                    or ggp_kind == SyntaxKind.DECL_EXTENSION
+                )
             if (
                 arena.child_kind(parent_node) == SyntaxKind.DECL_FUNC
-                and arena.child_kind(gp_node) == SyntaxKind.MODULE
+                and (is_top_fn or is_member_fn)
                 and parent_frame.child_idx
                 == arena.node_child_count(parent_node) - 1
             ):
@@ -2776,13 +2939,35 @@ def _find_valid_candidate(
                         )
                     )
                     mod_end_child_idx += 1
-                if old_region_end <= old_total and (
-                    mod_end_child_idx == n_mod_kids
-                    or is_col0_top_level_decl_starter(
-                        old_bs, old_region_end, old_total
-                    )
-                ):
-                    can_unbalanced = True
+                if old_region_end <= old_total:
+                    if mod_end_child_idx == n_mod_kids:
+                        if (
+                            old_region_end == old_total
+                            or is_col0_top_level_decl_starter(
+                                old_bs, old_region_end, old_total
+                            )
+                        ):
+                            can_unbalanced = True
+                    elif is_top_fn:
+                        if is_col0_top_level_decl_starter(
+                            old_bs, old_region_end, old_total
+                        ):
+                            can_unbalanced = True
+                    else:
+                        var q_ind = scan_indent(
+                            old_bs, old_region_end, old_total
+                        )
+                        var method_indent = Int(
+                            arena.node_indent_cols(parent_node)
+                        )
+                        if (
+                            q_ind[0] < old_total
+                            and q_ind[1] <= method_indent
+                            and _is_method_recovery_starter(
+                                old_bs, q_ind[0], old_total
+                            )
+                        ):
+                            can_unbalanced = True
 
         var cand_flags = arena.child_flags(cand_node)
         if (cand_flags & _FLAG_UNRECOVERABLE_LEX_ERROR) != 0:
@@ -2873,7 +3058,8 @@ def _find_valid_candidate(
             old_blk_start,
             old_region_end,
             new_region_src^,
-            "ok_unbalanced_escalated" if ci > 0 else "ok_unbalanced_block_splice",
+            "ok_unbalanced_escalated" if ci
+            > 0 else "ok_unbalanced_block_splice",
         )
 
     return _CandidateInfo(
@@ -2920,7 +3106,12 @@ def _apply_candidate_in_arena(
         var new_blk: GreenHandle
         if is_skip:
             new_blk = _build_skipped_block(
-                arena, new_blk_bs, 0, len(new_blk_bs), exp_ind, cand.validated_flags
+                arena,
+                new_blk_bs,
+                0,
+                len(new_blk_bs),
+                exp_ind,
+                cand.validated_flags,
             )
         else:
             new_blk = _parse_block_contents(
@@ -2950,35 +3141,35 @@ def _apply_candidate_in_arena(
         combined.append(old_bs[i])
 
     var rel_body_end: Int
-    var skip_flags: UInt16 = 0
-    if is_skip:
-        var sk = skip_indented_body(
-            combined, 0, len(combined), Int(exp_ind)
-        )
-        rel_body_end = sk[0]
-        skip_flags = sk[1]
-    else:
-        rel_body_end = find_body_end(combined, 0, len(combined), Int(exp_ind))
-
-    if rel_body_end <= 0 or rel_body_end > reg_len:
-        return (False, GreenHandle.INVALID)
-
     var new_blk: GreenHandle
     if is_skip:
+        var sk = skip_indented_body(combined, 0, len(combined), Int(exp_ind))
+        rel_body_end = sk[0]
+        var skip_flags = sk[1]
+        if rel_body_end <= 0 or rel_body_end > reg_len:
+            return (False, GreenHandle.INVALID)
         new_blk = _build_skipped_block(
             arena, combined, 0, rel_body_end, exp_ind, skip_flags
         )
     else:
-        new_blk = _parse_block_contents(
+        var parent_indent = Int(arena.node_indent_cols(path[splice_depth].node))
+        rel_body_end = 0
+        new_blk = _parse_block_contents_bounded(
             arena,
             combined,
             0,
-            rel_body_end,
+            len(combined),
             SyntaxKind.BLOCK,
             exp_ind,
             mode,
             blk_diags,
+            MAX_EXPR_NEST_DEPTH,
+            HDR_DECL_FUNC,
+            parent_indent,
+            rel_body_end,
         )
+        if rel_body_end <= 0 or rel_body_end > reg_len:
+            return (False, GreenHandle.INVALID)
 
     var trailing_trivia: Optional[GreenHandle] = None
     if rel_body_end < reg_len:
@@ -2986,14 +3177,17 @@ def _apply_candidate_in_arena(
             arena, new_reg_bs, rel_body_end, reg_len, blk_diags
         )
 
-    var mod_node = path[splice_depth - 1].node
-    var new_root = _splice_module_region(
+    var container_node = path[splice_depth - 1].node
+    var new_container = _splice_module_region(
         arena,
-        mod_node,
+        container_node,
         cand.mod_decl_idx,
         cand.mod_end_child_idx,
         new_blk,
         trailing_trivia,
+    )
+    var new_root = new_container if splice_depth - 1 == 0 else _splice_path(
+        arena, path, splice_depth - 2, new_container
     )
     return (True, new_root)
 
@@ -3007,7 +3201,8 @@ def reparse_edit_in_place(
     replacement: String,
     mode: UInt8 = PARSE_FULL,
 ) -> InPlaceIncrementalResult:
-    """Zero-copy O(block) incremental reparse appending only new nodes into `arena`."""
+    """Zero-copy O(block) incremental reparse appending only new nodes into `arena`.
+    """
     var total_len = Int(arena.child_text_len(old_root))
     var diags = List[SyntaxDiagnostic]()
     if edit_start < 0 or edit_end < edit_start or edit_end > total_len:
@@ -3059,7 +3254,8 @@ def reparse_edit(
     edit_end: Int,
     replacement: String,
 ) -> IncrementalResult:
-    """Immutable incremental reparse returning a new `GreenTree` without mutating `old_tree`."""
+    """Immutable incremental reparse returning a new `GreenTree` without mutating `old_tree`.
+    """
     var mode = old_tree.mode
     var total_len = Int(old_tree.text_len())
     if edit_start < 0 or edit_end < edit_start or edit_end > total_len:
@@ -3097,7 +3293,7 @@ def reparse_edit(
             cand.reason,
         )
 
-    var new_arena = old_tree.arena[].copy()
+    var new_arena = GreenArena.fork_overlay(old_tree.arena)
     var blk_diags = List[SyntaxDiagnostic]()
     var applied = _apply_candidate_in_arena(
         new_arena, old_source, path, cand, mode, blk_diags

@@ -1,6 +1,9 @@
 """Unit and real-stdlib integration tests for `mo_v4.resolve`."""
 
 from std.collections import Dict, List, Optional
+from std.ffi import c_int, external_call
+from std.os import mkdir, remove, rmdir
+from std.os.path import join
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import perf_counter_ns
 
@@ -17,6 +20,7 @@ from mo_v4.mojoc_base import (
     FrozenBaseImage,
     find_default_std_mojoc_path,
     lower_mojoc_to_core_ir,
+    posix_getpid,
 )
 from mo_v4.resolve import (
     ModuleKind,
@@ -27,6 +31,7 @@ from mo_v4.resolve import (
     diagnose_module_lookup,
     is_internal_name,
     list_module_files,
+    list_module_files_impl,
     load_module_item_tree,
     lookup_in_module_scope,
     lookup_member,
@@ -37,7 +42,7 @@ from mo_v4.resolve import (
     resolve_path,
 )
 from mo_v4.query_db import QueryKey
-from mo_v4.vfs import Durability, InMemoryFileSystem, VfsStore
+from mo_v4.vfs import Durability, InMemoryFileSystem, OsFileSystem, VfsStore
 
 
 def _build_std_base_image() raises -> FrozenBaseImage:
@@ -118,11 +123,15 @@ def test_real_std_prelude_and_member_lookup() raises:
     assert_equal(len(resolve_path(ctx, prel, "_alloc").unwrap()), 0)
 
     # Member lookup on real stdlib structs.
-    var byte_len_hits = lookup_member(ctx, str_hits[0].decl_id, "byte_length").unwrap()
+    var byte_len_hits = lookup_member(
+        ctx, str_hits[0].decl_id, "byte_length"
+    ).unwrap()
     assert_true(len(byte_len_hits) >= 1)
     assert_equal(Int(byte_len_hits[0].decl_kind), Int(CoreDeclKind.FN.code))
 
-    var append_hits = lookup_member(ctx, list_hits[0].decl_id, "append").unwrap()
+    var append_hits = lookup_member(
+        ctx, list_hits[0].decl_id, "append"
+    ).unwrap()
     assert_true(len(append_hits) >= 1)
     assert_equal(Int(append_hits[0].decl_kind), Int(CoreDeclKind.FN.code))
 
@@ -154,11 +163,18 @@ def test_source_packages_relative_imports_and_discovery() raises:
     var mem = InMemoryFileSystem(working_dir="/proj")
     mem.write_file(
         "/proj/pkg/__init__.mojo",
-        "from . import sub\nfrom .alpha import Foo, _secret\nfrom .alpha import helper as pub_helper\n",
+        (
+            "from . import sub\nfrom .alpha import Foo, _secret\nfrom .alpha"
+            " import helper as pub_helper\n"
+        ),
     )
     mem.write_file(
         "/proj/pkg/alpha.mojo",
-        "struct Foo:\n    var x: Int\n    def get_x(self) -> Int:\n        return self.x\n\ndef helper() -> Int:\n    return 1\n\ndef _secret() -> Int:\n    return 99\n",
+        (
+            "struct Foo:\n    var x: Int\n    def get_x(self) -> Int:\n       "
+            " return self.x\n\ndef helper() -> Int:\n    return 1\n\ndef"
+            " _secret() -> Int:\n    return 99\n"
+        ),
     )
     mem.write_file(
         "/proj/pkg/sub/__init__.mojo",
@@ -178,7 +194,10 @@ def test_source_packages_relative_imports_and_discovery() raises:
     )
     mem.write_file(
         "/proj/main.mojo",
-        "from pkg import Foo, pub_helper\nfrom pkg.sub import LeafVal\nimport pkg.sub as psub\nfrom pkg.alpha import *\n",
+        (
+            "from pkg import Foo, pub_helper\nfrom pkg.sub import"
+            " LeafVal\nimport pkg.sub as psub\nfrom pkg.alpha import *\n"
+        ),
     )
     mem.write_file("/proj/notes.txt", "ignore me\n")
     mem.write_file("/proj/.hidden/skip.mojo", "def nope():\n    pass\n")
@@ -380,29 +399,26 @@ def test_std_package_reexports_and_internal_visibility() raises:
     mem.write_file(
         "/reex/consumer.mojo",
         (
-            "from std.reflection import SourceLocation, call_location, reflect\n"
-            "from std.sys import CompilationTarget, size_of, is_gpu\n"
-            "from std.memory import ArcPointer, MutOpaquePointer, Pointer\n"
-            "from std.ffi import CStringSpan, _Global, __fn_type_is_cabi\n"
-            "from std.collections import OptionalReg, BitSet\n"
-            "from std.math import isnan, align_up\n"
-            "from std.os import path, abort, getenv\n"
-            "from std.utils import Variant\n"
-            "from std.pathlib import Path\n"
-            "from std.compile import CompiledFunctionInfo, compile_info\n"
-            "from std.atomic import Atomic\n"
-            "from std.time import monotonic\n"
-            "from std.bit import count_trailing_zeros\n"
-            "from std.iter import downcast\n"
-            "from std.algorithm import vectorize, map, tile, unswitch\n"
-            "from std.algorithm.functional import vectorize as fn_vectorize\n"
-            "from std.collections.string import BytesIter, CodepointsIter, GraphemeSliceIter\n"
-            "from std.collections.string.string_span import CodepointSliceIter, GraphemeIndicesIter\n"
-            "from std.math.fast import exp_approx_f32\n"
-            "from std.utils.index import StaticTuple\n"
-            "from std.ffi import stdPathLike as ffiPathLike\n"
-            "from std.sys._epoll import aarch64_epoll_event, x86_64_epoll_event\n"
-            "from std.testing.prop.strategy import *\n"
+            "from std.reflection import SourceLocation, call_location,"
+            " reflect\nfrom std.sys import CompilationTarget, size_of,"
+            " is_gpu\nfrom std.memory import ArcPointer, MutOpaquePointer,"
+            " Pointer\nfrom std.ffi import CStringSpan, _Global,"
+            " __fn_type_is_cabi\nfrom std.collections import OptionalReg,"
+            " BitSet\nfrom std.math import isnan, align_up\nfrom std.os import"
+            " path, abort, getenv\nfrom std.utils import Variant\nfrom"
+            " std.pathlib import Path\nfrom std.compile import"
+            " CompiledFunctionInfo, compile_info\nfrom std.atomic import"
+            " Atomic\nfrom std.time import monotonic\nfrom std.bit import"
+            " count_trailing_zeros\nfrom std.iter import downcast\nfrom"
+            " std.algorithm import vectorize, map, tile, unswitch\nfrom"
+            " std.algorithm.functional import vectorize as fn_vectorize\nfrom"
+            " std.collections.string import BytesIter, CodepointsIter,"
+            " GraphemeSliceIter\nfrom std.collections.string.string_span import"
+            " CodepointSliceIter, GraphemeIndicesIter\nfrom std.math.fast"
+            " import exp_approx_f32\nfrom std.utils.index import"
+            " StaticTuple\nfrom std.ffi import stdPathLike as ffiPathLike\nfrom"
+            " std.sys._epoll import aarch64_epoll_event,"
+            " x86_64_epoll_event\nfrom std.testing.prop.strategy import *\n"
         ),
     )
     mem.write_file(
@@ -481,7 +497,9 @@ def test_std_package_reexports_and_internal_visibility() raises:
     names.append("x86_64_epoll_event")
     for i in range(len(names)):
         var hits = resolve_path(ctx, cs, names[i]).unwrap()
-        assert_true(len(hits) >= 1, String("expected resolved symbol: ", names[i]))
+        assert_true(
+            len(hits) >= 1, String("expected resolved symbol: ", names[i])
+        )
 
     # `std.reflection.reflect` must resolve to the alias, not the submodule stub.
     var refl_hits = resolve_path(ctx, cs, "reflect").unwrap()
@@ -495,9 +513,13 @@ def test_std_package_reexports_and_internal_visibility() raises:
     # while `lookup_exported` does not leak prelude names.
     var info_scope = module_scope(ctx, "std.sys.info").unwrap()
     assert_true(len(resolve_path(ctx, info_scope, "String").unwrap()) >= 1)
-    assert_true(len(resolve_path(ctx, info_scope, "StaticString").unwrap()) >= 1)
+    assert_true(
+        len(resolve_path(ctx, info_scope, "StaticString").unwrap()) >= 1
+    )
     var str_sym = ctx.intern_sym("String")
-    assert_false(info_scope.lookup_exported(str_sym, False, "String").__bool__())
+    assert_false(
+        info_scope.lookup_exported(str_sym, False, "String").__bool__()
+    )
 
     # Internal `_foo` symbols: visible explicitly and in same module, excluded from `*`.
     var ps = module_scope(ctx, "priv_src").unwrap()
@@ -515,8 +537,12 @@ def test_std_package_reexports_and_internal_visibility() raises:
 def test_import_cycle_detection_and_cancellation() raises:
     var mem = InMemoryFileSystem(working_dir="/cyc")
     # Legal mutual module imports (matching upstream Mojo 1.3.0):
-    mem.write_file("/cyc/cyc_a.mojo", "from cyc_b import B\nstruct A:\n    pass\n")
-    mem.write_file("/cyc/cyc_b.mojo", "from cyc_a import A\nstruct B:\n    pass\n")
+    mem.write_file(
+        "/cyc/cyc_a.mojo", "from cyc_b import B\nstruct A:\n    pass\n"
+    )
+    mem.write_file(
+        "/cyc/cyc_b.mojo", "from cyc_a import A\nstruct B:\n    pass\n"
+    )
     mem.write_file("/cyc/c1.mojo", "import c2\n")
     mem.write_file("/cyc/c2.mojo", "import c3\n")
     mem.write_file("/cyc/c3.mojo", "import c1\n")
@@ -654,27 +680,39 @@ def test_all_std_reexports_resolve_in_base_image() raises:
             var imps = img.imports_for_module(mids[m_idx])
             for j in range(len(imps)):
                 var irec = imps[j]
-                if (
-                    (irec.flags & IMPORT_FLAG_NESTED) != UInt16(0)
-                    or (irec.flags & IMPORT_FLAG_PRIVATE) != UInt16(0)
-                ):
+                if (irec.flags & IMPORT_FLAG_NESTED) != UInt16(0) or (
+                    irec.flags & IMPORT_FLAG_PRIVATE
+                ) != UInt16(0):
                     continue
                 var src_mod = String(img.get_str(irec.source_module_sym))
                 var src_name = String(img.get_str(irec.source_name_sym))
                 var exp = String(img.get_str(irec.export_name_sym))
                 if src_mod == "std" and exp == "std":
                     continue
-                if (irec.flags & IMPORT_FLAG_WILDCARD) != UInt16(0) or src_name == "*":
+                if (irec.flags & IMPORT_FLAG_WILDCARD) != UInt16(
+                    0
+                ) or src_name == "*":
                     wildcards_checked += 1
                     var wc_res = lookup_module_wildcard_exports(ctx, pkg)
-                    assert_true(wc_res.is_known(), String("wildcard known for ", pkg))
+                    assert_true(
+                        wc_res.is_known(), String("wildcard known for ", pkg)
+                    )
                     var wc_syms = wc_res.unwrap()
-                    assert_true(len(wc_syms) > 0, String("non-empty wildcard for ", pkg))
+                    assert_true(
+                        len(wc_syms) > 0, String("non-empty wildcard for ", pkg)
+                    )
                     for wi in range(len(wc_syms)):
-                        var wnm = ctx.state.sym_interner.resolve(wc_syms[wi].name)
+                        var wnm = ctx.state.sym_interner.resolve(
+                            wc_syms[wi].name
+                        )
                         assert_false(
                             is_internal_name(wnm),
-                            String("wildcard leaked internal symbol ", pkg, ".", wnm),
+                            String(
+                                "wildcard leaked internal symbol ",
+                                pkg,
+                                ".",
+                                wnm,
+                            ),
                         )
                     continue
                 if exp.byte_length() == 0:
@@ -682,14 +720,15 @@ def test_all_std_reexports_resolve_in_base_image() raises:
                 checked += 1
                 var exp_res = resolve_export_in_module(ctx, pkg, exp)
                 var hits_res = resolve_path(ctx, sc, exp)
-                if (
-                    (not exp_res.is_known() or len(exp_res.unwrap()) == 0)
-                    or (not hits_res.is_known() or len(hits_res.unwrap()) == 0)
+                if (not exp_res.is_known() or len(exp_res.unwrap()) == 0) or (
+                    not hits_res.is_known() or len(hits_res.unwrap()) == 0
                 ):
                     missing.append(String(pkg, ".", exp))
     assert_true(
         checked >= 500,
-        String("expected >= 500 lowered imports on 54 std modules, got ", checked),
+        String(
+            "expected >= 500 lowered imports on 54 std modules, got ", checked
+        ),
     )
     assert_true(
         wildcards_checked >= 3,
@@ -721,7 +760,9 @@ def test_all_std_reexports_resolve_in_base_image() raises:
                 continue
             if exp.byte_length() == 0:
                 continue
-            if target_fq == String(PRELUDE_MODULE_NAME) and is_internal_name(exp):
+            if target_fq == String(PRELUDE_MODULE_NAME) and is_internal_name(
+                exp
+            ):
                 continue
             checked_all += 1
             var exp_res = resolve_export_in_module(ctx, target_fq, exp)
@@ -765,12 +806,7 @@ def test_all_std_reexports_resolve_in_base_image() raises:
 
 def test_vfs_change_epoch_and_fast_cache_invalidation() raises:
     var mem = InMemoryFileSystem(working_dir="/ep")
-    var v1 = (
-        "struct Box:\n"
-        "    var x: Int\n\n"
-        "def foo() -> Int:\n"
-        "    return 1\n"
-    )
+    var v1 = "struct Box:\n    var x: Int\n\ndef foo() -> Int:\n    return 1\n"
     var v2 = (
         "struct Box:\n"
         "    var y: Int\n\n"
@@ -870,7 +906,11 @@ def test_zero_copy_lookup_apis() raises:
     )
     mem.write_file(
         "/zc/pkg/__init__.mojo",
-        "from lib import Widget, pub_fn\nfrom lib import _priv_fn\ndef pkg_local() -> Int:\n    return 1\ndef _pkg_priv() -> Int:\n    return 2\n",
+        (
+            "from lib import Widget, pub_fn\nfrom lib import _priv_fn\ndef"
+            " pkg_local() -> Int:\n    return 1\ndef _pkg_priv() -> Int:\n   "
+            " return 2\n"
+        ),
     )
     var roots = List[String]()
     roots.append("/zc")
@@ -886,8 +926,12 @@ def test_zero_copy_lookup_apis() raises:
     assert_equal(Int(exp_w1[0].decl_kind), Int(CoreDeclKind.STRUCT.code))
     var exp_fn = resolve_export_in_module(ctx, "lib", "pub_fn").unwrap()
     assert_equal(len(exp_fn), 2)
-    assert_equal(len(resolve_export_in_module(ctx, "lib", "no_such").unwrap()), 0)
-    assert_true(resolve_export_in_module(ctx, "missing_mod", "X").is_indeterminate())
+    assert_equal(
+        len(resolve_export_in_module(ctx, "lib", "no_such").unwrap()), 0
+    )
+    assert_true(
+        resolve_export_in_module(ctx, "missing_mod", "X").is_indeterminate()
+    )
     assert_true(len(ctx.state._fast_export_keys) >= 2)
     var lib_id = ctx.state._intern_mod_name("lib")
     assert_false(lib_id in ctx.state._module_scopes)
@@ -906,12 +950,42 @@ def test_zero_copy_lookup_apis() raises:
     var sc_w = lookup_in_module_scope(ctx, "pkg", "Widget").unwrap()
     assert_equal(len(sc_w), 1)
     assert_equal(sc_w[0].decl_id, exp_w1[0].decl_id)
-    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "_pkg_priv", include_local=False, is_wildcard=True).unwrap()), 0)
-    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "_pkg_priv", include_local=False, is_wildcard=False).unwrap()), 1)
-    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "_pkg_priv", include_local=True, is_wildcard=True).unwrap()), 1)
-    assert_equal(len(lookup_in_module_scope(ctx, "pkg", "pkg_local", include_local=False, is_wildcard=True).unwrap()), 1)
+    assert_equal(
+        len(
+            lookup_in_module_scope(
+                ctx, "pkg", "_pkg_priv", include_local=False, is_wildcard=True
+            ).unwrap()
+        ),
+        0,
+    )
+    assert_equal(
+        len(
+            lookup_in_module_scope(
+                ctx, "pkg", "_pkg_priv", include_local=False, is_wildcard=False
+            ).unwrap()
+        ),
+        1,
+    )
+    assert_equal(
+        len(
+            lookup_in_module_scope(
+                ctx, "pkg", "_pkg_priv", include_local=True, is_wildcard=True
+            ).unwrap()
+        ),
+        1,
+    )
+    assert_equal(
+        len(
+            lookup_in_module_scope(
+                ctx, "pkg", "pkg_local", include_local=False, is_wildcard=True
+            ).unwrap()
+        ),
+        1,
+    )
     assert_equal(len(lookup_in_module_scope(ctx, "pkg", "no_such").unwrap()), 0)
-    assert_true(lookup_in_module_scope(ctx, "missing_mod", "X").is_indeterminate())
+    assert_true(
+        lookup_in_module_scope(ctx, "missing_mod", "X").is_indeterminate()
+    )
     assert_true(len(ctx.state._fast_scope_ids) >= 1)
 
     # `lookup_module_wildcard_exports` returns non-`_` public bindings[0] and reexports[0].
@@ -934,7 +1008,9 @@ def test_zero_copy_lookup_apis() raises:
     assert_true(saw_pub_fn)
     assert_true(saw_pkg_local)
     assert_false(saw_priv)
-    assert_true(lookup_module_wildcard_exports(ctx, "missing_mod").is_indeterminate())
+    assert_true(
+        lookup_module_wildcard_exports(ctx, "missing_mod").is_indeterminate()
+    )
 
     # `debug_reverify=True` parity for all new APIs + fast cache bypass.
     ctx.db.debug_reverify = True
@@ -958,7 +1034,10 @@ def test_wildcard_reexported_extensions() raises:
     )
     mem.write_file(
         "/proj/wc_fwd/widget_ext.mojo",
-        "struct Widget:\n    pass\n__extension Widget:\n    def w_fwd(self) -> Int:\n        return 2\n",
+        (
+            "struct Widget:\n    pass\n__extension Widget:\n    def w_fwd(self)"
+            " -> Int:\n        return 2\n"
+        ),
     )
     mem.write_file(
         "/proj/wc_rev/__init__.mojo",
@@ -970,7 +1049,10 @@ def test_wildcard_reexported_extensions() raises:
     )
     mem.write_file(
         "/proj/wc_rev/gizmo_ext.mojo",
-        "struct Gizmo:\n    pass\n__extension Gizmo:\n    def g_rev(self) -> Int:\n        return 4\n",
+        (
+            "struct Gizmo:\n    pass\n__extension Gizmo:\n    def g_rev(self)"
+            " -> Int:\n        return 4\n"
+        ),
     )
     mem.write_file(
         "/proj/wc_cyc/__init__.mojo",
@@ -978,15 +1060,24 @@ def test_wildcard_reexported_extensions() raises:
     )
     mem.write_file(
         "/proj/wc_cyc/a.mojo",
-        "from .b import *\n__extension String:\n    def cyc_a(self) -> Int:\n        return 5\n",
+        (
+            "from .b import *\n__extension String:\n    def cyc_a(self) ->"
+            " Int:\n        return 5\n"
+        ),
     )
     mem.write_file(
         "/proj/wc_cyc/b.mojo",
-        "from .a import *\n__extension String:\n    def cyc_b(self) -> Int:\n        return 6\n",
+        (
+            "from .a import *\n__extension String:\n    def cyc_b(self) ->"
+            " Int:\n        return 6\n"
+        ),
     )
     mem.write_file(
         "/proj/main.mojo",
-        "from wc_fwd import Widget\nfrom wc_rev import Gizmo\nfrom wc_cyc import Hub\n",
+        (
+            "from wc_fwd import Widget\nfrom wc_rev import Gizmo\nfrom wc_cyc"
+            " import Hub\n"
+        ),
     )
     var roots = List[String]()
     roots.append("/proj")
@@ -1001,7 +1092,10 @@ def test_wildcard_reexported_extensions() raises:
     assert_equal(
         len(ms.extension_decls),
         6,
-        String(t"expected exactly 6 transitive wildcard extensions, got {len(ms.extension_decls)}"),
+        String(
+            t"expected exactly 6 transitive wildcard extensions, got"
+            t" {len(ms.extension_decls)}"
+        ),
     )
     var seen_mods = List[String]()
     for ei in range(len(ms.extension_decls)):
@@ -1029,13 +1123,17 @@ def test_wildcard_reexported_extensions() raises:
     var diag_before = len(ctx.db.diagnostics.records)
     var cyc_res = resolve_export_in_module(ctx, "wc_cyc.a", "String")
     assert_false(
-        cyc_res.is_indeterminate() and cyc_res.reason == IndeterminateReason.CYCLE,
+        cyc_res.is_indeterminate()
+        and cyc_res.reason == IndeterminateReason.CYCLE,
         "mutual wildcard cycle must not return IndeterminateReason.CYCLE",
     )
     for di in range(diag_before, len(ctx.db.diagnostics.records)):
         assert_true(
             ctx.db.diagnostics.records[di].code != "E_QUERY_CYCLE",
-            String(t"unexpected E_QUERY_CYCLE: {ctx.db.diagnostics.records[di].message}"),
+            String(
+                t"unexpected E_QUERY_CYCLE:"
+                t" {ctx.db.diagnostics.records[di].message}"
+            ),
         )
     # Wildcard cycle lookup must also find an export defined in the sibling module.
     var mem2 = InMemoryFileSystem(working_dir="/proj")
@@ -1074,14 +1172,17 @@ def test_wildcard_reexported_extensions() raises:
     )
     var exp_res = resolve_export_in_module(ctx3, "exp_cyc.x", "Ping")
     assert_true(
-        exp_res.is_indeterminate() and exp_res.reason == IndeterminateReason.CYCLE,
+        exp_res.is_indeterminate()
+        and exp_res.reason == IndeterminateReason.CYCLE,
         "explicit import cycle must still report CYCLE",
     )
     var saw_exp_cycle = False
     for di in range(len(ctx3.db.diagnostics.records)):
         if ctx3.db.diagnostics.records[di].code == "E_QUERY_CYCLE":
             saw_exp_cycle = True
-    assert_true(saw_exp_cycle, "expected E_QUERY_CYCLE for explicit import cycle")
+    assert_true(
+        saw_exp_cycle, "expected E_QUERY_CYCLE for explicit import cycle"
+    )
 
 
 def test_backtick_escaped_dotted_modules() raises:
@@ -1092,7 +1193,10 @@ def test_backtick_escaped_dotted_modules() raises:
     )
     mem.write_file(
         "/proj/dotted.pkg/module.mojo",
-        "def in_module() -> Int:\n    return 2\n\ndef `fn.with.dots`() -> Int:\n    return 7\n",
+        (
+            "def in_module() -> Int:\n    return 2\n\ndef `fn.with.dots`() ->"
+            " Int:\n    return 7\n"
+        ),
     )
     mem.write_file(
         "/proj/dotted.pkg/module.with.dots.mojo",
@@ -1130,13 +1234,19 @@ def test_backtick_escaped_dotted_modules() raises:
     assert_equal(spec_pkg.value().kind, ModuleKind.SOURCE_PACKAGE)
 
     var spec_mod = resolve_module_spec(
-        ctx.state.vfs, "`dotted.pkg`.`module.with.dots`", ctx.state.include_roots, "/proj"
+        ctx.state.vfs,
+        "`dotted.pkg`.`module.with.dots`",
+        ctx.state.include_roots,
+        "/proj",
     )
     assert_true(Bool(spec_mod), "resolve `dotted.pkg`.`module.with.dots`")
     assert_equal(spec_mod.value().kind, ModuleKind.SOURCE_MODULE)
 
     var spec_deep = resolve_module_spec(
-        ctx.state.vfs, "`dotted.pkg`.`sub.pkg`.deep", ctx.state.include_roots, "/proj"
+        ctx.state.vfs,
+        "`dotted.pkg`.`sub.pkg`.deep",
+        ctx.state.include_roots,
+        "/proj",
     )
     assert_true(Bool(spec_deep), "resolve `dotted.pkg`.`sub.pkg`.deep")
     assert_equal(spec_deep.value().kind, ModuleKind.SOURCE_MODULE)
@@ -1153,23 +1263,359 @@ def test_backtick_escaped_dotted_modules() raises:
             ctx.state.include_roots,
             "/proj",
         ),
-        "'module.with.dots' is a module, not a package; it has no nested module or package 'nested'",
+        (
+            "'module.with.dots' is a module, not a package; it has no nested"
+            " module or package 'nested'"
+        ),
     )
 
     # Imports and backtick-escaped def identifiers resolve under stripped names.
     assert_equal(
-        len(lookup_in_module_scope(ctx, "main", "dotted.pkg", include_local=True).unwrap()),
+        len(
+            lookup_in_module_scope(
+                ctx, "main", "dotted.pkg", include_local=True
+            ).unwrap()
+        ),
         1,
     )
     assert_equal(
-        len(lookup_in_module_scope(ctx, "main", "module.with.dots", include_local=True).unwrap()),
+        len(
+            lookup_in_module_scope(
+                ctx, "main", "module.with.dots", include_local=True
+            ).unwrap()
+        ),
         1,
     )
     assert_equal(
-        len(lookup_in_module_scope(ctx, "main", "fn.with.dots", include_local=True).unwrap()),
+        len(
+            lookup_in_module_scope(
+                ctx, "main", "fn.with.dots", include_local=True
+            ).unwrap()
+        ),
         1,
     )
     assert_equal(len(ctx.db.diagnostics.records), 0)
+
+
+def test_first_missing_module_segment_and_walker_filters() raises:
+    var mem = InMemoryFileSystem(working_dir="/proj")
+    mem.write_file("/proj/alpha.mojo", "def a() -> Int:\n    return 1\n")
+    mem.write_file("/proj/pkg/__init__.mojo", "")
+    mem.write_file("/proj/pkg/beta.mojo", "def b() -> Int:\n    return 2\n")
+    mem.write_file("/proj/dotted.pkg/__init__.mojo", "")
+    mem.write_file(
+        "/proj/dotted.pkg/mod.mojo", "def m() -> Int:\n    return 3\n"
+    )
+    # Excluded directories (always skipped).
+    mem.write_file("/proj/.hidden/skip.mojo", "")
+    mem.write_file("/proj/build/skip.mojo", "")
+    mem.write_file("/proj/target/skip.mojo", "")
+    mem.write_file("/proj/dist/skip.mojo", "")
+    mem.write_file("/proj/node_modules/skip.mojo", "")
+    mem.write_file("/proj/__pycache__/skip.mojo", "")
+    mem.write_file("/proj/CMakeFiles/skip.mojo", "")
+    mem.write_file("/proj/bazel-bin/skip.mojo", "")
+    mem.write_file("/proj/bazel-out/skip.mojo", "")
+    mem.write_file("/proj/bazel-testlogs/skip.mojo", "")
+    # Third-party directories (optional skip).
+    mem.write_file("/proj/third_party/tp.mojo", "")
+    mem.write_file("/proj/vendor/vn.mojo", "")
+    # Symlink cycle guard.
+    mem.add_symlink("/proj/pkg/loop", "/proj/pkg")
+
+    var roots = List[String]()
+    roots.append("/proj")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/proj",
+    )
+
+    # first_missing_module_segment: backtick-first, dotted-missing, root-missing, and full-present fallback.
+    assert_equal(
+        ctx.state.first_missing_module_segment("`missing.pkg`.sub"),
+        "missing.pkg",
+    )
+    assert_equal(
+        ctx.state.first_missing_module_segment("`dotted.pkg`.`no.such`"),
+        "no.such",
+    )
+    assert_equal(
+        ctx.state.first_missing_module_segment("missing_root.sub.leaf"),
+        "missing_root",
+    )
+    assert_equal(
+        ctx.state.first_missing_module_segment("`dotted.pkg`.mod"),
+        "dotted.pkg.mod",
+    )
+
+    # Default walker skips build/cache/dot dirs, keeps third_party/vendor, handles symlink cycle, sorts output.
+    var all_files = list_module_files_impl(ctx.state.vfs, "/proj")
+    assert_equal(len(all_files), 7)
+    assert_equal(all_files[0], "/proj/alpha.mojo")
+    assert_equal(all_files[1], "/proj/dotted.pkg/__init__.mojo")
+    assert_equal(all_files[2], "/proj/dotted.pkg/mod.mojo")
+    assert_equal(all_files[3], "/proj/pkg/__init__.mojo")
+    assert_equal(all_files[4], "/proj/pkg/beta.mojo")
+    assert_equal(all_files[5], "/proj/third_party/tp.mojo")
+    assert_equal(all_files[6], "/proj/vendor/vn.mojo")
+    for i in range(1, len(all_files)):
+        assert_true(
+            all_files[i - 1] < all_files[i], "walker output must be sorted"
+        )
+
+    # skip_third_party=True excludes third_party and vendor.
+    var no_tp = list_module_files_impl(
+        ctx.state.vfs, "/proj", skip_third_party=True
+    )
+    assert_equal(len(no_tp), 5)
+    for i in range(len(no_tp)):
+        assert_true("third_party" not in no_tp[i])
+        assert_true("vendor" not in no_tp[i])
+
+    # max_files bounds discovery.
+    var capped = list_module_files_impl(ctx.state.vfs, "/proj", max_files=2)
+    assert_equal(len(capped), 2)
+
+    # Cancelled token exits early with empty list.
+    var tok = CancelToken.new()
+    tok.cancel()
+    var cancelled = list_module_files_impl(ctx.state.vfs, "/proj", cancel=tok)
+    assert_equal(len(cancelled), 0)
+
+
+def test_backtick_base_module_missing_seg_and_symlink_filters() raises:
+    var img = _build_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/proj")
+    mem.write_file("/proj/ok.mojo", "def ok() -> Int:\n    return 1\n")
+    mem.write_file("/proj/build/in_build.mojo", "def hidden() -> Int:\n    return 0\n")
+    mem.add_symlink("/proj/link_to_build", "/proj/build")
+    mem.add_symlink("/proj/broken.mojo", "/proj/nonexistent.mojo")
+    var roots = List[String]()
+    roots.append("/proj")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        include_roots=roots^,
+        working_dir="/proj",
+        base_image=Optional(img),
+    )
+
+    assert_equal(
+        ctx.state.first_missing_module_segment("`std`.missing"),
+        "missing",
+    )
+    assert_equal(
+        ctx.state.first_missing_module_segment("`std`.`os`.nope"),
+        "nope",
+    )
+    assert_equal(
+        ctx.state.first_missing_module_segment("`std.os`.nope"),
+        "std.os",
+    )
+    # Leading/trailing/empty segments must not crash or falsely match base modules.
+    assert_equal(ctx.state.first_missing_module_segment(""), "")
+    assert_equal(
+        ctx.state.first_missing_module_segment(".std.nope"),
+        "std.nope",
+    )
+    assert_equal(
+        ctx.state.first_missing_module_segment("std."),
+        "std.",
+    )
+
+    # Symlink to excluded dir and dangling .mojo symlink must be skipped.
+    var files = list_module_files_impl(ctx.state.vfs, "/proj")
+    assert_equal(len(files), 1)
+    assert_equal(files[0], "/proj/ok.mojo")
+
+
+def _os_symlink(target: String, link_path: String) raises:
+    var t = target
+    var l = link_path
+    var rc = external_call["symlink", c_int](
+        t.as_c_string_span(), l.as_c_string_span()
+    )
+    _ = t.byte_length()
+    _ = l.byte_length()
+    assert_equal(Int(rc), 0)
+
+
+def _os_write(path: String, content: String) raises:
+    with open(path, "w") as f:
+        f.write(content)
+
+
+def _rm_file_quiet(path: String):
+    try:
+        remove(path)
+    except:
+        pass
+
+
+def _rmdir_quiet(path: String):
+    try:
+        rmdir(path)
+    except:
+        pass
+
+
+def test_real_os_symlink_dedup_and_exclusion_guards() raises:
+    var base = String("/tmp/mo_v4_test_resolve_sym_", posix_getpid())
+    var files_to_rm = List[String]()
+    var dirs_to_rm = List[String]()
+    mkdir(base)
+    dirs_to_rm.append(base.copy())
+    var vfs = VfsStore(OsFileSystem())
+
+    var ok = True
+    var err_msg = String("")
+    try:
+        # 1. Duplicate symlinks to same file must not duplicate or consume max_files=2.
+        var dup_ws = join(base, "dup_ws")
+        var z_real = join(dup_ws, "z_real")
+        mkdir(dup_ws)
+        dirs_to_rm.append(dup_ws.copy())
+        mkdir(z_real)
+        dirs_to_rm.append(z_real.copy())
+        var f_good = join(z_real, "good.mojo")
+        var f_other = join(dup_ws, "z_other.mojo")
+        var l1 = join(dup_ws, "a_link1.mojo")
+        var l2 = join(dup_ws, "b_link2.mojo")
+        _os_write(f_good, "def good(): pass\n")
+        files_to_rm.append(f_good.copy())
+        _os_write(f_other, "def other(): pass\n")
+        files_to_rm.append(f_other.copy())
+        _os_symlink(f_good, l1)
+        files_to_rm.append(l1.copy())
+        _os_symlink(f_good, l2)
+        files_to_rm.append(l2.copy())
+        var dup_out = list_module_files_impl(vfs, dup_ws, max_files=2)
+        assert_equal(len(dup_out), 2)
+        assert_equal(dup_out[0], vfs.normalize_path(f_other))
+        assert_equal(dup_out[1], vfs.normalize_path(f_good))
+
+        # 2. Indirect symlinks into build/sub, build/file, .hidden/file, .hidden/sub, third_party/sub.
+        var bws = join(base, "bypass_ws")
+        var b_build = join(bws, "build")
+        var b_build_sub = join(b_build, "sub")
+        var b_dot = join(bws, ".hidden")
+        var b_dot_sub = join(b_dot, "sub")
+        var b_tp = join(bws, "third_party")
+        var b_tp_sub = join(b_tp, "sub")
+        mkdir(bws)
+        dirs_to_rm.append(bws.copy())
+        mkdir(b_build)
+        dirs_to_rm.append(b_build.copy())
+        mkdir(b_build_sub)
+        dirs_to_rm.append(b_build_sub.copy())
+        mkdir(b_dot)
+        dirs_to_rm.append(b_dot.copy())
+        mkdir(b_dot_sub)
+        dirs_to_rm.append(b_dot_sub.copy())
+        mkdir(b_tp)
+        dirs_to_rm.append(b_tp.copy())
+        mkdir(b_tp_sub)
+        dirs_to_rm.append(b_tp_sub.copy())
+
+        var f_sneaky = join(b_build_sub, "sneaky.mojo")
+        var f_in_build = join(b_build, "in_build.mojo")
+        var f_secret = join(b_dot, "secret.mojo")
+        var f_secret2 = join(b_dot_sub, "secret2.mojo")
+        var f_dep = join(b_tp_sub, "dep.mojo")
+        var f_ok = join(bws, "ok.mojo")
+        _os_write(f_sneaky, "def s(): pass\n")
+        files_to_rm.append(f_sneaky.copy())
+        _os_write(f_in_build, "def b(): pass\n")
+        files_to_rm.append(f_in_build.copy())
+        _os_write(f_secret, "def h(): pass\n")
+        files_to_rm.append(f_secret.copy())
+        _os_write(f_secret2, "def h2(): pass\n")
+        files_to_rm.append(f_secret2.copy())
+        _os_write(f_dep, "def d(): pass\n")
+        files_to_rm.append(f_dep.copy())
+        _os_write(f_ok, "def ok(): pass\n")
+        files_to_rm.append(f_ok.copy())
+
+        var lb_sub = join(bws, "link_build_sub")
+        var lb_file = join(bws, "link_build_file.mojo")
+        var ld_file = join(bws, "link_dot_file.mojo")
+        var ld_sub = join(bws, "link_dot_sub")
+        var ltp_sub = join(bws, "link_tp_sub")
+        var l_broken = join(bws, "broken.mojo")
+        _os_symlink(b_build_sub, lb_sub)
+        files_to_rm.append(lb_sub.copy())
+        _os_symlink(f_in_build, lb_file)
+        files_to_rm.append(lb_file.copy())
+        _os_symlink(f_secret, ld_file)
+        files_to_rm.append(ld_file.copy())
+        _os_symlink(b_dot_sub, ld_sub)
+        files_to_rm.append(ld_sub.copy())
+        _os_symlink(b_tp_sub, ltp_sub)
+        files_to_rm.append(ltp_sub.copy())
+        _os_symlink(join(bws, "does_not_exist.mojo"), l_broken)
+        files_to_rm.append(l_broken.copy())
+
+        var bypass_out = list_module_files_impl(
+            vfs, bws, skip_third_party=True
+        )
+        assert_equal(len(bypass_out), 1)
+        assert_equal(bypass_out[0], vfs.normalize_path(f_ok))
+
+        # With skip_third_party=False, third_party/sub/dep.mojo is still included (deduplicated).
+        var keep_tp_out = list_module_files_impl(
+            vfs, bws, skip_third_party=False
+        )
+        assert_equal(len(keep_tp_out), 2)
+        assert_equal(keep_tp_out[0], vfs.normalize_path(f_ok))
+        assert_equal(keep_tp_out[1], vfs.normalize_path(f_dep))
+
+        # 3. Valid external symlink and dot-prefixed root ancestor remain included.
+        var ext_only = join(base, "ext_only")
+        var valid_ext = join(base, "valid_ext")
+        mkdir(ext_only)
+        dirs_to_rm.append(ext_only.copy())
+        mkdir(valid_ext)
+        dirs_to_rm.append(valid_ext.copy())
+        var f_ext = join(ext_only, "ext.mojo")
+        var f_vok = join(valid_ext, "ok.mojo")
+        var l_ext = join(valid_ext, "ext.mojo")
+        _os_write(f_ext, "def ext(): pass\n")
+        files_to_rm.append(f_ext.copy())
+        _os_write(f_vok, "def vok(): pass\n")
+        files_to_rm.append(f_vok.copy())
+        _os_symlink(f_ext, l_ext)
+        files_to_rm.append(l_ext.copy())
+        var ext_out = list_module_files_impl(vfs, valid_ext)
+        assert_equal(len(ext_out), 2)
+        assert_equal(ext_out[0], vfs.normalize_path(f_ext))
+        assert_equal(ext_out[1], vfs.normalize_path(f_vok))
+
+        var dot_parent = join(base, ".dot_ancestor")
+        var dot_ws = join(dot_parent, "ws")
+        mkdir(dot_parent)
+        dirs_to_rm.append(dot_parent.copy())
+        mkdir(dot_ws)
+        dirs_to_rm.append(dot_ws.copy())
+        var f_dot_ok = join(dot_ws, "ok.mojo")
+        _os_write(f_dot_ok, "def dok(): pass\n")
+        files_to_rm.append(f_dot_ok.copy())
+        var dot_out = list_module_files_impl(vfs, dot_ws)
+        assert_equal(len(dot_out), 1)
+        assert_equal(dot_out[0], vfs.normalize_path(f_dot_ok))
+    except e:
+        ok = False
+        err_msg = String(e)
+
+    var fi = len(files_to_rm)
+    while fi > 0:
+        fi -= 1
+        _rm_file_quiet(files_to_rm[fi])
+    var di = len(dirs_to_rm)
+    while di > 0:
+        di -= 1
+        _rmdir_quiet(dirs_to_rm[di])
+    if not ok:
+        raise Error(err_msg)
 
 
 def main() raises:
@@ -1217,5 +1663,17 @@ def main() raises:
     runner.run(
         "test_backtick_escaped_dotted_modules",
         test_backtick_escaped_dotted_modules,
+    )
+    runner.run(
+        "test_first_missing_module_segment_and_walker_filters",
+        test_first_missing_module_segment_and_walker_filters,
+    )
+    runner.run(
+        "test_backtick_base_module_missing_seg_and_symlink_filters",
+        test_backtick_base_module_missing_seg_and_symlink_filters,
+    )
+    runner.run(
+        "test_real_os_symlink_dedup_and_exclusion_guards",
+        test_real_os_symlink_dedup_and_exclusion_guards,
     )
     runner.finish()

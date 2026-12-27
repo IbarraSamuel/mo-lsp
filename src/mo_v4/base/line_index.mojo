@@ -1,11 +1,12 @@
 """Precomputed O(N) line-start and UTF-16 position index for CLI rendering and LSP queries."""
 
-from std.collections import List
+from std.collections import List, Optional
 
 
 @fieldwise_init
 struct LspPosition(Equatable, Hashable, TrivialRegisterPassable, Writable):
-    """0-based line and 0-based UTF-16 code-unit column per the LSP specification."""
+    """0-based line and 0-based UTF-16 code-unit column per the LSP specification.
+    """
 
     var line: UInt32
     var col: UInt32
@@ -67,7 +68,8 @@ struct FileLineIndex(Copyable, Movable):
         return lo
 
     def line_col(self, byte_offset: UInt32) -> Tuple[UInt32, UInt32]:
-        """Resolve a byte offset to 1-based `(line, col)` in O(log L) via binary search."""
+        """Resolve a byte offset to 1-based `(line, col)` in O(log L) via binary search.
+        """
         if len(self.line_starts) == 0:
             return (UInt32(1), UInt32(1))
         var target = Int(byte_offset)
@@ -236,3 +238,80 @@ struct FileLineIndex(Copyable, Movable):
             i += step
             cur_utf16 += units
         return UInt32(i)
+
+    def try_byte_offset_from_utf16(
+        self, src: StringSpan[_], pos: LspPosition
+    ) -> Optional[UInt32]:
+        """Convert a 0-based LSP UTF-16 `LspPosition` to a UTF-8 byte offset, or `None` if out of range.
+
+        Trailing-edge columns (`col == line_len`, including `col == 0` on an
+        empty trailing line after a final newline) are valid. Mid-surrogate
+        columns snap back to the start of the enclosing code point.
+        """
+        var bytes = src.as_bytes()
+        var max_len = min(Int(self.source_len), len(bytes))
+        var n_lines = len(self.line_starts)
+        if n_lines == 0:
+            if pos.line == 0 and pos.col == 0:
+                return Optional(UInt32(0))
+            return None
+        var line_idx = Int(pos.line)
+        if line_idx >= n_lines:
+            return None
+
+        var line_start = Int(self.line_starts[line_idx])
+        if line_start >= max_len:
+            if pos.col == 0:
+                return Optional(UInt32(max_len))
+            return None
+
+        var raw_end = (
+            Int(self.line_starts[line_idx + 1]) if line_idx + 1
+            < n_lines else max_len
+        )
+        if raw_end > max_len:
+            raw_end = max_len
+        var line_end = raw_end
+        if line_end > line_start and bytes[line_end - 1] == UInt8(0x0A):
+            line_end -= 1
+            if line_end > line_start and bytes[line_end - 1] == UInt8(0x0D):
+                line_end -= 1
+
+        if pos.col == 0:
+            return Optional(UInt32(line_start))
+
+        if line_idx < len(self.line_is_ascii) and self.line_is_ascii[line_idx]:
+            var line_len = line_end - line_start
+            if Int(pos.col) > line_len:
+                return None
+            return Optional(UInt32(line_start + Int(pos.col)))
+
+        var i = line_start
+        var cur_utf16: UInt32 = 0
+        var snapped_mid_surrogate = False
+        while i < line_end and cur_utf16 < pos.col:
+            var b = bytes[i]
+            var step = 1
+            var units: UInt32 = 1
+            if b < UInt8(0x80):
+                step = 1
+                units = 1
+            elif (b & UInt8(0xE0)) == UInt8(0xC0):
+                step = 2
+                units = 1
+            elif (b & UInt8(0xF0)) == UInt8(0xE0):
+                step = 3
+                units = 1
+            elif (b & UInt8(0xF8)) == UInt8(0xF0):
+                step = 4
+                units = 2
+            if i + step > line_end:
+                break
+            if cur_utf16 + units > pos.col:
+                snapped_mid_surrogate = True
+                break
+            i += step
+            cur_utf16 += units
+        if not snapped_mid_surrogate and cur_utf16 < pos.col:
+            return None
+        return Optional(UInt32(i))

@@ -253,9 +253,7 @@ def _fq_to_doc_path(fq: String) -> String:
 # ===-----------------------------------------------------------------------===#
 
 
-def _has_method_named(
-    sig_names: List[String], target: StaticString
-) -> Bool:
+def _has_method_named(sig_names: List[String], target: StaticString) -> Bool:
     var tb = target.as_bytes()
     for i in range(len(sig_names)):
         if sig_names[i].as_bytes() == tb:
@@ -267,7 +265,8 @@ def _has_method_named(
 # upstream: Mojo/lib/MojoParser/StructEmitter.cpp:synthesizeEmptyMoveOrCopyInit
 # upstream: Mojo/lib/MojoParser/StructEmitter.cpp:synthesizeEmptyDtor
 def synthesize_struct_methods(mut layout: StructLayout):
-    """Populate `layout.synthesized_methods` according to Mojo 1.3.0 struct rules."""
+    """Populate `layout.synthesized_methods` according to Mojo 1.3.0 struct rules.
+    """
     layout.synthesized_methods.clear()
     if (
         layout.kind != CoreDeclKind.STRUCT
@@ -283,7 +282,11 @@ def synthesize_struct_methods(mut layout: StructLayout):
         and not layout.has_explicit_init
     ):
         var init_sig = DeclSignature(
-            "__init__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+            "__init__",
+            CoreDeclKind.FN,
+            layout.decl_id,
+            layout.qualified_name,
+            layout.name,
         )
         init_sig.is_method = True
         init_sig.is_init = True
@@ -332,7 +335,11 @@ def synthesize_struct_methods(mut layout: StructLayout):
         and len(layout.fields) == 0
     ):
         var dinit = DeclSignature(
-            "__init__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+            "__init__",
+            CoreDeclKind.FN,
+            layout.decl_id,
+            layout.qualified_name,
+            layout.name,
         )
         dinit.is_method = True
         dinit.is_init = True
@@ -364,7 +371,11 @@ def synthesize_struct_methods(mut layout: StructLayout):
     )
     if wants_copy and not layout.has_explicit_copyinit:
         var copy_sig = DeclSignature(
-            "__copyinit__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+            "__copyinit__",
+            CoreDeclKind.FN,
+            layout.decl_id,
+            layout.qualified_name,
+            layout.name,
         )
         copy_sig.is_method = True
         copy_sig.is_synthetic = True
@@ -399,7 +410,11 @@ def synthesize_struct_methods(mut layout: StructLayout):
     )
     if wants_move and not layout.has_explicit_moveinit:
         var move_sig = DeclSignature(
-            "__moveinit__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+            "__moveinit__",
+            CoreDeclKind.FN,
+            layout.decl_id,
+            layout.qualified_name,
+            layout.name,
         )
         move_sig.is_method = True
         move_sig.is_synthetic = True
@@ -428,7 +443,11 @@ def synthesize_struct_methods(mut layout: StructLayout):
     # 4. `__deinit__` synthesis (unless `@explicit_destroy` or explicitly defined).
     if not layout.is_explicit_destroy and not layout.has_explicit_deinit:
         var dtor_sig = DeclSignature(
-            "__deinit__", CoreDeclKind.FN, layout.decl_id, layout.qualified_name, layout.name
+            "__deinit__",
+            CoreDeclKind.FN,
+            layout.decl_id,
+            layout.qualified_name,
+            layout.name,
         )
         dtor_sig.is_method = True
         dtor_sig.is_synthetic = True
@@ -547,7 +566,9 @@ def _base_format_constraint(
         op = ">="
     if lhs.byte_length() > 0 and rhs.byte_length() > 0:
         return WhereClauseSig(String(t"{lhs} {op} {rhs}"))
-    return WhereClauseSig(img.format_param_expr(c.prop_expr, quote_strings=True))
+    return WhereClauseSig(
+        img.format_param_expr(c.prop_expr, quote_strings=True)
+    )
 
 
 # upstream: Mojo/lib/MojoParser/SignatureModel.cpp:populateRenderedParameters
@@ -555,7 +576,8 @@ def _base_format_constraint(
 def build_decl_signature_from_base_image(
     img: FrozenBaseImage, decl_id: DeclId
 ) -> AnalysisResult[DeclSignature]:
-    """Construct a `DeclSignature` from a `FrozenBaseImage` declaration record."""
+    """Construct a `DeclSignature` from a `FrozenBaseImage` declaration record.
+    """
     if not decl_id.is_valid():
         return AnalysisResult[DeclSignature].indeterminate(
             IndeterminateReason.UNRESOLVED_IMPORT
@@ -606,9 +628,8 @@ def build_decl_signature_from_base_image(
         )
         var pk = _param_passing_kind_from_flags(p.flags)
         var vk = (
-            VariadicKind.POS_VARARG
-            if (p.flags & PARAM_SPEC_VARIADIC) != 0
-            else VariadicKind.NONE
+            VariadicKind.POS_VARARG if (p.flags & PARAM_SPEC_VARIADIC)
+            != 0 else VariadicKind.NONE
         )
         var is_synth = (p.flags & _PARAM_SPEC_SYNTHETIC) != 0
         var is_orig = (p.flags & PARAM_SPEC_ORIGIN_PARAM) != 0
@@ -681,12 +702,14 @@ def build_decl_signature_from_base_image(
             var conv = ArgConvention(a.convention)
             var pk = _arg_passing_kind_from_flags(a.flags)
             var vk = (
-                VariadicKind.POS_VARARG
-                if (a.flags & ARG_SPEC_VARIADIC) != 0
-                else VariadicKind.NONE
+                VariadicKind.POS_VARARG if (a.flags & ARG_SPEC_VARIADIC)
+                != 0 else VariadicKind.NONE
             )
             var is_self = (a.flags & ARG_SPEC_SELF) != 0 or (
-                sig.is_method and not sig.is_static and i == 0 and aname == "self"
+                sig.is_method
+                and not sig.is_static
+                and i == 0
+                and aname == "self"
             )
             if sig.is_init and conv == ArgConvention.OUT and aname == "self":
                 is_self = True
@@ -726,7 +749,8 @@ def build_decl_signature_from_base_image(
 def build_struct_layout_from_base_image(
     img: FrozenBaseImage, decl_id: DeclId
 ) -> AnalysisResult[StructLayout]:
-    """Construct a `StructLayout` with synthesized methods from a `FrozenBaseImage` decl."""
+    """Construct a `StructLayout` with synthesized methods from a `FrozenBaseImage` decl.
+    """
     if not decl_id.is_valid():
         return AnalysisResult[StructLayout].indeterminate(
             IndeterminateReason.UNRESOLVED_IMPORT
@@ -804,7 +828,10 @@ def build_struct_layout_from_base_image(
             layout.convention = StructConvention.REGISTER_PASSABLE_TRIVIAL
             layout.is_copyable = True
             layout.is_movable = True
-        elif tname == "RegisterPassable" and layout.convention == StructConvention.MEMORY_ONLY:
+        elif (
+            tname == "RegisterPassable"
+            and layout.convention == StructConvention.MEMORY_ONLY
+        ):
             layout.convention = StructConvention.REGISTER_PASSABLE
         layout.conformances.append(
             ConformanceSummarySig(tname, DeclId(cf.trait_decl), tpath, cond_str)
@@ -976,7 +1003,9 @@ def _find_top_level_assign_eq(text: String) -> Int:
             brace += 1
         elif c == UInt8(ord("}")) and brace > 0:
             brace -= 1
-        elif c == UInt8(ord("=")) and paren == 0 and bracket == 0 and brace == 0:
+        elif (
+            c == UInt8(ord("=")) and paren == 0 and bracket == 0 and brace == 0
+        ):
             var prev = b[i - 1] if i > 0 else UInt8(0)
             var next = b[i + 1] if i + 1 < n else UInt8(0)
             if (
@@ -1006,7 +1035,8 @@ def _parse_single_entry(
     cur_pk: PassingKind,
     is_param: Bool,
 ) -> Tuple[Bool, PassingKind, ArgSig, ParamSig]:
-    """Parse one item inside `[...]` or `(...)`, handling markers `//`, `/`, `*`."""
+    """Parse one item inside `[...]` or `(...)`, handling markers `//`, `/`, `*`.
+    """
     var item = _trim(raw_in)
     if item.byte_length() == 0:
         return (False, cur_pk, ArgSig(""), ParamSig(""))
@@ -1062,9 +1092,7 @@ def _parse_single_entry(
                 elif ob[oi] == UInt8(ord("]")):
                     odepth -= 1
                     if odepth == 0:
-                        onext = _trim(
-                            StringSpan(unsafe_from_utf8=ob[oi + 1 :])
-                        )
+                        onext = _trim(StringSpan(unsafe_from_utf8=ob[oi + 1 :]))
                         ofound = True
                         break
             if ofound:
@@ -1322,6 +1350,66 @@ def _skip_ws_and_comments_bytes(b: Span[UInt8, _], start: Int) -> Int:
     return i
 
 
+@always_inline
+def _is_ws_byte(c: UInt8) -> Bool:
+    return (
+        c == UInt8(ord(" "))
+        or c == UInt8(ord("\t"))
+        or c == UInt8(ord("\r"))
+        or c == UInt8(ord("\n"))
+    )
+
+
+def _starts_with_kw_ws(s: StringSpan[_], kw: StaticString) -> Bool:
+    var sb = s.as_bytes()
+    var kb = kw.as_bytes()
+    if len(sb) <= len(kb):
+        return False
+    for i in range(len(kb)):
+        if sb[i] != kb[i]:
+            return False
+    return _is_ws_byte(sb[len(kb)])
+
+
+def _strip_comments_preserve_quotes(raw: String) -> String:
+    """Strip `#...` line comments while preserving quoted strings and backtick identifiers.
+    """
+    var b = raw.as_bytes()
+    var n = len(b)
+    var out = List[UInt8](capacity=n)
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var end_q = _skip_quoted_bytes(b, i)
+            for k in range(i, end_q):
+                out.append(b[k])
+            i = end_q
+            continue
+        if c == UInt8(ord("`")):
+            var j = i + 1
+            while (
+                j < n
+                and b[j] != UInt8(ord("`"))
+                and b[j] != UInt8(ord("\n"))
+                and b[j] != UInt8(ord("\r"))
+            ):
+                j += 1
+            if j < n and b[j] == UInt8(ord("`")):
+                j += 1
+            for k in range(i, j):
+                out.append(b[k])
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return String(unsafe_from_utf8=out)
+
+
 def _is_ident_byte(c: UInt8) -> Bool:
     return (
         (c >= UInt8(ord("a")) and c <= UInt8(ord("z")))
@@ -1332,11 +1420,14 @@ def _is_ident_byte(c: UInt8) -> Bool:
 
 
 def _norm_where_text(raw: String) -> String:
-    """Canonicalize whitespace in a `where` clause to match `_join_cond_text`."""
+    """Canonicalize whitespace in a `where` clause to match `_join_cond_text`.
+    """
     var b = raw.as_bytes()
     var n = len(b)
     var toks = List[String]()
-    var kinds = List[UInt8]()  # 0=other, 1=kw, 2=cmp, 3=comma, 4=colon, 5=lp, 6=rp, 7=lb, 8=rb, 9=dot, 10=arrow
+    var kinds = List[
+        UInt8
+    ]()  # 0=other, 1=kw, 2=cmp, 3=comma, 4=colon, 5=lp, 6=rp, 7=lb, 8=rb, 9=dot, 10=arrow
     var i = 0
     while i < n:
         var c = b[i]
@@ -1450,17 +1541,18 @@ def _norm_where_text(raw: String) -> String:
                 or ck == UInt8(9)
                 or ck == UInt8(3)
             ):
-                need_space = (pk == UInt8(1) or pk == UInt8(3)) and ck == UInt8(5)
+                need_space = (pk == UInt8(1) or pk == UInt8(3)) and ck == UInt8(
+                    5
+                )
             if need_space:
                 out += " "
         out += toks[ti]
     return _trim(out)
 
 
-def _starts_with_fn_type_head(
-    rb: Span[UInt8, _], start: Int, rn: Int
-) -> Bool:
-    """Return True if the type segment at `start` begins with a `fn`/`def` function type."""
+def _starts_with_fn_type_head(rb: Span[UInt8, _], start: Int, rn: Int) -> Bool:
+    """Return True if the type segment at `start` begins with a `fn`/`def` function type.
+    """
     var i = _skip_ws_and_comments_bytes(rb, start)
     while i < rn:
         var s = i
@@ -1486,10 +1578,9 @@ def _starts_with_fn_type_head(
     return False
 
 
-def _has_top_level_arrow_after(
-    rb: Span[UInt8, _], start: Int, rn: Int
-) -> Bool:
-    """Return True if a top-level `->` appears after `start` before an outer `raises` boundary."""
+def _has_top_level_arrow_after(rb: Span[UInt8, _], start: Int, rn: Int) -> Bool:
+    """Return True if a top-level `->` appears after `start` before an outer `raises` boundary.
+    """
     var pd = 0
     var bd = 0
     var cd = 0
@@ -1516,7 +1607,11 @@ def _has_top_level_arrow_after(
         elif c == UInt8(ord("}")) and cd > 0:
             cd -= 1
         elif pd == 0 and bd == 0 and cd == 0:
-            if i + 1 < rn and c == UInt8(ord("-")) and rb[i + 1] == UInt8(ord(">")):
+            if (
+                i + 1 < rn
+                and c == UInt8(ord("-"))
+                and rb[i + 1] == UInt8(ord(">"))
+            ):
                 return True
             if (
                 i + 11 <= rn
@@ -1542,7 +1637,8 @@ def _has_top_level_arrow_after(
 
 
 def _skip_leading_decorators_bytes(b: Span[UInt8, _], start: Int = 0) -> Int:
-    """Skip leading whitespace/comments and `@decorator` lines (matching `ParserStmts.cpp:172`)."""
+    """Skip leading whitespace/comments and `@decorator` lines (matching `ParserStmts.cpp:172`).
+    """
     var n = len(b)
     var i = _skip_ws_and_comments_bytes(b, start)
     while i < n and b[i] == UInt8(ord("@")):
@@ -1571,7 +1667,11 @@ def _skip_leading_decorators_bytes(b: Span[UInt8, _], start: Int = 0) -> Int:
                 if i < n and b[i] == UInt8(ord("`")):
                     i += 1
                 continue
-            if c == UInt8(ord("\\")) and i + 1 < n and b[i + 1] == UInt8(ord("\n")):
+            if (
+                c == UInt8(ord("\\"))
+                and i + 1 < n
+                and b[i + 1] == UInt8(ord("\n"))
+            ):
                 i += 2
                 continue
             if (
@@ -1594,7 +1694,12 @@ def _skip_leading_decorators_bytes(b: Span[UInt8, _], start: Int = 0) -> Int:
                 brace += 1
             elif c == UInt8(ord("}")) and brace > 0:
                 brace -= 1
-            elif c == UInt8(ord("\n")) and paren == 0 and bracket == 0 and brace == 0:
+            elif (
+                c == UInt8(ord("\n"))
+                and paren == 0
+                and bracket == 0
+                and brace == 0
+            ):
                 break
             i += 1
         i = _skip_ws_and_comments_bytes(b, i)
@@ -1602,7 +1707,8 @@ def _skip_leading_decorators_bytes(b: Span[UInt8, _], start: Int = 0) -> Int:
 
 
 def _strip_trailing_top_level_comment(text: String) -> String:
-    """Strip a trailing `# ...` comment at depth 0 while preserving quoted/backtick tokens and interior comments."""
+    """Strip a trailing `# ...` comment at depth 0 while preserving quoted/backtick tokens and interior comments.
+    """
     var b = text.as_bytes()
     var n = len(b)
     var paren = 0
@@ -1654,10 +1760,9 @@ def _strip_trailing_top_level_comment(text: String) -> String:
     return _trim(text)
 
 
-def _parse_header_effects(
-    hdr_text: String, mut sig: DeclSignature
-):
-    """Extract `raises`, return type (`-> ...`), and `where ...` clauses from a def header."""
+def _parse_header_effects(hdr_text: String, mut sig: DeclSignature):
+    """Extract `raises`, return type (`-> ...`), and `where ...` clauses from a def header.
+    """
     # Find matching `)` of the function's own argument list (never `last_close_paren`,
     # which swallows `where fn(X):` and inline suites like `where P: return x`).
     var b = hdr_text.as_bytes()
@@ -1688,11 +1793,15 @@ def _parse_header_effects(
     i = _skip_ws_and_comments_bytes(b, i)
     # Skip optional `[params]` and `{...}`.
     if i < n and b[i] == UInt8(ord("[")):
-        var cb = _find_matching_delim_bytes(b, i, UInt8(ord("[")), UInt8(ord("]")))
+        var cb = _find_matching_delim_bytes(
+            b, i, UInt8(ord("[")), UInt8(ord("]"))
+        )
         if cb >= 0:
             i = _skip_ws_and_comments_bytes(b, cb + 1)
     if i < n and b[i] == UInt8(ord("{")):
-        var cc = _find_matching_delim_bytes(b, i, UInt8(ord("{")), UInt8(ord("}")))
+        var cc = _find_matching_delim_bytes(
+            b, i, UInt8(ord("{")), UInt8(ord("}"))
+        )
         if cc >= 0:
             i = _skip_ws_and_comments_bytes(b, cc + 1)
     var arg_close_paren = -1
@@ -1832,9 +1941,7 @@ def _parse_header_effects(
             before_where = cand_before
             for wsi in range(len(w_starts)):
                 var raw_w = _trim(
-                    StringSpan(
-                        unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]]
-                    )
+                    StringSpan(unsafe_from_utf8=wb[w_starts[wsi] : w_ends[wsi]])
                 )
                 var pw = parse_where_constraint_text(raw_w)
                 var wtext = _norm_where_text(pw.cond_text)
@@ -1970,12 +2077,8 @@ def _parse_header_effects(
                     ri + 6 <= rn
                     and ri > 0
                     and not _is_ident_byte(rb[ri - 1])
-                    and (
-                        ri + 6 == rn
-                        or not _is_ident_byte(rb[ri + 6])
-                    )
-                    and StringSpan(unsafe_from_utf8=rb[ri : ri + 6])
-                    == "raises"
+                    and (ri + 6 == rn or not _is_ident_byte(rb[ri + 6]))
+                    and StringSpan(unsafe_from_utf8=rb[ri : ri + 6]) == "raises"
                 ):
                     if seg_is_fn_type and _has_top_level_arrow_after(
                         rb, ri + 6, rn
@@ -2018,38 +2121,47 @@ def _parse_header_effects(
             )
             if end_p < 0:
                 break
-            var inner = _trim(
+            var raw_inner = _trim(
                 StringSpan(unsafe_from_utf8=eb[ei + 11 : end_p])
             )
+            var inner = _trim(_strip_comments_preserve_quotes(raw_inner))
             var acc_parts = _split_top_level(inner, UInt8(ord(",")))
             for ai in range(len(acc_parts)):
                 var ap = acc_parts[ai]
-                if _starts_with(ap, "mut "):
+                if _starts_with_kw_ws(ap, "mut"):
                     sig.accesses.append(
                         AccessSig(
                             ACCESS_MUTABLE,
-                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                            _trim(
+                                StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])
+                            ),
                         )
                     )
-                elif _starts_with(ap, "read "):
+                elif _starts_with_kw_ws(ap, "read"):
                     sig.accesses.append(
                         AccessSig(
                             ACCESS_IMMUTABLE,
-                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                            _trim(
+                                StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])
+                            ),
                         )
                     )
-                elif _starts_with(ap, "imm ") or _starts_with(ap, "imm\t"):
+                elif _starts_with_kw_ws(ap, "imm"):
                     sig.accesses.append(
                         AccessSig(
                             ACCESS_IMMUTABLE,
-                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
+                            _trim(
+                                StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])
+                            ),
                         )
                     )
-                elif _starts_with(ap, "none ") or _starts_with(ap, "none\t"):
+                elif _starts_with_kw_ws(ap, "none"):
                     sig.accesses.append(
                         AccessSig(
                             ACCESS_NONE_SPEC,
-                            _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
+                            _trim(
+                                StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])
+                            ),
                         )
                     )
                 elif _starts_with(ap, '"') or _starts_with(ap, "'"):
@@ -2072,7 +2184,9 @@ def _parse_header_effects(
             )
             if end_ap < 0:
                 break
-            var abi_arg = _trim(StringSpan(unsafe_from_utf8=eb[ei + 4 : end_ap]))
+            var abi_arg = _trim(
+                StringSpan(unsafe_from_utf8=eb[ei + 4 : end_ap])
+            )
             if (
                 abi_arg == ".c"
                 or abi_arg == "CallingConvention.c"
@@ -2165,10 +2279,7 @@ def _parse_header_effects(
                         == "where"
                     ):
                         break
-                    if (
-                        not prev_r_ident
-                        and _is_ident_byte(rc)
-                    ):
+                    if not prev_r_ident and _is_ident_byte(rc):
                         var ek = ri
                         while ek < en and _is_ident_byte(eb[ek]):
                             ek += 1
@@ -2222,31 +2333,32 @@ def _is_effect_keyword(kw: StringSpan[_]) -> Bool:
 
 def _parse_accesses_into_fn_type(inner: String, mut out: FnTypeSig):
     out.raw_accesses_text = inner
-    var acc_parts = _split_top_level(inner, UInt8(ord(",")))
+    var cleaned = _trim(_strip_comments_preserve_quotes(inner))
+    var acc_parts = _split_top_level(cleaned, UInt8(ord(",")))
     for ai in range(len(acc_parts)):
         var ap = acc_parts[ai]
-        if _starts_with(ap, "mut ") or _starts_with(ap, "mut\t"):
+        if _starts_with_kw_ws(ap, "mut"):
             out.accesses.append(
                 AccessSig(
                     ACCESS_MUTABLE,
                     _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
                 )
             )
-        elif _starts_with(ap, "read "):
+        elif _starts_with_kw_ws(ap, "read"):
             out.accesses.append(
                 AccessSig(
                     ACCESS_IMMUTABLE,
                     _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[5:])),
                 )
             )
-        elif _starts_with(ap, "imm ") or _starts_with(ap, "imm\t"):
+        elif _starts_with_kw_ws(ap, "imm"):
             out.accesses.append(
                 AccessSig(
                     ACCESS_IMMUTABLE,
                     _trim(StringSpan(unsafe_from_utf8=ap.as_bytes()[4:])),
                 )
             )
-        elif _starts_with(ap, "none ") or _starts_with(ap, "none\t"):
+        elif _starts_with_kw_ws(ap, "none"):
             out.accesses.append(
                 AccessSig(
                     ACCESS_NONE_SPEC,
@@ -2266,7 +2378,8 @@ def _parse_accesses_into_fn_type(inner: String, mut out: FnTypeSig):
 # upstream: Mojo/lib/MojoParser/Signatures.cpp:1719-1865
 # upstream: Mojo/lib/MojoParser/Signatures.cpp:1926-1995
 def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
-    """Parse a `def[...](...) [effects/conv] [-> Ret] [__accesses(...)]` or `Some[...]` type."""
+    """Parse a `def[...](...) [effects/conv] [-> Ret] [__accesses(...)]` or `Some[...]` type.
+    """
     var text = _trim(raw_text)
     if text.byte_length() == 0:
         return None
@@ -2330,7 +2443,9 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
 
     # Optional `[params]`.
     if i < n and b[i] == UInt8(ord("[")):
-        var cb = _find_matching_delim_bytes(b, i, UInt8(ord("[")), UInt8(ord("]")))
+        var cb = _find_matching_delim_bytes(
+            b, i, UInt8(ord("[")), UInt8(ord("]"))
+        )
         if cb < 0:
             return None
         var p_raw = String(StringSpan(unsafe_from_utf8=b[i : cb + 1]))
@@ -2341,7 +2456,9 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
 
     # Optional `{captures}` (rare in header-derived strings).
     if i < n and b[i] == UInt8(ord("{")):
-        var cc = _find_matching_delim_bytes(b, i, UInt8(ord("{")), UInt8(ord("}")))
+        var cc = _find_matching_delim_bytes(
+            b, i, UInt8(ord("{")), UInt8(ord("}"))
+        )
         if cc < 0:
             return None
         out.has_explicit_capture_list = True
@@ -2358,9 +2475,10 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
     out.args = parsed_a[0].copy()
     # Mark pack variadics (`*args: *Ts`).
     for ai in range(len(out.args)):
-        if (
-            out.args[ai].variadic_kind == VariadicKind.POS_VARARG
-            and _starts_with(_trim(out.args[ai].type_name), "*")
+        if out.args[
+            ai
+        ].variadic_kind == VariadicKind.POS_VARARG and _starts_with(
+            _trim(out.args[ai].type_name), "*"
         ):
             out.args[ai].variadic_kind = VariadicKind.PACK_VARARG
     i = _skip_ws_and_comments_bytes(b, cp + 1)
@@ -2373,8 +2491,23 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
     var ti = i
     while ti < n:
         var c = b[ti]
+        if c == UInt8(ord("#")):
+            while ti < n and b[ti] != UInt8(ord("\n")):
+                ti += 1
+            continue
         if c == UInt8(ord('"')) or c == UInt8(ord("'")):
             ti = _skip_quoted_bytes(b, ti)
+            continue
+        if c == UInt8(ord("`")):
+            ti += 1
+            while (
+                ti < n
+                and b[ti] != UInt8(ord("`"))
+                and b[ti] != UInt8(ord("\n"))
+            ):
+                ti += 1
+            if ti < n and b[ti] == UInt8(ord("`")):
+                ti += 1
             continue
         if c == UInt8(ord("(")):
             pd += 1
@@ -2426,14 +2559,29 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
                 var r3 = rs + 3
                 if r3 < tail_end and (
                     b[r3] == UInt8(ord("["))
-                    or b[r3] == UInt8(ord(" "))
-                    or b[r3] == UInt8(ord("\t"))
+                    or b[r3] == UInt8(ord("#"))
+                    or _is_ws_byte(b[r3])
                 ):
                     out.is_ref_result = True
             while ei < tail_end:
                 var rc = b[ei]
+                if rc == UInt8(ord("#")):
+                    while ei < tail_end and b[ei] != UInt8(ord("\n")):
+                        ei += 1
+                    continue
                 if rc == UInt8(ord('"')) or rc == UInt8(ord("'")):
                     ei = _skip_quoted_bytes(b, ei)
+                    continue
+                if rc == UInt8(ord("`")):
+                    ei += 1
+                    while (
+                        ei < tail_end
+                        and b[ei] != UInt8(ord("`"))
+                        and b[ei] != UInt8(ord("\n"))
+                    ):
+                        ei += 1
+                    if ei < tail_end and b[ei] == UInt8(ord("`")):
+                        ei += 1
                     continue
                 if rc == UInt8(ord("(")):
                     r_pd += 1
@@ -2465,7 +2613,10 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
                     ):
                         if seg_fn:
                             var ep = _find_matching_delim_bytes(
-                                b[0:tail_end], ei + 10, UInt8(ord("(")), UInt8(ord(")"))
+                                b[0:tail_end],
+                                ei + 10,
+                                UInt8(ord("(")),
+                                UInt8(ord(")")),
                             )
                             if ep >= 0 and _has_top_level_arrow_after(
                                 b, ep + 1, tail_end
@@ -2476,11 +2627,15 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
                     if (
                         not prev_id
                         and ei + 4 <= tail_end
-                        and StringSpan(unsafe_from_utf8=b[ei : ei + 4]) == "abi("
+                        and StringSpan(unsafe_from_utf8=b[ei : ei + 4])
+                        == "abi("
                     ):
                         if seg_fn:
                             var ep = _find_matching_delim_bytes(
-                                b[0:tail_end], ei + 3, UInt8(ord("(")), UInt8(ord(")"))
+                                b[0:tail_end],
+                                ei + 3,
+                                UInt8(ord("(")),
+                                UInt8(ord(")")),
                             )
                             if ep >= 0 and _has_top_level_arrow_after(
                                 b, ep + 1, tail_end
@@ -2491,12 +2646,19 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
                     if (
                         not prev_id
                         and ei + 5 <= tail_end
-                        and (ei + 5 == tail_end or not _is_ident_byte(b[ei + 5]))
-                        and StringSpan(unsafe_from_utf8=b[ei : ei + 5]) == "where"
+                        and (
+                            ei + 5 == tail_end or not _is_ident_byte(b[ei + 5])
+                        )
+                        and StringSpan(unsafe_from_utf8=b[ei : ei + 5])
+                        == "where"
                     ):
                         break
                 ei += 1
-            var ret_s = _trim(StringSpan(unsafe_from_utf8=b[rs:ei]))
+            var ret_s = _trim(
+                _strip_comments_preserve_quotes(
+                    String(StringSpan(unsafe_from_utf8=b[rs:ei]))
+                )
+            )
             if ret_s.byte_length() > 0:
                 out.return_type = ret_s^
                 out.has_explicit_return = True
@@ -2510,7 +2672,9 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
             )
             if end_ac < 0:
                 break
-            var inner_ac = _trim(StringSpan(unsafe_from_utf8=b[ei + 11 : end_ac]))
+            var inner_ac = _trim(
+                StringSpan(unsafe_from_utf8=b[ei + 11 : end_ac])
+            )
             _parse_accesses_into_fn_type(inner_ac, out)
             ei = end_ac + 1
             continue
@@ -2585,11 +2749,16 @@ def parse_fn_type_sig(raw_text: String) -> Optional[FnTypeSig]:
                         var r_after = _skip_ws_and_comments_bytes(b, re)
                         if r_after < tail_end and b[r_after] == UInt8(ord("[")):
                             var rc = _find_matching_delim_bytes(
-                                b[0:tail_end], r_after, UInt8(ord("[")), UInt8(ord("]"))
+                                b[0:tail_end],
+                                r_after,
+                                UInt8(ord("[")),
+                                UInt8(ord("]")),
                             )
                             if rc >= 0:
                                 re = rc + 1
-                        out.raises_type = String(StringSpan(unsafe_from_utf8=b[r_next:re]))
+                        out.raises_type = String(
+                            StringSpan(unsafe_from_utf8=b[r_next:re])
+                        )
                         ei = re
                     else:
                         out.raises_type = String("Error")
@@ -2682,7 +2851,9 @@ def _unescape_dec_str(raw: String) -> String:
     return out^
 
 
-def _parse_dec_string_at(bs: Span[UInt8, _], start: Int) -> Tuple[Bool, String, Int]:
+def _parse_dec_string_at(
+    bs: Span[UInt8, _], start: Int
+) -> Tuple[Bool, String, Int]:
     var n = len(bs)
     var p = _skip_ws_and_comments_bytes(bs, start)
     if p >= n:
@@ -2699,7 +2870,9 @@ def _parse_dec_string_at(bs: Span[UInt8, _], start: Int) -> Tuple[Bool, String, 
             continue
         if triple:
             if i + 2 < n and bs[i] == q and bs[i + 1] == q and bs[i + 2] == q:
-                var inner = String(StringSpan(unsafe_from_utf8=bs[body_start:i]))
+                var inner = String(
+                    StringSpan(unsafe_from_utf8=bs[body_start:i])
+                )
                 return (True, _unescape_dec_str(inner), i + 3)
         elif bs[i] == q:
             var inner = String(StringSpan(unsafe_from_utf8=bs[body_start:i]))
@@ -2719,7 +2892,9 @@ def _parse_dec_single_arg(tail: String) -> Tuple[String, String]:
     if p >= n or bs[p] == UInt8(ord(")")):
         return (String(""), String(""))
     # Check keyword form: ident '=' value
-    if _is_ident_byte(bs[p]) and not (bs[p] >= UInt8(ord("0")) and bs[p] <= UInt8(ord("9"))):
+    if _is_ident_byte(bs[p]) and not (
+        bs[p] >= UInt8(ord("0")) and bs[p] <= UInt8(ord("9"))
+    ):
         var ks = p
         while p < n and _is_ident_byte(bs[p]):
             p += 1
@@ -2756,14 +2931,22 @@ def _parse_dec_single_arg(tail: String) -> Tuple[String, String]:
                                 ),
                             )
                     return (String(""), String(""))
-                if id_s < n and _is_ident_byte(bs[id_s]) and not (
-                    bs[id_s] >= UInt8(ord("0")) and bs[id_s] <= UInt8(ord("9"))
+                if (
+                    id_s < n
+                    and _is_ident_byte(bs[id_s])
+                    and not (
+                        bs[id_s] >= UInt8(ord("0"))
+                        and bs[id_s] <= UInt8(ord("9"))
+                    )
                 ):
                     var id_e = id_s
                     while id_e < n and _is_ident_byte(bs[id_e]):
                         id_e += 1
                     var after = _skip_ws_and_comments_bytes(bs, id_e)
-                    if after < n and (bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))):
+                    if after < n and (
+                        bs[after] == UInt8(ord(")"))
+                        or bs[after] == UInt8(ord(","))
+                    ):
                         return (
                             String("use"),
                             String(StringSpan(unsafe_from_utf8=bs[id_s:id_e])),
@@ -2772,14 +2955,18 @@ def _parse_dec_single_arg(tail: String) -> Tuple[String, String]:
             var sp = _parse_dec_string_at(bs, vs)
             if sp[0]:
                 var after = _skip_ws_and_comments_bytes(bs, sp[2])
-                if after < n and (bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))):
+                if after < n and (
+                    bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))
+                ):
                     return (kw^, sp[1].copy())
             return (String(""), String(""))
     # Positional string literal
     var pos_sp = _parse_dec_string_at(bs, p)
     if pos_sp[0]:
         var after = _skip_ws_and_comments_bytes(bs, pos_sp[2])
-        if after < n and (bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))):
+        if after < n and (
+            bs[after] == UInt8(ord(")")) or bs[after] == UInt8(ord(","))
+        ):
             return (String("reason"), pos_sp[1].copy())
     return (String(""), String(""))
 
@@ -2787,7 +2974,8 @@ def _parse_dec_single_arg(tail: String) -> Tuple[String, String]:
 def _item_node_start_byte(
     arena: GreenArena, root: GreenHandle, it: ItemTree, item_idx: Int
 ) -> Optional[UInt32]:
-    """Resolve the absolute `start_byte` of `it.items[item_idx].node_handle` under `root`."""
+    """Resolve the absolute `start_byte` of `it.items[item_idx].node_handle` under `root`.
+    """
     if item_idx < 0 or item_idx >= len(it.items) or not root.is_node():
         return None
     var chain = List[Int]()
@@ -2837,8 +3025,11 @@ def _item_node_start_byte(
     return Optional(off)
 
 
-def _decl_keyword_offset(arena: GreenArena, node: GreenHandle, item_anchor: UInt32) -> Tuple[UInt32, UInt32]:
-    """Return `(abs_offset, byte_len)` pointing at the declaration header keyword (skipping decorators/trivia)."""
+def _decl_keyword_offset(
+    arena: GreenArena, node: GreenHandle, item_anchor: UInt32
+) -> Tuple[UInt32, UInt32]:
+    """Return `(abs_offset, byte_len)` pointing at the declaration header keyword (skipping decorators/trivia).
+    """
     if not node.is_node():
         return (item_anchor, UInt32(0))
     var off = item_anchor
@@ -2937,7 +3128,8 @@ def _build_decl_signature_from_cst_named(
     owner_name: String = "",
     is_method: Bool = False,
 ) -> AnalysisResult[DeclSignature]:
-    """Build a `DeclSignature` from a CST `ItemEntry` via `ast_views` (`FnDef`, `StructDef`, etc.)."""
+    """Build a `DeclSignature` from a CST `ItemEntry` via `ast_views` (`FnDef`, `StructDef`, etc.).
+    """
     var kind = _item_kind_to_core_decl_kind(item.kind)
     var sig = DeclSignature(name, kind, decl_id, name, owner_name)
     sig.is_method = is_method or owner_name.byte_length() > 0
@@ -2945,7 +3137,9 @@ def _build_decl_signature_from_cst_named(
     var hdr = GreenHandle.INVALID
     if case .some(fn_view) = FnDef.cast(arena, item.node_handle):
         sig.is_async = fn_view.is_async(arena)
-        if not _find_child(arena, item.node_handle, SyntaxKind.HEADER).is_valid():
+        if not _find_child(
+            arena, item.node_handle, SyntaxKind.HEADER
+        ).is_valid():
             sig.raises = fn_view.has_raises(arena)
         var pls = fn_view.param_lists(arena)
         for i in range(len(pls)):
@@ -3095,7 +3289,9 @@ def _build_decl_signature_from_cst_named(
             sw_ends.append(s_tail_end)
             for swi in range(len(sw_starts)):
                 var raw_sw = _trim(
-                    StringSpan(unsafe_from_utf8=sb[sw_starts[swi] : sw_ends[swi]])
+                    StringSpan(
+                        unsafe_from_utf8=sb[sw_starts[swi] : sw_ends[swi]]
+                    )
                 )
                 var pw_s = parse_where_constraint_text(raw_sw)
                 var sw_txt = _norm_where_text(pw_s.cond_text)
@@ -3143,7 +3339,9 @@ def _build_decl_signature_from_cst_named(
             while li_p < len(lb_bytes):
                 var lc = lb_bytes[li_p]
                 if lc == UInt8(ord("#")):
-                    while li_p < len(lb_bytes) and lb_bytes[li_p] != UInt8(ord("\n")):
+                    while li_p < len(lb_bytes) and lb_bytes[li_p] != UInt8(
+                        ord("\n")
+                    ):
                         li_p += 1
                     continue
                 if lc == UInt8(ord('"')) or lc == UInt8(ord("'")):
@@ -3158,7 +3356,9 @@ def _build_decl_signature_from_cst_named(
                         and lb_bytes[li_p] != UInt8(ord("\r"))
                     ):
                         li_p += 1
-                    if li_p < len(lb_bytes) and lb_bytes[li_p] == UInt8(ord("`")):
+                    if li_p < len(lb_bytes) and lb_bytes[li_p] == UInt8(
+                        ord("`")
+                    ):
                         li_p += 1
                     continue
                 if lc == UInt8(ord("(")):
@@ -3201,7 +3401,9 @@ def _build_decl_signature_from_cst_named(
             var cp = _find_top_level_char(lhs, UInt8(ord(":")))
             if cp >= 0:
                 sig.alias_type = _strip_trailing_top_level_comment(
-                    String(StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :]))
+                    String(
+                        StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :])
+                    )
                 )
             # Extract trailing `where` clauses on `comptime Alias[N: Int] where ... = ...`.
             var al_b = lhs.as_bytes()
@@ -3261,7 +3463,9 @@ def _build_decl_signature_from_cst_named(
                 for aw_i in range(len(aw_starts)):
                     var raw_aw = _trim(
                         StringSpan(
-                            unsafe_from_utf8=al_b[aw_starts[aw_i] : aw_ends[aw_i]]
+                            unsafe_from_utf8=al_b[
+                                aw_starts[aw_i] : aw_ends[aw_i]
+                            ]
                         )
                     )
                     var pw_a = parse_where_constraint_text(raw_aw)
@@ -3279,7 +3483,11 @@ def _build_decl_signature_from_cst_named(
             var cp = _find_top_level_char(alias_hdr, UInt8(ord(":")))
             if cp >= 0:
                 sig.alias_type = _strip_trailing_top_level_comment(
-                    String(StringSpan(unsafe_from_utf8=alias_hdr.as_bytes()[cp + 1 :]))
+                    String(
+                        StringSpan(
+                            unsafe_from_utf8=alias_hdr.as_bytes()[cp + 1 :]
+                        )
+                    )
                 )
     elif kind == CoreDeclKind.FIELD or kind == CoreDeclKind.GLOBAL:
         var eq_pos = _find_top_level_char(hdr_text, UInt8(ord("=")))
@@ -3288,7 +3496,9 @@ def _build_decl_signature_from_cst_named(
             sig.alias_value = _trim(
                 StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[eq_pos + 1 :])
             )
-            lhs = _trim(StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[:eq_pos]))
+            lhs = _trim(
+                StringSpan(unsafe_from_utf8=hdr_text.as_bytes()[:eq_pos])
+            )
         var cp = _find_top_level_char(lhs, UInt8(ord(":")))
         if cp >= 0:
             sig.return_type = _trim(
@@ -3306,7 +3516,8 @@ def build_decl_signature_from_cst(
     owner_name: String = "",
     is_method: Bool = False,
 ) -> AnalysisResult[DeclSignature]:
-    """Build a `DeclSignature` from a source CST `ItemEntry` via `ast_views` / `HEADER`."""
+    """Build a `DeclSignature` from a source CST `ItemEntry` via `ast_views` / `HEADER`.
+    """
     var name = interner.resolve(item.name)
     return _build_decl_signature_from_cst_named(
         arena, item, name, decl_id, owner_name, is_method
@@ -3338,9 +3549,7 @@ def _apply_struct_decorators(
 
 
 def _apply_struct_conformances(raw_paren: String, mut layout: StructLayout):
-    var inner = _strip_outer_delims(
-        raw_paren, UInt8(ord("(")), UInt8(ord(")"))
-    )
+    var inner = _strip_outer_delims(raw_paren, UInt8(ord("(")), UInt8(ord(")")))
     var parts = _split_top_level(inner, UInt8(ord(",")))
     for pi in range(len(parts)):
         var tr = _trim(parts[pi])
@@ -3381,7 +3590,8 @@ def _build_struct_layout_from_cst_named(
     name: String,
     decl_id: DeclId = DeclId.INVALID,
 ) -> AnalysisResult[StructLayout]:
-    """Build a `StructLayout` with synthesized lifecycle methods via `ast_views`."""
+    """Build a `StructLayout` with synthesized lifecycle methods via `ast_views`.
+    """
     var kind = _item_kind_to_core_decl_kind(item.kind)
     var layout = StructLayout(name, kind, decl_id, name)
 
@@ -3402,7 +3612,9 @@ def _build_struct_layout_from_cst_named(
                 continue
             var ft = _trim(_node_text(arena, fhdr_opt.value()))
             if _starts_with(ft, "var "):
-                var tmp_ft = _trim(StringSpan(unsafe_from_utf8=ft.as_bytes()[4:]))
+                var tmp_ft = _trim(
+                    StringSpan(unsafe_from_utf8=ft.as_bytes()[4:])
+                )
                 ft = tmp_ft^
             var eq_pos = _find_top_level_char(ft, UInt8(ord("=")))
             var fdef = String("")
@@ -3464,7 +3676,8 @@ def build_struct_layout_from_cst(
     interner: StringInterner,
     decl_id: DeclId = DeclId.INVALID,
 ) -> AnalysisResult[StructLayout]:
-    """Build a `StructLayout` with synthesized lifecycle methods from a CST struct/enum/union."""
+    """Build a `StructLayout` with synthesized lifecycle methods from a CST struct/enum/union.
+    """
     var name = interner.resolve(item.name)
     return _build_struct_layout_from_cst_named(arena, item, name, decl_id)
 
@@ -3481,7 +3694,9 @@ def _sig_query_key(decl_id: DeclId) -> QueryKey:
 
 
 def _layout_query_key(decl_id: DeclId) -> QueryKey:
-    return QueryKey.make(QUERY_KIND_STRUCT_LAYOUT, UInt64(decl_id.raw), UInt64(0))
+    return QueryKey.make(
+        QUERY_KIND_STRUCT_LAYOUT, UInt64(decl_id.raw), UInt64(0)
+    )
 
 
 def _build_base_field_sig(
@@ -3501,13 +3716,19 @@ def _build_base_field_sig(
         var fnm = String(img.get_str(fs[i].name_sym))
         if fnm == field_name:
             var sig = DeclSignature(
-                fnm, CoreDeclKind.FIELD, decl_id, String(owner_name, ".", fnm), owner_name
+                fnm,
+                CoreDeclKind.FIELD,
+                decl_id,
+                String(owner_name, ".", fnm),
+                owner_name,
             )
             sig.return_type_id = TypeId(fs[i].type_id)
             sig.return_type = print_type_name(img, fs[i].type_id)
             if fs[i].default_expr != INVALID_RAW_ID:
                 sig.alias_value = normalize_default_value(
-                    img.format_param_expr(fs[i].default_expr, quote_strings=True),
+                    img.format_param_expr(
+                        fs[i].default_expr, quote_strings=True
+                    ),
                     sig.return_type,
                 )
             return AnalysisResult[DeclSignature].known(sig^)
@@ -3519,7 +3740,8 @@ def _build_base_field_sig(
 def _ensure_source_item_tree(
     mut ctx: ResolverContext, file_id: FileId
 ) -> AnalysisResult[Bool]:
-    """Ensure `file_id` is parsed and memoized in `ctx.state._item_trees` without copying."""
+    """Ensure `file_id` is parsed and memoized in `ctx.state._item_trees` without copying.
+    """
     ctx.state._sync_all_tracked_files(ctx.db)
     ctx.state._sync_single_file_input(ctx.db, file_id)
     var qres = ctx.db.fetch(
@@ -3542,7 +3764,8 @@ def _ensure_source_item_tree(
 def decl_signature(
     mut ctx: ResolverContext, decl_id: DeclId
 ) -> AnalysisResult[DeclSignature]:
-    """Demand-driven signature query unified over `FrozenBaseImage` and source `ItemTree`."""
+    """Demand-driven signature query unified over `FrozenBaseImage` and source `ItemTree`.
+    """
     var qk = _sig_query_key(decl_id)
     var begin_r = ctx.db.begin_query(qk)
     if begin_r != IndeterminateReason.NONE:
@@ -3556,7 +3779,10 @@ def decl_signature(
         )
     var bind = bind_opt.value().copy()
     var res: AnalysisResult[DeclSignature]
-    if bind.source_kind == SYMBOL_ORIGIN_BASE or bind.source_kind == SYMBOL_ORIGIN_MODULE:
+    if (
+        bind.source_kind == SYMBOL_ORIGIN_BASE
+        or bind.source_kind == SYMBOL_ORIGIN_MODULE
+    ):
         if not ctx.state.base_image:
             res = AnalysisResult[DeclSignature].indeterminate(
                 IndeterminateReason.UNRESOLVED_IMPORT
@@ -3573,8 +3799,13 @@ def decl_signature(
             bind.decl_kind == CoreDeclKind.FIELD.code
             and bind.owner_decl_id.is_valid()
         ):
-            var owner_bind_opt = ctx.state._decl_bindings.find(bind.owner_decl_id)
-            if owner_bind_opt and owner_bind_opt.value().base_decl_idx != INVALID_RAW_ID:
+            var owner_bind_opt = ctx.state._decl_bindings.find(
+                bind.owner_decl_id
+            )
+            if (
+                owner_bind_opt
+                and owner_bind_opt.value().base_decl_idx != INVALID_RAW_ID
+            ):
                 res = _build_base_field_sig(
                     ctx.state.base_image.value(),
                     decl_id,
@@ -3586,7 +3817,10 @@ def decl_signature(
                     IndeterminateReason.UNRESOLVED_IMPORT
                 )
         else:
-            var mod_nm = bind.module_name if bind.module_name.byte_length() > 0 else ctx.state.sym_interner.resolve(bind.name_sym)
+            var mod_nm = (
+                bind.module_name if bind.module_name.byte_length()
+                > 0 else ctx.state.sym_interner.resolve(bind.name_sym)
+            )
             res = AnalysisResult[DeclSignature].known(
                 DeclSignature(mod_nm, CoreDeclKind.MODULE, decl_id, mod_nm)
             )
@@ -3637,9 +3871,13 @@ def decl_signature(
                     )
                     if res.is_known():
                         var enriched = res.value.value().copy()
-                        if case .some(fpath) = ctx.state.vfs.path_for_file_id(bind.file_id):
+                        if case .some(fpath) = ctx.state.vfs.path_for_file_id(
+                            bind.file_id
+                        ):
                             enriched.decl_file_path = fpath
-                            enriched.package_name = _infer_opted_in_package_name(fpath)
+                            enriched.package_name = (
+                                _infer_opted_in_package_name(fpath)
+                            )
                         if case .some(item_abs_off) = _item_node_start_byte(
                             gt.arena[], gt.root, it, idx
                         ):
@@ -3671,7 +3909,8 @@ def decl_signature(
 def struct_layout(
     mut ctx: ResolverContext, decl_id: DeclId
 ) -> AnalysisResult[StructLayout]:
-    """Demand-driven struct layout & lifecycle synthesis query over `ResolverContext`."""
+    """Demand-driven struct layout & lifecycle synthesis query over `ResolverContext`.
+    """
     var qk = _layout_query_key(decl_id)
     var begin_r = ctx.db.begin_query(qk)
     if begin_r != IndeterminateReason.NONE:
@@ -3760,7 +3999,8 @@ def _is_transient_indeterminate(reason: IndeterminateReason) -> Bool:
 
 
 struct SigMemoCache(Copyable, Movable):
-    """Per-revision cache storing `DeclSignature` and `StructLayout` results by `DeclId`."""
+    """Per-revision cache storing `DeclSignature` and `StructLayout` results by `DeclId`.
+    """
 
     var synced_rev: UInt64
     var sig_entries: List[AnalysisResult[DeclSignature]]
@@ -3782,7 +4022,8 @@ struct SigMemoCache(Copyable, Movable):
         self.layout_idx.clear()
 
     def sync_revision(mut self, rev: UInt64):
-        """Invalidate cached entries when `rev` changes or capacity caps are exceeded."""
+        """Invalidate cached entries when `rev` changes or capacity caps are exceeded.
+        """
         if (
             rev != self.synced_rev
             or len(self.sig_entries) > 8192
@@ -3835,7 +4076,8 @@ def decl_signature_cached(
     mut cache: SigMemoCache,
     decl_id: DeclId,
 ) -> AnalysisResult[DeclSignature]:
-    """Return a cached (revision-validated) `DeclSignature` result for `decl_id`."""
+    """Return a cached (revision-validated) `DeclSignature` result for `decl_id`.
+    """
     var idx = decl_signature_cached_idx(ctx, cache, decl_id)
     return cache.sig_entries[idx].copy()
 
@@ -3884,6 +4126,7 @@ def struct_layout_cached(
     mut cache: SigMemoCache,
     decl_id: DeclId,
 ) -> AnalysisResult[StructLayout]:
-    """Return a cached (revision-validated) `StructLayout` result for `decl_id`."""
+    """Return a cached (revision-validated) `StructLayout` result for `decl_id`.
+    """
     var idx = struct_layout_cached_idx(ctx, cache, decl_id)
     return cache.layout_entries[idx].copy()

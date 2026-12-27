@@ -125,7 +125,8 @@ enum CompletionContextKind(Equatable, Hashable, ImplicitlyCopyable, Writable):
 
 
 struct CompletionLocalBinding(Copyable, Movable):
-    """Local variable/parameter binding (from block prefix scan or `sema_expr`)."""
+    """Local variable/parameter binding (from block prefix scan or `sema_expr`).
+    """
 
     var name: String
     var type_name: String
@@ -177,7 +178,8 @@ struct CompletionHooks(Copyable, Movable):
 
 
 struct CompletionCursorContext(Copyable, Movable):
-    """Parsed completion-point context extracted from the enclosing block prefix."""
+    """Parsed completion-point context extracted from the enclosing block prefix.
+    """
 
     var kind: CompletionContextKind
     var prefix: String
@@ -299,7 +301,8 @@ struct _CachedImportedTypeMembers(Copyable, Movable):
 
 
 struct CompletionCache(Copyable, Movable):
-    """Lightweight reusable BaseImage & imported-member caches for sub-ms completion queries."""
+    """Lightweight reusable BaseImage & imported-member caches for sub-ms completion queries.
+    """
 
     var _indexed_checksum: UInt64
     var _base_ready: Bool
@@ -441,7 +444,7 @@ struct CompletionCache(Copyable, Movable):
             var parent_key = String("")
             var child_seg = qname.copy()
             if case .some(dot) = qname.rfind("."):
-                parent_key = String(qname[byte = 0 : dot])
+                parent_key = String(qname[byte=0:dot])
                 child_seg = String(qname[byte = dot + 1 : qname.byte_length()])
             if child_seg.byte_length() == 0:
                 continue
@@ -516,7 +519,9 @@ struct CompletionCache(Copyable, Movable):
                             if drec.kind == CoreDeclKind.EXTENSION.code:
                                 continue
                             var nm = String(img.get_str(drec.name_sym))
-                            if nm.byte_length() == 0 or nm.as_bytes()[0] == UInt8(ord("_")):
+                            if nm.byte_length() == 0 or nm.as_bytes()[
+                                0
+                            ] == UInt8(ord("_")):
                                 continue
                             if nm not in self._prelude_modules:
                                 self._prelude_names.append(nm.copy())
@@ -538,7 +543,9 @@ struct CompletionCache(Copyable, Movable):
                     ):
                         continue
                     var exp_nm = String(img.get_str(irec.export_name_sym))
-                    if exp_nm.byte_length() == 0 or exp_nm.as_bytes()[0] == UInt8(ord("_")):
+                    if exp_nm.byte_length() == 0 or exp_nm.as_bytes()[
+                        0
+                    ] == UInt8(ord("_")):
                         continue
                     var src_mod = String(img.get_str(irec.source_module_sym))
                     if src_mod == "std" and exp_nm == "std":
@@ -554,7 +561,7 @@ struct CompletionCache(Copyable, Movable):
                                     parts.append(String(base_q[byte=st:bi]))
                                 st = bi + 1
                         if st < len(bs):
-                            parts.append(String(base_q[byte=st:len(bs)]))
+                            parts.append(String(base_q[byte = st : len(bs)]))
                         var keep = len(parts) - (Int(irec.relative_level) - 1)
                         if keep > 0:
                             var resolved = String("")
@@ -617,7 +624,7 @@ def _trim_ws(s: String) -> String:
         hi -= 1
     if lo >= hi:
         return String("")
-    return String(s[byte = lo : hi])
+    return String(s[byte=lo:hi])
 
 
 def _matches_prefix(label: String, prefix: String) -> Tuple[Bool, Bool]:
@@ -655,7 +662,8 @@ def _is_dunder_name(name: String) -> Bool:
 
 
 def _strip_generic_args(type_name: String) -> String:
-    """Strip `[...]` generic parameters and qualifiers from a type annotation."""
+    """Strip `[...]` generic parameters and qualifiers from a type annotation.
+    """
     var t = _trim_ws(type_name)
     var bs = t.as_bytes()
     var end = len(bs)
@@ -670,7 +678,7 @@ def _strip_generic_args(type_name: String) -> String:
             break
     if end == 0:
         return String("")
-    var out = String(t[byte = 0 : end])
+    var out = String(t[byte=0:end])
     if case .some(dot) = out.rfind("."):
         if dot + 1 < out.byte_length():
             return String(out[byte = dot + 1 : out.byte_length()])
@@ -692,14 +700,16 @@ def _split_dots(s: String) -> List[String]:
     for i in range(len(bs)):
         if bs[i] == UInt8(ord(".")):
             if i > start:
-                out.append(String(s[byte = start : i]))
+                out.append(String(s[byte=start:i]))
             start = i + 1
     if start < len(bs):
         out.append(String(s[byte = start : len(bs)]))
     return out^
 
 
-def _line_indent_cols(bs: Span[UInt8, _], line_start: Int, line_end: Int) -> Int:
+def _line_indent_cols(
+    bs: Span[UInt8, _], line_start: Int, line_end: Int
+) -> Int:
     var p = line_start
     var cols = 0
     while p < line_end:
@@ -718,41 +728,52 @@ def _is_blank_or_comment_line(
     bs: Span[UInt8, _], line_start: Int, line_end: Int
 ) -> Bool:
     var p = line_start
-    while p < line_end and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+    while p < line_end and (
+        bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))
+    ):
         p += 1
-    return p >= line_end or bs[p] == UInt8(ord("\r")) or bs[p] == UInt8(ord("#"))
+    return (
+        p >= line_end or bs[p] == UInt8(ord("\r")) or bs[p] == UInt8(ord("#"))
+    )
 
 
 def _extract_leading_keyword(
     src: String, bs: Span[UInt8, _], line_start: Int, line_end: Int
 ) -> Tuple[String, Int]:
     var p = line_start
-    while p < line_end and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+    while p < line_end and (
+        bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))
+    ):
         p += 1
     var ks = p
     while p < line_end and _is_ident_char(bs[p]):
         p += 1
     if p == ks:
         return (String(""), p)
-    return (String(src[byte = ks : p]), p)
+    return (String(src[byte=ks:p]), p)
 
 
 def _extract_decl_name_after_kw(
     src: String, bs: Span[UInt8, _], after_kw: Int, line_end: Int
 ) -> String:
     var p = after_kw
-    while p < line_end and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+    while p < line_end and (
+        bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))
+    ):
         p += 1
     var ns = p
     while p < line_end and _is_ident_char(bs[p]):
         p += 1
     if p == ns:
         return String("")
-    return String(src[byte = ns : p])
+    return String(src[byte=ns:p])
 
 
-def _is_inside_string_or_comment(bs: Span[UInt8, _], line_start: Int, cursor: Int) -> Bool:
-    """Fast single-line lexical scan returning True iff `cursor` is in a string or comment."""
+def _is_inside_string_or_comment(
+    bs: Span[UInt8, _], line_start: Int, cursor: Int
+) -> Bool:
+    """Fast single-line lexical scan returning True iff `cursor` is in a string or comment.
+    """
     var i = line_start
     var quote: UInt8 = 0
     while i < cursor:
@@ -768,11 +789,7 @@ def _is_inside_string_or_comment(bs: Span[UInt8, _], line_start: Int, cursor: In
                 return True
             if b == UInt8(ord('"')) or b == UInt8(ord("'")):
                 # Skip triple-quote opening cleanly on same line.
-                if (
-                    i + 2 < cursor
-                    and bs[i + 1] == b
-                    and bs[i + 2] == b
-                ):
+                if i + 2 < cursor and bs[i + 1] == b and bs[i + 2] == b:
                     i += 3
                     var closed = False
                     while i + 2 < cursor:
@@ -792,7 +809,9 @@ def _is_inside_string_or_comment(bs: Span[UInt8, _], line_start: Int, cursor: In
     return quote != 0
 
 
-def _item_kind_to_completion_kind(ik: ItemKind, is_member: Bool) -> LspCompletionKind:
+def _item_kind_to_completion_kind(
+    ik: ItemKind, is_member: Bool
+) -> LspCompletionKind:
     if ik == ItemKind.FUNC:
         return (
             LspCompletionKind.method if is_member else LspCompletionKind.function
@@ -808,13 +827,17 @@ def _item_kind_to_completion_kind(ik: ItemKind, is_member: Bool) -> LspCompletio
     if ik == ItemKind.ALIAS or ik == ItemKind.COMPTIME:
         return LspCompletionKind.constant
     if ik == ItemKind.VAR:
-        return LspCompletionKind.field if is_member else LspCompletionKind.variable
+        return (
+            LspCompletionKind.field if is_member else LspCompletionKind.variable
+        )
     if ik == ItemKind.VARIANT:
         return LspCompletionKind.enum_member
     return LspCompletionKind.module
 
 
-def _core_kind_to_completion_kind(dk: UInt8, is_member: Bool) -> LspCompletionKind:
+def _core_kind_to_completion_kind(
+    dk: UInt8, is_member: Bool
+) -> LspCompletionKind:
     if dk == CoreDeclKind.FN.code:
         return (
             LspCompletionKind.method if is_member else LspCompletionKind.function
@@ -843,7 +866,9 @@ def _make_base_data_json(decl_idx: UInt32) -> String:
 def _make_base_field_data_json(
     owner_decl_idx: UInt32, field_name: String, type_name: String
 ) -> String:
-    var w = JsonWriter(capacity=field_name.byte_length() + type_name.byte_length() + 56)
+    var w = JsonWriter(
+        capacity=field_name.byte_length() + type_name.byte_length() + 56
+    )
     w.write_raw_lit('{"src":"field","id":')
     w.write_uint(owner_decl_idx)
     w.write_raw_lit(',"name":')
@@ -891,7 +916,8 @@ def _make_mod_data_json(mod_qname: String) -> String:
 def _classify_header_line(
     src: String, bs: Span[UInt8, _], ls: Int, le: Int
 ) -> Tuple[Int, String]:
-    """Return `(0=other, 1=fn, 2=type)` and declared name for header line `ls..le`."""
+    """Return `(0=other, 1=fn, 2=type)` and declared name for header line `ls..le`.
+    """
     var kw_info = _extract_leading_keyword(src, bs, ls, le)
     var kw = kw_info[0]
     if kw == "def" or kw == "fn":
@@ -914,7 +940,8 @@ def _classify_header_line(
 def _find_fn_header_colon_line_end(
     bs: Span[UInt8, _], fn_start: Int, n: Int
 ) -> Int:
-    """Return line-end byte offset of the `:` terminating a (possibly multi-line) fn header."""
+    """Return line-end byte offset of the `:` terminating a (possibly multi-line) fn header.
+    """
     var pd = 0
     var bd = 0
     var quote: UInt8 = 0
@@ -960,7 +987,8 @@ def _find_fn_header_colon_line_end(
 def _line_has_unmatched_close_before_colon(
     bs: Span[UInt8, _], ls: Int, le: Int
 ) -> Bool:
-    """Return True if `ls..le` has an unmatched `)` or `]` before a top-level `:`."""
+    """Return True if `ls..le` has an unmatched `)` or `]` before a top-level `:`.
+    """
     var pd = 0
     var bd = 0
     var quote: UInt8 = 0
@@ -1070,7 +1098,9 @@ def extract_enclosing_block_slice(
     while cur_le < n and bs[cur_le] != UInt8(ord("\n")):
         cur_le += 1
     var cur_is_blank = _is_blank_or_comment_line(bs, cur_ls, cur_le)
-    var cur_indent = _line_indent_cols(bs, cur_ls, cur_le) if not cur_is_blank else 9999
+    var cur_indent = _line_indent_cols(
+        bs, cur_ls, cur_le
+    ) if not cur_is_blank else 9999
 
     var block_start = 0
     var fn_name = String("")
@@ -1173,10 +1203,7 @@ def extract_enclosing_block_slice(
                 if (
                     not found_fn
                     and ls < le
-                    and (
-                        bs[ls] == UInt8(ord(")"))
-                        or bs[ls] == UInt8(ord("]"))
-                    )
+                    and (bs[ls] == UInt8(ord(")")) or bs[ls] == UInt8(ord("]")))
                 ):
                     saw_col0_close_cont = True
                     continue
@@ -1217,7 +1244,8 @@ def reparse_completion_block(
     byte_off: Int,
     prefix_only: Bool = True,
 ) -> GreenTree:
-    """Reparse only the enclosing block (up to cursor when `prefix_only=True`)."""
+    """Reparse only the enclosing block (up to cursor when `prefix_only=True`).
+    """
     var binfo = extract_enclosing_block_slice(src, byte_off)
     var bstart = binfo[0]
     var bend = byte_off if prefix_only else binfo[1]
@@ -1233,7 +1261,7 @@ def reparse_completion_block(
                 if not inc.did_fallback:
                     return inc.tree.copy()
 
-    var slice_src = String(src[byte = bstart : bend])
+    var slice_src = String(src[byte=bstart:bend])
     return parse_source(slice_src, PARSE_FULL)
 
 
@@ -1245,7 +1273,8 @@ def reparse_completion_block(
 def _extract_dotted_receiver_before_dot(
     src: String, bs: Span[UInt8, _], dot_idx: Int
 ) -> List[String]:
-    """Walk backward from `dot_idx` collecting `a.b.c` (stripping trailing `()`)."""
+    """Walk backward from `dot_idx` collecting `a.b.c` (stripping trailing `()`).
+    """
     var rev = List[String]()
     var pos = dot_idx
     while pos > 0:
@@ -1277,7 +1306,7 @@ def _extract_dotted_receiver_before_dot(
             pos -= 1
         if pos == end:
             break
-        rev.append(String(src[byte = pos : end]))
+        rev.append(String(src[byte=pos:end]))
         if pos > 0 and bs[pos - 1] == UInt8(ord(".")):
             pos -= 1
             continue
@@ -1356,7 +1385,7 @@ def _find_enclosing_call_context(
         cal_start -= 1
     if cal_start == cal_end:
         return (False, String(""), String(""), 0, List[String]())
-    var callee = String(src[byte = cal_start : cal_end])
+    var callee = String(src[byte=cal_start:cal_end])
     var kw_tok = lookup_keyword(callee.as_bytes(), 0, callee.byte_length())
     if kw_tok != SyntaxKind.TOK_IDENT and kw_tok != SyntaxKind.KW_SELF_TYPE:
         return (False, String(""), String(""), 0, List[String]())
@@ -1372,7 +1401,7 @@ def _find_enclosing_call_context(
     while prev_start > block_start and _is_ident_char(bs[prev_start - 1]):
         prev_start -= 1
     if prev_end > prev_start:
-        var prev_w = String(src[byte = prev_start : prev_end])
+        var prev_w = String(src[byte=prev_start:prev_end])
         if (
             prev_w == "def"
             or prev_w == "fn"
@@ -1434,7 +1463,7 @@ def _find_enclosing_call_context(
                 cd -= 1
 
         if pd == 0 and bd == 0 and cd == 0 and b == UInt8(ord(",")):
-            var seg = _trim_ws(String(src[byte = arg_start : i]))
+            var seg = _trim_ws(String(src[byte=arg_start:i]))
             var eq_idx = -1
             var sb = seg.as_bytes()
             for j in range(len(sb)):
@@ -1445,12 +1474,14 @@ def _find_enclosing_call_context(
                         or sb[j - 1] == UInt8(ord(">"))
                         or sb[j - 1] == UInt8(ord("="))
                     )
-                    var next_is_eq = j + 1 < len(sb) and sb[j + 1] == UInt8(ord("="))
+                    var next_is_eq = j + 1 < len(sb) and sb[j + 1] == UInt8(
+                        ord("=")
+                    )
                     if not prev_is_cmp and not next_is_eq:
                         eq_idx = j
                     break
             if eq_idx > 0:
-                var kw_name = _trim_ws(String(seg[byte = 0 : eq_idx]))
+                var kw_name = _trim_ws(String(seg[byte=0:eq_idx]))
                 if kw_name.byte_length() > 0:
                     used_kw.append(kw_name^)
             elif not at_end:
@@ -1476,7 +1507,7 @@ def _detect_multiline_import_prefix(
                 var ls = p
                 while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
                     ls -= 1
-                var hdr = _trim_ws(String(src[byte = ls : cursor]))
+                var hdr = _trim_ws(String(src[byte=ls:cursor]))
                 if hdr.startswith("from ") and " import " in hdr:
                     return Optional(hdr^)
                 return None
@@ -1502,13 +1533,14 @@ def _parse_type_expr_from_annotation(raw: String) -> String:
         ):
             break
         end += 1
-    return _trim_ws(String(s[byte = 0 : end]))
+    return _trim_ws(String(s[byte=0:end]))
 
 
 def _infer_expr_type_name(
     rhs_raw: String, locals_list: List[CompletionLocalBinding]
 ) -> String:
-    """Fast expression type inference for `var x = <rhs>` in block prefix scans."""
+    """Fast expression type inference for `var x = <rhs>` in block prefix scans.
+    """
     var rhs = _trim_ws(rhs_raw)
     var n = rhs.byte_length()
     if n == 0:
@@ -1525,7 +1557,12 @@ def _infer_expr_type_name(
             if bs[i] == UInt8(ord(".")):
                 return String("Float64")
         return String("Int")
-    if bs[0] == UInt8(ord("-")) and n > 1 and bs[1] >= UInt8(ord("0")) and bs[1] <= UInt8(ord("9")):
+    if (
+        bs[0] == UInt8(ord("-"))
+        and n > 1
+        and bs[1] >= UInt8(ord("0"))
+        and bs[1] <= UInt8(ord("9"))
+    ):
         for i in range(1, n):
             if bs[i] == UInt8(ord(".")):
                 return String("Float64")
@@ -1535,15 +1572,22 @@ def _infer_expr_type_name(
     while head_end < n and _is_ident_char(bs[head_end]):
         head_end += 1
     if head_end > 0:
-        var head = String(rhs[byte = 0 : head_end])
+        var head = String(rhs[byte=0:head_end])
         if head_end == n:
             for i in range(len(locals_list)):
-                if locals_list[i].name == head and locals_list[i].type_name.byte_length() > 0:
+                if (
+                    locals_list[i].name == head
+                    and locals_list[i].type_name.byte_length() > 0
+                ):
                     return locals_list[i].type_name.copy()
         var after = head_end
-        while after < n and (bs[after] == UInt8(ord(" ")) or bs[after] == UInt8(ord("\t"))):
+        while after < n and (
+            bs[after] == UInt8(ord(" ")) or bs[after] == UInt8(ord("\t"))
+        ):
             after += 1
-        if after < n and (bs[after] == UInt8(ord("(")) or bs[after] == UInt8(ord("["))):
+        if after < n and (
+            bs[after] == UInt8(ord("(")) or bs[after] == UInt8(ord("["))
+        ):
             var h0 = head.as_bytes()[0]
             if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
                 return head^
@@ -1557,7 +1601,8 @@ def scan_block_locals(
     enclosing_type_name: String,
     extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
 ) -> List[CompletionLocalBinding]:
-    """Scan enclosing block prefix up to `cursor` collecting params and locals."""
+    """Scan enclosing block prefix up to `cursor` collecting params and locals.
+    """
     var out = List[CompletionLocalBinding]()
     for i in range(len(extra_locals)):
         out.append(extra_locals[i].copy())
@@ -1574,7 +1619,7 @@ def scan_block_locals(
         var nl = pos
         while nl < end and bs[nl] != UInt8(ord("\n")):
             nl += 1
-        var line = String(src[byte = pos : nl])
+        var line = String(src[byte=pos:nl])
         var trimmed = _trim_ws(line)
         if trimmed.byte_length() > 0 and not trimmed.startswith("#"):
             # Function parameters: `def f(a: T, b: U):` (including multiline header)
@@ -1603,7 +1648,7 @@ def scan_block_locals(
                             break
                     scan_i += 1
                 if saw_lp and hdr_end > hdr_pos:
-                    var param_blob = String(src[byte = hdr_pos : hdr_end])
+                    var param_blob = String(src[byte=hdr_pos:hdr_end])
                     var pbs = param_blob.as_bytes()
                     var ps = 0
                     var bd = 0
@@ -1622,66 +1667,101 @@ def scan_block_locals(
                             elif cb == UInt8(ord(")")) and prd > 0:
                                 prd -= 1
                         if bd == 0 and prd == 0 and cb == UInt8(ord(",")):
-                            var pseg = _trim_ws(String(param_blob[byte = ps : j]))
-                            if pseg.byte_length() > 0 and pseg != "/" and pseg != "*":
+                            var pseg = _trim_ws(String(param_blob[byte=ps:j]))
+                            if (
+                                pseg.byte_length() > 0
+                                and pseg != "/"
+                                and pseg != "*"
+                            ):
                                 # Strip convention keywords (`read`, `mut`, `var`, `out`, `deinit`, `ref`, `owned`, `borrowed`, `inout`).
                                 var ptok = pseg.copy()
                                 var strip_kws = [
-                                    "read ", "mut ", "var ", "out ",
-                                    "deinit ", "ref ", "owned ", "borrowed ", "inout ",
+                                    "read ",
+                                    "mut ",
+                                    "var ",
+                                    "out ",
+                                    "deinit ",
+                                    "ref ",
+                                    "owned ",
+                                    "borrowed ",
+                                    "inout ",
                                 ]
                                 for ski in range(len(strip_kws)):
                                     var sk = String(strip_kws[ski])
                                     if ptok.startswith(sk):
-                                        var rest = _trim_ws(String(ptok[byte = sk.byte_length() :]))
+                                        var rest = _trim_ws(
+                                            String(
+                                                ptok[byte = sk.byte_length() :]
+                                            )
+                                        )
                                         ptok = rest^
                                         break
                                 if ptok.startswith("**"):
-                                    var rest = String(ptok[byte = 2 :])
+                                    var rest = String(ptok[byte=2:])
                                     ptok = rest^
                                 elif ptok.startswith("*"):
-                                    var rest = String(ptok[byte = 1 :])
+                                    var rest = String(ptok[byte=1:])
                                     ptok = rest^
                                 var p_bs = ptok.as_bytes()
                                 var nm_end = 0
-                                while nm_end < len(p_bs) and _is_ident_char(p_bs[nm_end]):
+                                while nm_end < len(p_bs) and _is_ident_char(
+                                    p_bs[nm_end]
+                                ):
                                     nm_end += 1
                                 if nm_end > 0:
-                                    var pname = String(ptok[byte = 0 : nm_end])
+                                    var pname = String(ptok[byte=0:nm_end])
                                     var ptype = String("")
-                                    if pname == "self" and enclosing_type_name.byte_length() > 0:
+                                    if (
+                                        pname == "self"
+                                        and enclosing_type_name.byte_length()
+                                        > 0
+                                    ):
                                         ptype = enclosing_type_name.copy()
                                     if case .some(col_idx) = ptok.find(":"):
                                         if col_idx >= nm_end:
                                             ptype = _parse_type_expr_from_annotation(
-                                                String(ptok[byte = col_idx + 1 :])
+                                                String(
+                                                    ptok[byte = col_idx + 1 :]
+                                                )
                                             )
                                     out.append(
                                         CompletionLocalBinding(
-                                            pname, ptype, True, False, UInt32(pos)
+                                            pname,
+                                            ptype,
+                                            True,
+                                            False,
+                                            UInt32(pos),
                                         )
                                     )
                             ps = j + 1
                         j += 1
-            elif trimmed.startswith("var ") or trimmed.startswith("comptime ") or trimmed.startswith("alias "):
-                var is_comp = trimmed.startswith("comptime ") or trimmed.startswith("alias ")
-                var kw_len = 4 if trimmed.startswith("var ") else (9 if trimmed.startswith("comptime ") else 6)
-                var rest = _trim_ws(String(trimmed[byte = kw_len :]))
+            elif (
+                trimmed.startswith("var ")
+                or trimmed.startswith("comptime ")
+                or trimmed.startswith("alias ")
+            ):
+                var is_comp = trimmed.startswith(
+                    "comptime "
+                ) or trimmed.startswith("alias ")
+                var kw_len = 4 if trimmed.startswith("var ") else (
+                    9 if trimmed.startswith("comptime ") else 6
+                )
+                var rest = _trim_ws(String(trimmed[byte=kw_len:]))
                 var rbs = rest.as_bytes()
                 var nm_end = 0
                 while nm_end < len(rbs) and _is_ident_char(rbs[nm_end]):
                     nm_end += 1
                 if nm_end > 0:
-                    var vname = String(rest[byte = 0 : nm_end])
+                    var vname = String(rest[byte=0:nm_end])
                     var vtype = String("")
-                    var after_nm = _trim_ws(String(rest[byte = nm_end :]))
+                    var after_nm = _trim_ws(String(rest[byte=nm_end:]))
                     if after_nm.startswith(":"):
                         vtype = _parse_type_expr_from_annotation(
-                            String(after_nm[byte = 1 :])
+                            String(after_nm[byte=1:])
                         )
                     elif after_nm.startswith("="):
                         vtype = _infer_expr_type_name(
-                            String(after_nm[byte = 1 :]), out
+                            String(after_nm[byte=1:]), out
                         )
                     out.append(
                         CompletionLocalBinding(
@@ -1689,9 +1769,9 @@ def scan_block_locals(
                         )
                     )
             elif trimmed.startswith("for "):
-                var rest = _trim_ws(String(trimmed[byte = 4 :]))
+                var rest = _trim_ws(String(trimmed[byte=4:]))
                 if case .some(in_idx) = rest.find(" in "):
-                    var target = _trim_ws(String(rest[byte = 0 : in_idx]))
+                    var target = _trim_ws(String(rest[byte=0:in_idx]))
                     var tbs = target.as_bytes()
                     var nm_end = 0
                     while nm_end < len(tbs) and _is_ident_char(tbs[nm_end]):
@@ -1699,7 +1779,7 @@ def scan_block_locals(
                     if nm_end > 0:
                         out.append(
                             CompletionLocalBinding(
-                                String(target[byte = 0 : nm_end]),
+                                String(target[byte=0:nm_end]),
                                 String(""),
                                 False,
                                 False,
@@ -1716,7 +1796,7 @@ def scan_block_locals(
                     if nm_end > 0:
                         out.append(
                             CompletionLocalBinding(
-                                String(rest[byte = 0 : nm_end]),
+                                String(rest[byte=0:nm_end]),
                                 String(""),
                                 False,
                                 False,
@@ -1732,7 +1812,10 @@ def _lookup_local_type(
 ) -> String:
     var i = len(locals_list) - 1
     while i >= 0:
-        if locals_list[i].name == name and locals_list[i].type_name.byte_length() > 0:
+        if (
+            locals_list[i].name == name
+            and locals_list[i].type_name.byte_length() > 0
+        ):
             return locals_list[i].type_name.copy()
         i -= 1
     return String("")
@@ -1754,7 +1837,7 @@ def _detect_expected_type_for_dot(
     var lp = _trim_ws(line_prefix)
     # Pattern 1: `var x: Color = .` or `x: Color = .`
     if case .some(eq_idx) = lp.rfind("="):
-        var lhs = _trim_ws(String(lp[byte = 0 : eq_idx]))
+        var lhs = _trim_ws(String(lp[byte=0:eq_idx]))
         # Handle `x == .` / `x != .`
         if lhs.endswith("=") or lhs.endswith("!"):
             var cmp_lhs = _trim_ws(
@@ -1771,7 +1854,7 @@ def _detect_expected_type_for_dot(
                 if t.byte_length() > 0:
                     return _strip_generic_args(t)
             if lhs.startswith("var "):
-                var vnm = _trim_ws(String(lhs[byte = 4 :]))
+                var vnm = _trim_ws(String(lhs[byte=4:]))
                 var t = _lookup_local_type(locals_list, vnm)
                 if t.byte_length() > 0:
                     return _strip_generic_args(t)
@@ -1789,9 +1872,9 @@ def _detect_expected_type_for_dot(
                 var le = ls
                 while le < len(bs) and bs[le] != UInt8(ord("\n")):
                     le += 1
-                var ltxt = _trim_ws(String(src[byte = ls : le]))
+                var ltxt = _trim_ws(String(src[byte=ls:le]))
                 if ltxt.startswith("match "):
-                    var subj = _trim_ws(String(ltxt[byte = 6 :]))
+                    var subj = _trim_ws(String(ltxt[byte=6:]))
                     if subj.endswith(":"):
                         var s2 = _trim_ws(
                             String(subj[byte = 0 : subj.byte_length() - 1])
@@ -1840,13 +1923,19 @@ def _lookup_fn_return_type(
             var sres = build_decl_signature_from_cst(
                 tree.arena[], it, interner, DeclId(UInt32(i))
             )
-            if sres.is_known() and sres.value.value().return_type.byte_length() > 0:
+            if (
+                sres.is_known()
+                and sres.value.value().return_type.byte_length() > 0
+            ):
                 return sres.value.value().return_type.copy()
     if case .some(img) = base_image:
         var matches = img.lookup_decls_by_name_global(fn_name)
         for i in range(len(matches)):
             if case .some(rec) = img.decl_record(matches[i].raw):
-                if rec.kind == CoreDeclKind.FN.code and rec.return_type != INVALID_RAW_ID:
+                if (
+                    rec.kind == CoreDeclKind.FN.code
+                    and rec.return_type != INVALID_RAW_ID
+                ):
                     return img.format_type(rec.return_type)
     return String("")
 
@@ -1882,10 +1971,9 @@ def _lookup_fn_arg_type(
                     var args = img.decl_args(rec.decl_id)
                     var vis = 0
                     for ai in range(len(args)):
-                        if (
-                            (args[ai].flags & ARG_SPEC_SELF) != 0
-                            or (args[ai].flags & ARG_SPEC_IMPLICIT) != 0
-                        ):
+                        if (args[ai].flags & ARG_SPEC_SELF) != 0 or (
+                            args[ai].flags & ARG_SPEC_IMPLICIT
+                        ) != 0:
                             continue
                         if vis == arg_idx:
                             return img.format_type(args[ai].type_id)
@@ -1908,7 +1996,8 @@ def analyze_completion_cursor(
     base_image: Optional[FrozenBaseImage] = None,
     hooks: CompletionHooks = CompletionHooks(),
 ) -> CompletionCursorContext:
-    """Classify the cursor into one of the 5 completion modes using prefix scanning."""
+    """Classify the cursor into one of the 5 completion modes using prefix scanning.
+    """
     var ctx = CompletionCursorContext()
     var bs = src.as_bytes()
     var n = len(bs)
@@ -1931,7 +2020,7 @@ def analyze_completion_cursor(
         ctx.in_comment_or_string = True
         return ctx^
 
-    var raw_line_prefix = String(src[byte = ls : cur])
+    var raw_line_prefix = String(src[byte=ls:cur])
     var trimmed_lp = _trim_ws(raw_line_prefix)
     ctx.line_prefix = trimmed_lp.copy()
 
@@ -1940,23 +2029,21 @@ def analyze_completion_cursor(
         if case .some(imp_idx) = trimmed_lp.find(" import "):
             if trimmed_lp.startswith("from "):
                 ctx.kind = CompletionContextKind.import_symbol
-                ctx.module_path = _trim_ws(String(trimmed_lp[byte = 5 : imp_idx]))
+                ctx.module_path = _trim_ws(String(trimmed_lp[byte=5:imp_idx]))
                 var tail = String(trimmed_lp[byte = imp_idx + 8 :])
                 var tb = tail.as_bytes()
                 var ps = len(tb)
                 while ps > 0 and _is_ident_char(tb[ps - 1]):
                     ps -= 1
-                ctx.prefix = String(tail[byte = ps :])
+                ctx.prefix = String(tail[byte=ps:])
                 return ctx^
         ctx.kind = CompletionContextKind.import_module
-        var tail = (
-            String(trimmed_lp[byte = 5 :])
-            if trimmed_lp.startswith("from ")
-            else String(trimmed_lp[byte = 7 :])
-        )
+        var tail = String(trimmed_lp[byte=5:]) if trimmed_lp.startswith(
+            "from "
+        ) else String(trimmed_lp[byte=7:])
         tail = _trim_ws(tail)
         if case .some(dot_idx) = tail.rfind("."):
-            ctx.module_path = String(tail[byte = 0 : dot_idx])
+            ctx.module_path = String(tail[byte=0:dot_idx])
             ctx.prefix = String(tail[byte = dot_idx + 1 :])
         else:
             ctx.module_path = String("")
@@ -1968,18 +2055,18 @@ def analyze_completion_cursor(
     ):
         if case .some(imp_idx) = multi_imp.find(" import "):
             ctx.kind = CompletionContextKind.import_symbol
-            ctx.module_path = _trim_ws(String(multi_imp[byte = 5 : imp_idx]))
+            ctx.module_path = _trim_ws(String(multi_imp[byte=5:imp_idx]))
             var ps = cur
             while ps > ls and _is_ident_char(bs[ps - 1]):
                 ps -= 1
-            ctx.prefix = String(src[byte = ps : cur])
+            ctx.prefix = String(src[byte=ps:cur])
             return ctx^
 
     # Extract trailing identifier prefix before cursor.
     var pfx_start = cur
     while pfx_start > ls and _is_ident_char(bs[pfx_start - 1]):
         pfx_start -= 1
-    ctx.prefix = String(src[byte = pfx_start : cur])
+    ctx.prefix = String(src[byte=pfx_start:cur])
 
     # Mode 1 (`foo.`) vs Mode 2 (`.Variant`)
     if pfx_start > 0 and bs[pfx_start - 1] == UInt8(ord(".")):
@@ -2131,7 +2218,9 @@ def _add_candidate(
     var m = _matches_prefix(label, prefix)
     if not m[0]:
         return
-    var eff_prio = priority if m[1] else (priority + UInt8(1) if priority < UInt8(250) else priority)
+    var eff_prio = priority if m[1] else (
+        priority + UInt8(1) if priority < UInt8(250) else priority
+    )
     seen.add(label.copy())
     var ins = insert_text if insert_text.byte_length() > 0 else label
     out.append(
@@ -2156,7 +2245,8 @@ def _add_candidate(
 def _follow_base_alias_chain(
     img: FrozenBaseImage, start_decl_idx: UInt32
 ) -> UInt32:
-    """Follow alias chains (e.g. `Int -> SIMD[DType.int64, 1]`) with cycle cap."""
+    """Follow alias chains (e.g. `Int -> SIMD[DType.int64, 1]`) with cycle cap.
+    """
     var target = start_decl_idx
     var hops = 0
     while hops < MAX_ALIAS_UNWRAP_HOPS:
@@ -2201,7 +2291,10 @@ def _follow_base_alias_chain(
                 if trec.decl_id != INVALID_RAW_ID and trec.decl_id != target:
                     resolved_next = trec.decl_id
                     break
-                if trec.primary_type != INVALID_RAW_ID and trec.primary_type != cur_tid:
+                if (
+                    trec.primary_type != INVALID_RAW_ID
+                    and trec.primary_type != cur_tid
+                ):
                     cur_tid = trec.primary_type
                     ty_hops += 1
                     continue
@@ -2236,7 +2329,9 @@ def _resolve_receiver_type_name(
     sem_snapshot: LspSemanticSnapshot,
 ) -> String:
     if hooks.receiver_type_override.byte_length() > 0:
-        return _unwrap_completion_alias(hooks.receiver_type_override, sem_snapshot)
+        return _unwrap_completion_alias(
+            hooks.receiver_type_override, sem_snapshot
+        )
     var rname = ctx.receiver_name
     if rname == "self" and ctx.enclosing_type_name.byte_length() > 0:
         return _unwrap_completion_alias(ctx.enclosing_type_name, sem_snapshot)
@@ -2251,7 +2346,9 @@ def _resolve_receiver_type_name(
                 cur_type, field_nm, tree, item_tree, interner, base_image
             )
             if next_type.byte_length() == 0 and sem_snapshot.valid:
-                if case .some(ms) = sem_snapshot.lookup_member(cur_type, field_nm):
+                if case .some(ms) = sem_snapshot.lookup_member(
+                    cur_type, field_nm
+                ):
                     next_type = ms.type_name.copy()
             if next_type.byte_length() == 0:
                 return ctx.receiver_name.copy()
@@ -2273,7 +2370,9 @@ def _resolve_receiver_type_name(
                 )
 
     # Check if receiver is a function call result (`make_pair().`).
-    var ret = _lookup_fn_return_type(rname, tree, item_tree, interner, base_image)
+    var ret = _lookup_fn_return_type(
+        rname, tree, item_tree, interner, base_image
+    )
     if ret.byte_length() > 0:
         return _unwrap_completion_alias(ret, sem_snapshot)
 
@@ -2299,11 +2398,17 @@ def _lookup_field_type_on_type(
             var kids = item_tree.children_of(i)
             for k in range(len(kids)):
                 ref kit = item_tree.items[kids[k]]
-                if kit.kind == ItemKind.VAR and interner.resolve(kit.name) == field_name:
+                if (
+                    kit.kind == ItemKind.VAR
+                    and interner.resolve(kit.name) == field_name
+                ):
                     var sres = build_decl_signature_from_cst(
                         tree.arena[], kit, interner, DeclId(UInt32(kids[k]))
                     )
-                    if sres.is_known() and sres.value.value().alias_type.byte_length() > 0:
+                    if (
+                        sres.is_known()
+                        and sres.value.value().alias_type.byte_length() > 0
+                    ):
                         return sres.value.value().alias_type.copy()
                     var txt = tree.arena[].render(kit.node_handle)
                     if case .some(col_idx) = txt.find(":"):
@@ -2406,7 +2511,10 @@ def _collect_base_type_members(
                 var mname = String(img.get_str(rec.name_sym))
                 var kind = _core_kind_to_completion_kind(rec.kind, True)
                 var prio: UInt8 = UInt8(1)
-                if only_variants_and_static and rec.kind != CoreDeclKind.FN.code:
+                if (
+                    only_variants_and_static
+                    and rec.kind != CoreDeclKind.FN.code
+                ):
                     kind = LspCompletionKind.enum_member
                     prio = UInt8(0)
                 _add_candidate(
@@ -2414,7 +2522,8 @@ def _collect_base_type_members(
                     seen,
                     mname,
                     kind,
-                    String("method") if rec.kind == CoreDeclKind.FN.code else String("member"),
+                    String("method") if rec.kind
+                    == CoreDeclKind.FN.code else String("member"),
                     prefix,
                     prio,
                     data_json=_make_base_data_json(rec.decl_id),
@@ -2442,19 +2551,20 @@ def _collect_local_type_members(
         ref it = item_tree.items[i]
         var iname = interner.resolve(it.name)
         var is_match = (
-            (
-                it.kind == ItemKind.STRUCT
-                or it.kind == ItemKind.TRAIT
-                or it.kind == ItemKind.ENUM
-                or it.kind == ItemKind.UNION
-                or it.kind == ItemKind.EXTENSION
-            )
-            and _strip_generic_args(iname) == type_name
-        )
+            it.kind == ItemKind.STRUCT
+            or it.kind == ItemKind.TRAIT
+            or it.kind == ItemKind.ENUM
+            or it.kind == ItemKind.UNION
+            or it.kind == ItemKind.EXTENSION
+        ) and _strip_generic_args(iname) == type_name
         if not is_match:
             continue
 
-        if it.kind == ItemKind.STRUCT or it.kind == ItemKind.ENUM or it.kind == ItemKind.UNION:
+        if (
+            it.kind == ItemKind.STRUCT
+            or it.kind == ItemKind.ENUM
+            or it.kind == ItemKind.UNION
+        ):
             var ts = _extract_declared_traits_from_header(
                 tree.arena[], it.node_handle
             )
@@ -2473,22 +2583,14 @@ def _collect_local_type_members(
                     and kit.kind != ItemKind.COMPTIME
                 ):
                     continue
-            var prio: UInt8 = (
-                UInt8(0)
-                if (kit.kind == ItemKind.VAR or kit.kind == ItemKind.VARIANT)
-                else UInt8(1)
-            )
-            var detail = (
-                String("case")
-                if kit.kind == ItemKind.VARIANT
-                else (
-                    String("field")
-                    if kit.kind == ItemKind.VAR
-                    else (
-                        String("method")
-                        if kit.kind == ItemKind.FUNC
-                        else String("member")
-                    )
+            var prio: UInt8 = UInt8(0) if (
+                kit.kind == ItemKind.VAR or kit.kind == ItemKind.VARIANT
+            ) else UInt8(1)
+            var detail = String("case") if kit.kind == ItemKind.VARIANT else (
+                String("field") if kit.kind
+                == ItemKind.VAR else (
+                    String("method") if kit.kind
+                    == ItemKind.FUNC else String("member")
                 )
             )
             _add_candidate(
@@ -2499,7 +2601,9 @@ def _collect_local_type_members(
                 detail,
                 prefix,
                 prio,
-                data_json=_make_cst_data_json(kidx, kname, doc_uri, doc_version),
+                data_json=_make_cst_data_json(
+                    kidx, kname, doc_uri, doc_version
+                ),
                 allow_private=True,
                 hide_dunder_unless_prefixed=True,
             )
@@ -2510,7 +2614,10 @@ def _collect_local_type_members(
             var tname = inherited_traits[ti]
             for i in range(len(item_tree.items)):
                 ref it = item_tree.items[i]
-                if it.kind == ItemKind.TRAIT and interner.resolve(it.name) == tname:
+                if (
+                    it.kind == ItemKind.TRAIT
+                    and interner.resolve(it.name) == tname
+                ):
                     var tkids = item_tree.children_of(i)
                     for k in range(len(tkids)):
                         var kidx = tkids[k]
@@ -2568,7 +2675,10 @@ def _complete_module_members(
         if case .some(children) = cache._child_modules.find(mod_qname):
             for ci in range(len(children)):
                 var cname = children[ci]
-                var full = String(mod_qname, ".", cname) if mod_qname.byte_length() > 0 else cname
+                var full = (
+                    String(mod_qname, ".", cname) if mod_qname.byte_length()
+                    > 0 else cname
+                )
                 _add_candidate(
                     out,
                     seen,
@@ -2621,11 +2731,14 @@ def _complete_member_access(
     mut seen: Set[String],
     sem_snapshot: LspSemanticSnapshot,
     module_name: String = "",
-    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
+    rctx_opt: Optional[
+        MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]
+    ] = None,
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
 ):
-    """Mode 1: member completion (`foo.`) from struct/trait/extension/module/snapshot/BaseImage/rctx."""
+    """Mode 1: member completion (`foo.`) from struct/trait/extension/module/snapshot/BaseImage/rctx.
+    """
     var target_type = _resolve_receiver_type_name(
         ctx,
         locals_list,
@@ -2655,24 +2768,19 @@ def _complete_member_access(
     )
 
     if sem_snapshot.valid:
-        if case .some(members) = sem_snapshot.local_struct_members.find(target_type):
+        if case .some(members) = sem_snapshot.local_struct_members.find(
+            target_type
+        ):
             for kv in members.items():
                 var mname = kv.key
                 ref ms = kv.value
                 var kind = (
-                    LspCompletionKind.method
-                    if ms.is_method
-                    else LspCompletionKind.field
+                    LspCompletionKind.method if ms.is_method else LspCompletionKind.field
                 )
                 var prio: UInt8 = UInt8(1) if ms.is_method else UInt8(0)
-                var detail = (
-                    String("method")
-                    if ms.is_method
-                    else (
-                        ms.type_name
-                        if ms.type_name.byte_length() > 0
-                        else String("field")
-                    )
+                var detail = String("method") if ms.is_method else (
+                    ms.type_name if ms.type_name.byte_length()
+                    > 0 else String("field")
                 )
                 _add_candidate(
                     out,
@@ -2685,7 +2793,9 @@ def _complete_member_access(
                     allow_private=True,
                     hide_dunder_unless_prefixed=True,
                 )
-        if case .some(traits) = sem_snapshot.local_struct_traits.find(target_type):
+        if case .some(traits) = sem_snapshot.local_struct_traits.find(
+            target_type
+        ):
             for ti in range(len(traits)):
                 var tr_name = _strip_generic_args(traits[ti])
                 if tr_name.byte_length() > 0:
@@ -2715,7 +2825,9 @@ def _complete_member_access(
                         or rec.kind == CoreDeclKind.PACKAGE.code
                     ):
                         if case .some(mrec) = img.module_record(rec.module_id):
-                            var mq = String(img.get_str(mrec.qualified_name_sym))
+                            var mq = String(
+                                img.get_str(mrec.qualified_name_sym)
+                            )
                             _complete_module_members(
                                 mq, ctx.prefix, base_image, cache, out, seen
                             )
@@ -2740,7 +2852,10 @@ def _complete_member_access(
                 if ci > 0:
                     full_q.write(".")
                 full_q.write(ctx.receiver_chain[ci])
-            if full_q in cache._module_ids_by_qname or full_q in cache._child_modules:
+            if (
+                full_q in cache._module_ids_by_qname
+                or full_q in cache._child_modules
+            ):
                 _complete_module_members(
                     full_q, ctx.prefix, base_image, cache, out, seen
                 )
@@ -2751,9 +2866,8 @@ def _complete_member_access(
     if len(out) == 0 and target_type != "self":
         if case .some(rcp) = rctx_opt:
             var root_recv = (
-                ctx.receiver_chain[0]
-                if len(ctx.receiver_chain) > 0
-                else target_type
+                ctx.receiver_chain[0] if len(ctx.receiver_chain)
+                > 0 else target_type
             )
             var base_checksum = UInt64(0)
             if case .some(img) = base_image:
@@ -2779,9 +2893,8 @@ def _complete_member_access(
             if not maybe_imported:
                 return
             var mname = (
-                module_name
-                if module_name.byte_length() > 0
-                else String(PRELUDE_MODULE_NAME)
+                module_name if module_name.byte_length()
+                > 0 else String(PRELUDE_MODULE_NAME)
             )
             var cache_key = String(mname, "\x00", target_type)
             if case .some(cached) = cache._imported_members.find(cache_key):
@@ -2831,7 +2944,9 @@ def _complete_member_access(
 
             var sc_res = module_scope(rcp[], mname)
             if sc_res.is_known():
-                var rres = resolve_path(rcp[], sc_res.value.value(), target_type)
+                var rres = resolve_path(
+                    rcp[], sc_res.value.value(), target_type
+                )
                 if rres.is_known():
                     var syms = rres.value.value().copy()
                     var entry = _CachedImportedTypeMembers(
@@ -2840,12 +2955,17 @@ def _complete_member_access(
                     var can_cache = True
                     for si in range(len(syms)):
                         ref sym = syms[si]
-                        if sym.source_kind == SYMBOL_ORIGIN_SOURCE and sym.item_index >= 0:
+                        if (
+                            sym.source_kind == SYMBOL_ORIGIN_SOURCE
+                            and sym.item_index >= 0
+                        ):
                             if sym.file_id == item_tree.file_id:
                                 can_cache = False
                             var tres = load_module_item_tree(rcp[], sym.file_id)
                             if tres.is_known():
-                                var src_ver = rcp[].state.vfs.version(sym.file_id)
+                                var src_ver = rcp[].state.vfs.version(
+                                    sym.file_id
+                                )
                                 var seen_fid = False
                                 for fi in range(len(entry.source_file_ids)):
                                     if entry.source_file_ids[fi] == sym.file_id:
@@ -2861,22 +2981,22 @@ def _complete_member_access(
                                     for ki in range(len(kids)):
                                         ref kit = tit.items[kids[ki]]
                                         var kname = rcp[].sym_name(kit.name)
-                                        var prio: UInt8 = (
-                                            UInt8(0)
-                                            if (kit.kind == ItemKind.VAR or kit.kind == ItemKind.VARIANT)
-                                            else UInt8(1)
-                                        )
-                                        var detail = (
-                                            String("method")
-                                            if kit.kind == ItemKind.FUNC
-                                            else (
-                                                String("field")
-                                                if kit.kind == ItemKind.VAR
-                                                else String("member")
+                                        var prio: UInt8 = UInt8(0) if (
+                                            kit.kind == ItemKind.VAR
+                                            or kit.kind == ItemKind.VARIANT
+                                        ) else UInt8(1)
+                                        var detail = String(
+                                            "method"
+                                        ) if kit.kind == ItemKind.FUNC else (
+                                            String("field") if kit.kind
+                                            == ItemKind.VAR else String(
+                                                "member"
                                             )
                                         )
-                                        var ckind = _item_kind_to_completion_kind(
-                                            kit.kind, True
+                                        var ckind = (
+                                            _item_kind_to_completion_kind(
+                                                kit.kind, True
+                                            )
                                         )
                                         var m_data = String("")
                                         var src_path_opt = (
@@ -2892,7 +3012,11 @@ def _complete_member_access(
                                             )
                                         entry.members.append(
                                             _ImportedMemberEntry(
-                                                kname, ckind, detail, prio, m_data
+                                                kname,
+                                                ckind,
+                                                detail,
+                                                prio,
+                                                m_data,
                                             )
                                         )
                                         _add_candidate(
@@ -2909,12 +3033,23 @@ def _complete_member_access(
                                         )
                             else:
                                 can_cache = False
-                        elif sym.source_kind == SYMBOL_ORIGIN_BASE and sym.base_decl_idx != INVALID_RAW_ID:
+                        elif (
+                            sym.source_kind == SYMBOL_ORIGIN_BASE
+                            and sym.base_decl_idx != INVALID_RAW_ID
+                        ):
                             if case .some(img) = base_image:
-                                var target = _follow_base_alias_chain(img, sym.base_decl_idx)
+                                var target = _follow_base_alias_chain(
+                                    img, sym.base_decl_idx
+                                )
                                 entry.base_decl_ids.append(target)
                                 _collect_base_type_members(
-                                    img, target, ctx.prefix, False, cache, out, seen
+                                    img,
+                                    target,
+                                    ctx.prefix,
+                                    False,
+                                    cache,
+                                    out,
+                                    seen,
                                 )
                     if can_cache and (
                         len(entry.members) > 0 or len(entry.base_decl_ids) > 0
@@ -2946,7 +3081,8 @@ def _complete_contextual_dot(
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
 ):
-    """Mode 2: contextual `.Variant` completion for enums, unions, and static aliases."""
+    """Mode 2: contextual `.Variant` completion for enums, unions, and static aliases.
+    """
     var target = ctx.expected_type_hint
     if target.byte_length() == 0:
         return
@@ -2969,7 +3105,9 @@ def _complete_contextual_dot(
         var matches = img.lookup_decls_by_name_global(target)
         for mi in range(len(matches)):
             var td = _follow_base_alias_chain(img, matches[mi].raw)
-            _collect_base_type_members(img, td, ctx.prefix, True, cache, out, seen)
+            _collect_base_type_members(
+                img, td, ctx.prefix, True, cache, out, seen
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2993,7 +3131,11 @@ def _complete_vfs_modules(
             var entries = store.list_dir(dir_path)
             for i in range(len(entries)):
                 var name = entries[i]
-                if name == "__init__.mojo" or name == "__init__.🔥" or name.startswith("__"):
+                if (
+                    name == "__init__.mojo"
+                    or name == "__init__.🔥"
+                    or name.startswith("__")
+                ):
                     continue
                 var full = join(dir_path, name)
                 if store.is_dir(full):
@@ -3040,7 +3182,11 @@ def _complete_vfs_modules(
             var entries = osfs.list_dir(dir_path)
             for i in range(len(entries)):
                 var name = entries[i]
-                if name == "__init__.mojo" or name == "__init__.🔥" or name.startswith("__"):
+                if (
+                    name == "__init__.mojo"
+                    or name == "__init__.🔥"
+                    or name.startswith("__")
+                ):
                     continue
                 var full = join(dir_path, name)
                 if osfs.is_dir(full):
@@ -3130,9 +3276,8 @@ def _complete_imports(
             for ci in range(len(children)):
                 var cname = children[ci]
                 var full_q = (
-                    String(mod_qname, ".", cname)
-                    if mod_qname.byte_length() > 0
-                    else cname
+                    String(mod_qname, ".", cname) if mod_qname.byte_length()
+                    > 0 else cname
                 )
                 _add_candidate(
                     out,
@@ -3150,14 +3295,16 @@ def _complete_imports(
     var cur_dir = dirname(file_path)
     if cur_dir.byte_length() > 0:
         var tdir = (
-            join(cur_dir, rel_parent) if rel_parent.byte_length() > 0 else cur_dir
+            join(cur_dir, rel_parent) if rel_parent.byte_length()
+            > 0 else cur_dir
         )
         _complete_vfs_modules(vfs, tdir, ctx.prefix, out, seen)
     for ri in range(len(hooks.include_roots)):
         var tdir = (
-            join(hooks.include_roots[ri], rel_parent)
-            if rel_parent.byte_length() > 0
-            else hooks.include_roots[ri].copy()
+            join(
+                hooks.include_roots[ri], rel_parent
+            ) if rel_parent.byte_length()
+            > 0 else hooks.include_roots[ri].copy()
         )
         _complete_vfs_modules(vfs, tdir, ctx.prefix, out, seen)
 
@@ -3191,7 +3338,12 @@ def _emit_kwarg_from_cst_item(
             for ai in range(len(sig.args)):
                 ref a = sig.args[ai]
                 args_to_scan.append(
-                    (a.name.copy(), a.type_name.copy(), a.passing_kind, a.is_self)
+                    (
+                        a.name.copy(),
+                        a.type_name.copy(),
+                        a.passing_kind,
+                        a.is_self,
+                    )
                 )
     elif it.kind == ItemKind.STRUCT:
         var lres = build_struct_layout_from_cst(
@@ -3272,7 +3424,9 @@ def _emit_kwarg_from_base_fn(
         var name = String(img.get_str(a.name_sym))
         if (flags & ARG_SPEC_IMPLICIT) != 0:
             continue
-        var is_self = (flags & ARG_SPEC_SELF) != 0 or (i == 0 and name == "self")
+        var is_self = (flags & ARG_SPEC_SELF) != 0 or (
+            i == 0 and name == "self"
+        )
         if is_bound_method and is_self:
             continue
         if (flags & ARG_SPEC_POSONLY) != 0 or (flags & ARG_SPEC_VARIADIC) != 0:
@@ -3295,7 +3449,9 @@ def _emit_kwarg_from_base_fn(
             continue
         vis_idx += 1
         var lbl = String(name, "=")
-        var detail = img.format_type(a.type_id) if a.type_id != INVALID_RAW_ID else String("parameter")
+        var detail = img.format_type(
+            a.type_id
+        ) if a.type_id != INVALID_RAW_ID else String("parameter")
         _add_candidate(
             out,
             seen,
@@ -3329,7 +3485,10 @@ def _complete_kwargs(
     var is_method = ctx.callee_receiver.byte_length() > 0
     var recv_type = String("")
     if is_method:
-        if ctx.callee_receiver == "self" and ctx.enclosing_type_name.byte_length() > 0:
+        if (
+            ctx.callee_receiver == "self"
+            and ctx.enclosing_type_name.byte_length() > 0
+        ):
             recv_type = ctx.enclosing_type_name.copy()
         else:
             recv_type = _strip_generic_args(
@@ -3351,7 +3510,10 @@ def _complete_kwargs(
                 var kids = item_tree.children_of(i)
                 for k in range(len(kids)):
                     ref kit = item_tree.items[kids[k]]
-                    if kit.kind == ItemKind.FUNC and interner.resolve(kit.name) == cname:
+                    if (
+                        kit.kind == ItemKind.FUNC
+                        and interner.resolve(kit.name) == cname
+                    ):
                         _emit_kwarg_from_cst_item(
                             tree,
                             item_tree,
@@ -3411,7 +3573,9 @@ def _complete_kwargs(
                             mrec.module_id, "__init__"
                         )
                         for ii in range(len(inits)):
-                            if case .some(irec) = img.decl_record(inits[ii].raw):
+                            if case .some(irec) = img.decl_record(
+                                inits[ii].raw
+                            ):
                                 if irec.parent_decl == did:
                                     _emit_kwarg_from_base_fn(
                                         img, inits[ii].raw, True, ctx, out, seen
@@ -3430,13 +3594,61 @@ def _add_mojo_keywords(
     mut seen: Set[String],
 ):
     var keywords: List[StaticString] = [
-        "def", "fn", "struct", "trait", "enum", "union", "alias", "comptime",
-        "var", "if", "elif", "else", "for", "while", "match", "case", "guard",
-        "try", "except", "finally", "with", "return", "raise", "raises", "yield",
-        "break", "continue", "pass", "import", "from", "as", "and", "or", "not",
-        "in", "is", "lambda", "assert", "del", "async", "await", "read", "mut",
-        "out", "deinit", "ref", "where", "conforms_to", "type_of", "origin_of",
-        "True", "False", "None", "Self", "__extension",
+        "def",
+        "fn",
+        "struct",
+        "trait",
+        "enum",
+        "union",
+        "alias",
+        "comptime",
+        "var",
+        "if",
+        "elif",
+        "else",
+        "for",
+        "while",
+        "match",
+        "case",
+        "guard",
+        "try",
+        "except",
+        "finally",
+        "with",
+        "return",
+        "raise",
+        "raises",
+        "yield",
+        "break",
+        "continue",
+        "pass",
+        "import",
+        "from",
+        "as",
+        "and",
+        "or",
+        "not",
+        "in",
+        "is",
+        "lambda",
+        "assert",
+        "del",
+        "async",
+        "await",
+        "read",
+        "mut",
+        "out",
+        "deinit",
+        "ref",
+        "where",
+        "conforms_to",
+        "type_of",
+        "origin_of",
+        "True",
+        "False",
+        "None",
+        "Self",
+        "__extension",
     ]
     for i in range(len(keywords)):
         var kw = String(keywords[i])
@@ -3472,14 +3684,8 @@ def _complete_lexical_scope(
     var li = len(locals_list) - 1
     while li >= 0:
         ref b = locals_list[li]
-        var kind = (
-            LspCompletionKind.parameter
-            if b.is_param
-            else (
-                LspCompletionKind.constant
-                if b.is_comptime
-                else LspCompletionKind.variable
-            )
+        var kind = LspCompletionKind.parameter if b.is_param else (
+            LspCompletionKind.constant if b.is_comptime else LspCompletionKind.variable
         )
         var det = b.type_name if b.type_name.byte_length() > 0 else (
             String("parameter") if b.is_param else String("local")
@@ -3762,7 +3968,9 @@ def compute_completions_with_ctx(
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> LspCompletionList:
     """5-way completion with cross-file `ResolverContext` member fallback."""
-    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     if case .some(ref snap) = sem_snapshot:
         return _compute_completions_impl(
             file_path,
@@ -3820,8 +4028,11 @@ def compute_completions_with_ctx_snap(
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
 ) -> LspCompletionList:
-    """Zero-copy variant of `compute_completions_with_ctx` borrowing `sem_snapshot`."""
-    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    """Zero-copy variant of `compute_completions_with_ctx` borrowing `sem_snapshot`.
+    """
+    var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     return _compute_completions_impl(
         file_path,
         src,
@@ -3854,9 +4065,12 @@ def compute_completions_fast_block(
     hooks: CompletionHooks = CompletionHooks(),
     limit: Int = DEFAULT_COMPLETION_LIMIT,
 ) -> LspCompletionList:
-    """Fast completion path parsing ONLY the enclosing block prefix up to cursor."""
+    """Fast completion path parsing ONLY the enclosing block prefix up to cursor.
+    """
     var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
-    var block_tree = reparse_completion_block(None, src, byte_off, prefix_only=True)
+    var block_tree = reparse_completion_block(
+        None, src, byte_off, prefix_only=True
+    )
     var interner = StringInterner()
     var block_items = extract_item_tree_from_tree(
         FileId(UInt32(0)), block_tree, interner
@@ -3897,8 +4111,14 @@ def _extract_leading_docstring_from_src(
                 if bk == SyntaxKind.TOK_WS or bk == SyntaxKind.TOK_NEWLINE:
                     continue
                 var txt = _trim_ws(arena.render(bch))
-                if txt.startswith('"""') and txt.endswith('"""') and txt.byte_length() >= 6:
-                    var inner = _trim_ws(String(txt[byte = 3 : txt.byte_length() - 3]))
+                if (
+                    txt.startswith('"""')
+                    and txt.endswith('"""')
+                    and txt.byte_length() >= 6
+                ):
+                    var inner = _trim_ws(
+                        String(txt[byte = 3 : txt.byte_length() - 3])
+                    )
                     if inner.byte_length() > 0:
                         return Optional(inner^)
                 break
@@ -3917,9 +4137,9 @@ def _extract_leading_docstring_from_src(
         var ls = p
         while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
             ls -= 1
-        var trimmed = _trim_ws(String(src[byte = ls : p]))
+        var trimmed = _trim_ws(String(src[byte=ls:p]))
         if trimmed.startswith("#"):
-            var body = _trim_ws(String(trimmed[byte = 1 :]))
+            var body = _trim_ws(String(trimmed[byte=1:]))
             lines.append(body^)
             p = ls
         else:
@@ -3944,11 +4164,10 @@ def _find_node_byte_off(
     if not cur.is_node():
         return None
     var nd = arena.node_data(cur)
-    var cs = Int(nd.children_start)
     var cl = Int(nd.children_len)
     var off = base_off
     for i in range(cl):
-        var ch = arena.children[cs + i]
+        var ch = arena.node_child_at(cur, i)
         if ch == target:
             return Optional(off)
         if ch.is_node():
@@ -3972,7 +4191,9 @@ def _resolve_non_cst_completion_item(
             return True
         var decl_idx = UInt32(id_opt.value())
         if case .some(img) = base_image:
-            var sres = build_decl_signature_from_base_image(img, DeclId(decl_idx))
+            var sres = build_decl_signature_from_base_image(
+                img, DeclId(decl_idx)
+            )
             if sres.is_known():
                 ref sig = sres.value.value()
                 var rendered = print_decl_signature(sig)
@@ -4023,7 +4244,9 @@ def _resolve_non_cst_completion_item(
         out.detail = String("module ", mq)
         if base_image:
             var vuri = make_mojoc_virtual_uri(mq, String("__init__"))
-            out.docstring = Optional(String("Mojo module `", mq, "` (`", vuri, "`)"))
+            out.docstring = Optional(
+                String("Mojo module `", mq, "` (`", vuri, "`)")
+            )
         else:
             out.docstring = Optional(String("Mojo module `", mq, "`"))
         return True
@@ -4036,7 +4259,8 @@ def resolve_completion_item_base_only(
     item: LspCompletionItem,
     base_image: Optional[FrozenBaseImage] = None,
 ) -> LspCompletionItem:
-    """Resolve `base`/`field`/`mod` completion items without requiring an open document."""
+    """Resolve `base`/`field`/`mod` completion items without requiring an open document.
+    """
     var out = item.copy()
     if item.data_json.byte_length() == 0:
         return out^

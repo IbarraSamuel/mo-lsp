@@ -21,7 +21,8 @@ struct RedPos(
     TrivialRegisterPassable,
     Writable,
 ):
-    """0-based byte offset and (line, byte-column) position computed from a green tree."""
+    """0-based byte offset and (line, byte-column) position computed from a green tree.
+    """
 
     var byte_offset: UInt32
     var line: UInt32
@@ -55,14 +56,13 @@ def _advance_pos_bytes(
     mut line: UInt32,
     mut col: UInt32,
 ):
-    var td = arena.token_data(tok)
-    var s = Int(td.text_off)
+    var tbs = arena.token_bytes_span(tok)
     var limit = rel_end
-    if limit > Int(td.text_len):
-        limit = Int(td.text_len)
+    if limit > len(tbs):
+        limit = len(tbs)
     var i = 0
     while i < limit:
-        var b = arena.text_pool[s + i]
+        var b = tbs[i]
         if b == UInt8(ord("\n")):
             line += 1
             col = 0
@@ -70,7 +70,7 @@ def _advance_pos_bytes(
         elif b == UInt8(ord("\r")):
             line += 1
             col = 0
-            if i + 1 < limit and arena.text_pool[s + i + 1] == UInt8(ord("\n")):
+            if i + 1 < limit and tbs[i + 1] == UInt8(ord("\n")):
                 i += 2
             else:
                 i += 1
@@ -105,7 +105,8 @@ def line_col_at(
     start_line: UInt32 = 0,
     start_col: UInt32 = 0,
 ) -> RedPos:
-    """Compute `(target_byte, line, col)` in O(depth + local siblings) using cached nl_count."""
+    """Compute `(target_byte, line, col)` in O(depth + local siblings) using cached nl_count.
+    """
     var cur = root
     var off = start_byte
     var line = start_line
@@ -119,11 +120,10 @@ def line_col_at(
 
     while cur.is_node():
         var nd = arena.node_data(cur)
-        var cstart = Int(nd.children_start)
         var clen = Int(nd.children_len)
         var descended = False
         for i in range(clen):
-            var ch = arena.children[cstart + i]
+            var ch = arena.node_child_at(cur, i)
             var tlen = arena.child_text_len(ch)
             var ch_end = off + tlen
             if clamped < ch_end:
@@ -149,7 +149,8 @@ def line_col_at(
 
 @fieldwise_init
 struct RedNode(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
-    """Lightweight ephemeral cursor (20 bytes) over a GreenHandle carrying computed position."""
+    """Lightweight ephemeral cursor (20 bytes) over a GreenHandle carrying computed position.
+    """
 
     var green: GreenHandle
     var byte_offset: UInt32
@@ -224,15 +225,18 @@ struct RedNode(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
         )
 
     def child(self, arena: GreenArena, idx: Int) -> RedNode:
-        """Compute exact offset, line, and column of child `idx` using cached sibling metadata."""
+        """Compute exact offset, line, and column of child `idx` using cached sibling metadata.
+        """
         var off = self.byte_offset
         var line = self.line
         var col = self.col
-        var nd = arena.node_data(self.green)
-        var cstart = Int(nd.children_start)
         for i in range(idx):
-            _advance_pos_child(arena, arena.children[cstart + i], off, line, col)
-        return RedNode(arena.children[cstart + idx], off, line, col, Int32(idx))
+            _advance_pos_child(
+                arena, arena.node_child_at(self.green, i), off, line, col
+            )
+        return RedNode(
+            arena.node_child_at(self.green, idx), off, line, col, Int32(idx)
+        )
 
     def position_at(self, arena: GreenArena, abs_byte: UInt32) -> RedPos:
         return line_col_at(

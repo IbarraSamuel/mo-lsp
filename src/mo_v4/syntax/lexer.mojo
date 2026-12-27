@@ -267,6 +267,209 @@ def is_col0_top_level_decl_starter(
     return False
 
 
+def _is_non_dec_method_recovery_starter(
+    bytes: Span[UInt8, _], pos: Int, end: Int
+) -> Bool:
+    """True iff `bytes[pos:]` begins a non-decorator declaration starter."""
+    if pos >= end:
+        return False
+    var b0 = bytes[pos]
+    if b0 == UInt8(ord("d")):
+        return _match_kw_at(bytes, pos, end, "def")
+    if b0 == UInt8(ord("f")):
+        return _match_kw_at(bytes, pos, end, "fn")
+    if b0 == UInt8(ord("s")):
+        return _match_kw_at(bytes, pos, end, "struct")
+    if b0 == UInt8(ord("t")):
+        return _match_kw_at(bytes, pos, end, "trait")
+    if b0 == UInt8(ord("e")):
+        return _match_kw_at(bytes, pos, end, "enum")
+    if b0 == UInt8(ord("u")):
+        return _match_kw_at(bytes, pos, end, "union")
+    if b0 == UInt8(ord("c")):
+        return _match_kw_at(bytes, pos, end, "class")
+    if b0 == UInt8(ord("a")):
+        if _match_kw_at(bytes, pos, end, "async"):
+            var q = pos + 5
+            while q < end and (
+                bytes[q] == UInt8(ord(" ")) or bytes[q] == UInt8(ord("\t"))
+            ):
+                q += 1
+            return _match_kw_at(bytes, q, end, "def") or _match_kw_at(
+                bytes, q, end, "fn"
+            )
+    if b0 == UInt8(ord("_")):
+        return (
+            _match_kw_at(bytes, pos, end, "__enum")
+            or _match_kw_at(bytes, pos, end, "__union")
+            or _match_kw_at(bytes, pos, end, "__extension")
+        )
+    return False
+
+
+def _is_named_decl_starter(
+    bytes: Span[UInt8, _], pos: Int, end: Int
+) -> Bool:
+    """True for non-decorator decl starters, excluding anonymous `def(`/`fn(` closures."""
+    if not _is_non_dec_method_recovery_starter(bytes, pos, end):
+        return False
+    var kw_end = pos
+    if _match_kw_at(bytes, pos, end, "async"):
+        kw_end = pos + 5
+        while kw_end < end and (
+            bytes[kw_end] == UInt8(ord(" "))
+            or bytes[kw_end] == UInt8(ord("\t"))
+        ):
+            kw_end += 1
+    if _match_kw_at(bytes, kw_end, end, "def"):
+        kw_end += 3
+    elif _match_kw_at(bytes, kw_end, end, "fn"):
+        kw_end += 2
+    else:
+        return True
+    while kw_end < end and (
+        bytes[kw_end] == UInt8(ord(" ")) or bytes[kw_end] == UInt8(ord("\t"))
+    ):
+        kw_end += 1
+    if kw_end >= end:
+        return False
+    return bytes[kw_end] != UInt8(ord("(")) and bytes[kw_end] != UInt8(ord("["))
+
+
+def _is_decorator_followed_by_decl(
+    bytes: Span[UInt8, _], pos: Int, end: Int, dec_indent: Int
+) -> Bool:
+    """True iff `@<ident>` (plus stacked/parenthesized decorators) precedes a decl starter."""
+    if pos + 1 >= end or not _is_ident_start(bytes[pos + 1]):
+        return False
+    var p = pos + 1
+    var paren_bal = 0
+    var cur_dec_indent = dec_indent
+    var code_lines_seen = 0
+    var raw_lines_seen = 0
+    while p < end and code_lines_seen < 16 and raw_lines_seen < 256:
+        var b = bytes[p]
+        if b == UInt8(ord("#")):
+            while p < end and not _is_eol(bytes[p]):
+                p += 1
+            continue
+        if (
+            b == UInt8(ord("("))
+            or b == UInt8(ord("["))
+            or b == UInt8(ord("{"))
+        ):
+            paren_bal += 1
+            p += 1
+            continue
+        if (
+            b == UInt8(ord(")"))
+            or b == UInt8(ord("]"))
+            or b == UInt8(ord("}"))
+        ) and paren_bal > 0:
+            paren_bal -= 1
+            p += 1
+            continue
+        var sp = _detect_str_prefix(bytes, p, end)
+        if sp.matched and (
+            sp.prefix_len == 0 or not _is_ident_cont(bytes[p - 1])
+        ):
+            p += sp.prefix_len + (3 if sp.is_triple else 1)
+            if sp.is_interp():
+                _ = _skip_interp_str(
+                    bytes, p, end, sp.quote, sp.is_triple, sp.is_raw, 0
+                )
+            else:
+                _ = _skip_plain_str(
+                    bytes, p, end, sp.quote, sp.is_triple, sp.is_raw
+                )
+            continue
+        if _is_eol(b):
+            p = _consume_eol(bytes, p, end)
+            code_lines_seen += 1
+            raw_lines_seen += 1
+            while p < end and code_lines_seen < 16 and raw_lines_seen < 256:
+                var q_ind = scan_indent(bytes, p, end)
+                var qp = q_ind[0]
+                if qp >= end:
+                    return False
+                if _is_eol(bytes[qp]):
+                    p = _consume_eol(bytes, qp, end)
+                    raw_lines_seen += 1
+                    continue
+                if bytes[qp] == UInt8(ord("#")):
+                    p = qp
+                    while p < end and not _is_eol(bytes[p]):
+                        p += 1
+                    if p < end:
+                        p = _consume_eol(bytes, p, end)
+                    raw_lines_seen += 1
+                    continue
+                if paren_bal > 0:
+                    if q_ind[1] <= cur_dec_indent and _is_named_decl_starter(
+                        bytes, qp, end
+                    ):
+                        return True
+                    p = qp
+                    break
+                if q_ind[1] > cur_dec_indent:
+                    return False
+                if (
+                    bytes[qp] == UInt8(ord("@"))
+                    and qp + 1 < end
+                    and _is_ident_start(bytes[qp + 1])
+                ):
+                    cur_dec_indent = q_ind[1]
+                    p = qp + 1
+                    break
+                return _is_non_dec_method_recovery_starter(bytes, qp, end)
+            continue
+        p += 1
+    return False
+
+
+def _is_indented_method_recovery_starter(
+    bytes: Span[UInt8, _],
+    pos: Int,
+    end: Int,
+    start_indent: Int,
+    open_indent: Int,
+) -> Bool:
+    """True iff `bytes[pos:]` starts a sibling declaration for indented unclosed-delim recovery.
+
+    Binary `@` (`__matmul__`) can appear on continuation lines inside open delimiters, so
+    `@<ident>` only triggers recovery when strictly dedented from `open_indent` and followed
+    by a declaration starter.
+    """
+    if pos >= end or start_indent > open_indent:
+        return False
+    if bytes[pos] == UInt8(ord("@")):
+        if start_indent >= open_indent:
+            return False
+        return _is_decorator_followed_by_decl(bytes, pos, end, start_indent)
+    return _is_non_dec_method_recovery_starter(bytes, pos, end)
+
+
+def _is_method_recovery_starter(
+    bytes: Span[UInt8, _], pos: Int, end: Int
+) -> Bool:
+    """True iff `bytes[pos:]` begins a declaration starter for indented recovery.
+    """
+    if pos >= end:
+        return False
+    if bytes[pos] == UInt8(ord("@")):
+        var ls = pos
+        while ls > 0 and (
+            bytes[ls - 1] == UInt8(ord(" ")) or bytes[ls - 1] == UInt8(ord("\t"))
+        ):
+            ls -= 1
+        if ls > 0 and not _is_eol(bytes[ls - 1]):
+            return False
+        return _is_decorator_followed_by_decl(
+            bytes, pos, end, scan_indent(bytes, ls, pos)[1]
+        )
+    return _is_non_dec_method_recovery_starter(bytes, pos, end)
+
+
 # ---------------------------------------------------------------------------
 # String & backtick scanning (Mojo 1.3.0 r/b/f/t/triple/raw-backslash aware)
 # ---------------------------------------------------------------------------
@@ -630,7 +833,9 @@ def _classify_header_start(
         if _span_eq_kw(bytes, j, k, "for") or _span_eq_kw(bytes, j, k, "with"):
             return HDR_COMPOUND
         return HDR_NONE
-    if _span_eq_kw(bytes, start, i, "def") or _span_eq_kw(bytes, start, i, "fn"):
+    if _span_eq_kw(bytes, start, i, "def") or _span_eq_kw(
+        bytes, start, i, "fn"
+    ):
         return HDR_DECL_FUNC
     if _span_eq_kw(bytes, start, i, "struct") or _span_eq_kw(
         bytes, start, i, "class"
@@ -722,7 +927,8 @@ struct LineInfo(Copyable, ImplicitlyCopyable, Movable):
 def scan_indent(
     bytes: Span[UInt8, _], start: Int, end: Int
 ) -> Tuple[Int, Int, UInt16]:
-    """Return `(pos_after_ws, indent_cols, indent_flags)` using 8-column tab stops."""
+    """Return `(pos_after_ws, indent_cols, indent_flags)` using 8-column tab stops.
+    """
     var pos = start
     var cols = 0
     var has_sp = False
@@ -820,16 +1026,25 @@ def scan_logical_line(
     var at_phys_line_start = False
 
     while pos < end:
-        if (
-            allow_col0_recovery
-            and at_phys_line_start
-            and not bstack.is_empty()
-            and is_col0_top_level_decl_starter(bytes, pos, end)
-        ):
-            flags |= FLAG_UNCLOSED_DELIM | FLAG_COL0_RECOVERY | FLAG_HAS_ERROR
-            bstack.clear()
-            ends_with_nl = True
-            break
+        if allow_col0_recovery and at_phys_line_start and not bstack.is_empty():
+            var recover_here = is_col0_top_level_decl_starter(bytes, pos, end)
+            if not recover_here and indent_cols > 0:
+                var q_ind = scan_indent(bytes, pos, end)
+                if (
+                    q_ind[0] < end
+                    and q_ind[1] <= indent_cols
+                    and _is_indented_method_recovery_starter(
+                        bytes, q_ind[0], end, q_ind[1], indent_cols
+                    )
+                ):
+                    recover_here = True
+            if recover_here:
+                flags |= (
+                    FLAG_UNCLOSED_DELIM | FLAG_COL0_RECOVERY | FLAG_HAS_ERROR
+                )
+                bstack.clear()
+                ends_with_nl = True
+                break
 
         var b = bytes[pos]
         if b == UInt8(ord(" ")) or b == UInt8(ord("\t")):
@@ -905,22 +1120,14 @@ def scan_logical_line(
             if saw_depth0_colon:
                 saw_token_after_d0_colon = True
             continue
-        if (
-            b == UInt8(ord("("))
-            or b == UInt8(ord("["))
-            or b == UInt8(ord("{"))
-        ):
+        if b == UInt8(ord("(")) or b == UInt8(ord("[")) or b == UInt8(ord("{")):
             bstack.push(b)
             last_sig_byte = b
             if saw_depth0_colon:
                 saw_token_after_d0_colon = True
             pos += 1
             continue
-        if (
-            b == UInt8(ord(")"))
-            or b == UInt8(ord("]"))
-            or b == UInt8(ord("}"))
-        ):
+        if b == UInt8(ord(")")) or b == UInt8(ord("]")) or b == UInt8(ord("}")):
             if not bstack.is_empty():
                 if not _bracket_match(bstack.top(), b):
                     flags |= FLAG_MISMATCH_DELIM
@@ -993,7 +1200,8 @@ def scan_logical_line(
 def peek_next_code_indent(
     bytes: Span[UInt8, _], start: Int, end: Int
 ) -> Tuple[Bool, Int, Int]:
-    """Skip blank/comment lines; return `(found_code, code_indent, code_start_pos)`."""
+    """Skip blank/comment lines; return `(found_code, code_indent, code_start_pos)`.
+    """
     var p = start
     while p < end:
         var ind = scan_indent(bytes, p, end)
@@ -1019,7 +1227,8 @@ def skip_indented_body(
     end: Int,
     body_indent: Int,
 ) -> Tuple[Int, UInt16]:
-    """Fast LazyParsing body-skip returning `(body_end, flags)` matching full block flags."""
+    """Fast LazyParsing body-skip returning `(body_end, flags)` matching full block flags.
+    """
     var p = start
     var last_in_block = start
     var flags: UInt16 = 0
@@ -1042,7 +1251,8 @@ def skip_indented_body(
 def find_body_end(
     bytes: Span[UInt8, _], start: Int, end: Int, body_indent: Int
 ) -> Int:
-    """Locate the end byte offset of an indented block (excluding trailing blank lines)."""
+    """Locate the end byte offset of an indented block (excluding trailing blank lines).
+    """
     var p = start
     var last_in_block = start
     while p < end:
@@ -1267,33 +1477,49 @@ def tokenize_range(
     var line_start = start
     var bstack = BracketStack()
     var at_phys_line_start = True
+    var cur_line_indent = 0
+    var open_line_indent = 0
 
     while pos < end:
-        if (
-            allow_col0_recovery
-            and at_phys_line_start
-            and not bstack.is_empty()
-            and is_col0_top_level_decl_starter(bytes, pos, end)
-        ):
-            var err_tok = arena.intern_empty_token(
-                SyntaxKind.ERROR,
-                FLAG_COL0_RECOVERY | FLAG_UNCLOSED_DELIM | FLAG_HAS_ERROR,
+        if allow_col0_recovery and at_phys_line_start and not bstack.is_empty():
+            var recover_here = is_col0_top_level_decl_starter(bytes, pos, end)
+            var recover_msg: StaticString = (
+                "unclosed delimiter before top-level declaration"
             )
-            out.append(err_tok)
-            diags.append(
-                SyntaxDiagnostic(
-                    "E-LEX-UNCLOSED-DELIM",
-                    "unclosed delimiter before top-level declaration",
-                    UInt32(pos),
-                    UInt32(pos),
-                    line,
-                    UInt32(pos - line_start),
+            if not recover_here and open_line_indent > 0:
+                var q_ind = scan_indent(bytes, pos, end)
+                if (
+                    q_ind[0] < end
+                    and q_ind[1] <= open_line_indent
+                    and _is_indented_method_recovery_starter(
+                        bytes, q_ind[0], end, q_ind[1], open_line_indent
+                    )
+                ):
+                    recover_here = True
+                    recover_msg = "unclosed delimiter before declaration"
+            if recover_here:
+                var err_tok = arena.intern_empty_token(
+                    SyntaxKind.ERROR,
+                    FLAG_COL0_RECOVERY | FLAG_UNCLOSED_DELIM | FLAG_HAS_ERROR,
                 )
-            )
-            bstack.clear()
+                out.append(err_tok)
+                diags.append(
+                    SyntaxDiagnostic(
+                        "E-LEX-UNCLOSED-DELIM",
+                        recover_msg,
+                        UInt32(pos),
+                        UInt32(pos),
+                        line,
+                        UInt32(pos - line_start),
+                    )
+                )
+                bstack.clear()
+                open_line_indent = 0
+                cur_line_indent = 0
 
         var b = bytes[pos]
         if b == UInt8(ord(" ")) or b == UInt8(ord("\t")):
+            var was_line_start = at_phys_line_start
             at_phys_line_start = False
             var s = pos
             pos += 1
@@ -1301,6 +1527,8 @@ def tokenize_range(
                 bytes[pos] == UInt8(ord(" ")) or bytes[pos] == UInt8(ord("\t"))
             ):
                 pos += 1
+            if was_line_start and bstack.is_empty():
+                cur_line_indent = scan_indent(bytes, s, pos)[1]
             out.append(
                 arena.intern_token_bytes_with_nl(
                     SyntaxKind.TOK_WS, 0, bytes[s:pos], 0
@@ -1318,6 +1546,8 @@ def tokenize_range(
             line += 1
             line_start = pos
             at_phys_line_start = True
+            if bstack.is_empty():
+                cur_line_indent = 0
             continue
         at_phys_line_start = False
         if b == UInt8(ord("\\")):
@@ -1397,9 +1627,7 @@ def tokenize_range(
             )
             var nl = count_newlines(bytes[s:pos]) if tr else UInt32(0)
             out.append(
-                arena.intern_token_bytes_with_nl(
-                    tok_kind, fl, bytes[s:pos], nl
-                )
+                arena.intern_token_bytes_with_nl(tok_kind, fl, bytes[s:pos], nl)
             )
             if nl > 0:
                 line += nl
@@ -1441,7 +1669,8 @@ def tokenize_range(
                             and _is_eol(bytes[pos])
                         ):
                             _str_err_msg = String(
-                                "t-string cannot contain unescaped newline (use triple quotes or escape as \\n)"
+                                "t-string cannot contain unescaped newline (use"
+                                " triple quotes or escape as \\n)"
                             )
                         else:
                             _str_err_msg = String(
@@ -1457,11 +1686,9 @@ def tokenize_range(
                             UInt32(s - line_start),
                         )
                     )
-                var nl = (
-                    count_newlines(bytes[s:pos])
-                    if (pfx.is_triple or pfx.is_interp())
-                    else UInt32(0)
-                )
+                var nl = count_newlines(bytes[s:pos]) if (
+                    pfx.is_triple or pfx.is_interp()
+                ) else UInt32(0)
                 out.append(
                     arena.intern_token_bytes_with_nl(
                         pfx.token_kind(), fl, bytes[s:pos], nl
@@ -1496,6 +1723,8 @@ def tokenize_range(
             var pk = p[1]
             var fl: UInt16 = 0
             if pk.is_open_delim():
+                if bstack.is_empty():
+                    open_line_indent = cur_line_indent
                 bstack.push(b)
             elif pk.is_close_delim():
                 if not bstack.is_empty():
@@ -1591,7 +1820,8 @@ struct LexOutput(Copyable, Movable):
 
 
 def lex_source(source: String) -> LexOutput:
-    """Indentation-aware Mojo 1.3.0 lexer emitting INDENT/DEDENT and col-0 recovery."""
+    """Indentation-aware Mojo 1.3.0 lexer emitting INDENT/DEDENT and col-0 recovery.
+    """
     var out = LexOutput()
     var bytes = source.as_bytes()
     var end = len(bytes)
@@ -1603,41 +1833,59 @@ def lex_source(source: String) -> LexOutput:
     var indent_stack = List[Int]()
     indent_stack.append(0)
     var saw_style: UInt8 = 0  # 0=none, 1=spaces, 2=tabs
+    var cur_line_indent = 0
+    var open_line_indent = 0
 
     while pos < end:
-        if (
-            not bstack.is_empty()
-            and pos == line_start
-            and is_col0_top_level_decl_starter(bytes, pos, end)
-        ):
-            out.diagnostics.append(
-                SyntaxDiagnostic(
-                    "E-LEX-UNCLOSED-DELIM",
-                    "unclosed delimiter before top-level declaration",
-                    UInt32(pos),
-                    UInt32(pos),
-                    line,
-                    0,
-                )
+        if not bstack.is_empty() and pos == line_start:
+            var recover_here = is_col0_top_level_decl_starter(bytes, pos, end)
+            var recover_msg: StaticString = (
+                "unclosed delimiter before top-level declaration"
             )
-            out.tokens.append(
-                LexToken(
-                    SyntaxKind.ERROR,
-                    UInt32(pos),
-                    UInt32(pos),
-                    line,
-                    0,
-                    FLAG_COL0_RECOVERY | FLAG_UNCLOSED_DELIM | FLAG_HAS_ERROR,
+            if not recover_here and open_line_indent > 0:
+                var q_ind = scan_indent(bytes, pos, end)
+                if (
+                    q_ind[0] < end
+                    and q_ind[1] <= open_line_indent
+                    and _is_indented_method_recovery_starter(
+                        bytes, q_ind[0], end, q_ind[1], open_line_indent
+                    )
+                ):
+                    recover_here = True
+                    recover_msg = "unclosed delimiter before declaration"
+            if recover_here:
+                out.diagnostics.append(
+                    SyntaxDiagnostic(
+                        "E-LEX-UNCLOSED-DELIM",
+                        recover_msg,
+                        UInt32(pos),
+                        UInt32(pos),
+                        line,
+                        0,
+                    )
                 )
-            )
-            bstack.clear()
-            at_logical_start = True
+                out.tokens.append(
+                    LexToken(
+                        SyntaxKind.ERROR,
+                        UInt32(pos),
+                        UInt32(pos),
+                        line,
+                        0,
+                        FLAG_COL0_RECOVERY
+                        | FLAG_UNCLOSED_DELIM
+                        | FLAG_HAS_ERROR,
+                    )
+                )
+                bstack.clear()
+                open_line_indent = 0
+                at_logical_start = True
 
         if at_logical_start and bstack.is_empty():
             var ind = scan_indent(bytes, pos, end)
             var next_pos = ind[0]
             var ind_cols = ind[1]
             var ind_flags = ind[2]
+            cur_line_indent = ind_cols
             if next_pos < end and _is_eol(bytes[next_pos]):
                 var eol_end = _consume_eol(bytes, next_pos, end)
                 pos = eol_end
@@ -1913,6 +2161,8 @@ def lex_source(source: String) -> LexOutput:
             var pk = p[1]
             var fl: UInt16 = 0
             if pk.is_open_delim():
+                if bstack.is_empty():
+                    open_line_indent = cur_line_indent
                 bstack.push(b)
             elif pk.is_close_delim():
                 if not bstack.is_empty():

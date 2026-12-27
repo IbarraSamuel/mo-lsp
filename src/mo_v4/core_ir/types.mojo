@@ -568,12 +568,17 @@ struct CoreTypeStore(Copyable, Movable, Sized):
         return self.intern(r, arg_types, params)
 
     def ref_type(
-        mut self, elem: TypeId, origin: OriginRef, is_mut: Bool = False
+        mut self,
+        elem: TypeId,
+        origin: OriginRef,
+        is_mut: Bool = False,
+        origin_expr: ParamExprId = ParamExprId.INVALID,
     ) -> TypeId:
         var r = CoreTypeRecord()
         r.kind = CoreTypeKind.REF
         r.primary_type = elem.raw
         r.origin = origin
+        r.param_expr = origin_expr.raw
         if is_mut:
             r.flags |= TYPE_FLAG_MUT
         return self.intern(r)

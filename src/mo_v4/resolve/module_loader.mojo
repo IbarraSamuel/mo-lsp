@@ -10,7 +10,7 @@ Layer: `mo_v4.resolve` (depends on `base`, `syntax`, `vfs`, `query_db`,
 from std.collections import List, Optional, Set
 from std.os.path import basename, join
 
-from mo_v4.base import FileId
+from mo_v4.base import CancelToken, FileId
 from mo_v4.syntax import GreenArena, GreenHandle, SyntaxKind
 from mo_v4.vfs import VfsStore
 
@@ -22,7 +22,8 @@ from mo_v4.vfs import VfsStore
 
 @fieldwise_init
 struct ModuleKind(Equatable, TrivialRegisterPassable, Writable):
-    """Module entry kind ordered by upstream import precedence (smaller wins)."""
+    """Module entry kind ordered by upstream import precedence (smaller wins).
+    """
 
     var code: UInt8
 
@@ -102,7 +103,8 @@ struct ModuleSpec(Copyable, Movable):
         )
 
     def init_file_path(self, vfs: VfsStore) -> String:
-        """Return the `__init__.mojo` (or `__init__.🔥`) path inside a source package."""
+        """Return the `__init__.mojo` (or `__init__.🔥`) path inside a source package.
+        """
         var mojo_init = join(self.path, "__init__.mojo")
         if vfs.stat_kind(mojo_init) == UInt8(1):
             return mojo_init^
@@ -113,7 +115,8 @@ struct ModuleSpec(Copyable, Movable):
 
     # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:75-79 (canonicalPath)
     def canonical_path(self, vfs: VfsStore) -> String:
-        """Return canonical realpath for dual-mount detection across symlinks and overlays."""
+        """Return canonical realpath for dual-mount detection across symlinks and overlays.
+        """
         return vfs.normalize_path(self.path)
 
 
@@ -189,7 +192,8 @@ def classify_module_path(
 def collect_search_dirs(
     vfs: VfsStore, include_roots: List[String], working_dir: String
 ) -> List[String]:
-    """Return deduplicated search roots (`-I` roots, then entry `working_dir`)."""
+    """Return deduplicated search roots (`-I` roots, then entry `working_dir`).
+    """
     var out = List[String]()
     var seen = Set[String]()
     for i in range(len(include_roots)):
@@ -216,7 +220,8 @@ def resolve_child_in_dir(
     ignore_prebuilt: Bool = False,
     is_inside_source_package: Bool = False,
 ) -> Optional[ModuleSpec]:
-    """Find the highest-precedence importable child named `module_name` in `include_dir`."""
+    """Find the highest-precedence importable child named `module_name` in `include_dir`.
+    """
     if vfs.stat_kind(include_dir) != UInt8(2):
         return None
     if module_name.byte_length() == 0:
@@ -266,7 +271,8 @@ def strip_outer_backticks(raw: String) -> String:
 
 
 def escape_segment_if_dotted(seg: String) -> String:
-    """Wrap `seg` in backticks when it contains `.` and is not already escaped."""
+    """Wrap `seg` in backticks when it contains `.` and is not already escaped.
+    """
     var bs = seg.as_bytes()
     if (
         len(bs) >= 2
@@ -322,7 +328,8 @@ def collect_namespace_portions(
     components: List[String],
     search_dirs: List[String],
 ) -> List[String]:
-    """Collect deduplicated directory portions matching a namespace component chain."""
+    """Collect deduplicated directory portions matching a namespace component chain.
+    """
     var portions = List[String]()
     var seen = Set[String]()
     for i in range(len(search_dirs)):
@@ -358,7 +365,8 @@ def resolve_module_spec(
     working_dir: String = "",
     disable_prebuilt: Bool = False,
 ) -> Optional[ModuleSpec]:
-    """Resolve a dotted absolute module name to a `ModuleSpec` across `-I` roots."""
+    """Resolve a dotted absolute module name to a `ModuleSpec` across `-I` roots.
+    """
     var parts = _split_dotted(qualified_name)
     if len(parts) == 0:
         return None
@@ -384,9 +392,7 @@ def resolve_module_spec(
                 var ns_comps = List[String]()
                 ns_comps.append(top_name)
                 first_dir = Optional(
-                    ModuleSpec(
-                        cand.name, cand.path, cand.kind, ns_comps^
-                    )
+                    ModuleSpec(cand.name, cand.path, cand.kind, ns_comps^)
                 )
     if not cur_spec:
         cur_spec = first_dir^
@@ -448,7 +454,8 @@ def diagnose_module_lookup(
     working_dir: String = "",
     disable_prebuilt: Bool = False,
 ) -> String:
-    """Return an exact diagnostic for ambiguous namespace imports or descending below a file module."""
+    """Return an exact diagnostic for ambiguous namespace imports or descending below a file module.
+    """
     var parts = _split_dotted(mod_name)
     if len(parts) == 0:
         return String("")
@@ -479,7 +486,10 @@ def diagnose_module_lookup(
             return String(
                 "'",
                 parts[idx - 1],
-                "' is a module, not a package; it has no nested module or package '",
+                (
+                    "' is a module, not a package; it has no nested module or"
+                    " package '"
+                ),
                 seg,
                 "'",
             )
@@ -546,7 +556,8 @@ def list_package_children(
     working_dir: String = "",
     disable_prebuilt: Bool = False,
 ) -> List[ModuleSpec]:
-    """Enumerate direct importable children of a source package or namespace dir."""
+    """Enumerate direct importable children of a source package or namespace dir.
+    """
     var dirs = List[String]()
     if spec.is_namespace():
         var search_dirs = collect_search_dirs(vfs, include_roots, working_dir)
@@ -603,51 +614,160 @@ def list_package_children(
     return specs^
 
 
-def _sort_strings_det(mut items: List[String]):
-    var n = len(items)
-    for i in range(1, n):
-        var key = items[i]
-        var j = i - 1
-        while j >= 0 and items[j] > key:
-            items[j + 1] = items[j]
-            j -= 1
-        items[j + 1] = key
+def _is_excluded_workspace_dir(name: String, skip_third_party: Bool) -> Bool:
+    """Return True for VCS/build/cache directories skipped during workspace discovery.
+    """
+    if name.byte_length() == 0:
+        return True
+    if name.as_bytes()[0] == UInt8(ord(".")):
+        return True
+    if (
+        name == "build"
+        or name == "target"
+        or name == "dist"
+        or name == "node_modules"
+        or name == "__pycache__"
+        or name == "CMakeFiles"
+        or name == "bazel-bin"
+        or name == "bazel-out"
+        or name == "bazel-testlogs"
+    ):
+        return True
+    if skip_third_party and (name == "third_party" or name == "vendor"):
+        return True
+    return False
+
+
+def _split_path_segments(path: String) -> List[String]:
+    """Split a normalized POSIX path on `/` omitting empty segments."""
+    var segs = List[String]()
+    var bs = path.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        while i < n and bs[i] == UInt8(ord("/")):
+            i += 1
+        var s = i
+        while i < n and bs[i] != UInt8(ord("/")):
+            i += 1
+        if i > s:
+            segs.append(String(path[byte = s : i]))
+    return segs^
+
+
+def _has_excluded_path_segment(
+    norm_path: String, root_norm: String, skip_third_party: Bool
+) -> Bool:
+    """Return True if any segment of `norm_path` below its common prefix with `root_norm` is excluded."""
+    var p_segs = _split_path_segments(norm_path)
+    if len(p_segs) == 0:
+        return True
+    var r_segs = _split_path_segments(root_norm)
+    var common = 0
+    var min_len = len(p_segs) if len(p_segs) < len(r_segs) else len(r_segs)
+    while common < min_len and p_segs[common] == r_segs[common]:
+        common += 1
+    for i in range(common, len(p_segs)):
+        if _is_excluded_workspace_dir(p_segs[i], skip_third_party):
+            return True
+    return False
 
 
 def _walk_mojo_files(
-    vfs: VfsStore, dir_path: String, mut out: List[String], depth: Int
+    vfs: VfsStore,
+    root_dir: String,
+    mut out: List[String],
+    max_files: Int = 0,
+    skip_third_party: Bool = False,
+    cancel: CancelToken = CancelToken.none(),
 ):
-    if depth > 64:
-        return
-    var entries: List[String]
-    try:
-        entries = vfs.list_dir(dir_path)
-    except:
-        return
-    for i in range(len(entries)):
-        var name = entries[i]
-        if name.byte_length() == 0:
+    """Iteratively discover Mojo source files with symlink-cycle and exclusion guards.
+    """
+    var worklist = List[String]()
+    var visited_dirs = Set[String]()
+    var visited_files = Set[String]()
+    var root_norm = vfs.normalize_path(root_dir)
+    visited_dirs.add(root_norm)
+    worklist.append(root_norm)
+
+    while len(worklist) > 0:
+        if cancel.is_cancelled():
+            return
+        if max_files > 0 and len(out) >= max_files:
+            return
+        var dir_path = worklist.pop()
+        var entries: List[String]
+        try:
+            entries = vfs.list_dir(dir_path)
+        except:
             continue
-        if name.as_bytes()[0] == UInt8(ord(".")):
-            continue
-        var full = join(dir_path, name)
-        if vfs.is_dir(full):
-            _walk_mojo_files(vfs, full, out, depth + 1)
-        elif _is_mojo_source_ext(name):
-            out.append(vfs.normalize_path(full))
+        sort(entries)
+        var subdirs = List[String]()
+        for i in range(len(entries)):
+            if cancel.is_cancelled():
+                return
+            if max_files > 0 and len(out) >= max_files:
+                return
+            var name = entries[i]
+            if name.byte_length() == 0:
+                continue
+            if name.as_bytes()[0] == UInt8(ord(".")):
+                continue
+            var full = join(dir_path, name)
+            if vfs.is_dir(full):
+                if _is_excluded_workspace_dir(name, skip_third_party):
+                    continue
+                var norm_dir = vfs.normalize_path(full)
+                if _is_excluded_workspace_dir(
+                    basename(norm_dir), skip_third_party
+                ):
+                    continue
+                if _has_excluded_path_segment(
+                    norm_dir, root_norm, skip_third_party
+                ):
+                    continue
+                if norm_dir in visited_dirs:
+                    continue
+                visited_dirs.add(norm_dir)
+                subdirs.append(norm_dir^)
+            elif _is_mojo_source_ext(name):
+                if not vfs.exists(full):
+                    continue
+                var norm_file = vfs.normalize_path(full)
+                if _has_excluded_path_segment(
+                    norm_file, root_norm, skip_third_party
+                ):
+                    continue
+                if norm_file in visited_files:
+                    continue
+                visited_files.add(norm_file)
+                out.append(norm_file^)
+        var j = len(subdirs)
+        while j > 0:
+            j -= 1
+            worklist.append(subdirs[j].copy())
 
 
-def list_module_files_impl(vfs: VfsStore, path_or_dir: String) -> List[String]:
-    """Deterministically discover and sort `.mojo`/`.🔥` files under `path_or_dir`."""
+def list_module_files_impl(
+    vfs: VfsStore,
+    path_or_dir: String,
+    max_files: Int = 0,
+    skip_third_party: Bool = False,
+    cancel: CancelToken = CancelToken.none(),
+) -> List[String]:
+    """Deterministically discover and sort `.mojo`/`.🔥` files under `path_or_dir`.
+    """
     var out = List[String]()
     if path_or_dir.byte_length() == 0:
+        return out^
+    if cancel.is_cancelled():
         return out^
     var norm = vfs.normalize_path(path_or_dir)
     if not vfs.exists(norm):
         return out^
     if vfs.is_dir(norm):
-        _walk_mojo_files(vfs, norm, out, 0)
-        _sort_strings_det(out)
+        _walk_mojo_files(vfs, norm, out, max_files, skip_third_party, cancel)
+        sort(out)
         return out^
     if _is_mojo_source_ext(basename(norm)):
         out.append(norm^)
@@ -660,7 +780,8 @@ def list_module_files_impl(vfs: VfsStore, path_or_dir: String) -> List[String]:
 
 
 struct ImportPath(Copyable, Movable):
-    """Structured absolute or relative Mojo import path (`relative_level`, `components`)."""
+    """Structured absolute or relative Mojo import path (`relative_level`, `components`).
+    """
 
     var relative_level: Int
     var components: List[String]
@@ -704,7 +825,8 @@ def resolve_relative_module_name(
     current_is_package: Bool,
     import_path: ImportPath,
 ) raises -> String:
-    """Resolve `import_path` relative to `current_module` to an absolute dotted name."""
+    """Resolve `import_path` relative to `current_module` to an absolute dotted name.
+    """
     if import_path.relative_level <= 0:
         return _join_dotted(import_path.components, len(import_path.components))
 
@@ -757,7 +879,8 @@ struct ParsedImportItem(Copyable, Movable):
 
 
 struct ParsedImport(Copyable, Movable):
-    """Structured import statement parsed strictly from top-level `IMPORT_STMT` headers."""
+    """Structured import statement parsed strictly from top-level `IMPORT_STMT` headers.
+    """
 
     var module_path: ImportPath
     var is_from: Bool
@@ -926,7 +1049,8 @@ def _parse_single_import_header(
 def parse_imports_from_cst(
     arena: GreenArena, root: GreenHandle
 ) -> List[ParsedImport]:
-    """Extract all top-level `IMPORT_STMT` declarations from a module CST root."""
+    """Extract all top-level `IMPORT_STMT` declarations from a module CST root.
+    """
     var out = List[ParsedImport]()
     if not root.is_node():
         return out^
@@ -949,7 +1073,8 @@ def parse_imports_from_cst(
 
 
 def is_base_image_module_sentinel(file_id: FileId) -> Bool:
-    """Return True if `file_id` lies in the synthetic base-image FileId range."""
+    """Return True if `file_id` lies in the synthetic base-image FileId range.
+    """
     return (file_id.raw & UInt32(0x8000_0000)) != UInt32(0)
 
 
