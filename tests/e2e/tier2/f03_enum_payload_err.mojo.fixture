@@ -1,6 +1,0 @@
-__enum BadEnum(Equatable, ImplicitlyCopyable):
-    case A(Int)
-
-
-def main():
-    pass

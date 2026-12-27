@@ -1,6 +1,8 @@
 # 04 — Parameters, Generics, `where` Constraint Solving & Variadics
 
-This document specifies **Phases 2 & 3 (De Bruijn Parameterization, Passing Kinds, `_`/`...` Auto-Parameterization, `ParamInf`/`ParamMatcher`, `PropositionFold` / `where` Solving, and `TypeList` / `ParameterList` / `VariadicPack` / `VariadicList`)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_check/ir/transform.mojo`, `src/mo_check/eval/{stage1_fold,assumptions,propositions,variadics,sig_finalize}.mojo`, and `src/mo_check/sema/{param_inf,param_matcher,param_helpers}.mojo` (with Phase 2b `SignatureFinalizer` settling `MetaType`/`type_projection`/dependent-default expressions into immutable `DeclSignature`s before Phase 3). All IR IDs and `TriBool` conform to [`01-architecture-and-ir.md`](01-architecture-and-ir.md).
+> **v4 Package Mapping Note:** In `mo-lsp` v4 (legacy `src/mo_check/` removed), De Bruijn parameter expressions & substitution live in **`src/mo_v4/core_ir/param_expr.mojo`** and **`src/mo_v4/interp/symbolic.mojo`**; signature models & `where` parsing live in **`src/mo_v4/sig/`** (`model.mojo`, `builder.mojo`, `where_parse.mojo`, `printer.mojo`); parameter inference, matching, and persistent inference state live in **`src/mo_v4/sema_infer/`** (`param_inf.mojo`, `param_matcher.mojo`, `state.mojo` — structs `InferenceState`, `ParamBinding`, `MetaVar`, `DeferredObligation`, `MatchOutcome` (`state.mojo:599`), `VerifiedParamBindings` (`state.mojo:1108`), and `InferCallResult` (`param_inf.mojo:132`), mirroring upstream Modular C++ `ParamInf.cpp` / `ParamMatcher.cpp`); and `where` constraint solving/deferral live in **`src/mo_v4/sema_traits/`** (`constraints.mojo`, `constraint_checks.mojo`, `deferral.mojo`) and **`src/mo_v4/sema_expr/where_checks.mojo`**.
+
+This document specifies **Phases 2 & 3 (De Bruijn Parameterization, Passing Kinds, `_`/`...` Auto-Parameterization, `param_inf.mojo`/`param_matcher.mojo` (upstream Modular C++ `ParamInf.cpp` / `ParamMatcher.cpp` semantics), `PropositionFold` / `where` Solving, and `TypeList` / `ParameterList` / `VariadicPack` / `VariadicList`)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete v4 implementations live in `src/mo_v4/core_ir/param_expr.mojo`, `src/mo_v4/sig/`, `src/mo_v4/interp/symbolic.mojo`, `src/mo_v4/sema_infer/{param_inf,param_matcher,state}.mojo`, `src/mo_v4/sema_traits/{constraints,constraint_checks,deferral}.mojo`, and `src/mo_v4/sema_expr/where_checks.mojo`. All IR IDs and `TriBool` conform to [`01-architecture-and-ir.md`](01-architecture-and-ir.md).
 
 ---
 
@@ -11,7 +13,7 @@ This document specifies **Phases 2 & 3 (De Bruijn Parameterization, Passing Kind
 2. **`DCRTODS` Invariant (`ParamDeclRef`)**: `param_decl_ref(DeclId, TypeId)` / `param_decl_type(DeclId)` reference op-declared parameters **strictly within their own declaration body** and never cross a nested generator boundary (canonicalized to `ParamIndexRef(depth, index)` on capture).
 3. **`STCHDDDOS` Invariant (`ParamIndexRef`)**: `depth == 0` references the innermost enclosing `ParameterScope`; `depth == k` references the `k`-th outer scope.
 4. **`QuoteNode` (`#kgen.quote`)**: Implements `ParameterScopeAttrInterface`: `IndexParameterReplacer` increments `target_depth + 1` on descent so inner `depth == 0` indices stay frozen while outer `depth >= 1` (`Self.T`) indices substitute.
-5. **Iterative `O(|V|)` DAG Substitution** (`src/mo_check/ir/transform.mojo` + `src/mo_check/eval/stage1_fold.mojo`): Uses a single exhaustive heap post-order worklist (`IrRewriteHook`) across both `TypeArena` and `ParamExprStore`, re-interning `SliceSpan` buckets without unbounded recursion or RO/MUT duplication (`01` §1.2). *(P0 fix: origin De Bruijn underflow must emit `debruijn-depth-underflow` rather than widening to `any_origin`.)*
+5. **Iterative `O(|V|)` DAG Substitution** (`src/mo_v4/core_ir/param_expr.mojo` + `src/mo_v4/interp/symbolic.mojo`): Uses a single exhaustive heap post-order worklist (`IrRewriteHook`) across both `TypeArena` and `ParamExprStore`, re-interning `SliceSpan` buckets without unbounded recursion or RO/MUT duplication (historical pre-v4 `01` §1.2). *(P0 fix: origin De Bruijn underflow must emit `debruijn-depth-underflow` rather than widening to `any_origin`.)*
 
 ### 1.2 Left-to-Right Dependent Scoping, `Self.<param>` & Partial Member Aliases
 1. **Left-to-Right Dependent Scoping**: Each `[p_0: T_0, p_1: T_1, ...]` binds immediately so later parameter types, defaults, runtime args, and return types may depend on `p_0 .. p_{k-1}`. Forward references emit `[undeclared-param]`.
@@ -24,7 +26,7 @@ This document specifies **Phases 2 & 3 (De Bruijn Parameterization, Passing Kind
 
 ## 2. Passing Kinds, Holes & Auto-Parameterization
 
-### 2.1 Passing Kinds & Single-`*` Rule (`src/mo_check/sema/param_inf.mojo`)
+### 2.1 Passing Kinds & Single-`*` Rule (`src/mo_v4/sema_infer/param_inf.mojo`)
 
 | Order | Marker | `ParamPassingMode` | Parameter List `[...]` | Runtime Arg List `(...)` |
 |---|---|---|---|---|
@@ -47,20 +49,20 @@ This document specifies **Phases 2 & 3 (De Bruijn Parameterization, Passing Kind
 
 ---
 
-## 3. `ParamInf`, `ParamMatcher`, and `PropositionFold` (`where` Solver)
+## 3. `param_inf.mojo`, `param_matcher.mojo` (Upstream `ParamInf`/`ParamMatcher`), and `PropositionFold` (`where` Solver)
 
-### 3.1 `ParamInf` 6-Stage Algorithm (`MOCO-3300` Fix)
-Implemented in `src/mo_check/sema/param_inf.mojo`: runs a fixpoint loop resolving explicit `[...]` bindings and runtime-inferred (`inferFromRVType`) bindings **before** evaluating parameter defaults left-to-right (preventing stale default binding when a later keyword param determines an earlier defaulted param like `store2[val=SIMD[.float32, 4](1.0)]()`).
+### 3.1 `param_inf.mojo` 6-Stage Algorithm (Upstream `ParamInf.cpp`, `MOCO-3300` Fix)
+Implemented in `src/mo_v4/sema_infer/param_inf.mojo`: runs a fixpoint loop resolving explicit `[...]` bindings and runtime-inferred (`inferFromRVType`) bindings **before** evaluating parameter defaults left-to-right (preventing stale default binding when a later keyword param determines an earlier defaulted param like `store2[val=SIMD[.float32, 4](1.0)]()`).
 
-### 3.2 `ParamMatcher` (`src/mo_check/sema/param_matcher.mojo`)
+### 3.2 `param_matcher.mojo` (Upstream `ParamMatcher.cpp`, `src/mo_v4/sema_infer/param_matcher.mojo`)
 - **`pre_align_param`**: strips non-dependent alias sugar via `TypeNode.canonical_id`.
-- **Rigid symbolics**: `ParamIndexType`/`ParamDeclType` unify only with identical refs, `WhereAssumptionSet` equalities (`MOCO-4355`), or active `ParamInf` slots. `ErrorType(d)` returns `poisoned(d)` (**Rule E3**).
+- **Rigid symbolics**: `ParamIndexType`/`ParamDeclType` unify only with identical refs, `WhereAssumptionSet` equalities (`MOCO-4355`), or active `InferenceState`/`ParamBinding` slots (upstream `ParamInf.cpp`). `ErrorType(d)` returns `poisoned(d)` (**Rule E3**).
 - **Trait upcasts / downcasts**: consults `TraitSolver` under `WhereAssumptionSet` (`MOCO-4308` unioned bounds); strips `Downcast(inner, trait)` when matching.
 - **`TraitAlias` classification**: inspects the canonical evaluated `TypeId` (`trait_type` / `trait_intersection` / `type_type`), never syntactic `DeclKind`, so `*Ts: MyTraitAlias` classifies as `variadic_types` (`TypeList`).
 - **`SingletonOriginNormalizer` & `ref[...]`**: normalizes `Origin` singleton structs (`origin == origin_of(origin)`) and solves `mut`/`origin` slots from `RefType`/`RefPackType` via zero-mutation `OriginArena.covers_readonly` + `POC::And` mutability subtyping.
 
-### 3.3 `PropositionFold` & `WhereAssumptionSet` (`src/mo_check/eval/{assumptions,propositions}.mojo`)
-One unified Layer-2 engine (`01` §1.2) evaluates every `where` proposition to `TriBool` (`yes` = discharged, `no` = violated error + `else "..."` note, `unknown` = deferred if `DeferredTypingContext` active else `"lacking evidence"`):
+### 3.3 `PropositionFold` & `WhereAssumptionSet` (`src/mo_v4/core_ir/param_expr.mojo`, `src/mo_v4/sema_traits/{constraints,constraint_checks}.mojo`, `src/mo_v4/sema_expr/where_checks.mojo`)
+One unified Layer-2 engine (historical pre-v4 `01` §1.2) evaluates every `where` proposition to `TriBool` (`yes` = discharged, `no` = violated error + `else "..."` note, `unknown` = deferred if `DeferredTypingContext` active else `"lacking evidence"`):
 1. **`MOCO-4308`**: `effective_trait_bound(T) = closure_ancestors(declared_bound(T) ∪ WhereAssumptionSet.trait_bounds[T])`.
 2. **Arithmetic `%`, `//`, `ceildiv` & `IntConstraintFact`**: lowers integer `%`, `//`, `ceildiv` to `ParamOpCode`s, folds concrete & algebraic divisibility (`(2 * k) % 2 == 0`), and maintains interval + modular facts (`N > 0 and N != 1` proves `N > 1`; `n % k == 0` proves `n % d == 0` for `d | k`). Non-builtin user functions with symbolic args stay `TriBool.unknown`; concrete args evaluate in Phase 4.
 3. **`MOCO-4355`**: Union-find `ParamIdentical` equivalence classes (`where T == Int`) refine unification, implicit conversion, and member lookup.
@@ -69,7 +71,7 @@ One unified Layer-2 engine (`01` §1.2) evaluates every `where` proposition to `
 
 ---
 
-## 4. `TypeList`, `ParameterList`, `VariadicPack`, and `VariadicList` (`src/mo_check/eval/variadics.mojo`)
+## 4. `TypeList`, `ParameterList`, `VariadicPack`, and `VariadicList` (`src/mo_v4/interp/symbolic.mojo`, `src/mo_v4/sema_infer/param_matcher.mojo`)
 
 ### 4.1 `TypeList` & `ParameterList` Combinators
 Both lower to `TypeKind.param_list_type(elem_tid)` inhabited by `PValue.param_list_val(elem_tid, SliceSpan)`. Tracks `_B1PartAtom.used_bind` provenance across pre-resolved children and composite descent. Per Mojo `1.3.0` naming conventions, `TypeList`/`ParameterList` generators use `PascalCase` (`Of`, `Tabulate`, `Splat`, etc.) and `ParameterList.length` replaces `.size` (legacy `.of` / `.tabulate` / `.splat` remain accepted as deprecated aliases).

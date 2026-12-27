@@ -1,6 +1,0 @@
-comptime A: Int = B
-comptime B: Int = A
-
-
-def main():
-    _ = A

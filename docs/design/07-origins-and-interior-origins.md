@@ -1,14 +1,16 @@
 # 07 — Origins, `__accesses`, Interior Origins, Subtree Views & Exclusivity
 
-This document specifies **Phase 5 (Origin Algebra, `__accesses(...)` Access Refinement, Call-Site Exclusivity, and Flow-Sensitive Interior Origin Tracking)** plus Phase 3/4 origin subtyping rules for `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_check/ir/origins.mojo` and `src/mo_check/lifetimes/{place_resolver,access_contract,access_check,exclusivity,interior,origin_utils}.mojo`. Canonical IR definitions live in [`01-architecture-and-ir.md`](01-architecture-and-ir.md) §5.
+> **v4 Package Mapping Note:** In `mo-lsp` v4 (legacy `src/mo_check/` removed), the two-tier origin representation (`OriginRef`/`OriginTable`) lives in **`src/mo_v4/core_ir/origins.mojo`**; expression-level origin emission/checks live in **`src/mo_v4/sema_expr/{origin_emit,origin_checks}.mojo`**; and flow-sensitive `__accesses(...)`, exclusivity, interior-origin tracking, and lifetime verification live in **`src/mo_v4/lifetimes/`** (`origins.mojo`, `access_contract.mojo`, `exclusivity.mojo`, `interior.mojo`, `check_lifetimes.mojo`, `pipeline.mojo`). Unmarked short module paths in the body prose (e.g., `lifetimes/...`, `sema/...`, `ir/...`, `eval/...`, `loader/...`) refer to the historical v3 layout superseded by the v4 modules listed above.
+
+This document specifies **Phase 5 (Origin Algebra, `__accesses(...)` Access Refinement, Call-Site Exclusivity, and Flow-Sensitive Interior Origin Tracking)** plus Phase 3/4 origin subtyping rules for `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete v4 implementations live in `src/mo_v4/core_ir/origins.mojo`, `src/mo_v4/sema_expr/{origin_checks,origin_emit}.mojo`, and `src/mo_v4/lifetimes/{origins,access_contract,exclusivity,interior,check_lifetimes,pipeline}.mojo`. Canonical IR definitions live in [`01-architecture-and-ir.md`](01-architecture-and-ir.md) (historical pre-v4 §5; v4: `src/mo_v4/core_ir/origins.mojo`).
 
 ---
 
 ## 1. Phase 5 Boundary, Builtin Origins & Canonical `OriginArena`
 
-1. **Strictly Post-Pruning & Pre-Erasure (`01` §8.1)**: Runs after Phases 2–4 finalize types and prune concrete dead `comptime if`/`match` arms, while unpruned parametric `comptime if` arms remain under their `WhereAssumptionSet` refinements and all `OriginId`s remain intact.
+1. **Strictly Post-Pruning & Pre-Erasure (historical pre-v4 `01` §8.1)**: Runs after Phases 2–4 finalize types and prune concrete dead `comptime if`/`match` arms, while unpruned parametric `comptime if` arms remain under their `WhereAssumptionSet` refinements and all `OriginId`s remain intact.
 2. **Builtin Origin Types (`std.origin`)**: Resolved strictly from `std.origin` inside `std.mojoc` — never hardcoded in `std.memory`. Mojo `1.3.0` provides `Origin`, `MutOrigin`, `ImmOrigin`, `UnsafeUntrackedOrigin` / `ImmUnsafeUntrackedOrigin` / `MutUnsafeUntrackedOrigin` (preferred aliases for `*UntrackedOrigin`), `UnsafeAnyOrigin` / `ImmAnyOrigin` / `MutAnyOrigin` (deprecating `ImmutAnyOrigin`), `ImmStaticOrigin`, and `OriginSet`.
-3. **5-Layer Canonical Algebra (`01` §5, `src/mo_check/ir/origins.mojo`)**:
+3. **5-Layer Canonical Algebra (historical pre-v4 `01` §5; v4: `src/mo_v4/core_ir/origins.mojo`)**:
    - Layer 1 `OriginUnion` -> Layer 2 `OriginMutCast` -> Layer 3 `OriginSubtree` -> Layer 4 `OriginField` / **`OriginNode.origin_element`** (`#lit.origin.element<base, index>`, `DIALECT_LIT` tag 31, `Origin._get_element[index]`, `intern_element`, `LITAttrs.cpp:376-400` element absorption `{x, x[0]} -> x` and `{x, x[0].y} -> x` preserving `{x[0], x[1]}` & `{x, x.y}`) / `InteriorOrigin` -> Layer 5 leaves (including **`OriginNode.witness_origin`**, forward-compat `exclusivity-trait-abstraction.md` seam behind `--strict-generic-exclusivity`).
    - **Subtree Absorption (`LITAttrs.cpp:303-338`)**: Strips `origin_mut_cast` before extracting `subtree_bases`: `{x~, x.y.z} -> x~`, `{x~, x.y~} -> x~`, `{x.y~, x.y.z~} -> x.y~`, `{x.y~, x} -> {x, x.y~}`, `{imm x.y, mut x~} -> imm x~`.
    - **`OriginSet` & `OriginSetUnion`**: Preserves per-element `(OriginMutability, OriginId)` for closure captures (`FnMetadata.capture_origins`); collapses via `intern_origin_set_union` when converted to `Origin`.
@@ -18,7 +20,7 @@ This document specifies **Phase 5 (Origin Algebra, `__accesses(...)` Access Refi
 
 ## 2. Subtyping, Predicates & Unsafe Conversions
 
-1. **Orthogonal Mutability & Coverage (`01` §5)**:
+1. **Orthogonal Mutability & Coverage (historical pre-v4 `01` §5)**:
    - **Mutability**: `from_mut -> to_mut` holds iff `POC::And(to_mut, from_mut) == to_mut` (`mut -> imm`, `mut -> param(m)`, `param(m) -> imm` pass; `imm -> mut` fails).
    - **Inclusion (`OriginArena.covers_readonly(self, wider, narrower)`)**: Pure zero-mutation structural subsumption stripping mutability across all 5 layers and all 14 `OriginNode` variants (`{a, b}` covers `{a}`, `a~` covers `a.x`/`a["tag"]`, `a` covers `a[0]`/`a[0].y`, `AnyOrigin` covers all, `{a}` covers `{}`).
    - **`StructType` pairwise widening**: Same `DeclId` structs zero-cost convert iff each parameter pair is equal or widens via valid mutability + `covers_readonly` (recursing through `Origin` singletons). 1-hop `@implicit` mutability-drop constructors do not chain with unrelated `AnyOrigin` widening.
@@ -49,7 +51,7 @@ Compiler-checked per-root origin access contracts stored on `FnMetadata` as alph
   3. **Shared Engine (`lifetimes/place_resolver.mojo` + `lifetimes/access_contract.mojo`)**: `compute_effective_accesses`, `build_call_arg_places`, and `IncomingAccessGroupId` drive all 4 enforcement points: (a) call-site exclusivity (`lifetimes/exclusivity.mojo`), (b) function subtyping & witness matching (`are_fn_access_contracts_compatible`, `05` §4), (c) callee-body checking (`lifetimes/access_check.mojo` wired in `lifetimes/pipeline.mojo` — emitting `E-ACCESS-CONTRACT-VIOLATION` + note to `access_clause_spans` while permitting reference propagation `Pointer(to=x)`/`Span(self)`/`-> ref[...]`/`self._len` under `none Self.origin` and skipping `@__unsafe_nested_origins_read_*`), and (d) per-path interior invalidation (`lifetimes/interior.mojo`, invalidating strictly `ea.perm == AccessPerm.mut`).
   4. **Forward-compat trait-abstraction seams (`--strict-generic-exclusivity`)**: Layer 5 `OriginNode.witness_origin`, `EmbeddedOriginSet` & `witness_origins_may_overlap` (`lifetimes/origin_utils.mojo`), per-param `IncomingAccessGroupId`, and associated `Origin` conformance coverage checks (`sema/traits.mojo`) implement the `exclusivity-trait-abstraction.md` seams (`E-EXCLUSIVITY-GENERIC-ALIAS`) opt-in behind `--strict-generic-exclusivity`.
 
-### 3.2 Call-Site `ExclusivityChecker` (`src/mo_check/lifetimes/exclusivity.mojo`)
+### 3.2 Call-Site `ExclusivityChecker` (`src/mo_v4/lifetimes/exclusivity.mojo`)
 1. **`ImmReg` vs. `ImmMem` Participation**: `ImmReg` args (`Int`) auto-dereference before the call and carry no `!lit.ref` origin (`f(mut list_int, list_int[0])` succeeds); `ImmMem` args (`String`), `ref` args, and structs with embedded origins (`Span`, `Pointer`, `MatrixView`) participate in exclusivity (`f(mut list_str, list_str[0])` fails).
 2. **Parametric `ref` Default (`514f99ac31`)**: Parametric-mutability `ref[o]` arguments default to **read-only (`imm`)** for their referent at call sites (preventing false interior invalidation), while **embedded mutable / parametric origins remain mutable** unless refined by `__accesses(...)` or `ReadOnly`/`ReadNone`.
 3. **Upward Tree Walk, Closure Captures & Element Disjointness (`UncheckedCallEmission.cpp:1623-1687`)**:
@@ -60,7 +62,7 @@ Compiler-checked per-root origin access contracts stored on `FnMetadata` as alph
 
 ---
 
-## 4. Flow-Sensitive `InteriorOriginTracker`, Subtrees & Origin Propagation (`src/mo_check/lifetimes/interior.mojo`)
+## 4. Flow-Sensitive `InteriorOriginTracker`, Subtrees & Origin Propagation (`src/mo_v4/lifetimes/interior.mojo`)
 
 1. **Pre-Scan & Inverted Invalidation Map**:
    - Synthesizes `base["<magic>"]` for each `OriginSubtree(base)` so subtree borrows share the interior lattice.

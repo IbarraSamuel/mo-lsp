@@ -1,8 +1,0 @@
-def f[*Ts: Copyable](t: Tuple[*Ts]):
-    var a, b = t
-    _ = a
-    _ = b
-
-
-def main():
-    f((1, 2))

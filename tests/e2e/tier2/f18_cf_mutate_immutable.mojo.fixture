@@ -1,6 +1,0 @@
-def bad_mut(x: Int):
-    x = 2
-
-
-def main():
-    bad_mut(1)

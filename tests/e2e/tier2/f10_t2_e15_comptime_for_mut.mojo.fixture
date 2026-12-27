@@ -1,3 +1,0 @@
-def main():
-    comptime for i in range(4):
-        i = 5

@@ -18,3 +18,7 @@ bin/
 .agents/
 .DS_Store
 *.swp
+
+# v4 caches & mmap base images
+.cache/
+*.moimg

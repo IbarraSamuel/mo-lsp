@@ -1,5 +1,0 @@
-from .helper import f
-
-
-def main():
-    pass

@@ -1,9 +1,0 @@
-def spin() -> Int:
-    while True:
-        pass
-    return 0
-
-
-def main():
-    comptime X = spin()
-    _ = X

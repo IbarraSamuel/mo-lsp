@@ -1,5 +1,0 @@
-from ns.sub import VAL
-
-
-def main():
-    _ = VAL

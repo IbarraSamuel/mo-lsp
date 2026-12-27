@@ -1,0 +1,501 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, v4]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  MO_V4_TARGET_CPU: "x86-64-v2"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          cache: true
+
+      - name: Verify pixi.toml pins Mojo 1.3.0
+        run: |
+          set -euo pipefail
+          pixi run python3 - <<'PY'
+          import tomllib
+
+          with open("pixi.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          mojo_pin = data.get("dependencies", {}).get("mojo")
+          assert mojo_pin == "==1.3.0", f"expected mojo == '==1.3.0', got {mojo_pin!r}"
+          print(f"pixi.toml verified: mojo = {mojo_pin!r}")
+          PY
+
+      - name: Run architectural invariant linter (self-contained)
+        run: |
+          set -euo pipefail
+          pixi run python3 tests/v4/invariants/lint_v4.py --strict-warnings --skip-codegen
+
+  build-and-selfhost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          cache: true
+
+      - name: Resolve perno submodule SHA
+        id: perno
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD:third_party/perno)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: unexpected perno commit SHA: ${sha}" >&2
+            exit 1
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "perno commit: ${sha}"
+
+      - name: Configure temp directory environment
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:-}"
+          case "${RUNNER_TEMP}" in *$'\n'*|*$'\r'*) echo "Invalid newline in RUNNER_TEMP" >&2; exit 1 ;; esac
+          printf 'MO_V4_CACHE_DIR=%s/mo_v4_cache\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Restore layer build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MO_V4_CACHE_DIR }}
+          key: mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-${{ hashFiles('src/mo_v4/**', 'cmd/**', 'tools/v4_build.py', 'tools/v4_layer_cache.py') }}
+          restore-keys: |
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
+
+      - name: Build mo-check (release -O3 --Werror)
+        run: |
+          set -euo pipefail
+          pixi run python3 tools/v4_build.py --release
+
+      - name: Build mo-lsp (release -O3 --Werror)
+        run: |
+          set -euo pipefail
+          pixi run python3 tools/v4_build.py --lsp --release
+
+      - name: Verify release binaries and optimization stamps
+        run: |
+          set -euo pipefail
+          test -f bin/mo-check
+          test -s bin/mo-check
+          test -x bin/mo-check
+          test -f bin/mo-lsp
+          test -s bin/mo-lsp
+          test -x bin/mo-lsp
+          test -f bin/.mo-check.opt
+          test -f bin/.mo-lsp.opt
+          pixi run python3 - <<'PY'
+          import pathlib
+          for p in ("bin/.mo-check.opt", "bin/.mo-lsp.opt"):
+              raw = pathlib.Path(p).read_bytes()
+              assert raw in (b"-O3\n", b"-O3"), f"unexpected {p}: {raw!r}"
+              print(f"{p}: {raw!r}")
+          PY
+
+      - name: Self-host mo-check on src/mo_v4
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${RUNNER_TEMP}/ci_reports"
+          OUT="${REPORT_DIR}/selfhost.json"
+          mkdir -p "$REPORT_DIR"
+          rm -f -- "$OUT"
+          pixi run ./bin/mo-check -Werror -I src -I third_party/perno --output-format json src/mo_v4 > "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          summary = payload.get("summary")
+          assert isinstance(summary, dict), "missing summary object in self-host JSON"
+          errors = summary.get("errors")
+          warnings = summary.get("warnings")
+          assert is_strict_int(errors) and is_strict_int(warnings), (
+              f"expected strict int errors/warnings, got errors={errors!r} warnings={warnings!r}"
+          )
+          print(f"self-host summary: errors={errors} warnings={warnings}")
+          if errors != 0 or warnings != 0:
+              sys.exit(1)
+          PY
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: mo-v4-binaries
+          path: |
+            bin/mo-check
+            bin/.mo-check.opt
+            bin/mo-lsp
+            bin/.mo-lsp.opt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          cache: true
+
+      - name: Resolve perno submodule SHA
+        id: perno
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD:third_party/perno)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: unexpected perno commit SHA: ${sha}" >&2
+            exit 1
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "perno commit: ${sha}"
+
+      - name: Configure temp directory environment
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:-}"
+          case "${RUNNER_TEMP}" in *$'\n'*|*$'\r'*) echo "Invalid newline in RUNNER_TEMP" >&2; exit 1 ;; esac
+          printf 'MO_V4_CACHE_DIR=%s/mo_v4_cache\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Restore shard layer and unit test cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MO_V4_CACHE_DIR }}
+          key: mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-unit-s${{ matrix.shard }}of8-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-code-${{ hashFiles('src/mo_v4/**', 'tests/v4/unit/**', 'tools/v4_test.py', 'tools/v4_layer_cache.py') }}
+          restore-keys: |
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-unit-s${{ matrix.shard }}of8-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-code-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
+
+      - name: Run unit test shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          pixi run python3 tools/v4_test.py --shard "${SHARD}/8" --build-jobs 2
+
+  lsp-golden-and-fuzz:
+    needs: [build-and-selfhost]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 25
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          cache: true
+
+      - name: Resolve perno submodule SHA
+        id: perno
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD:third_party/perno)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: unexpected perno commit SHA: ${sha}" >&2
+            exit 1
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "perno commit: ${sha}"
+
+      - name: Configure temp directory environment
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:-}"
+          case "${RUNNER_TEMP}" in *$'\n'*|*$'\r'*) echo "Invalid newline in RUNNER_TEMP" >&2; exit 1 ;; esac
+          printf 'MO_V4_CACHE_DIR=%s/mo_v4_cache\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Restore layer and golden test cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MO_V4_CACHE_DIR }}
+          key: mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-golden-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-code-${{ hashFiles('src/mo_v4/**', 'tests/v4/unit/**', 'tools/v4_test.py', 'tools/v4_layer_cache.py') }}
+          restore-keys: |
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-golden-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-code-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-unit-s6of8-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-code-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: mo-v4-binaries
+          path: bin
+
+      - name: Verify downloaded release binaries
+        run: |
+          set -euo pipefail
+          test -f bin/mo-check
+          test -f bin/mo-lsp
+          test -f bin/.mo-check.opt
+          test -f bin/.mo-lsp.opt
+          chmod +x bin/mo-check bin/mo-lsp
+          test -f bin/mo-check
+          test -s bin/mo-check
+          test -x bin/mo-check
+          test -f bin/mo-lsp
+          test -s bin/mo-lsp
+          test -x bin/mo-lsp
+          pixi run python3 - <<'PY'
+          import pathlib
+          for p in ("bin/.mo-check.opt", "bin/.mo-lsp.opt"):
+              raw = pathlib.Path(p).read_bytes()
+              assert raw in (b"-O3\n", b"-O3"), f"unexpected {p}: {raw!r}"
+              print(f"{p}: {raw!r}")
+          PY
+
+      - name: Run LSP parity conformance suite
+        run: |
+          set -euo pipefail
+          pixi run python3 tests/v4/conformance/test_lsp_parity.py
+
+      - name: Run differential LSP comparison vs mojo-lsp-server
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${RUNNER_TEMP}/ci_reports"
+          OUT="${REPORT_DIR}/lsp_diff.json"
+          mkdir -p "$REPORT_DIR"
+          rm -f -- "$OUT"
+          set +e
+          pixi run python3 tools/v4_oracles/lsp_diff.py --v4 bin/mo-lsp --json > "$OUT"
+          rc=$?
+          set -e
+          test -s "$OUT"
+          OUT="$OUT" DIFF_RC="$rc" pixi run python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          diff_rc = int(os.environ["DIFF_RC"])
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), f"expected JSON object, got {type(payload).__name__}"
+          counts = payload.get("counts")
+          assert isinstance(counts, dict), "missing counts object in lsp_diff JSON"
+          match = counts.get("MATCH")
+          unsupported = counts.get("UNSUPPORTED_UPSTREAM")
+          diverge = counts.get("DIVERGE")
+          v4_fail = counts.get("V4_FAIL")
+          for key, val in (
+              ("MATCH", match),
+              ("UNSUPPORTED_UPSTREAM", unsupported),
+              ("DIVERGE", diverge),
+              ("V4_FAIL", v4_fail),
+          ):
+              assert is_strict_int(val), f"counts.{key} must be strict int, got {val!r}"
+          print(
+              f"lsp_diff (rc={diff_rc}): MATCH={match} UNSUPPORTED_UPSTREAM={unsupported} "
+              f"DIVERGE={diverge} V4_FAIL={v4_fail}"
+          )
+          if diff_rc != 0:
+              sys.exit(diff_rc)
+          assert match > 0, f"expected MATCH > 0, got {match}"
+          assert unsupported >= 0, f"expected UNSUPPORTED_UPSTREAM >= 0, got {unsupported}"
+          assert diverge == 0, f"expected DIVERGE == 0, got {diverge}"
+          assert v4_fail == 0, f"expected V4_FAIL == 0, got {v4_fail}"
+          PY
+
+      - name: Run live mojodoc golden parity check
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${RUNNER_TEMP}/ci_reports"
+          CAND="${REPORT_DIR}/std_candidate.json"
+          CMP="${REPORT_DIR}/mojodoc_cmp.json"
+          mkdir -p .cache "$(dirname "$CAND")" "$(dirname "$CMP")"
+          rm -f -- "$CAND" "$CMP"
+          pixi run python3 tools/v4_oracles/mojodoc_golden.py extract -o .cache/std_golden.json
+          MO_V4_DUMP_GOLDEN_OUT="$CAND" pixi run python3 tools/v4_test.py --filter test_mojoc_lower
+          test -s "$CAND"
+          set +e
+          pixi run python3 tools/v4_oracles/mojodoc_golden.py compare \
+            --golden .cache/std_golden.json \
+            --candidate "$CAND" \
+            --ignore-meta \
+            --ignore-signature-text \
+            --json-out "$CMP"
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
+            echo "error: mojodoc_golden compare exited with unexpected rc=${rc}" >&2
+            exit "$rc"
+          fi
+          test -s "$CMP"
+          CMP="$CMP" CMP_RC="$rc" pixi run python3 - <<'PY'
+          import json
+          import math
+          import os
+
+          def is_nonneg_strict_int(val: object) -> bool:
+              return type(val) is int and val >= 0
+
+          cmp_rc = int(os.environ["CMP_RC"])
+          with open(os.environ["CMP"], encoding="utf-8") as fh:
+              report = json.load(fh)
+          assert isinstance(report, dict), f"expected JSON object, got {type(report).__name__}"
+          assert isinstance(report.get("golden"), str) and bool(report["golden"].strip()), (
+              "top-level golden must be non-empty file path string"
+          )
+          assert isinstance(report.get("candidate"), str) and bool(report["candidate"].strip()), (
+              "top-level candidate must be non-empty file path string"
+          )
+          totals = report.get("totals")
+          assert isinstance(totals, dict), "missing totals object in mojodoc_cmp JSON"
+          required = ("golden", "candidate", "matched", "missing", "extra", "mismatched")
+          for key in required:
+              val = totals.get(key)
+              assert is_nonneg_strict_int(val), (
+                  f"totals.{key} must be non-negative strict int, got {val!r}"
+              )
+          exact_pct = report.get("exact_match_pct")
+          assert (
+              isinstance(exact_pct, (int, float))
+              and not isinstance(exact_pct, bool)
+              and math.isfinite(exact_pct)
+              and 0.0 <= exact_pct <= 100.0
+          ), f"exact_match_pct must be finite non-bool number in [0, 100], got {exact_pct!r}"
+          print(
+              f"mojodoc_golden (rc={cmp_rc}): exact={exact_pct:.4f}% "
+              f"matched={totals['matched']}/{totals['golden']} "
+              f"candidate={totals['candidate']} missing={totals['missing']} "
+              f"extra={totals['extra']} mismatched={totals['mismatched']}"
+          )
+          assert totals["golden"] > 0, f"expected totals.golden > 0, got {totals['golden']}"
+          expected_pct = 100.0 * totals["matched"] / totals["golden"]
+          assert abs(exact_pct - expected_pct) <= 0.005, (
+              f"exact_match_pct={exact_pct!r} disagrees with matched/golden={expected_pct:.4f}"
+          )
+          assert totals["candidate"] > 0, f"expected totals.candidate > 0, got {totals['candidate']}"
+          assert totals["missing"] == 0, f"expected totals.missing == 0, got {totals['missing']}"
+          assert totals["extra"] == 0, f"expected totals.extra == 0, got {totals['extra']}"
+          assert totals["matched"] + totals["mismatched"] == totals["golden"], (
+              f"expected matched+mismatched == golden, "
+              f"got {totals['matched']}+{totals['mismatched']} != {totals['golden']}"
+          )
+          assert totals["matched"] + totals["mismatched"] == totals["candidate"], (
+              f"expected matched+mismatched == candidate, "
+              f"got {totals['matched']}+{totals['mismatched']} != {totals['candidate']}"
+          )
+          assert (cmp_rc == 0) == (totals["mismatched"] == 0), (
+              f"compare rc={cmp_rc} disagrees with mismatched={totals['mismatched']}"
+          )
+          PY
+
+      - name: Run local Tier-1 lifetimes conformance suite
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${RUNNER_TEMP}/ci_reports"
+          OUT="${REPORT_DIR}/lifetimes_tier1.json"
+          mkdir -p "$REPORT_DIR"
+          rm -f -- "$OUT"
+          pixi run python3 tests/v4/conformance/test_lifetimes_suite.py \
+            --bin bin/mo-check \
+            --suites tier1_f15,tier1_f16,tier1_f17,tier1_f18 \
+            --json-out "$OUT"
+          test -s "$OUT"
+          OUT="$OUT" pixi run python3 - <<'PY'
+          import json
+          import os
+
+          def is_strict_int(val: object) -> bool:
+              return type(val) is int
+
+          with open(os.environ["OUT"], encoding="utf-8") as fh:
+              report = json.load(fh)
+          assert isinstance(report, dict), f"expected JSON object, got {type(report).__name__}"
+          summary = report.get("summary")
+          assert isinstance(summary, dict), "missing summary object in lifetimes JSON"
+          assert "all_skipped" not in summary or summary["all_skipped"] is False, (
+              f"lifetimes suite unexpected all_skipped={summary.get('all_skipped')!r}"
+          )
+          total = summary.get("total_fixtures")
+          pos_fp = summary.get("positive_false_positives")
+          crashes = summary.get("crashes")
+          for key, val in (
+              ("total_fixtures", total),
+              ("positive_false_positives", pos_fp),
+              ("crashes", crashes),
+          ):
+              assert is_strict_int(val), f"summary.{key} must be strict int, got {val!r}"
+          print(
+              f"lifetimes tier1: total_fixtures={total} "
+              f"positive_false_positives={pos_fp} crashes={crashes}"
+          )
+          assert total >= 23, f"expected total_fixtures >= 23, got {total}"
+          assert pos_fp == 0, f"expected positive_false_positives == 0, got {pos_fp}"
+          assert crashes == 0, f"expected crashes == 0, got {crashes}"
+          PY
+
+      - name: Run incremental vs batch fuzz smoke test
+        run: |
+          set -euo pipefail
+          pixi run python3 tests/v4/fuzz/run_inc_batch_fuzz.py \
+            --smoke \
+            --skip-unit \
+            --lsp-bin bin/mo-lsp \
+            --check-bin bin/mo-check
+
+      - name: Run grammar fuzz smoke test
+        run: |
+          set -euo pipefail
+          pixi run python3 tests/v4/fuzz/run_grammar_fuzz.py \
+            --smoke \
+            --check-bin bin/mo-check
+
+      - name: Upload CI reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports
+          path: ${{ runner.temp }}/ci_reports/*.json
+          if-no-files-found: ignore
+          retention-days: 7

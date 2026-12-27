@@ -1,6 +1,8 @@
 # 06 — Trait System, Witness Dispatch, Conditional Conformances & `__extension` Blocks
 
-This document specifies **Phase 3 (Nominal Trait Resolution, `&` Compositions, Associated Members, `Some[Trait]`, Witness Tables, Conditional/Negated Conformances, and `__extension` Blocks)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete implementations live in `src/mo_check/ir/traits_ir.mojo` and `src/mo_check/sema/{traits,traits_cond,fn_matching}.mojo`. All IR IDs and `TriBool` conform to [`01-architecture-and-ir.md`](01-architecture-and-ir.md).
+> **v4 Package Mapping Note:** In `mo-lsp` v4 (legacy `src/mo_check/` removed), nominal trait resolution, `&` compositions, conditional/negated conformances, `where` constraint solving/deferral, and `__extension` blocks live in **`src/mo_v4/sema_traits/`** (`conformance.mojo`, `constraints.mojo`, `constraint_checks.mojo`, `deferral.mojo`), backed by `src/mo_v4/core_ir/types.mojo` and `src/mo_v4/mojoc_base/base_image.mojo` (memoized via `src/mo_v4/query_db/engine.mojo`). Unmarked short module paths in the body prose (e.g., `ir/...`, `sema/...`, `eval/...`) refer to the historical v3 layout superseded by the v4 modules listed above.
+
+This document specifies **Phase 3 (Nominal Trait Resolution, `&` Compositions, Associated Members, `Some[Trait]`, Witness Tables, Conditional/Negated Conformances, and `__extension` Blocks)** of `mo-check`, targeting stable **Mojo `1.3.0`** (`421b1046`). Concrete v4 implementations live in `src/mo_v4/core_ir/types.mojo` and `src/mo_v4/sema_traits/{conformance,constraints,constraint_checks,deferral}.mojo`. All IR IDs and `TriBool` conform to [`01-architecture-and-ir.md`](01-architecture-and-ir.md).
 
 ---
 
@@ -22,7 +24,7 @@ This document specifies **Phase 3 (Nominal Trait Resolution, `&` Compositions, A
 ## 2. Inheritance, `&` Composition, Associated Members & Diamond Conflicts
 
 1. **Trait `&` vs. Bitwise `&`**: If both operands evaluate to `PValue.type_val` of `trait_type`, `trait_intersection`, or closure trait `fn_type`, `&` lowers to `TypeKind.trait_intersection`; integer values dispatch `__and__`.
-2. **Canonical `&` Reduction (`01` §3.2)**: Flattens nested `&`, strips any member implied by another member's `canonical_ancestors` (including implicit `AnyType`, so `{AnyType, Movable, Copyable} -> [Copyable]`), sorts by canonical `TraitRefId`, deduplicates, and collapses 1-element sets directly to `TypeKind.trait_type`.
+2. **Canonical `&` Reduction (historical pre-v4 `01` §3.2)**: Flattens nested `&`, strips any member implied by another member's `canonical_ancestors` (including implicit `AnyType`, so `{AnyType, Movable, Copyable} -> [Copyable]`), sorts by canonical `TraitRefId`, deduplicates, and collapses 1-element sets directly to `TypeKind.trait_type`.
 3. **`<= 1` Closure Trait Rule (`MOCO-4627`)**: At most one closure trait (`def(...) -> ...`) is permitted per `&` composition (e.g., `_MutCall & Movable & Deinitable` is valid; `(def(Int) -> Int) & (def(String) -> String)` emits `closure-trait-composition`).
 4. **Associated `comptime` Members**:
    - Uninitialized `comptime Name: Trait` is legal only inside `trait` bodies (`associatedtype` does not exist in Mojo `1.3`). Defaulted `comptime X: Trait = Default` is inherited unless overridden.
