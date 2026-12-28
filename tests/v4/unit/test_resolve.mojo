@@ -1388,7 +1388,9 @@ def test_backtick_base_module_missing_seg_and_symlink_filters() raises:
     var img = _build_std_base_image()
     var mem = InMemoryFileSystem(working_dir="/proj")
     mem.write_file("/proj/ok.mojo", "def ok() -> Int:\n    return 1\n")
-    mem.write_file("/proj/build/in_build.mojo", "def hidden() -> Int:\n    return 0\n")
+    mem.write_file(
+        "/proj/build/in_build.mojo", "def hidden() -> Int:\n    return 0\n"
+    )
     mem.add_symlink("/proj/link_to_build", "/proj/build")
     mem.add_symlink("/proj/broken.mojo", "/proj/nonexistent.mojo")
     var roots = List[String]()
@@ -1555,9 +1557,7 @@ def test_real_os_symlink_dedup_and_exclusion_guards() raises:
         _os_symlink(join(bws, "does_not_exist.mojo"), l_broken)
         files_to_rm.append(l_broken.copy())
 
-        var bypass_out = list_module_files_impl(
-            vfs, bws, skip_third_party=True
-        )
+        var bypass_out = list_module_files_impl(vfs, bws, skip_third_party=True)
         assert_equal(len(bypass_out), 1)
         assert_equal(bypass_out[0], vfs.normalize_path(f_ok))
 

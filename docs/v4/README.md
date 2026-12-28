@@ -12,8 +12,8 @@ Index of all v4 delivery reports, `-O3` benchmark results, historical stage/wave
 
 | Document | Purpose |
 |---|---|
-| [`correctness_delivery.md`](correctness_delivery.md) | Final post-merge-readiness delivery report: `12cd44b` M7 + WS1–WS5 verification (`-O3 --Werror` binaries, `39/39` unit tests, `lint_v4` `8/8`, `run_lit` 3 modes, `lifetimes` 6 suites, `mojodoc_golden` 3 modes, `lsp_replayer` `12/12`, `lsp_diff`, `test_lsp_parity`, `kernels` `0e/0w`, deferred items & `initialize-params.test` note). |
-| [`benchmarks.md`](benchmarks.md) | Fresh `-O3 --Werror` benchmark report (`#1..#8` via `bench/v4/run_benchmarks.py` on `src/mo_v4` and `check_body.mojo`, `3 PASS / 5 MISS / 0 SKIP`, exact verbatim latencies, RSS traces, and harness summaries, and historical M7 `12cd44b` comparison). |
+| [`correctness_delivery.md`](correctness_delivery.md) | Final Wave 5 verification report on `feat/close-remaining-gaps` (`138a5ff` + Wave 5 Fixes 1–4, `mov4-base-v9`, `-O3 --Werror` binaries, `lint_v4` `8/8`, `39/39` Mojo + `11/11` Python unit tests, `v4_ci` `9/0/5`, self-host `0e/0w`, `1,050` corpus `0e/0w`, `mojodoc_golden` `53.57%`/`54.23%`, `run_lit` `315/367`, `lifetimes` 6 suites, `lsp_replayer` `12/12`, `lsp_diff` `0/0`, `test_lsp_parity` `8/8`, closed gaps & honest open-items ledger). |
+| [`benchmarks.md`](benchmarks.md) | Final Wave 5 `-O3 --Werror` benchmark report (`#1..#8` via `bench/v4/run_benchmarks.py` on `src/mo_v4` `114` files / `193,666` LOC and `check_body.mojo` `37,333` LOC, `3 PASS / 5 MISS / 0 SKIP`, `#5` `MlSpansIndex` speedup, verbatim latencies/RSS, preserved `4d38903` & M7 `12cd44b` baselines). |
 
 ---
 

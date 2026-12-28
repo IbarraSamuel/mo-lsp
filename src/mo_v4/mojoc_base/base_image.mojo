@@ -2250,7 +2250,10 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
                 var l_neg = lhs.startswith("-")
                 if case .some(l_rec) = self.param_expr_record(args[0]):
                     l_op = ParamOpKind(l_rec.op)
-                    if l_op == ParamOpKind.INT_CONST and Int64(l_rec.payload) < 0:
+                    if (
+                        l_op == ParamOpKind.INT_CONST
+                        and Int64(l_rec.payload) < 0
+                    ):
                         l_neg = True
                 var r_op = ParamOpKind.UNKNOWN_SYMBOLIC
                 if case .some(r_rec) = self.param_expr_record(args[1]):

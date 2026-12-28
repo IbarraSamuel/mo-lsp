@@ -133,7 +133,9 @@ struct OverloadCandidate(Copyable, Movable):
         unprovable_description: String = "",
         param_sym_ids: List[SymId] = List[SymId](),
         implicit_convertible_from: List[TypeId] = List[TypeId](),
-        arg_implicit_from: List[Tuple[Int, TypeId]] = List[Tuple[Int, TypeId]](),
+        arg_implicit_from: List[Tuple[Int, TypeId]] = List[
+            Tuple[Int, TypeId]
+        ](),
         decl_span: TextSpan = TextSpan(),
         extra_convention_penalty: Int = 0,
     ):
@@ -175,7 +177,8 @@ struct OverloadCandidate(Copyable, Movable):
 def is_never_callable_synthesized_candidate(
     candidate: OverloadCandidate,
 ) -> Bool:
-    """Return True if a synthesized candidate has an unsatisfiable where clause."""
+    """Return True if a synthesized candidate has an unsatisfiable where clause.
+    """
     return candidate.is_never_callable_synthetic
 
 
@@ -186,7 +189,8 @@ def is_never_callable_synthesized_candidate(
 
 # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:filterDecls
 struct CandidateResult(Copyable, Movable):
-    """Outcome of speculatively evaluating one candidate against an immutable `InferenceState`."""
+    """Outcome of speculatively evaluating one candidate against an immutable `InferenceState`.
+    """
 
     var decl_id: DeclId
     var callee_name: String
@@ -423,7 +427,10 @@ def _param_sym_for_index(
     idx: Int,
     mut strings: StringInterner,
 ) -> SymId:
-    if idx < len(candidate.param_sym_ids) and candidate.param_sym_ids[idx].is_valid():
+    if (
+        idx < len(candidate.param_sym_ids)
+        and candidate.param_sym_ids[idx].is_valid()
+    ):
         return candidate.param_sym_ids[idx]
     return strings.intern(candidate.signature.params[idx].name)
 
@@ -464,7 +471,8 @@ def _allows_explicit_implicit_conversion(
     expected_type: TypeId,
     types: CoreTypeStore,
 ) -> Bool:
-    """Check whether candidate metadata declares an implicit conversion from `operand_type`."""
+    """Check whether candidate metadata declares an implicit conversion from `operand_type`.
+    """
     for i in range(len(candidate.implicit_convertible_from)):
         if _types_match_direct(
             types, candidate.implicit_convertible_from[i], operand_type
@@ -490,7 +498,8 @@ def _is_ident_byte(b: UInt8) -> Bool:
 def _mentions_candidate_param(
     type_name: String, params: List[ParamSig]
 ) -> Bool:
-    """Return True if `type_name` references any generic parameter declared on `params`."""
+    """Return True if `type_name` references any generic parameter declared on `params`.
+    """
     if len(params) == 0 or type_name.byte_length() == 0:
         return False
     var bs = type_name.as_bytes()
@@ -508,7 +517,10 @@ def _mentions_candidate_param(
             continue
         var tok = String(type_name[byte=start:i])
         for p_idx in range(len(params)):
-            if params[p_idx].name.byte_length() > 0 and tok == params[p_idx].name:
+            if (
+                params[p_idx].name.byte_length() > 0
+                and tok == params[p_idx].name
+            ):
                 return True
     return False
 
@@ -535,19 +547,23 @@ def _should_treat_name_indeterminate(
         return True
     if is_pointer_type_name(src_base) and is_pointer_type_name(dst_base):
         return True
-    if (
-        types.get(expected_ty).kind == CoreTypeKind.STRUCT
-        and _mentions_candidate_param(dst_name, params)
+    if types.get(
+        expected_ty
+    ).kind == CoreTypeKind.STRUCT and _mentions_candidate_param(
+        dst_name, params
     ):
         return True
-    if src_base == "SIMD" or src_base == "Scalar" or dst_base == "SIMD" or dst_base == "Scalar":
+    if (
+        src_base == "SIMD"
+        or src_base == "Scalar"
+        or dst_base == "SIMD"
+        or dst_base == "Scalar"
+    ):
         return True
     if is_optional_type_name(src_base) or is_optional_type_name(dst_base):
         return True
     if (
-        src_base == "List"
-        or src_base == "Array"
-        or is_span_type_name(src_base)
+        src_base == "List" or src_base == "Array" or is_span_type_name(src_base)
     ) and is_span_type_name(dst_base):
         return True
     return False
@@ -653,7 +669,8 @@ def _evaluate_candidate_impl(
     explicit_type_args: List[TypeId],
     has_self_operand: Bool,
 ) -> CandidateResult:
-    """Core immutable-state candidate evaluation shared by standalone and resolver entrypoints."""
+    """Core immutable-state candidate evaluation shared by standalone and resolver entrypoints.
+    """
     # Never mutate `base_state`: O(1) structurally shared branch.
     var trial_state = base_state.copy()
     var base_diag_idx = base_state.diag_count()
@@ -668,7 +685,9 @@ def _evaluate_candidate_impl(
             src_name = _format_type_or_fallback(
                 operands[0].type_id, String(""), types, strings
             )
-        var dst_name = _strip_ref_prefix_overload(candidate.signature.return_type)
+        var dst_name = _strip_ref_prefix_overload(
+            candidate.signature.return_type
+        )
         if dst_name.byte_length() == 0:
             dst_name = candidate.signature.owner_name
         if dst_name.byte_length() == 0:
@@ -705,19 +724,17 @@ def _evaluate_candidate_impl(
         strings=opt_strings,
     )
     if not assignment.ok:
-        var err_diag = (
-            assignment.error_diag.value().copy()
-            if Bool(assignment.error_diag)
-            else Diagnostic(
-                DiagId.INVALID,
-                Severity.ERROR,
-                String("E_NO_MATCHING_CALL"),
-                String(
-                    t"invalid call to '{candidate.signature.name}': operand"
-                    t" mismatch"
-                ),
-                call_span,
-            )
+        var err_diag = assignment.error_diag.value().copy() if Bool(
+            assignment.error_diag
+        ) else Diagnostic(
+            DiagId.INVALID,
+            Severity.ERROR,
+            String("E_NO_MATCHING_CALL"),
+            String(
+                t"invalid call to '{candidate.signature.name}': operand"
+                t" mismatch"
+            ),
+            call_span,
         )
         return _make_failed_result(
             candidate, base_state.copy(), err_diag^, assignment^
@@ -742,19 +759,17 @@ def _evaluate_candidate_impl(
         )
         trial_state = bind_res.state.copy()
         if bind_res.is_mismatch():
-            var b_diag = (
-                bind_res.diags[0].copy()
-                if len(bind_res.diags) > 0
-                else Diagnostic(
-                    DiagId.INVALID,
-                    Severity.ERROR,
-                    String("E_PARAM_CONFLICT"),
-                    String(
-                        t"invalid explicit parameter binding for"
-                        t" '{candidate.signature.name}'"
-                    ),
-                    call_span,
-                )
+            var b_diag = bind_res.diags[0].copy() if len(
+                bind_res.diags
+            ) > 0 else Diagnostic(
+                DiagId.INVALID,
+                Severity.ERROR,
+                String("E_PARAM_CONFLICT"),
+                String(
+                    t"invalid explicit parameter binding for"
+                    t" '{candidate.signature.name}'"
+                ),
+                call_span,
             )
             return _make_failed_result(
                 candidate, base_state.copy(), b_diag^, assignment^
@@ -788,10 +803,8 @@ def _evaluate_candidate_impl(
         # Handle variadic ranking metrics verbatim per `ParamInf.cpp:2030-2038`.
         if mapped == ASSIGN_VARIADIC:
             var is_kw = arg.variadic_kind == VariadicKind.KW_VARARG
-            var var_count = (
-                len(assignment.kw_variadic_idxs)
-                if is_kw
-                else len(assignment.pos_variadic_idxs)
+            var var_count = len(assignment.kw_variadic_idxs) if is_kw else len(
+                assignment.pos_variadic_idxs
             )
             if var_count > 0:
                 passes_var_arg = True
@@ -807,11 +820,9 @@ def _evaluate_candidate_impl(
             # Check each variadic element against the variadic element type if known.
             if arg.type_id.is_valid():
                 for v_i in range(var_count):
-                    var op_idx = (
-                        assignment.kw_variadic_idxs[v_i]
-                        if is_kw
-                        else assignment.pos_variadic_idxs[v_i]
-                    )
+                    var op_idx = assignment.kw_variadic_idxs[
+                        v_i
+                    ] if is_kw else assignment.pos_variadic_idxs[v_i]
                     ref op = operands[op_idx]
                     if not op.type_id.is_valid() or types.is_error(op.type_id):
                         is_inconclusive = True
@@ -845,8 +856,15 @@ def _evaluate_candidate_impl(
                                     IMPLICIT_CONVERSION_WEIGHT_NONMATERIALIZABLE
                                 )
                             )
-                        elif allow_implicit and _allows_explicit_implicit_conversion(
-                            candidate, arg_idx, op.type_id, arg.type_id, types
+                        elif (
+                            allow_implicit
+                            and _allows_explicit_implicit_conversion(
+                                candidate,
+                                arg_idx,
+                                op.type_id,
+                                arg.type_id,
+                                types,
+                            )
                         ):
                             num_implicit_conversions += (
                                 IMPLICIT_CONVERSION_WEIGHT_NORMAL
@@ -865,13 +883,9 @@ def _evaluate_candidate_impl(
                                 src_s, dst_s
                             )
                             var nweight = name_conv_weight(ncode)
-                            if (
-                                nweight >= 0
-                                and (
-                                    allow_implicit
-                                    or nweight
-                                    < IMPLICIT_CONVERSION_WEIGHT_NORMAL
-                                )
+                            if nweight >= 0 and (
+                                allow_implicit
+                                or nweight < IMPLICIT_CONVERSION_WEIGHT_NORMAL
                             ):
                                 if nweight > 0:
                                     num_implicit_conversions += nweight
@@ -892,12 +906,10 @@ def _evaluate_candidate_impl(
                             ):
                                 is_inconclusive = True
                                 inc_reason = IndeterminateReason.SYMBOLIC_PARAM
-                            elif (
-                                types.get(arg.type_id).kind
-                                == CoreTypeKind.STRUCT
-                                and _mentions_candidate_param(
-                                    dst_s, candidate.signature.params
-                                )
+                            elif types.get(
+                                arg.type_id
+                            ).kind == CoreTypeKind.STRUCT and _mentions_candidate_param(
+                                dst_s, candidate.signature.params
                             ):
                                 is_inconclusive = True
                                 inc_reason = IndeterminateReason.SYMBOLIC_PARAM
@@ -959,16 +971,18 @@ def _evaluate_candidate_impl(
                     types, actual_ty, expected_ty, strings
                 ):
                     var w = (
-                        IMPLICIT_CONVERSION_WEIGHT_NONMAT_SELF
-                        if arg.is_self
-                        else IMPLICIT_CONVERSION_WEIGHT_NONMATERIALIZABLE
+                        IMPLICIT_CONVERSION_WEIGHT_NONMAT_SELF if arg.is_self else IMPLICIT_CONVERSION_WEIGHT_NONMATERIALIZABLE
                     )
                     num_implicit_conversions += w
-                    trial_state = trial_state.with_implicit_conversion(UInt32(w))
+                    trial_state = trial_state.with_implicit_conversion(
+                        UInt32(w)
+                    )
                 elif allow_implicit and _allows_explicit_implicit_conversion(
                     candidate, arg_idx, actual_ty, expected_ty, types
                 ):
-                    num_implicit_conversions += IMPLICIT_CONVERSION_WEIGHT_NORMAL
+                    num_implicit_conversions += (
+                        IMPLICIT_CONVERSION_WEIGHT_NORMAL
+                    )
                     trial_state = trial_state.with_implicit_conversion(
                         UInt32(IMPLICIT_CONVERSION_WEIGHT_NORMAL)
                     )
@@ -981,12 +995,9 @@ def _evaluate_candidate_impl(
                     )
                     var ncode = classify_builtin_conversion_names(src_s, dst_s)
                     var nweight = name_conv_weight(ncode)
-                    if (
-                        nweight >= 0
-                        and (
-                            allow_implicit
-                            or nweight < IMPLICIT_CONVERSION_WEIGHT_NORMAL
-                        )
+                    if nweight >= 0 and (
+                        allow_implicit
+                        or nweight < IMPLICIT_CONVERSION_WEIGHT_NORMAL
                     ):
                         if (
                             ncode == NAME_CONV_EXACT
@@ -995,15 +1006,11 @@ def _evaluate_candidate_impl(
                         ):
                             exact_type_match = True
                         else:
-                            var w = (
-                                IMPLICIT_CONVERSION_WEIGHT_NONMAT_SELF
-                                if (
-                                    arg.is_self
-                                    and nweight
-                                    == IMPLICIT_CONVERSION_WEIGHT_NONMATERIALIZABLE
-                                )
-                                else nweight
-                            )
+                            var w = IMPLICIT_CONVERSION_WEIGHT_NONMAT_SELF if (
+                                arg.is_self
+                                and nweight
+                                == IMPLICIT_CONVERSION_WEIGHT_NONMATERIALIZABLE
+                            ) else nweight
                             num_implicit_conversions += w
                             trial_state = trial_state.with_implicit_conversion(
                                 UInt32(w)
@@ -1020,11 +1027,10 @@ def _evaluate_candidate_impl(
                     ):
                         is_inconclusive = True
                         inc_reason = IndeterminateReason.SYMBOLIC_PARAM
-                    elif (
-                        types.get(expected_ty).kind == CoreTypeKind.STRUCT
-                        and _mentions_candidate_param(
-                            dst_s, candidate.signature.params
-                        )
+                    elif types.get(
+                        expected_ty
+                    ).kind == CoreTypeKind.STRUCT and _mentions_candidate_param(
+                        dst_s, candidate.signature.params
                     ):
                         is_inconclusive = True
                         inc_reason = IndeterminateReason.SYMBOLIC_PARAM
@@ -1055,15 +1061,15 @@ def _evaluate_candidate_impl(
         )
         if conv_pen > 0:
             num_mismatched_conventions += conv_pen
-            trial_state = trial_state.with_mismatched_convention(UInt32(conv_pen))
+            trial_state = trial_state.with_mismatched_convention(
+                UInt32(conv_pen)
+            )
 
     # Step 5: Check parameter trait bounds & `where` clauses.
     if candidate.has_unprovable_where:
         is_inconclusive = True
         inc_reason = (
-            candidate.unprovable_reason
-            if not candidate.unprovable_reason.is_none()
-            else IndeterminateReason.SYMBOLIC_PARAM
+            candidate.unprovable_reason if not candidate.unprovable_reason.is_none() else IndeterminateReason.SYMBOLIC_PARAM
         )
         inc_desc = candidate.unprovable_description
 
@@ -1155,7 +1161,8 @@ def evaluate_candidate(
     explicit_type_args: List[TypeId] = List[TypeId](),
     has_self_operand: Bool = False,
 ) -> CandidateResult:
-    """Evaluate a single overload candidate purely against an immutable `InferenceState`."""
+    """Evaluate a single overload candidate purely against an immutable `InferenceState`.
+    """
     return _evaluate_candidate_impl(
         candidate,
         operands,
@@ -1180,7 +1187,8 @@ def _apply_trait_and_where_checks(
     assumptions: List[WhereClause] = List[WhereClause](),
     scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
 ):
-    """Evaluate parameter trait bounds and trailing `where` clauses via `mo_v4.sema_traits`."""
+    """Evaluate parameter trait bounds and trailing `where` clauses via `mo_v4.sema_traits`.
+    """
     if res.is_failed():
         return
     var is_inc = res.is_indeterminate()
@@ -1227,9 +1235,8 @@ def _apply_trait_and_where_checks(
 
     # Check trailing `where` clauses.
     var cand_span = (
-        candidate.decl_span.copy()
-        if candidate.decl_span.end_byte > candidate.decl_span.start_byte
-        else call_span.copy()
+        candidate.decl_span.copy() if candidate.decl_span.end_byte
+        > candidate.decl_span.start_byte else call_span.copy()
     )
     res.candidate_decl_span = cand_span.copy()
     var type_param_names = List[String]()
@@ -1239,16 +1246,13 @@ def _apply_trait_and_where_checks(
         if tpn == "AnyType" or tpn == "type_of(AnyType)" or len(tp.traits) > 0:
             type_param_names.append(tp.name)
     for w_idx in range(len(candidate.signature.where_clauses)):
-        var wc = WhereClause.from_sig(
-            candidate.signature.where_clauses[w_idx]
-        )
+        var wc = WhereClause.from_sig(candidate.signature.where_clauses[w_idx])
         var conf = check_where_clause(
             ctx, res.state, wc, scope=scope, assumptions=assumptions
         )
         var wc_span = (
-            wc.decl_span.copy()
-            if wc.decl_span.end_byte > wc.decl_span.start_byte
-            else cand_span.copy()
+            wc.decl_span.copy() if wc.decl_span.end_byte
+            > wc.decl_span.start_byte else cand_span.copy()
         )
         if conf.is_indeterminate():
             is_inc = True
@@ -1282,9 +1286,7 @@ def _apply_trait_and_where_checks(
                 call_span,
                 notes,
                 custom_else_message=(
-                    Optional[String](wmsg)
-                    if wmsg.byte_length() > 0
-                    else None
+                    Optional[String](wmsg) if wmsg.byte_length() > 0 else None
                 ),
             )
             res = _make_failed_result(
@@ -1322,7 +1324,8 @@ def evaluate_candidate_with_ctx(
     assumptions: List[WhereClause] = List[WhereClause](),
     scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
 ) -> CandidateResult:
-    """Evaluate a candidate with `ResolverContext`-backed trait/where checking."""
+    """Evaluate a candidate with `ResolverContext`-backed trait/where checking.
+    """
     var res = evaluate_candidate(
         candidate,
         operands,
@@ -1451,9 +1454,8 @@ def _build_inconclusive_diag(
     for i in range(len(best)):
         ref c = best[i]
         var c_span = (
-            c.candidate_decl_span.copy()
-            if c.candidate_decl_span.end_byte > c.candidate_decl_span.start_byte
-            else call_span.copy()
+            c.candidate_decl_span.copy() if c.candidate_decl_span.end_byte
+            > c.candidate_decl_span.start_byte else call_span.copy()
         )
         if c.fitness.is_valid():
             notes.append(
@@ -1466,23 +1468,21 @@ def _build_inconclusive_diag(
                 )
             )
         elif len(c.unprovable_clauses) > 0:
-            var hdr_note = (
-                String("cannot prove constraint for candidate")
-                if len(c.unprovable_clauses) == 1
-                else String("cannot prove or disprove constraints for candidate")
+            var hdr_note = String(
+                "cannot prove constraint for candidate"
+            ) if len(c.unprovable_clauses) == 1 else String(
+                "cannot prove or disprove constraints for candidate"
             )
             notes.append(DiagNote(hdr_note, c_span))
             for ui in range(len(c.unprovable_clauses)):
                 ref uc = c.unprovable_clauses[ui]
                 var u_span = (
-                    uc.decl_span.copy()
-                    if uc.decl_span.end_byte > uc.decl_span.start_byte
-                    else c_span.copy()
+                    uc.decl_span.copy() if uc.decl_span.end_byte
+                    > uc.decl_span.start_byte else c_span.copy()
                 )
                 var prop = (
-                    uc.orig_text
-                    if uc.orig_text.byte_length() > 0
-                    else uc.raw_text
+                    uc.orig_text if uc.orig_text.byte_length()
+                    > 0 else uc.raw_text
                 )
                 var unote = String(
                     "constraint declared here needs evidence for '", prop, "'"
@@ -1491,11 +1491,9 @@ def _build_inconclusive_diag(
                     unote.write(": ", uc.message)
                 notes.append(DiagNote(unote, u_span))
         else:
-            var desc = (
-                c.fitness.unprovable_descriptions[0]
-                if len(c.fitness.unprovable_descriptions) > 0
-                else String(c.reason.as_str())
-            )
+            var desc = c.fitness.unprovable_descriptions[0] if len(
+                c.fitness.unprovable_descriptions
+            ) > 0 else String(c.reason.as_str())
             notes.append(
                 DiagNote(
                     String(
@@ -1505,16 +1503,11 @@ def _build_inconclusive_diag(
                     c_span,
                 )
             )
-    var action_note = (
-        String(
-            "provide evidence for the constraint here to aid in candidate"
-            " selection"
-        )
-        if num_remaining == 1
-        else String(
-            "provide evidence for or against the constraints here to aid in"
-            " candidate selection"
-        )
+    var action_note = String(
+        "provide evidence for the constraint here to aid in candidate selection"
+    ) if num_remaining == 1 else String(
+        "provide evidence for or against the constraints here to aid in"
+        " candidate selection"
     )
     notes.append(DiagNote(action_note, call_span))
     if deferral_attempted and num_remaining > 1:
@@ -1591,7 +1584,10 @@ def _candidates_are_identical(
     if len(a.signature.where_clauses) != len(b.signature.where_clauses):
         return False
     for i in range(len(a.signature.where_clauses)):
-        if a.signature.where_clauses[i].text != b.signature.where_clauses[i].text:
+        if (
+            a.signature.where_clauses[i].text
+            != b.signature.where_clauses[i].text
+        ):
             return False
     return True
 
@@ -1599,7 +1595,8 @@ def _candidates_are_identical(
 def _deduplicate_candidates(
     candidates: List[OverloadCandidate],
 ) -> List[OverloadCandidate]:
-    """Drop duplicate identical candidates (e.g. re-exports or Pass 1+2 local sigs)."""
+    """Drop duplicate identical candidates (e.g. re-exports or Pass 1+2 local sigs).
+    """
     var out = List[OverloadCandidate](capacity=len(candidates))
     for i in range(len(candidates)):
         var dup_idx = -1
@@ -1609,7 +1606,10 @@ def _deduplicate_candidates(
                 break
         if dup_idx < 0:
             out.append(candidates[i].copy())
-        elif not out[dup_idx].decl_id.is_valid() and candidates[i].decl_id.is_valid():
+        elif (
+            not out[dup_idx].decl_id.is_valid()
+            and candidates[i].decl_id.is_valid()
+        ):
             out[dup_idx] = candidates[i].copy()
     return out^
 
@@ -1651,7 +1651,8 @@ def _tied_only_on_missing_comptime_params(
     best: List[CandidateResult],
     explicit_type_args_len: Int,
 ) -> Bool:
-    """Return True if tied best candidates have identical runtime args and differ only in omitted `[...]` params."""
+    """Return True if tied best candidates have identical runtime args and differ only in omitted `[...]` params.
+    """
     if explicit_type_args_len > 0 or len(best) < 2:
         return False
     var tied_idxs = List[Int](capacity=len(best))
@@ -1713,7 +1714,9 @@ def _finalize_overload_resolution(
                     DiagId.INVALID,
                     Severity.ERROR,
                     String("E_NO_MATCHING_CALL"),
-                    String(t"invalid call to '{base_name}': no candidates found"),
+                    String(
+                        t"invalid call to '{base_name}': no candidates found"
+                    ),
                     call_span,
                 )
             )
@@ -1751,11 +1754,9 @@ def _finalize_overload_resolution(
         var notes = List[DiagNote]()
         for r_i in range(len(real_idxs)):
             var idx = real_idxs[r_i]
-            var reason_msg = (
-                evaluations[idx].diags[0].message
-                if len(evaluations[idx].diags) > 0
-                else String("arguments do not match")
-            )
+            var reason_msg = evaluations[idx].diags[0].message if len(
+                evaluations[idx].diags
+            ) > 0 else String("arguments do not match")
             notes.append(
                 DiagNote(
                     String(t"candidate not viable: {reason_msg}"),
@@ -1802,9 +1803,7 @@ def _finalize_overload_resolution(
                 deferral_attempted=deferral_attempted,
             )
         )
-        return OverloadResolution.make_indeterminate(
-            inc_reason, best^, diags^
-        )
+        return OverloadResolution.make_indeterminate(inc_reason, best^, diags^)
 
     # Case 4: Unique winner! Losing trial states are dropped automatically.
     if len(best) == 1:
@@ -1864,7 +1863,8 @@ def resolve_overload_set(
     explicit_type_args: List[TypeId] = List[TypeId](),
     has_self_operand: Bool = False,
 ) -> OverloadResolution:
-    """Resolve an overload set by running isolated immutable trials per candidate."""
+    """Resolve an overload set by running isolated immutable trials per candidate.
+    """
     var dedup = _deduplicate_candidates(candidates)
     var evaluations = List[CandidateResult](capacity=len(dedup))
     for i in range(len(dedup)):
@@ -1910,7 +1910,8 @@ def resolve_overload_set_with_ctx(
     scope: ModuleScope = ModuleScope(ScopeKind.SOURCE_MODULE, ""),
     deferral_attempted: Bool = False,
 ) -> OverloadResolution:
-    """Resolve an overload set with `ResolverContext`-backed trait/where checking."""
+    """Resolve an overload set with `ResolverContext`-backed trait/where checking.
+    """
     var dedup = _deduplicate_candidates(candidates)
     var evaluations = List[CandidateResult](capacity=len(dedup))
     for i in range(len(dedup)):

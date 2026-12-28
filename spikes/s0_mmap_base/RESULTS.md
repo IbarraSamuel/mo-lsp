@@ -1,6 +1,6 @@
 # S0 Spike Results: POSIX `mmap` / `munmap` Zero-Copy Base Image
 
-> **Historical Milestone Snapshot (S0 Spike, 2026-12-23):** Point-in-time prototype results that informed `src/mo_v4/mojoc_base/mmap.mojo` and the `MOV4BASE` image format (now schema salt `mov4-base-v8`, `SEC_DECL_META = 31`). See [`docs/v4/correctness_delivery.md`](../../docs/v4/correctness_delivery.md), [`docs/v4/benchmarks.md`](../../docs/v4/benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+> **Historical Milestone Snapshot (S0 Spike, 2026-12-23):** Point-in-time prototype results that informed `src/mo_v4/mojoc_base/mmap.mojo` and the `MOV4BASE` image format (now schema salt `mov4-base-v9`, `SEC_DECL_META = 31`). See [`docs/v4/correctness_delivery.md`](../../docs/v4/correctness_delivery.md), [`docs/v4/benchmarks.md`](../../docs/v4/benchmarks.md), and [`README.md`](../../README.md) for current metrics.
 
 - **Date**: 2026-12-23
 - **Toolchain**: Mojo `1.3.0 (421b1046)` (`--Werror` at `-O2` and `-O3`, guarded by `flock /tmp/mo_v4_compile.lock`)

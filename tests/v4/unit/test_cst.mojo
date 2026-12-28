@@ -1871,9 +1871,7 @@ def test_matmul_recovery_and_tokenize_range_indent_parity() raises:
                 out.append(Int(lx.diagnostics[i].line))
         return out^
 
-    def _assert_3way_eq(
-        src: String, label: String, expected: List[Int]
-    ) raises:
+    def _assert_3way_eq(src: String, label: String, expected: List[Int]) raises:
         var rs = _recovery_lines_scan(src)
         var rt = _recovery_lines_tok(src)
         var rl = _recovery_lines_lex(src)
@@ -1982,7 +1980,9 @@ def test_matmul_recovery_and_tokenize_range_indent_parity() raises:
     var exp_l3_l5 = List[Int]()
     exp_l3_l5.append(3)
     exp_l3_l5.append(5)
-    _assert_3way_eq(dec_unclosed_paren, "dec_unclosed_paren_then_def", exp_l3_l5)
+    _assert_3way_eq(
+        dec_unclosed_paren, "dec_unclosed_paren_then_def", exp_l3_l5
+    )
 
     var dec_unclosed_brace = (
         "struct S:\n"
@@ -1993,7 +1993,9 @@ def test_matmul_recovery_and_tokenize_range_indent_parity() raises:
         "    def g(self):\n"
         "        pass\n"
     )
-    _assert_3way_eq(dec_unclosed_brace, "dec_unclosed_brace_then_def", exp_l3_l5)
+    _assert_3way_eq(
+        dec_unclosed_brace, "dec_unclosed_brace_then_def", exp_l3_l5
+    )
 
     # 5c. `#` comment containing `)` and string containing `)` inside decorator args.
     var dec_cmt_rparen = (

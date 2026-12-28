@@ -119,7 +119,10 @@ def classify_method_priority(method: String) -> UInt8:
     """Assign an LSP method to one of the 6 scheduler priority levels."""
     if method == "$/cancelRequest":
         return PRIO_CANCEL
-    if method == "textDocument/completion" or method == "completionItem/resolve":
+    if (
+        method == "textDocument/completion"
+        or method == "completionItem/resolve"
+    ):
         return PRIO_LATENCY
     if method == "textDocument/signatureHelp":
         return PRIO_LATENCY
@@ -158,13 +161,15 @@ def classify_method_priority(method: String) -> UInt8:
 
 @inline(.always)
 def is_latency_sensitive(priority: UInt8) -> Bool:
-    """Return True if requests at `priority` skip debounce and read latest snapshot."""
+    """Return True if requests at `priority` skip debounce and read latest snapshot.
+    """
     return priority <= PRIO_INTERACTIVE
 
 
 @inline(.always)
 def to_task_priority(priority: UInt8) -> TaskPriority:
-    """Map scheduler priority level to `perno.TaskPriority` P-core/E-core routing."""
+    """Map scheduler priority level to `perno.TaskPriority` P-core/E-core routing.
+    """
     if priority <= PRIO_INTERACTIVE:
         return TaskPriority.LATENCY
     if priority >= PRIO_WORKSPACE:
@@ -358,7 +363,8 @@ struct ScheduledTask(Copyable, Movable):
 
 
 struct PriorityQueue(Copyable, Movable):
-    """Deterministic 6-level priority queue with FIFO order inside each bucket."""
+    """Deterministic 6-level priority queue with FIFO order inside each bucket.
+    """
 
     var _q0: List[ScheduledTask]
     var _q1: List[ScheduledTask]
@@ -488,7 +494,8 @@ struct PriorityQueue(Copyable, Movable):
 
 
 struct CancelledIdSet(Copyable, Movable):
-    """Bounded FIFO map of cancelled request IDs cleared when requests complete."""
+    """Bounded FIFO map of cancelled request IDs cleared when requests complete.
+    """
 
     var _kinds: Dict[String, UInt8]
     var _order: List[String]
@@ -556,7 +563,8 @@ struct CancelledIdSet(Copyable, Movable):
 
 
 struct _PinnedStopEntry(Deinitable, not Movable):
-    """Heap-pinned refcounted cancellation entry eliminating concurrent cancel/finish UAF."""
+    """Heap-pinned refcounted cancellation entry eliminating concurrent cancel/finish UAF.
+    """
 
     var stop_src: StopSource
     var cancel_flag: ArcPointer[Atomic[UInt64]]
@@ -645,7 +653,8 @@ def _release_stop_entry(
 
 
 struct ActiveRequestTable(Deinitable, not Movable):
-    """Tracks in-flight requests with refcounted pinned `StopSource` entries and bounded `cancelled_ids`."""
+    """Tracks in-flight requests with refcounted pinned `StopSource` entries and bounded `cancelled_ids`.
+    """
 
     var _lock: SpinLock
     var _active: Dict[String, _ActiveReqEntry]
@@ -710,7 +719,8 @@ struct ActiveRequestTable(Deinitable, not Movable):
         mut worker: WorkerHandle,
         kind: UInt8 = CANCEL_REQUESTED,
     ) -> Bool:
-        """Immediately trigger `StopSource.request_stop()` (after retaining ref) or record pre-dispatch cancel."""
+        """Immediately trigger `StopSource.request_stop()` (after retaining ref) or record pre-dispatch cancel.
+        """
         self._lock.lock()
         if req_id in self._active:
             try:
@@ -741,7 +751,8 @@ struct ActiveRequestTable(Deinitable, not Movable):
         min_priority: UInt8,
         kind: UInt8 = CANCEL_CONTENT_MODIFIED,
     ) -> Int:
-        """Cancel active requests targeting `uri` at priority >= `min_priority`."""
+        """Cancel active requests targeting `uri` at priority >= `min_priority`.
+        """
         var to_stop = List[
             MutPointer[_PinnedStopEntry, MutUnsafeUntrackedOrigin]
         ]()
@@ -773,7 +784,8 @@ struct ActiveRequestTable(Deinitable, not Movable):
         return len(to_stop)
 
     def finish_request(mut self, req_id: String) -> UInt8:
-        """Release table's ref to request `_PinnedStopEntry` and clear `req_id` from `cancelled_ids`."""
+        """Release table's ref to request `_PinnedStopEntry` and clear `req_id` from `cancelled_ids`.
+        """
         self._lock.lock()
         var kind = self._cancelled.get_kind(req_id)
         var old_ptr: Optional[
@@ -824,7 +836,8 @@ struct ActiveRequestTable(Deinitable, not Movable):
 
 
 struct AdaptiveDebouncer(Copyable, Movable):
-    """Computes adaptive debounce delay strictly clamped within `[min_ms, max_ms]`."""
+    """Computes adaptive debounce delay strictly clamped within `[min_ms, max_ms]`.
+    """
 
     var min_ms: Int
     var max_ms: Int
@@ -921,7 +934,9 @@ struct WheelDebouncer(Deinitable, not Movable):
     """Per-URI debouncer backed directly by `perno.spi.TimingWheel`."""
 
     var _wheel: TimingWheel
-    var _entries: Dict[String, MutPointer[_WheelUriEntry, MutUnsafeUntrackedOrigin]]
+    var _entries: Dict[
+        String, MutPointer[_WheelUriEntry, MutUnsafeUntrackedOrigin]
+    ]
     var total_coalesced: Int
     var total_fired: Int
 
@@ -1002,7 +1017,8 @@ struct WheelDebouncer(Deinitable, not Movable):
     def advance(
         mut self, now_ns: UInt64, mut worker: WorkerHandle
     ) -> List[Tuple[String, Int64]]:
-        """Advance wheel to `now_ns` and collect all fired `(uri, version)` pairs."""
+        """Advance wheel to `now_ns` and collect all fired `(uri, version)` pairs.
+        """
         _ = self._wheel.advance(now_ns, worker)
         var ready = List[Tuple[String, Int64]]()
         for kv in self._entries.items():
@@ -1146,7 +1162,8 @@ def sim_run_cancel_race(
     work_duration_ms: Int,
     content_modified: Bool = False,
 ) raises -> CancelRaceResult:
-    """Deterministically race a cancellable LSP request against `$/cancelRequest`."""
+    """Deterministically race a cancellable LSP request against `$/cancelRequest`.
+    """
     var table = ActiveRequestTable()
     var tp = Pointer(to=table).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var wrev = ArcPointer(Atomic[UInt64](UInt64(1)))
@@ -1244,9 +1261,12 @@ def sim_run_priority_dispatch(
 
 
 struct LspScheduler(Deinitable, not Movable):
-    """Owns the long-lived hybrid `perno` `Runtime` and coordinates LSP tasks."""
+    """Owns the long-lived hybrid `perno` `Runtime` and coordinates LSP tasks.
+    """
 
-    var _rt: Optional[MutPointer[Runtime[NoopProactor], MutUnsafeUntrackedOrigin]]
+    var _rt: Optional[
+        MutPointer[Runtime[NoopProactor], MutUnsafeUntrackedOrigin]
+    ]
     var _started: Bool
     var snapshots: SnapshotStore
     var requests: ActiveRequestTable
@@ -1264,7 +1284,9 @@ struct LspScheduler(Deinitable, not Movable):
         debounce_max_ms: Int = DEFAULT_DEBOUNCE_MAX_MS,
         max_cancelled_ids: Int = DEFAULT_MAX_CANCELLED_IDS,
     ):
-        var rt_ptr = alloc(Layout[Runtime[NoopProactor]](length=1)).unsafe_leak()
+        var rt_ptr = alloc(
+            Layout[Runtime[NoopProactor]](length=1)
+        ).unsafe_leak()
         var p_cnt = num_p_shards if num_p_shards > 0 else 1
         var e_cnt = num_e_workers if num_e_workers >= 0 else 0
 
@@ -1321,9 +1343,9 @@ struct LspScheduler(Deinitable, not Movable):
         return self.workspace_rev.ptr()[].load[ordering=Ordering.acquire]()
 
     def bump_rev(mut self) -> UInt64:
-        return self.workspace_rev[].fetch_add[ordering=Ordering.acquire_release](
-            UInt64(1)
-        ) + UInt64(1)
+        return self.workspace_rev[].fetch_add[
+            ordering=Ordering.acquire_release
+        ](UInt64(1)) + UInt64(1)
 
     def publish_snapshot_arc(
         mut self,
@@ -1332,7 +1354,8 @@ struct LspScheduler(Deinitable, not Movable):
         version: Int64,
         text_arc: FrozenArc[String],
     ) -> FrozenArc[DocSnapshot]:
-        """Publish a zero-copy immutable document snapshot and cancel stale diag work."""
+        """Publish a zero-copy immutable document snapshot and cancel stale diag work.
+        """
         var rev = self.bump_rev()
         var wh = WorkerHandle.standalone()
         _ = self.requests.cancel_for_uri(
@@ -1350,7 +1373,8 @@ struct LspScheduler(Deinitable, not Movable):
         version: Int64,
         text: String,
     ) -> FrozenArc[DocSnapshot]:
-        """Publish a new immutable document snapshot and cancel stale diag work."""
+        """Publish a new immutable document snapshot and cancel stale diag work.
+        """
         return self.publish_snapshot_arc(
             uri, file_id, version, FrozenArc[String](text.copy())
         )
@@ -1368,7 +1392,8 @@ struct LspScheduler(Deinitable, not Movable):
         uri: String,
         method: String,
     ) -> Tuple[CancelToken, UInt8, UInt8]:
-        """Register request and return `(cancel_token, pre_cancel_kind, priority)`."""
+        """Register request and return `(cancel_token, pre_cancel_kind, priority)`.
+        """
         var prio = classify_method_priority(method)
         var pair = self.requests.begin_request(
             req_id, uri, prio, self.workspace_rev, self.current_rev()
@@ -1414,7 +1439,8 @@ struct LspScheduler(Deinitable, not Movable):
         mut self,
         op: MutPointer[IntrusiveOpHeader, MutUnsafeUntrackedOrigin],
     ):
-        """Offload an intrusive workspace indexing/diagnostic op onto E-cores."""
+        """Offload an intrusive workspace indexing/diagnostic op onto E-cores.
+        """
         if case .some(rt_ptr) = self._rt:
             rt_ptr[].submit_ecore_offload(op)
 
@@ -1422,7 +1448,8 @@ struct LspScheduler(Deinitable, not Movable):
         R: Movable & Deinitable,
         F: def(mut ComputeCtx) raises -> R,
     ](mut self, func: F, shard_idx: Int = 0) raises -> R:
-        """Run interactive work on a P-core shard with `poll_io_on_heartbeat=True`."""
+        """Run interactive work on a P-core shard with `poll_io_on_heartbeat=True`.
+        """
         if case .some(rt_ptr) = self._rt:
             return rt_ptr[].compute_with_priority(
                 TaskPriority.LATENCY,

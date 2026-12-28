@@ -66,7 +66,9 @@ from mo_v4.sig import ArgSig, DeclSignature, ParamSig, PassingKind, VariadicKind
 
 
 def _span(line: Int = 1) -> TextSpan:
-    return TextSpan(String("test.mojo"), UInt32(0), UInt32(5), UInt32(line), UInt32(1))
+    return TextSpan(
+        String("test.mojo"), UInt32(0), UInt32(5), UInt32(line), UInt32(1)
+    )
 
 
 def _make_int_alias(
@@ -105,7 +107,9 @@ def test_fitness_tier_ordering() raises:
     assert_equal(exact.compare(exact), FitnessOrder.EQUAL)
 
     # Convention mismatch (tier 3) beats param count (tier 4).
-    assert_equal(exact_generic.compare(exact_conv_mismatch), FitnessOrder.BETTER)
+    assert_equal(
+        exact_generic.compare(exact_conv_mismatch), FitnessOrder.BETTER
+    )
 
     # Non-variadic (tier 2) beats variadic even when variadic has fewer mismatches/params.
     assert_equal(exact_conv_mismatch.compare(exact_vararg), FitnessOrder.BETTER)
@@ -183,7 +187,9 @@ def test_operand_matching_pos_kw_defaults_variadics() raises:
     ops.append(CallOperand(NodeId(4), span=sp))
     ops.append(CallOperand(NodeId(5), name_str="c", span=sp))
     ops.append(CallOperand(NodeId(6), name_str="x", span=sp))
-    var res = match_call_operands(args, ops, sp, strings=Optional(strings.copy()))
+    var res = match_call_operands(
+        args, ops, sp, strings=Optional(strings.copy())
+    )
     assert_true(res.ok, "expected complex pos/kw/variadic call to match")
     assert_equal(res.arg_to_operand[0], 0)
     assert_equal(res.arg_to_operand[1], 1)
@@ -212,7 +218,9 @@ def test_operand_matching_pos_kw_defaults_variadics() raises:
     var d_args = List[ArgSig]()
     d_args.append(ArgSig("a", "Int", passing_kind=PassingKind.POS_ONLY))
     d_args.append(
-        ArgSig("b", "Int", default_expr="99", passing_kind=PassingKind.POS_OR_KW)
+        ArgSig(
+            "b", "Int", default_expr="99", passing_kind=PassingKind.POS_OR_KW
+        )
     )
     var d_ops = List[CallOperand]()
     d_ops.append(CallOperand(NodeId(20), span=sp))
@@ -228,7 +236,9 @@ def test_operand_matching_pos_kw_defaults_variadics() raises:
     var po_res = match_call_operands(d_args, po_ops, sp)
     assert_false(po_res.ok)
     assert_true(Bool(po_res.error_diag))
-    assert_true("unexpected keyword argument 'a'" in po_res.error_diag.value().message)
+    assert_true(
+        "unexpected keyword argument 'a'" in po_res.error_diag.value().message
+    )
     assert_equal(len(po_res.error_diag.value().notes), 1)
     assert_true("positional-only" in po_res.error_diag.value().notes[0].message)
 
@@ -241,7 +251,9 @@ def test_operand_matching_pos_kw_defaults_variadics() raises:
     kw_ops.append(CallOperand(NodeId(31), span=sp))
     var kw_res = match_call_operands(kw_args, kw_ops, sp)
     assert_false(kw_res.ok)
-    assert_true("missing required argument: 'b'" in kw_res.error_diag.value().message)
+    assert_true(
+        "missing required argument: 'b'" in kw_res.error_diag.value().message
+    )
 
     # Combining ** unpack with another keyword arg must fail.
     var kk_args = List[ArgSig]()
@@ -350,7 +362,9 @@ def test_self_receiver_and_conventions() raises:
     assert_false(match_call_operands(d_args, imm_ref_ops, sp).ok)
     var owned_ops = List[CallOperand]()
     owned_ops.append(
-        CallOperand(NodeId(8), convention=ArgConvention.VAR, is_rvalue=True, span=sp)
+        CallOperand(
+            NodeId(8), convention=ArgConvention.VAR, is_rvalue=True, span=sp
+        )
     )
     assert_true(match_call_operands(d_args, owned_ops, sp).ok)
 
@@ -358,7 +372,9 @@ def test_self_receiver_and_conventions() raises:
     var ref_args = List[ArgSig]()
     ref_args.append(ArgSig("x", "Int", convention=ArgConvention.REF))
     var rr_ops = List[CallOperand]()
-    rr_ops.append(CallOperand(NodeId(9), is_rvalue=True, is_mvalue=False, span=sp))
+    rr_ops.append(
+        CallOperand(NodeId(9), is_rvalue=True, is_mvalue=False, span=sp)
+    )
     var rr_res = match_call_operands(ref_args, rr_ops, sp)
     assert_true(rr_res.ok)
     assert_equal(len(rr_res.needs_origin_idxs), 1)
@@ -415,21 +431,31 @@ def test_overload_ranking_and_ambiguity() raises:
     var c_all = List[OverloadCandidate]()
     c_all.append(OverloadCandidate(s_var.copy()))
     c_all.append(OverloadCandidate(s_gen.copy()))
-    c_all.append(OverloadCandidate(s_imp.copy(), implicit_convertible_from=imp_from))
+    c_all.append(
+        OverloadCandidate(s_imp.copy(), implicit_convertible_from=imp_from)
+    )
     c_all.append(OverloadCandidate(s_exact.copy()))
-    var r1 = resolve_overload_set("foo", c_all, ops, base, types, params, strings, sp)
-    assert_true(r1.is_selected(), String(t"r1 expected selected, got {r1.kind}"))
+    var r1 = resolve_overload_set(
+        "foo", c_all, ops, base, types, params, strings, sp
+    )
+    assert_true(
+        r1.is_selected(), String(t"r1 expected selected, got {r1.kind}")
+    )
     assert_equal(r1.selected_decl(), DeclId(13), "r1 exact")
 
     # Without exact: generic (0 convs, 1 param) beats variadic (0 convs, vararg) and implicit (2 convs).
     var c_no_exact = List[OverloadCandidate]()
     c_no_exact.append(OverloadCandidate(s_var.copy()))
-    c_no_exact.append(OverloadCandidate(s_imp.copy(), implicit_convertible_from=imp_from))
+    c_no_exact.append(
+        OverloadCandidate(s_imp.copy(), implicit_convertible_from=imp_from)
+    )
     c_no_exact.append(OverloadCandidate(s_gen.copy()))
     var r2 = resolve_overload_set(
         "foo", c_no_exact, ops, base, types, params, strings, sp
     )
-    assert_true(r2.is_selected(), String(t"r2 expected selected, got {r2.kind}"))
+    assert_true(
+        r2.is_selected(), String(t"r2 expected selected, got {r2.kind}")
+    )
     assert_equal(r2.selected_decl(), DeclId(11), "r2 generic")
 
     # Without exact and generic: variadic (0 convs, vararg) beats implicit (2 convs).
@@ -441,7 +467,9 @@ def test_overload_ranking_and_ambiguity() raises:
     var r3 = resolve_overload_set(
         "foo", c_var_vs_imp, ops, base, types, params, strings, sp
     )
-    assert_true(r3.is_selected(), String(t"r3 expected selected, got {r3.kind}"))
+    assert_true(
+        r3.is_selected(), String(t"r3 expected selected, got {r3.kind}")
+    )
     assert_equal(r3.selected_decl(), DeclId(10), "r3 variadic")
 
     # IntLiteral prefers Int (nonmaterializable=1) over implicit Bool (2).
@@ -460,7 +488,8 @@ def test_overload_ranking_and_ambiguity() raises:
         "foo", c_lit, lit_ops, base, types, params, strings, sp
     )
     assert_true(
-        r_lit.is_selected(), String(t"r_lit expected selected, got {r_lit.kind}")
+        r_lit.is_selected(),
+        String(t"r_lit expected selected, got {r_lit.kind}"),
     )
     assert_equal(r_lit.selected_decl(), DeclId(13), "r_lit nonmat vs implicit")
 
@@ -472,14 +501,23 @@ def test_overload_ranking_and_ambiguity() raises:
     var c_amb = List[OverloadCandidate]()
     c_amb.append(OverloadCandidate(s_imp1^, implicit_convertible_from=imp_from))
     c_amb.append(OverloadCandidate(s_imp2^, implicit_convertible_from=imp_from))
-    var r_amb = resolve_overload_set("bar", c_amb, ops, base, types, params, strings, sp)
+    var r_amb = resolve_overload_set(
+        "bar", c_amb, ops, base, types, params, strings, sp
+    )
     assert_true(
-        r_amb.is_ambiguous(), String(t"r_amb expected ambiguous, got {r_amb.kind}")
+        r_amb.is_ambiguous(),
+        String(t"r_amb expected ambiguous, got {r_amb.kind}"),
     )
     assert_equal(len(r_amb.candidates), 2)
     assert_true(len(r_amb.diags) > 0, "r_amb expected diag")
-    assert_true("ambiguous call to 'bar'" in r_amb.diags[0].message, r_amb.diags[0].message)
-    assert_true("1 implicit conversion" in r_amb.diags[0].message, r_amb.diags[0].message)
+    assert_true(
+        "ambiguous call to 'bar'" in r_amb.diags[0].message,
+        r_amb.diags[0].message,
+    )
+    assert_true(
+        "1 implicit conversion" in r_amb.diags[0].message,
+        r_amb.diags[0].message,
+    )
 
     # Non-static beats static on tie; explicit beats @implicit on tie.
     var s_stat = DeclSignature("m", decl_id=DeclId(30))
@@ -490,8 +528,12 @@ def test_overload_ranking_and_ambiguity() raises:
     var c_st = List[OverloadCandidate]()
     c_st.append(OverloadCandidate(s_stat^, is_static=True))
     c_st.append(OverloadCandidate(s_inst^, is_static=False))
-    var r_st = resolve_overload_set("m", c_st, ops, base, types, params, strings, sp)
-    assert_true(r_st.is_selected(), String(t"r_st expected selected, got {r_st.kind}"))
+    var r_st = resolve_overload_set(
+        "m", c_st, ops, base, types, params, strings, sp
+    )
+    assert_true(
+        r_st.is_selected(), String(t"r_st expected selected, got {r_st.kind}")
+    )
     assert_equal(r_st.selected_decl(), DeclId(31), "r_st non-static wins")
 
     # Non-@implicit ctor rejected under IMPLICIT_CONVERT syntax.
@@ -508,7 +550,9 @@ def test_overload_ranking_and_ambiguity() raises:
         sp,
         syntax=CallSyntax.IMPLICIT_CONVERT,
     )
-    assert_true(r_ic.is_no_viable(), String(t"r_ic expected no_viable, got {r_ic.kind}"))
+    assert_true(
+        r_ic.is_no_viable(), String(t"r_ic expected no_viable, got {r_ic.kind}")
+    )
     assert_true(
         "cannot implicitly convert" in r_ic.diags[0].message,
         r_ic.diags[0].message,
@@ -604,7 +648,9 @@ def test_indeterminate_suppression() raises:
         )
     )
     c1.append(OverloadCandidate(s_ok.copy()))
-    var r1 = resolve_overload_set("h", c1, ops, base, types, params, strings, sp)
+    var r1 = resolve_overload_set(
+        "h", c1, ops, base, types, params, strings, sp
+    )
     assert_true(r1.is_indeterminate())
     assert_equal(r1.indeterminate_reason, IndeterminateReason.SYMBOLIC_PARAM)
     assert_true(len(r1.diags) > 0)
@@ -631,7 +677,9 @@ def test_indeterminate_suppression() raises:
         )
     )
     c2.append(OverloadCandidate(s_ok.copy()))
-    var r2 = resolve_overload_set("h", c2, ops, base, types, params, strings, sp)
+    var r2 = resolve_overload_set(
+        "h", c2, ops, base, types, params, strings, sp
+    )
     assert_true(r2.is_selected())
     assert_equal(r2.selected_decl(), DeclId(71))
 
@@ -640,7 +688,9 @@ def test_indeterminate_suppression() raises:
     err_ops.append(CallOperand(NodeId(2), type_id=ERROR_TYPE_ID, span=sp))
     var c3 = List[OverloadCandidate]()
     c3.append(OverloadCandidate(s_ok.copy()))
-    var r3 = resolve_overload_set("h", c3, err_ops, base, types, params, strings, sp)
+    var r3 = resolve_overload_set(
+        "h", c3, err_ops, base, types, params, strings, sp
+    )
     assert_true(r3.is_indeterminate())
     assert_equal(r3.indeterminate_reason, IndeterminateReason.UPSTREAM_ERROR)
 
@@ -652,7 +702,9 @@ def test_builtin_conversion_names_and_weights() raises:
         NAME_CONV_INT_LIT_TO_INT,
     )
     assert_equal(
-        name_conv_weight(classify_builtin_conversion_names("IntLiteral", "Byte")),
+        name_conv_weight(
+            classify_builtin_conversion_names("IntLiteral", "Byte")
+        ),
         IMPLICIT_CONVERSION_WEIGHT_NONMATERIALIZABLE,
     )
     assert_equal(
@@ -676,7 +728,9 @@ def test_builtin_conversion_names_and_weights() raises:
         NAME_CONV_INT_LIT_TO_INT,
     )
     assert_equal(
-        classify_builtin_conversion_names("IntLiteral", "SIMD[DType.float32, 4]"),
+        classify_builtin_conversion_names(
+            "IntLiteral", "SIMD[DType.float32, 4]"
+        ),
         NAME_CONV_INT_LIT_TO_FLOAT,
     )
     assert_equal(
@@ -732,7 +786,9 @@ def test_builtin_conversion_names_and_weights() raises:
         NAME_CONV_STRING_LIT_TO_STR,
     )
     assert_equal(
-        classify_builtin_conversion_names('StringLiteral["hi"]', "StaticString"),
+        classify_builtin_conversion_names(
+            'StringLiteral["hi"]', "StaticString"
+        ),
         NAME_CONV_STRING_LIT_TO_STR,
     )
     assert_equal(
@@ -810,7 +866,9 @@ def test_builtin_conversion_names_and_weights() raises:
         NAME_CONV_IMPLICIT_CTOR,
     )
     assert_equal(
-        classify_builtin_conversion_names("Optional[String]", "OptionalReg[Int]"),
+        classify_builtin_conversion_names(
+            "Optional[String]", "OptionalReg[Int]"
+        ),
         NAME_CONV_REJECT,
     )
 
@@ -921,7 +979,9 @@ def test_overload_literal_and_stdlib_conversions() raises:
     var uint64_ty = types.struct_type(DeclId(200), strings.intern("UInt64"))
     var byte_ty = types.struct_type(DeclId(201), strings.intern("Byte"))
     var bf16_ty = types.struct_type(DeclId(202), strings.intern("BFloat16"))
-    var str_span_ty = types.struct_type(DeclId(203), strings.intern("StringSpan"))
+    var str_span_ty = types.struct_type(
+        DeclId(203), strings.intern("StringSpan")
+    )
     var opt_reg_ty = types.struct_type(
         DeclId(204), strings.intern("OptionalReg[Int]")
     )
@@ -929,11 +989,15 @@ def test_overload_literal_and_stdlib_conversions() raises:
     var opt_int_ty = types.struct_type(
         DeclId(205), strings.intern("Optional[Int]")
     )
-    var list_int_ty = types.struct_type(DeclId(206), strings.intern("List[Int]"))
+    var list_int_ty = types.struct_type(
+        DeclId(206), strings.intern("List[Int]")
+    )
     var span_int_ty = types.struct_type(
         DeclId(207), strings.intern("Span[Int, _]")
     )
-    var custom_ty = types.struct_type(DeclId(208), strings.intern("CustomStruct"))
+    var custom_ty = types.struct_type(
+        DeclId(208), strings.intern("CustomStruct")
+    )
     var simd_dw_ty = types.struct_type(
         DeclId(209), strings.intern("SIMD[dtype, width]")
     )
@@ -1062,9 +1126,7 @@ def test_overload_literal_and_stdlib_conversions() raises:
 
     var s_um = DeclSignature("_umul128", decl_id=DeclId(321))
     s_um.params.append(ParamSig("carrier_dtype"))
-    s_um.args.append(
-        ArgSig("x", "Scalar[carrier_dtype]", type_id=scalar_cd_ty)
-    )
+    s_um.args.append(ArgSig("x", "Scalar[carrier_dtype]", type_id=scalar_cd_ty))
     s_um.args.append(ArgSig("y", "UInt64", type_id=uint64_ty))
     var um_ops = List[CallOperand]()
     um_ops.append(CallOperand(NodeId(10), type_id=uint64_ty, span=sp))
@@ -1129,7 +1191,9 @@ def test_wave5_parens_pointer_indexlist_and_dedup() raises:
         NAME_CONV_IMPLICIT_CTOR,
     )
     assert_equal(
-        classify_builtin_conversion_names("StaticTuple[String, 2]", "IndexList"),
+        classify_builtin_conversion_names(
+            "StaticTuple[String, 2]", "IndexList"
+        ),
         NAME_CONV_REJECT,
     )
 
@@ -1144,10 +1208,10 @@ def test_wave5_parens_pointer_indexlist_and_dedup() raises:
     )
 
     # `Variant[...]` target conversions and paren-aware `extract_type_arg`.
-    var dump_path = "Variant[Bool, Path, StaticString, def(Int, Int) thin -> Path]"
-    assert_equal(
-        extract_type_arg(dump_path, 3), "def(Int, Int) thin -> Path"
+    var dump_path = (
+        "Variant[Bool, Path, StaticString, def(Int, Int) thin -> Path]"
     )
+    assert_equal(extract_type_arg(dump_path, 3), "def(Int, Int) thin -> Path")
     assert_equal(
         classify_builtin_conversion_names("Bool", dump_path),
         NAME_CONV_IMPLICIT_CTOR,
@@ -1183,7 +1247,9 @@ def test_wave5_parens_pointer_indexlist_and_dedup() raises:
         DeclId(501), strings.intern("MutPointer[_Chain, _]")
     )
     var s_ac = DeclSignature("_async_complete", decl_id=DeclId(510))
-    s_ac.args.append(ArgSig("chain", "MutPointer[_Chain, _]", type_id=mut_ptr_ty))
+    s_ac.args.append(
+        ArgSig("chain", "MutPointer[_Chain, _]", type_id=mut_ptr_ty)
+    )
     var ac_ops = List[CallOperand]()
     ac_ops.append(CallOperand(NodeId(1), type_id=ptr_ty, span=sp))
     var c_ac = List[OverloadCandidate]()
@@ -1191,7 +1257,9 @@ def test_wave5_parens_pointer_indexlist_and_dedup() raises:
     var r_ac = resolve_overload_set(
         "_async_complete", c_ac, ac_ops, base, types, params, strings, sp
     )
-    assert_true(r_ac.is_indeterminate(), String(t"_async_complete got {r_ac.kind}"))
+    assert_true(
+        r_ac.is_indeterminate(), String(t"_async_complete got {r_ac.kind}")
+    )
 
     var typeof_ty = types.struct_type(DeclId(502), strings.intern("type_of(x)"))
     var ss_ty = types.struct_type(DeclId(503), strings.intern("StringSpan[_]"))
@@ -1307,7 +1375,10 @@ def test_m2_2_arg_implicit_from_per_arg_and_ranking() raises:
     )
     assert_true(
         r_bad.kind == OverloadResolutionKind.NO_VIABLE,
-        String(t"arg_implicit_from for arg 0 must not allow Src on arg 1 Int; got {r_bad.kind}"),
+        String(
+            t"arg_implicit_from for arg 0 must not allow Src on arg 1 Int; got"
+            t" {r_bad.kind}"
+        ),
     )
 
 
@@ -1390,7 +1461,10 @@ def test_implicit_convert_diag_strips_ref_prefix() raises:
                     assert_false("[origin]" in msg, msg)
                     assert_false("ref\t" in msg, msg)
                     saw_tab_target = True
-    assert_true(saw_tab_target, "expected E_IMPLICIT_CONVERT diagnostic for ref\\t[origin] Target")
+    assert_true(
+        saw_tab_target,
+        "expected E_IMPLICIT_CONVERT diagnostic for ref\\t[origin] Target",
+    )
 
 
 def main() raises:
@@ -1408,7 +1482,9 @@ def main() raises:
         "test_overload_ranking_and_ambiguity",
         test_overload_ranking_and_ambiguity,
     )
-    runner.run("test_persistent_trial_isolation", test_persistent_trial_isolation)
+    runner.run(
+        "test_persistent_trial_isolation", test_persistent_trial_isolation
+    )
     runner.run("test_indeterminate_suppression", test_indeterminate_suppression)
     runner.run(
         "test_builtin_conversion_names_and_weights",

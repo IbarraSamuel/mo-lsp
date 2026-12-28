@@ -651,14 +651,15 @@ def _split_path_segments(path: String) -> List[String]:
         while i < n and bs[i] != UInt8(ord("/")):
             i += 1
         if i > s:
-            segs.append(String(path[byte = s : i]))
+            segs.append(String(path[byte=s:i]))
     return segs^
 
 
 def _has_excluded_path_segment(
     norm_path: String, root_norm: String, skip_third_party: Bool
 ) -> Bool:
-    """Return True if any segment of `norm_path` below its common prefix with `root_norm` is excluded."""
+    """Return True if any segment of `norm_path` below its common prefix with `root_norm` is excluded.
+    """
     var p_segs = _split_path_segments(norm_path)
     if len(p_segs) == 0:
         return True

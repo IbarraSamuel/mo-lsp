@@ -1336,20 +1336,24 @@ def test_fn_type_colon_convention_and_mut_ref() raises:
     )
 
     # 2. Colon and `# ...` comments in fn-type tail, return type, and multiline __accesses.
-    var ft_cmt = parse_fn_type_sig(
-        "def(x: Int) # comment: colon here\n"
-        "    -> Int # comment: not a colon\n"
-        "    __accesses(\n"
-        "        mut\n"
-        '        x # comment with , and ) and "ignored"\n'
-        "        , read\n"
-        "        y,\n"
-        "        imm\tz,\n"
-        "        none\n"
-        "        w,\n"
-        '        "#kept"\n'
-        "    )"
-    ).value().copy()
+    var ft_cmt = (
+        parse_fn_type_sig(
+            "def(x: Int) # comment: colon here\n"
+            "    -> Int # comment: not a colon\n"
+            "    __accesses(\n"
+            "        mut\n"
+            '        x # comment with , and ) and "ignored"\n'
+            "        , read\n"
+            "        y,\n"
+            "        imm\tz,\n"
+            "        none\n"
+            "        w,\n"
+            '        "#kept"\n'
+            "    )"
+        )
+        .value()
+        .copy()
+    )
     assert_equal(ft_cmt.return_type, "Int")
     assert_equal(len(ft_cmt.accesses), 5)
     assert_equal(ft_cmt.accesses[0].kind, ACCESS_MUTABLE)
@@ -1486,9 +1490,7 @@ def test_fn_type_backtick_colon_and_ref_comment() raises:
     assert_equal(ft_arrow.value().return_type, "`a->b`")
 
     var ft_ref_cmt = parse_fn_type_sig("def() -> ref#c\n    Int")
-    assert_true(
-        ft_ref_cmt.__bool__(), "expected ref#comment fn type to parse"
-    )
+    assert_true(ft_ref_cmt.__bool__(), "expected ref#comment fn type to parse")
     assert_true(ft_ref_cmt.value().is_ref_result)
     assert_equal(ft_ref_cmt.value().return_type, "ref\n    Int")
 

@@ -1,6 +1,6 @@
 # `mo-lsp` v4 Design Blueprint
 
-Architectural and Mojo `1.3.0` semantic specification for `mo-lsp` (`src/mo_v4/`, strictly acyclic **17-layer DAG / 113 `.mojo` files / 180,679 LOC**, promoted as the sole `bin/mo-check` and `bin/mo-lsp`), targeting stable **Mojo `1.3.0`** (`421b1046`, pinned in [`pixi.toml`](../../pixi.toml)).
+Architectural and Mojo `1.3.0` semantic specification for `mo-lsp` (`src/mo_v4/`, strictly acyclic **17-layer DAG / 114 `.mojo` files / 193,666 LOC**, promoted as the sole `bin/mo-check` and `bin/mo-lsp`), targeting stable **Mojo `1.3.0`** (`421b1046`, pinned in [`pixi.toml`](../../pixi.toml)).
 
 - **Legacy v3 Removed**: Legacy `src/mo_check/` and its build/test tooling have been completely removed and replaced by `src/mo_v4/`. See [`../../README.md`](../../README.md) and [`../v4/README.md`](../v4/README.md) for active v4 delivery reports, CI, and benchmarks.
 - **Ground Truth**: Modular compiler sources (`$MO_V4_MODULAR_DIR` at tag `mojo/v1.3.0`: `LIT`/`KGEN`/`POP`/`CO`/`HLCF` dialects, `MojoParser`, `ModuleLoader`, `LowerSemanticCF`, `CheckLifetimes`, `mojo-lsp-server`) and live `.mojoc` packages compiled by the pinned Mojo `1.3.0` toolchain.
@@ -12,8 +12,8 @@ Architectural and Mojo `1.3.0` semantic specification for `mo-lsp` (`src/mo_v4/`
 
 | File | Subsystem / Purpose | v4 Primary Package(s) |
 |---|---|---|
-| [`00-overview.md`](00-overview.md) | Architectural overview: Green/Red CST, CoreIR, `FrozenBaseImage` mmap (`mov4-base-v8`), `perno` concurrent LSP, single CoreIR interpreter, `TypedBody` lifetimes | `src/mo_v4/` |
-| [`01-architecture-and-ir.md`](01-architecture-and-ir.md) | Live 17-layer `src/mo_v4/` acyclic DAG (113 files, 180,679 LOC, 76 edges), typed `UInt32` IDs, 31-section `MOV4BASE` v1 `flat_format.mojo` (incl. `SEC_DECL_META = 31`), `base/diag.mojo` JSON v1 & Modular NDJSON | `base`, `core_ir`, `mojoc_base`, `engine`, `lsp`, `cli` |
+| [`00-overview.md`](00-overview.md) | Architectural overview: Green/Red CST, CoreIR, `FrozenBaseImage` mmap (`mov4-base-v9`), `perno` concurrent LSP, single CoreIR interpreter, `TypedBody` lifetimes | `src/mo_v4/` |
+| [`01-architecture-and-ir.md`](01-architecture-and-ir.md) | Live 17-layer `src/mo_v4/` acyclic DAG (114 files, 193,666 LOC, 76 edges), typed `UInt32` IDs, 31-section `MOV4BASE` v1 `flat_format.mojo` (incl. `SEC_DECL_META = 31`), `base/diag.mojo` JSON v1 & Modular NDJSON | `base`, `core_ir`, `mojoc_base`, `engine`, `lsp`, `cli` |
 | [`02-mojoc-and-package-resolution.md`](02-mojoc-and-package-resolution.md) | `MPKG` v1/v2 layout, `libzstd` decompression, `MLIR24.0.0git` bytecode, dialect tags/ODS properties, package precedence & namespace resolution | `mojoc_base`, `resolve`, `vfs` |
 | [`03-comptime-evaluation.md`](03-comptime-evaluation.md) | Two-domain `PValue` vs runtime SSA evaluation, `comptime if`/`match`/`for`/`guard`/`assert`, `reflect[T]`, `materialize[v]()` | `interp` (single CoreIR interpreter) |
 | [`04-parameters-generics-and-variadics.md`](04-parameters-generics-and-variadics.md) | De Bruijn scoping, passing kinds (`//`, `/`, `*`, `*Ts`, `*vals`), auto-parameterization, `param_inf.mojo`/`param_matcher.mojo` (upstream `ParamInf`/`ParamMatcher` semantics), `where` solving, variadics | `core_ir`, `sig`, `sema_infer`, `sema_traits` |

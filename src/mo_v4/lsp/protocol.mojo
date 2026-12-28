@@ -256,7 +256,8 @@ struct LspWorkspaceEdit(Copyable, Movable):
 
 @fieldwise_init
 struct LspHover(Copyable, Equatable, Movable, Writable):
-    """Hover payload combining formatted signature, docstring, and markdown contents."""
+    """Hover payload combining formatted signature, docstring, and markdown contents.
+    """
 
     var signature: String
     var docstring: Optional[String]
@@ -268,7 +269,8 @@ struct LspHover(Copyable, Equatable, Movable, Writable):
 
 @fieldwise_init
 struct LspDefinitionTarget(Copyable, Equatable, Movable, Writable):
-    """Go-to-definition / typeDefinition / implementation target (`.mojo` or `mojoc://`)."""
+    """Go-to-definition / typeDefinition / implementation target (`.mojo` or `mojoc://`).
+    """
 
     var location: Optional[LspLocation]
     var virtual_uri: Optional[String]
@@ -295,7 +297,8 @@ enum LspCompletionKind(Equatable, Hashable, ImplicitlyCopyable, Writable):
 
 
 struct LspCompletionItem(Copyable, Equatable, Movable):
-    """Single completion candidate (supports lazy `completionItem/resolve` via `data_json`)."""
+    """Single completion candidate (supports lazy `completionItem/resolve` via `data_json`).
+    """
 
     var label: String
     var kind: LspCompletionKind
@@ -368,7 +371,8 @@ struct LspSignatureInfo(Copyable, Equatable, Movable, Writable):
 
 @fieldwise_init
 struct LspSignatureHelp(Copyable, Equatable, Movable, Writable):
-    """Active call signature help with overload set and active parameter index."""
+    """Active call signature help with overload set and active parameter index.
+    """
 
     var signatures: List[LspSignatureInfo]
     var active_signature: Int
@@ -385,7 +389,8 @@ struct LspDiagnosticNote(Copyable, Equatable, Movable, Writable):
 
 
 struct LspDiagnostic(Copyable, Equatable, Movable):
-    """Single LSP 3.17 diagnostic with UTF-16 `LspRange`, severity, code, tags, and notes."""
+    """Single LSP 3.17 diagnostic with UTF-16 `LspRange`, severity, code, tags, and notes.
+    """
 
     var file_path: String
     var range: LspRange
@@ -442,7 +447,8 @@ struct LspDiagnostic(Copyable, Equatable, Movable):
 
 
 struct LspDiagnosticsResult(Copyable, Movable):
-    """Merged, cascade-suppressed, deterministically sorted file diagnostics with `resultId`."""
+    """Merged, cascade-suppressed, deterministically sorted file diagnostics with `resultId`.
+    """
 
     var file_path: String
     var diagnostics: List[LspDiagnostic]
@@ -490,7 +496,8 @@ struct SemanticTokensLegend(Copyable, Movable):
 
 
 def default_semantic_tokens_legend() -> SemanticTokensLegend:
-    """Standard LSP 3.17 semantic token types and modifiers matching `SEM_TOK_*` / `SEM_MOD_*`."""
+    """Standard LSP 3.17 semantic token types and modifiers matching `SEM_TOK_*` / `SEM_MOD_*`.
+    """
     var types = List[String](capacity=23)
     types.append(String("namespace"))
     types.append(String("type"))
@@ -532,7 +539,8 @@ def default_semantic_tokens_legend() -> SemanticTokensLegend:
 
 @fieldwise_init
 struct SemanticTokens(Copyable, Movable):
-    """LSP 3.17 `SemanticTokens` payload (5-tuple delta-encoded `UInt32` stream)."""
+    """LSP 3.17 `SemanticTokens` payload (5-tuple delta-encoded `UInt32` stream).
+    """
 
     var result_id: Optional[String]
     var data: List[UInt32]
@@ -558,7 +566,8 @@ struct SemanticTokensDelta(Copyable, Movable):
 def compute_semantic_tokens_delta(
     prev: List[UInt32], curr: List[UInt32], result_id: String
 ) -> SemanticTokensDelta:
-    """Compute a minimal single-edit `SemanticTokensDelta` transforming `prev` into `curr`."""
+    """Compute a minimal single-edit `SemanticTokensDelta` transforming `prev` into `curr`.
+    """
     var n_prev = len(prev)
     var n_curr = len(curr)
     var min_len = n_prev if n_prev < n_curr else n_curr
@@ -621,7 +630,8 @@ struct LspDocumentSymbolNode(Copyable, Movable):
 
 
 struct DocumentSymbolTree(Copyable, Movable):
-    """Arena-backed hierarchical `DocumentSymbol[]` tree (non-recursive value semantics)."""
+    """Arena-backed hierarchical `DocumentSymbol[]` tree (non-recursive value semantics).
+    """
 
     var nodes: List[LspDocumentSymbolNode]
     var roots: List[Int]
@@ -688,7 +698,8 @@ struct LspDocumentHighlight(Copyable, Equatable, Movable):
 
 @fieldwise_init
 struct LspFoldingRange(Copyable, Movable):
-    """LSP `FoldingRange` entry (`kind` is `""`, `"comment"`, `"imports"`, or `"region"`)."""
+    """LSP `FoldingRange` entry (`kind` is `""`, `"comment"`, `"imports"`, or `"region"`).
+    """
 
     var start_line: UInt32
     var end_line: UInt32
@@ -742,7 +753,8 @@ struct LspCodeAction(Copyable, Movable):
 
 @fieldwise_init
 struct TextDocumentContentChange(Copyable, Movable):
-    """Single LSP `TextDocumentContentChangeEvent` (incremental range or full text)."""
+    """Single LSP `TextDocumentContentChangeEvent` (incremental range or full text).
+    """
 
     var range: Optional[LspRange]
     var text: String
@@ -777,7 +789,8 @@ struct DidSaveParams(Copyable, Movable):
 
 @fieldwise_init
 struct WatchedFileEvent(Copyable, Movable):
-    """Single `workspace/didChangeWatchedFiles` event (`1`=Created, `2`=Changed, `3`=Deleted)."""
+    """Single `workspace/didChangeWatchedFiles` event (`1`=Created, `2`=Changed, `3`=Deleted).
+    """
 
     var uri: String
     var change_type: Int
@@ -936,7 +949,8 @@ def percent_decode(text: String) -> String:
 
 
 def percent_encode_path(path: String) -> String:
-    """Percent-encode a POSIX path per RFC 3986 for `file://` / `mojoc://` URIs."""
+    """Percent-encode a POSIX path per RFC 3986 for `file://` / `mojoc://` URIs.
+    """
     var bs = path.as_bytes()
     var n = len(bs)
     var out = List[UInt8](capacity=n + 16)
@@ -952,7 +966,8 @@ def percent_encode_path(path: String) -> String:
 
 
 def percent_encode_segment(seg: String) -> String:
-    """Percent-encode a single URI path segment (encodes `/` as `%2F` as well)."""
+    """Percent-encode a single URI path segment (encodes `/` as `%2F` as well).
+    """
     var bs = seg.as_bytes()
     var n = len(bs)
     var out = List[UInt8](capacity=n + 8)
@@ -992,7 +1007,8 @@ def uri_to_fs_path(uri: String) -> Optional[String]:
 
 
 def fs_path_to_uri(path: String) -> String:
-    """Convert a local filesystem path to a percent-encoded RFC 3986 `file://` URI."""
+    """Convert a local filesystem path to a percent-encoded RFC 3986 `file://` URI.
+    """
     if (
         path.startswith("file://")
         or path.startswith("mojoc://")
@@ -1011,7 +1027,8 @@ def fs_path_to_uri(path: String) -> String:
 def make_mojoc_uri(
     archive_name: String, mount_path: String, decl_name: String
 ) -> String:
-    """Build a canonical RFC 3986 `mojoc://<archive>/<mount_path>/<decl_name>.mojo` URI."""
+    """Build a canonical RFC 3986 `mojoc://<archive>/<mount_path>/<decl_name>.mojo` URI.
+    """
     var arch_enc = percent_encode_segment(archive_name)
     var mount = mount_path
     var m_bs = mount.as_bytes()
@@ -1021,9 +1038,7 @@ def make_mojoc_uri(
     var m_end = len(m_bs)
     while m_end > m_start and m_bs[m_end - 1] == UInt8(0x2F):
         m_end -= 1
-    var mount_trimmed = String(
-        StringSpan(unsafe_from_utf8=m_bs[m_start:m_end])
-    )
+    var mount_trimmed = String(StringSpan(unsafe_from_utf8=m_bs[m_start:m_end]))
     var decl_enc = percent_encode_segment(decl_name)
     if mount_trimmed.byte_length() == 0:
         return String("mojoc://", arch_enc, "/", decl_enc, ".mojo")
@@ -1039,7 +1054,8 @@ def make_mojoc_uri(
 
 
 def parse_mojoc_uri(uri: String) -> Optional[Tuple[String, String, String]]:
-    """Parse `mojoc://<archive>/<mount_path>/<decl>.mojo` into `(archive, mount_path, decl)`."""
+    """Parse `mojoc://<archive>/<mount_path>/<decl>.mojo` into `(archive, mount_path, decl)`.
+    """
     if not uri.startswith("mojoc://"):
         return None
     var rest = String(uri[byte=8:])
@@ -1062,13 +1078,15 @@ def parse_mojoc_uri(uri: String) -> Optional[Tuple[String, String, String]]:
     var mount_path = String("")
     if last_slash > first_slash + 1:
         mount_path = percent_decode(
-            String(StringSpan(unsafe_from_utf8=bs[first_slash + 1 : last_slash]))
+            String(
+                StringSpan(unsafe_from_utf8=bs[first_slash + 1 : last_slash])
+            )
         )
     var decl_file = percent_decode(
         String(StringSpan(unsafe_from_utf8=bs[last_slash + 1 : n]))
     )
     if decl_file.endswith(".mojo"):
-        var trimmed = String(decl_file[byte=0 : decl_file.byte_length() - 5])
+        var trimmed = String(decl_file[byte = 0 : decl_file.byte_length() - 5])
         decl_file = trimmed^
     return (archive^, mount_path^, decl_file^)
 
@@ -1082,7 +1100,8 @@ def parse_mojoc_uri(uri: String) -> Optional[Tuple[String, String, String]]:
 def apply_content_changes(
     source: String, changes: List[TextDocumentContentChange]
 ) -> String:
-    """Apply LSP `contentChanges` (full-document and UTF-16 incremental range edits)."""
+    """Apply LSP `contentChanges` (full-document and UTF-16 incremental range edits).
+    """
     var cur = source.copy()
     for i in range(len(changes)):
         ref ch = changes[i]
@@ -1137,7 +1156,8 @@ def _decode_rpc_id(doc: JsonDoc, node_id: Int) -> Tuple[Bool, JsonRpcId]:
 
 @inline(.never)
 def decode_jsonrpc_message(text: String) -> DecodedRpcMessage:
-    """Decode raw JSON text into a `DecodedRpcMessage` without ever raising or aborting."""
+    """Decode raw JSON text into a `DecodedRpcMessage` without ever raising or aborting.
+    """
     var parsed = JsonDoc.parse(text)
     if not parsed.ok:
         return DecodedRpcMessage(
@@ -1480,9 +1500,7 @@ struct NotebookDidCloseParams(Copyable, Movable):
     var notebook_uri: String
     var cell_uris: List[String]
 
-    def __init__(
-        out self, notebook_uri: String, var cell_uris: List[String]
-    ):
+    def __init__(out self, notebook_uri: String, var cell_uris: List[String]):
         self.notebook_uri = notebook_uri.copy()
         self.cell_uris = cell_uris^
 
@@ -1509,9 +1527,7 @@ def _decode_nb_cell_text_docs(
         var ver = doc.obj_get_int(item, "version").or_else(Int64(0))
         var txt = doc.obj_get_string(item, "text").or_else(String(""))
         out.append(
-            NotebookCellOpenParam(
-                uri_opt.value(), Int64(2), lang, txt, ver
-            )
+            NotebookCellOpenParam(uri_opt.value(), Int64(2), lang, txt, ver)
         )
     return out^
 
@@ -1740,7 +1756,8 @@ def decode_notebook_did_close(
 
 
 def decode_did_change_configuration(doc: JsonDoc, params_id: Int) -> Int:
-    """Return the `settings` JSON node id inside `workspace/didChangeConfiguration`, or `-1`."""
+    """Return the `settings` JSON node id inside `workspace/didChangeConfiguration`, or `-1`.
+    """
     if doc.kind_of(params_id) != JsonKind.object:
         return -1
     return doc.obj_get(params_id, "settings").or_else(-1)
@@ -1781,7 +1798,8 @@ def decode_cancel_id(doc: JsonDoc, params_id: Int) -> JsonRpcId:
 
 
 def decode_initialize_roots(doc: JsonDoc, params_id: Int) -> List[String]:
-    """Extract filesystem workspace root directories from LSP `initialize` params."""
+    """Extract filesystem workspace root directories from LSP `initialize` params.
+    """
     var roots = List[String]()
     if doc.kind_of(params_id) != JsonKind.object:
         return roots^
@@ -1839,9 +1857,7 @@ def decode_initialize_client_caps(
                         dw, "dynamicRegistration"
                     ).or_else(False)
 
-    return InitializeClientCaps(
-        pos_enc^, pull_diags, wdp, dyn_watch, sem_delta
-    )
+    return InitializeClientCaps(pos_enc^, pull_diags, wdp, dyn_watch, sem_delta)
 
 
 def decode_reference_params(
@@ -2112,10 +2128,11 @@ def encode_response_error(
 def encode_diagnostic_server_cancellation(
     id: JsonRpcId, retrigger_request: Bool = True
 ) -> String:
-    """Encode LSP 3.17 `ServerCancelled` (`-32802`) with `DiagnosticServerCancellationData`."""
-    var data = String('{"retriggerRequest":true}') if retrigger_request else String(
-        '{"retriggerRequest":false}'
-    )
+    """Encode LSP 3.17 `ServerCancelled` (`-32802`) with `DiagnosticServerCancellationData`.
+    """
+    var data = String(
+        '{"retriggerRequest":true}'
+    ) if retrigger_request else String('{"retriggerRequest":false}')
     return encode_response_error(
         id, ERR_SERVER_CANCELLED, String("diagnostic request cancelled"), data
     )
@@ -2136,7 +2153,8 @@ def encode_notification(method: StaticString, params_json: String) -> String:
 def encode_server_request(
     id: JsonRpcId, method: StaticString, params_json: String
 ) -> String:
-    """Encode a server-to-client JSON-RPC request (e.g. `client/registerCapability`)."""
+    """Encode a server-to-client JSON-RPC request (e.g. `client/registerCapability`).
+    """
     var w = JsonWriter(
         capacity=method.byte_length() + params_json.byte_length() + 64
     )
@@ -2253,7 +2271,9 @@ def encode_initialize_result(
     w.write_raw(encode_semantic_tokens_legend(legend))
     w.write_raw_lit(',"range":true},')
     w.write_raw_lit('"signatureHelpProvider":{"triggerCharacters":["(",","]},')
-    w.write_raw_lit('"textDocumentSync":{"change":2,"openClose":true,"save":true}')
+    w.write_raw_lit(
+        '"textDocumentSync":{"change":2,"openClose":true,"save":true}'
+    )
     if include_extended_caps:
         w.write_raw_lit(
             ',"typeDefinitionProvider":true,"workspaceSymbolProvider":true'
@@ -2758,7 +2778,8 @@ def encode_folding_ranges(ranges: List[LspFoldingRange]) -> String:
 
 
 def encode_selection_ranges(chains: List[List[LspRange]]) -> String:
-    """Encode `SelectionRange[]` where each inner list is ordered innermost -> outermost."""
+    """Encode `SelectionRange[]` where each inner list is ordered innermost -> outermost.
+    """
     var w = JsonWriter(capacity=len(chains) * 192 + 8)
     w.write_raw_lit("[")
     var emitted = 0
@@ -2840,7 +2861,8 @@ def encode_register_watched_files_request(
     registration_id: String = "mo-lsp-watch-mojo",
     glob_pattern: String = "**/*.mojo",
 ) -> String:
-    """Encode dynamic `client/registerCapability` for `workspace/didChangeWatchedFiles`."""
+    """Encode dynamic `client/registerCapability` for `workspace/didChangeWatchedFiles`.
+    """
     var w = JsonWriter(capacity=192)
     w.write_raw_lit('{"registrations":[{"id":')
     w.write_str(registration_id)
@@ -2870,7 +2892,9 @@ def encode_work_done_progress_create(id: JsonRpcId, token: String) -> String:
     w.write_raw_lit('{"token":')
     w.write_str(token)
     w.write_raw_lit("}")
-    return encode_server_request(id, "window/workDoneProgress/create", w^.take())
+    return encode_server_request(
+        id, "window/workDoneProgress/create", w^.take()
+    )
 
 
 def encode_progress_begin(
@@ -3065,7 +3089,8 @@ struct LspSymbolSummary(Copyable, Movable):
 
 
 struct LspSemanticSnapshot(Copyable, Movable):
-    """Thread-safe, pointer-free semantic summary copied once per full file check."""
+    """Thread-safe, pointer-free semantic summary copied once per full file check.
+    """
 
     var valid: Bool
     var mod_name: String
@@ -3083,7 +3108,9 @@ struct LspSemanticSnapshot(Copyable, Movable):
         self.revision = UInt64(0)
         self.local_alias_targets = Dict[String, String]()
         self.local_struct_traits = Dict[String, List[String]]()
-        self.local_struct_members = Dict[String, Dict[String, LspMemberSummary]]()
+        self.local_struct_members = Dict[
+            String, Dict[String, LspMemberSummary]
+        ]()
         self.local_fn_sigs = Dict[String, List[LspFnSigSummary]]()
         self.local_init_sigs = Dict[String, List[LspFnSigSummary]]()
         self.file_scope_symbols = Dict[String, LspSymbolSummary]()

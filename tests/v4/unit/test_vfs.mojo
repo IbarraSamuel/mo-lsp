@@ -58,7 +58,9 @@ def _make_temp_dir(tag: String) raises -> String:
     return dir_path^
 
 
-def _cleanup_temp_dir(dir_path: String, files: List[String], subdirs: List[String]):
+def _cleanup_temp_dir(
+    dir_path: String, files: List[String], subdirs: List[String]
+):
     for i in range(len(files)):
         try:
             remove(files[i])
@@ -187,7 +189,9 @@ def test_in_memory_filesystem() raises:
     assert_false(mem.exists("/workspace/missing.mojo"))
 
     assert_equal(mem.read_file("src/a.mojo"), "fn a(): pass\n")
-    assert_equal(mem.read_file("/workspace/src/../src/b.mojo"), "fn b(): pass\n")
+    assert_equal(
+        mem.read_file("/workspace/src/../src/b.mojo"), "fn b(): pass\n"
+    )
     assert_equal(mem.read_file("/workspace/link_a.mojo"), "fn a(): pass\n")
 
     var top = mem.list_dir("/workspace")
@@ -430,7 +434,9 @@ def test_vfs_concurrent_mt_reads_writes() raises:
     for i in range(N_FILES):
         var fid = vfs.file_id_for_path(paths[i])
         fids.append(fid)
-        assert_equal(vfs.read(fid).value().get().text(), String(t"fn disk_{i}(): pass\n"))
+        assert_equal(
+            vfs.read(fid).value().get().text(), String(t"fn disk_{i}(): pass\n")
+        )
 
     # Pre-build valid payloads so we verify zero torn/corrupt snapshots.
     var payload_a = List[String](capacity=N_FILES)
@@ -446,14 +452,28 @@ def test_vfs_concurrent_mt_reads_writes() raises:
     var writes_ok = Atomic[Int](0)
 
     var vfs_p = Pointer(to=vfs).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var paths_p = Pointer(to=paths).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var paths_p = Pointer(to=paths).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var fids_p = Pointer(to=fids).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var pd_p = Pointer(to=payload_d).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var pa_p = Pointer(to=payload_a).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var pb_p = Pointer(to=payload_b).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var err_p = Pointer(to=errors).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var rok_p = Pointer(to=reads_ok).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var wok_p = Pointer(to=writes_ok).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var pd_p = Pointer(to=payload_d).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var pa_p = Pointer(to=payload_a).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var pb_p = Pointer(to=payload_b).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var err_p = Pointer(to=errors).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var rok_p = Pointer(to=reads_ok).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var wok_p = Pointer(to=writes_ok).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     with ComputePool(compute_pool_config(num_threads=4)) as pool:
 
@@ -494,7 +514,8 @@ def test_vfs_concurrent_mt_reads_writes() raises:
                     elif mode == 4:
                         vfs_p[].set_durability(
                             fid,
-                            Durability.HIGH if (step & 1) == 0 else Durability.MEDIUM,
+                            Durability.HIGH if (step & 1)
+                            == 0 else Durability.MEDIUM,
                         )
                         _ = wok_p[].fetch_add[ordering=.relaxed](1)
                     else:
@@ -627,14 +648,18 @@ def test_vfs_stat_kind_and_normalize_path_cache() raises:
 
         # Repeated cache hit stays identical.
         var canon_real_dir = vfs.normalize_path(real_dir)
-        assert_equal(vfs.normalize_path(f_swap), join(canon_real_dir, "swap.mojo"))
+        assert_equal(
+            vfs.normalize_path(f_swap), join(canon_real_dir, "swap.mojo")
+        )
 
         # Replacing `swap.mojo` with a symlink becomes visible after `reload_from_disk`.
         var fid_swap = vfs.file_id_for_path(f_swap)
         remove(f_swap)
         _symlink(f_real, f_swap)
         # Cached pre-reload value remains until explicit reload_from_disk.
-        assert_equal(vfs.normalize_path(f_swap), join(canon_real_dir, "swap.mojo"))
+        assert_equal(
+            vfs.normalize_path(f_swap), join(canon_real_dir, "swap.mojo")
+        )
         _ = vfs.reload_from_disk(fid_swap)
         assert_equal(vfs.normalize_path(f_swap), canon_real)
         assert_equal(vfs.stat_kind(f_swap), UInt8(1))
@@ -659,7 +684,9 @@ def test_vfs_overlay_epoch_guards() raises:
     assert_equal(vfs.change_epoch(), ep0)
     assert_false(vfs.update_overlay(fid_ov, txt))
     assert_equal(vfs.change_epoch(), ep0)
-    assert_true(vfs.update_overlay(p_ov, String("def f() -> Int:\n    return 2\n")))
+    assert_true(
+        vfs.update_overlay(p_ov, String("def f() -> Int:\n    return 2\n"))
+    )
     assert_true(vfs.change_epoch() > ep0)
 
     # 2. Disk-backed file manually set to Durability.LOW must still bump epochs on first overlay.
@@ -686,11 +713,16 @@ def test_vfs_overlay_epoch_guards() raises:
 
 def main() raises:
     var runner = TestRunner("mo_v4.vfs")
-    runner.run("durability_constants_and_ordering", test_durability_constants_and_ordering)
+    runner.run(
+        "durability_constants_and_ordering",
+        test_durability_constants_and_ordering,
+    )
     runner.run("file_text_hash_and_bytes", test_file_text_hash_and_bytes)
     runner.run("os_filesystem_posix_reads", test_os_filesystem_posix_reads)
     runner.run("in_memory_filesystem", test_in_memory_filesystem)
-    runner.run("in_memory_fallback_shadows_os", test_in_memory_fallback_shadows_os)
+    runner.run(
+        "in_memory_fallback_shadows_os", test_in_memory_fallback_shadows_os
+    )
     runner.run(
         "vfs_overlay_shadowing_and_close_restores_disk",
         test_vfs_overlay_shadowing_and_close_restores_disk,
@@ -703,7 +735,9 @@ def main() raises:
         "vfs_durability_transitions_and_file_id_stability",
         test_vfs_durability_transitions_and_file_id_stability,
     )
-    runner.run("vfs_concurrent_mt_reads_writes", test_vfs_concurrent_mt_reads_writes)
+    runner.run(
+        "vfs_concurrent_mt_reads_writes", test_vfs_concurrent_mt_reads_writes
+    )
     runner.run(
         "vfs_stat_kind_and_normalize_path_cache",
         test_vfs_stat_kind_and_normalize_path_cache,

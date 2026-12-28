@@ -23,6 +23,7 @@ from mo_v4.base import (
     FNV1A_64_OFFSET_BASIS,
     FileId,
     FileLineIndex,
+    FrozenArc,
     INVALID_RAW_ID,
     LspPosition,
     LspRange,
@@ -225,16 +226,201 @@ def _sf_is_triple_at(
     )
 
 
-def _is_byte_in_string_or_comment(
-    bs: Span[UInt8, _], target: Int, exclude_open_start: Bool = False
+struct MlSpansIndex(Copyable, Movable):
+    """Sorted, disjoint multiline/continued string spans `[open_start, close_end)`.
+    """
+
+    var spans: List[Tuple[Int, Int]]
+    var closed: List[Bool]
+
+    def __init__(out self):
+        self.spans = List[Tuple[Int, Int]]()
+        self.closed = List[Bool]()
+
+    def __init__(out self, *, copy: Self):
+        self.spans = copy.spans.copy()
+        self.closed = copy.closed.copy()
+
+
+@always_inline
+def _sf_match_str_prefix_at_quote(
+    bs: Span[UInt8, _], qpos: Int, end: Int, min_start: Int = 0
+) -> Tuple[Int, Int, Bool, Bool]:
+    """Given `_sf_is_quote(bs[qpos])`, return `(open_start, pref_len, is_raw, is_triple)`.
+    """
+    var q = bs[qpos]
+    var is_triple = _sf_is_triple_at(bs, qpos, end, q)
+    var pref_len = 0
+    var is_raw = False
+    if qpos - min_start >= 2:
+        var l1 = _ascii_lower(bs[qpos - 1])
+        var l0 = _ascii_lower(bs[qpos - 2])
+        var r0 = l0 == UInt8(ord("r"))
+        var r1 = l1 == UInt8(ord("r"))
+        var o0 = (
+            l0 == UInt8(ord("t"))
+            or l0 == UInt8(ord("f"))
+            or l0 == UInt8(ord("b"))
+        )
+        var o1 = (
+            l1 == UInt8(ord("t"))
+            or l1 == UInt8(ord("f"))
+            or l1 == UInt8(ord("b"))
+        )
+        if ((r0 and o1) or (o0 and r1)) and (
+            qpos - 2 == min_start or not _is_ident_char(bs[qpos - 3])
+        ):
+            pref_len = 2
+            is_raw = True
+    if pref_len == 0 and qpos - min_start >= 1:
+        var l0 = _ascii_lower(bs[qpos - 1])
+        var is_p0 = (
+            l0 == UInt8(ord("r"))
+            or l0 == UInt8(ord("b"))
+            or l0 == UInt8(ord("f"))
+            or l0 == UInt8(ord("t"))
+        )
+        if is_p0 and (
+            qpos - 1 == min_start or not _is_ident_char(bs[qpos - 2])
+        ):
+            pref_len = 1
+            is_raw = l0 == UInt8(ord("r"))
+    return (qpos - pref_len, pref_len, is_raw, is_triple)
+
+
+def _fill_ml_spans(
+    bs: Span[UInt8, _],
+    limit: Int,
+    mut spans: List[Tuple[Int, Int]],
+    mut closed: List[Bool],
+    record_closed: Bool,
+):
+    """Collect `[open_start, close_end)` spans (and optional closed flags) in `bs[0:limit]`.
+    """
+    var end = min(limit, len(bs))
+    var i = 0
+    while i < end:
+        var b = bs[i]
+        if (
+            b != UInt8(ord('"'))
+            and b != UInt8(ord("'"))
+            and b != UInt8(ord("#"))
+            and b != UInt8(ord("`"))
+        ):
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            i += 1
+            while i < end and not _sf_is_eol(bs[i]):
+                i += 1
+            continue
+        if b == UInt8(ord("`")):
+            i += 1
+            while (
+                i < end and bs[i] != UInt8(ord("`")) and not _sf_is_eol(bs[i])
+            ):
+                i += 1
+            if i < end and bs[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        var mp = _sf_match_str_prefix_at_quote(bs, i, end, 0)
+        var open_start = mp[0]
+        var is_raw = mp[2]
+        var is_triple = mp[3]
+        var q = b
+        i += 3 if is_triple else 1
+        var saw_nl = False
+        var is_closed = False
+        while i < end:
+            var c = bs[i]
+            if c == UInt8(ord("\\")):
+                if is_raw:
+                    if i + 1 < end and (
+                        bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\"))
+                    ):
+                        i += 2
+                    elif (
+                        not is_triple and i + 1 < end and _sf_is_eol(bs[i + 1])
+                    ):
+                        i = _sf_consume_eol(bs, i + 1, end)
+                        saw_nl = True
+                    else:
+                        i += 1
+                else:
+                    if i + 1 < end and _sf_is_eol(bs[i + 1]):
+                        i = _sf_consume_eol(bs, i + 1, end)
+                        saw_nl = True
+                    else:
+                        i += 2 if i + 1 < end else 1
+                continue
+            if is_triple:
+                if _sf_is_triple_at(bs, i, end, q):
+                    i += 3
+                    is_closed = True
+                    break
+                if _sf_is_eol(c):
+                    i = _sf_consume_eol(bs, i, end)
+                    saw_nl = True
+                else:
+                    i += 1
+            else:
+                if c == q:
+                    i += 1
+                    is_closed = True
+                    break
+                if _sf_is_eol(c):
+                    break
+                i += 1
+        if saw_nl:
+            spans.append((open_start, i))
+            if record_closed:
+                closed.append(is_closed)
+
+
+def build_ml_spans_index(bs: Span[UInt8, _], limit: Int) -> MlSpansIndex:
+    """Collect `[open_start, close_end)` spans and closed flags of multiline strings in `bs[0:limit]`.
+    """
+    var out = MlSpansIndex()
+    _fill_ml_spans(bs, limit, out.spans, out.closed, True)
+    return out^
+
+
+def _collect_multiline_string_spans(
+    bs: Span[UInt8, _], limit: Int
+) -> List[Tuple[Int, Int]]:
+    """Collect `[open_start, close_end)` byte spans of multiline/continued strings in `bs[0:limit]`.
+    """
+    var spans = List[Tuple[Int, Int]]()
+    var unused_closed = List[Bool]()
+    _fill_ml_spans(bs, limit, spans, unused_closed, False)
+    return spans^
+
+
+def _is_byte_in_string_or_comment_from(
+    bs: Span[UInt8, _],
+    scan_start: Int,
+    target: Int,
+    n: Int,
+    exclude_open_start: Bool,
 ) -> Bool:
-    """Zero-alloc scan matching lexer string/comment/backtick rules up to `target`."""
-    var n = len(bs)
-    if n == 0 or target < 0 or target > n:
-        return False
-    var pos = 0
-    while pos < n and pos <= target:
+    var pos = scan_start
+    var max_pos = target + 2
+    if max_pos >= n:
+        max_pos = n - 1
+    while pos <= max_pos:
         var b = bs[pos]
+        if (
+            b != UInt8(ord('"'))
+            and b != UInt8(ord("'"))
+            and b != UInt8(ord("#"))
+            and b != UInt8(ord("`"))
+        ):
+            if pos > target and _sf_is_eol(b):
+                break
+            pos += 1
+            continue
+        if pos > target and (b == UInt8(ord("#")) or b == UInt8(ord("`"))):
+            break
         if b == UInt8(ord("#")):
             var start = pos
             pos += 1
@@ -250,7 +436,9 @@ def _is_byte_in_string_or_comment(
             var start = pos
             pos += 1
             while (
-                pos < n and bs[pos] != UInt8(ord("`")) and not _sf_is_eol(bs[pos])
+                pos < n
+                and bs[pos] != UInt8(ord("`"))
+                and not _sf_is_eol(bs[pos])
             ):
                 pos += 1
             if pos < n and bs[pos] == UInt8(ord("`")):
@@ -258,119 +446,135 @@ def _is_byte_in_string_or_comment(
             if target >= start and target < pos:
                 return False
             continue
-
-        var pref_len = 0
-        var is_raw = False
-        var matched = False
-        var quote: UInt8 = 0
-        var is_triple = False
-        if _sf_is_quote(b):
-            matched = True
-            quote = b
-            is_triple = _sf_is_triple_at(bs, pos, n, b)
-        elif pos == 0 or not _is_ident_char(bs[pos - 1]):
-            var l0 = _ascii_lower(b)
-            var is_p0 = (
-                l0 == UInt8(ord("r"))
-                or l0 == UInt8(ord("b"))
-                or l0 == UInt8(ord("f"))
-                or l0 == UInt8(ord("t"))
-            )
-            if is_p0 and pos + 1 < n and _sf_is_quote(bs[pos + 1]):
-                matched = True
-                pref_len = 1
-                is_raw = l0 == UInt8(ord("r"))
-                quote = bs[pos + 1]
-                is_triple = _sf_is_triple_at(bs, pos + 1, n, quote)
-            elif is_p0 and pos + 2 < n and _sf_is_quote(bs[pos + 2]):
-                var l1 = _ascii_lower(bs[pos + 1])
-                var r0 = l0 == UInt8(ord("r"))
-                var r1 = l1 == UInt8(ord("r"))
-                var o1 = (
-                    l1 == UInt8(ord("t"))
-                    or l1 == UInt8(ord("f"))
-                    or l1 == UInt8(ord("b"))
-                )
-                var o0 = (
-                    l0 == UInt8(ord("t"))
-                    or l0 == UInt8(ord("f"))
-                    or l0 == UInt8(ord("b"))
-                )
-                if (r0 and o1) or (o0 and r1):
-                    matched = True
-                    pref_len = 2
-                    is_raw = True
-                    quote = bs[pos + 2]
-                    is_triple = _sf_is_triple_at(bs, pos + 2, n, quote)
-
-        if matched:
-            var open_start = pos
-            pos += pref_len + (3 if is_triple else 1)
-            var closed = False
-            while pos < n:
-                var c = bs[pos]
-                if c == UInt8(ord("\\")):
-                    if is_raw:
-                        if pos + 1 < n and (
-                            bs[pos + 1] == quote
-                            or bs[pos + 1] == UInt8(ord("\\"))
-                        ):
-                            pos += 2
-                        elif (
-                            not is_triple
-                            and pos + 1 < n
-                            and _sf_is_eol(bs[pos + 1])
-                        ):
-                            pos = _sf_consume_eol(bs, pos + 1, n)
-                        else:
-                            pos += 1
-                    else:
-                        if pos + 1 < n and _sf_is_eol(bs[pos + 1]):
-                            pos = _sf_consume_eol(bs, pos + 1, n)
-                        elif pos + 1 < n:
-                            pos += 2
-                        else:
-                            pos += 1
-                    continue
-                if is_triple:
-                    if _sf_is_triple_at(bs, pos, n, quote):
-                        pos += 3
-                        closed = True
-                        break
-                    if _sf_is_eol(c):
-                        pos = _sf_consume_eol(bs, pos, n)
+        var mp = _sf_match_str_prefix_at_quote(bs, pos, n, scan_start)
+        var open_start = mp[0]
+        var is_raw = mp[2]
+        var is_triple = mp[3]
+        var quote = b
+        pos += 3 if is_triple else 1
+        var closed = False
+        while pos < n:
+            var c = bs[pos]
+            if c == UInt8(ord("\\")):
+                if is_raw:
+                    if pos + 1 < n and (
+                        bs[pos + 1] == quote or bs[pos + 1] == UInt8(ord("\\"))
+                    ):
+                        pos += 2
+                    elif (
+                        not is_triple
+                        and pos + 1 < n
+                        and _sf_is_eol(bs[pos + 1])
+                    ):
+                        pos = _sf_consume_eol(bs, pos + 1, n)
                     else:
                         pos += 1
                 else:
-                    if c == quote:
+                    if pos + 1 < n and _sf_is_eol(bs[pos + 1]):
+                        pos = _sf_consume_eol(bs, pos + 1, n)
+                    elif pos + 1 < n:
+                        pos += 2
+                    else:
                         pos += 1
-                        closed = True
-                        break
-                    if _sf_is_eol(c):
-                        break
+                continue
+            if is_triple:
+                if _sf_is_triple_at(bs, pos, n, quote):
+                    pos += 3
+                    closed = True
+                    break
+                if _sf_is_eol(c):
+                    pos = _sf_consume_eol(bs, pos, n)
+                else:
                     pos += 1
-            var in_start = (
-                target > open_start
-                if exclude_open_start
-                else target >= open_start
-            )
-            if closed:
-                if in_start and target < pos:
+            else:
+                if c == quote:
+                    pos += 1
+                    closed = True
+                    break
+                if _sf_is_eol(c):
+                    break
+                pos += 1
+        var in_start = (
+            target > open_start if exclude_open_start else target >= open_start
+        )
+        if closed:
+            if in_start and target < pos:
+                return True
+        else:
+            if is_triple:
+                if in_start:
                     return True
             else:
-                if is_triple:
-                    if in_start:
-                        return True
-                else:
-                    if in_start and target <= pos:
-                        return True
-            continue
-        pos += 1
+                if in_start and target <= pos:
+                    return True
     return False
 
 
+def _is_byte_in_string_or_comment(
+    bs: Span[UInt8, _],
+    target: Int,
+    exclude_open_start: Bool = False,
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
+) -> Bool:
+    """Zero-alloc scan matching lexer string/comment/backtick rules up to `target`.
+
+    When `ml_spans_opt` is provided, binary-searches multiline spans in `O(log M)`
+    and scans only the current line (starting at `sp[1]` if a multiline string
+    closes earlier on `target`'s line).
+    """
+    var n = len(bs)
+    if n == 0 or target < 0 or target > n:
+        return False
+    if case .some(ml_arc) = ml_spans_opt:
+        ref spans = ml_arc.get().spans
+        ref closed = ml_arc.get().closed
+        var ls = target
+        if (
+            ls > 0
+            and ls < n
+            and bs[ls] == UInt8(ord("\n"))
+            and bs[ls - 1] == UInt8(ord("\r"))
+        ):
+            ls -= 1
+        while ls > 0 and not _sf_is_eol(bs[ls - 1]):
+            ls -= 1
+        var lo = 0
+        var hi = len(spans)
+        while lo < hi:
+            var mid = (lo + hi) >> 1
+            if spans[mid][0] <= target:
+                lo = mid + 1
+            else:
+                hi = mid
+        var scan_start = ls
+        if lo > 0:
+            var idx = lo - 1
+            var sp = spans[idx]
+            if exclude_open_start and target == sp[0]:
+                return False
+            var in_start = (
+                target > sp[0] if exclude_open_start else target >= sp[0]
+            )
+            if closed[idx]:
+                if in_start and target < sp[1]:
+                    return True
+            else:
+                if in_start and target <= sp[1]:
+                    return True
+            if sp[1] > scan_start and sp[1] <= target:
+                scan_start = sp[1]
+        return _is_byte_in_string_or_comment_from(
+            bs, scan_start, target, n, exclude_open_start
+        )
+    return _is_byte_in_string_or_comment_from(
+        bs, 0, target, n, exclude_open_start
+    )
+
+
 def _extract_ident_at_byte(
-    src: String, byte_off: Int
+    src: String,
+    byte_off: Int,
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> Tuple[String, Int, Int, String]:
     """Return `(ident, start_byte, end_byte, qualifier_before_dot)` at `byte_off`.
     """
@@ -388,7 +592,7 @@ def _extract_ident_at_byte(
         ):
             return (String(""), pos, pos, String(""))
         pos = n - 1
-    if _is_byte_in_string_or_comment(bs, pos):
+    if _is_byte_in_string_or_comment(bs, pos, ml_spans_opt=ml_spans_opt):
         return (String(""), pos, pos, String(""))
     var ls = pos
     while (
@@ -399,7 +603,7 @@ def _extract_ident_at_byte(
         ls -= 1
     if not _is_ident_char(bs[pos]) and pos > ls and _is_ident_char(bs[pos - 1]):
         pos -= 1
-        if _is_byte_in_string_or_comment(bs, pos):
+        if _is_byte_in_string_or_comment(bs, pos, ml_spans_opt=ml_spans_opt):
             return (String(""), pos, pos, String(""))
     if not _is_ident_char(bs[pos]):
         return (String(""), pos, pos, String(""))
@@ -698,7 +902,8 @@ def _base_decl_module_qname(
 
 
 def _append_decl_meta_md(mut md: String, sig: DeclSignature):
-    """Append deprecation, unavailability, and since-version metadata after module/location line."""
+    """Append deprecation, unavailability, and since-version metadata after module/location line.
+    """
     if sig.is_deprecated:
         md.write("\n\n**Deprecated**")
         if sig.deprecated_message.byte_length() > 0:
@@ -725,7 +930,8 @@ def _append_decl_meta_md(mut md: String, sig: DeclSignature):
 def _print_base_decl_signature_with_sig(
     img: FrozenBaseImage, decl_idx: UInt32
 ) -> Tuple[String, String, String, Optional[DeclSignature]]:
-    """Return `(decl_name, signature_text, module_qname, sig_opt)` via `mo_v4.sig`."""
+    """Return `(decl_name, signature_text, module_qname, sig_opt)` via `mo_v4.sig`.
+    """
     var decl_name = String("")
     var mod_qname = String("std")
     if case .some(rec) = img.decl_record(decl_idx):
@@ -2794,6 +3000,7 @@ def _compute_hover_l1_impl(
     mut rctx: ResolverContext,
     module_name: String,
     sem_snapshot: LspSemanticSnapshot,
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> Optional[LspHover]:
     """L1 hover resolving qualifier/local/snapshot/rctx/overloads via `mo_v4.resolve`, `sema_overload`, and `sig`.
     """
@@ -2801,7 +3008,9 @@ def _compute_hover_l1_impl(
     if not off_opt:
         return None
     var byte_off = Int(off_opt.value())
-    var ident_info = _extract_ident_at_byte(src, byte_off)
+    var ident_info = _extract_ident_at_byte(
+        src, byte_off, ml_spans_opt=ml_spans_opt
+    )
     var name = ident_info[0]
     if name.byte_length() == 0:
         return None
@@ -3327,6 +3536,7 @@ def compute_hover_l1_snap(
     mut rctx: ResolverContext,
     sem_snapshot: LspSemanticSnapshot,
     module_name: String = "",
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> Optional[LspHover]:
     """Zero-copy variant of `compute_hover_l1` borrowing `sem_snapshot`."""
     return _compute_hover_l1_impl(
@@ -3342,6 +3552,7 @@ def compute_hover_l1_snap(
         rctx,
         module_name,
         sem_snapshot,
+        ml_spans_opt,
     )
 
 

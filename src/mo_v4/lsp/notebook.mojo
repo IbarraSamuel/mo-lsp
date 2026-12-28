@@ -81,7 +81,8 @@ struct NotebookCellState(Copyable, Movable):
 
 
 struct NotebookCellDiagSlice(Copyable, Movable):
-    """Snapshot entry used by `_AsyncDiagWorker` to map virtual diags back to cells."""
+    """Snapshot entry used by `_AsyncDiagWorker` to map virtual diags back to cells.
+    """
 
     var uri: String
     var version: Int64
@@ -185,7 +186,8 @@ def _sanitize_nb_base(raw: String) -> String:
 
 
 struct OpenNotebook(Copyable, Movable):
-    """Tracks an open notebook and its synthesized virtual `.mojo` compilation unit."""
+    """Tracks an open notebook and its synthesized virtual `.mojo` compilation unit.
+    """
 
     var notebook_uri: String
     var notebook_type: String
@@ -214,7 +216,9 @@ struct OpenNotebook(Copyable, Movable):
                 if sl + 1 < u.byte_length():
                     base_raw = _strip_notebook_ext(String(u[byte = sl + 1 :]))
         var base_name = _sanitize_nb_base(base_raw)
-        self.virtual_uri = String("mo-notebook://", hex, "/", base_name, ".mojo")
+        self.virtual_uri = String(
+            "mo-notebook://", hex, "/", base_name, ".mojo"
+        )
         if nb_dir.byte_length() > 0:
             self.virtual_fs_path = String(nb_dir, "/.mo_nb_", hex, ".mojo")
         else:
@@ -242,7 +246,8 @@ struct OpenNotebook(Copyable, Movable):
         self.virtual_version = copy.virtual_version
 
     def rebuild_virtual_source(mut self):
-        """Recompute concatenated virtual source and per-cell `[v_start_line, v_end_line)`."""
+        """Recompute concatenated virtual source and per-cell `[v_start_line, v_end_line)`.
+        """
         var out = String("")
         var cur_line: UInt32 = 0
         for i in range(len(self.cells)):
@@ -281,9 +286,7 @@ struct OpenNotebook(Copyable, Movable):
                 )
         return out^
 
-    def apply_change(
-        mut self, params: NotebookDidChangeParams
-    ) -> List[String]:
+    def apply_change(mut self, params: NotebookDidChangeParams) -> List[String]:
         """Apply structure & text changes; return URIs of removed cells."""
         var ignored_deactivated = List[String]()
         return self.apply_change_tracked(params, ignored_deactivated)
@@ -293,7 +296,8 @@ struct OpenNotebook(Copyable, Movable):
         params: NotebookDidChangeParams,
         mut deactivated_uris: List[String],
     ) -> List[String]:
-        """Apply structure & text changes; return removed URIs and append surviving cells that flipped from Mojo code to non-Mojo to `deactivated_uris`."""
+        """Apply structure & text changes; return removed URIs and append surviving cells that flipped from Mojo code to non-Mojo to `deactivated_uris`.
+        """
         self.version = params.version
         var prev_mojo_uris = Set[String]()
         for pi in range(len(self.cells)):
@@ -423,7 +427,10 @@ struct OpenNotebook(Copyable, Movable):
                 continue
             if pos.line >= c.v_start_line and pos.line < c.v_end_line:
                 return Optional(
-                    (c.uri.copy(), LspPosition(pos.line - c.v_start_line, pos.col))
+                    (
+                        c.uri.copy(),
+                        LspPosition(pos.line - c.v_start_line, pos.col),
+                    )
                 )
         return None
 
@@ -434,11 +441,17 @@ struct OpenNotebook(Copyable, Movable):
             ref c = self.cells[i]
             if not c.is_mojo_code or c.line_count == UInt32(0):
                 continue
-            if rng.start.line >= c.v_start_line and rng.start.line < c.v_end_line:
+            if (
+                rng.start.line >= c.v_start_line
+                and rng.start.line < c.v_end_line
+            ):
                 var s_line = rng.start.line - c.v_start_line
                 var e_line: UInt32
                 var e_col: UInt32
-                if rng.end.line < c.v_end_line and rng.end.line >= c.v_start_line:
+                if (
+                    rng.end.line < c.v_end_line
+                    and rng.end.line >= c.v_start_line
+                ):
                     e_line = rng.end.line - c.v_start_line
                     e_col = rng.end.col
                 elif rng.end.line < c.v_start_line:
@@ -464,7 +477,10 @@ struct OpenNotebook(Copyable, Movable):
         return None
 
     def translate_location(self, loc: LspLocation) -> LspLocation:
-        if loc.file_path == self.virtual_uri or loc.file_path == self.virtual_fs_path:
+        if (
+            loc.file_path == self.virtual_uri
+            or loc.file_path == self.virtual_fs_path
+        ):
             if case .some(mapped) = self.virtual_range_to_cell(loc.range):
                 return LspLocation(mapped[0], mapped[1])
         return loc.copy()
@@ -483,7 +499,9 @@ def partition_diagnostics_by_cell(
         capacity=len(cells)
     )
     for ci in range(len(cells)):
-        out.append((cells[ci].uri.copy(), cells[ci].version, List[LspDiagnostic]()))
+        out.append(
+            (cells[ci].uri.copy(), cells[ci].version, List[LspDiagnostic]())
+        )
 
     for di in range(len(diags)):
         ref d = diags[di]
@@ -527,7 +545,9 @@ def partition_diagnostics_by_cell(
         if not placed and len(out) > 0:
             var last_idx = len(out) - 1
             ref lc = cells[last_idx]
-            var clamp_line = lc.line_count - UInt32(1) if lc.line_count > UInt32(0) else UInt32(0)
+            var clamp_line = lc.line_count - UInt32(
+                1
+            ) if lc.line_count > UInt32(0) else UInt32(0)
             var mapped = d.copy()
             mapped.range = LspRange(
                 LspPosition(clamp_line, UInt32(0)),

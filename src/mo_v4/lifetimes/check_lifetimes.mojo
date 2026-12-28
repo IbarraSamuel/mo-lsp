@@ -73,7 +73,9 @@ def _resolve_span(
     var abs_end = body.anchor_offset + rel_end
     if abs_end < abs_start:
         abs_end = abs_start
-    var path = body.file_path if body.file_path.byte_length() > 0 else String("<unknown>")
+    var path = body.file_path if body.file_path.byte_length() > 0 else String(
+        "<unknown>"
+    )
     if case .some(ref li) = line_index:
         var lc = li.line_col(abs_start)
         return TextSpan(path, abs_start, abs_end, lc[0], lc[1])
@@ -300,9 +302,8 @@ def _call_diag_span(
         var abs_lp = body.anchor_offset + lparen_rel
         var abs_end = body.anchor_offset + rel_e
         var path = (
-            body.file_path
-            if body.file_path.byte_length() > 0
-            else String("<unknown>")
+            body.file_path if body.file_path.byte_length()
+            > 0 else String("<unknown>")
         )
         if case .some(ref li) = line_index:
             var lc = li.line_col(abs_lp)
@@ -325,7 +326,8 @@ def _lookup_call_arg_info(
     arg_vid: ValueId,
     arg_orig: OriginRef,
 ) -> Tuple[AccessKind, String, Bool]:
-    """Infers `(AccessKind, arg_name, is_imm_reg)` for arg `arg_idx` of `LIT_CALL`."""
+    """Infers `(AccessKind, arg_name, is_imm_reg)` for arg `arg_idx` of `LIT_CALL`.
+    """
     # 1. Callee `CoreDecl` signature if lowered inside `body.ir.decls`.
     if op_ref.callee_decl.is_valid():
         for di in range(len(body.ir.decls)):
@@ -336,11 +338,9 @@ def _lookup_call_arg_info(
                 var slot = Int(d.arg_start) + arg_idx
                 if slot >= 0 and slot < len(body.ir.args):
                     ref spec = body.ir.args[slot]
-                    var name = (
-                        body.ir.resolve_str(spec.name)
-                        if spec.name.is_valid()
-                        else String("")
-                    )
+                    var name = body.ir.resolve_str(
+                        spec.name
+                    ) if spec.name.is_valid() else String("")
                     # upstream: Signatures.cpp:2395 (RegisterPassableTrivial -> ImmReg)
                     # upstream: OriginTrackable.cpp:347 (!hasAddress(ImmReg) -> no alias borrow)
                     var is_imm_reg = (
@@ -370,10 +370,9 @@ def _lookup_call_arg_info(
     #    trivial scalar value args passed by READ have no addressable alias,
     #    unless the operand carries an owned interior origin (e.g. `value.view()`
     #    passed to a `ref Int` parameter of an unresolved constructor).
-    var is_val = (
-        not _is_owned_interior_origin(table.table, arg_orig)
-        and _is_value_type(body, _value_type(body, arg_vid))
-    )
+    var is_val = not _is_owned_interior_origin(
+        table.table, arg_orig
+    ) and _is_value_type(body, _value_type(body, arg_vid))
     return (AccessKind.READ, String(""), is_val)
 
 
@@ -395,14 +394,14 @@ def _append_unique_diag(
 
 
 def _is_owned_interior_origin(table: OriginTable, oid: OriginRef) -> Bool:
-    """True only for dynamic/owned container interior origins, not struct field projections."""
+    """True only for dynamic/owned container interior origins, not struct field projections.
+    """
     if not oid.is_valid():
         return False
     if case .some(rec) = table.get(oid):
-        return (
-            rec.kind == OriginKind.INTERIOR
-            and (rec.flags & ORIGIN_FLAG_FIELD_PROJECTION) == UInt16(0)
-        )
+        return rec.kind == OriginKind.INTERIOR and (
+            rec.flags & ORIGIN_FLAG_FIELD_PROJECTION
+        ) == UInt16(0)
     return False
 
 
@@ -436,7 +435,8 @@ def check_lifetimes_cfg(
     strict_generic_exclusivity: Bool = False,
     line_index: Optional[FileLineIndex] = None,
 ) -> List[Diagnostic]:
-    """Runs exclusivity, interior invalidation, and escaping-ref checks on `cfg`."""
+    """Runs exclusivity, interior invalidation, and escaping-ref checks on `cfg`.
+    """
     var empty_calls = Dict[String, AccessContract]()
     var empty_fn = AccessContract()
     return check_lifetimes_cfg_with_contracts(
@@ -529,11 +529,9 @@ def check_lifetimes_cfg_with_contracts(
             var res_orig = op_ref.origin
             if not res_orig.is_valid() and res_vid.is_valid():
                 res_orig = _value_origin(body, res_vid)
-            var op_name = (
-                body.ir.resolve_str(op_ref.name_sym)
-                if op_ref.name_sym.is_valid()
-                else String("")
-            )
+            var op_name = body.ir.resolve_str(
+                op_ref.name_sym
+            ) if op_ref.name_sym.is_valid() else String("")
 
             # Propagate indeterminate marker from operands, names, or ERROR_TYPE_ID.
             var op_indet = op_ref.type_id == ERROR_TYPE_ID
@@ -561,7 +559,9 @@ def check_lifetimes_cfg_with_contracts(
                     value_is_local.add(res_vid.raw)
                     if op_name.byte_length() > 0:
                         value_to_path[res_vid.raw] = op_name
-                    if _is_ref_or_pointer_type(body, op_ref.type_id) or _is_ref_or_pointer_type(
+                    if _is_ref_or_pointer_type(
+                        body, op_ref.type_id
+                    ) or _is_ref_or_pointer_type(
                         body, _value_type(body, res_vid)
                     ):
                         value_is_ref.add(res_vid.raw)
@@ -572,7 +572,11 @@ def check_lifetimes_cfg_with_contracts(
 
                 # Determine initializer origin (if any) and register interior refs.
                 var init_orig = res_orig
-                if not init_orig.is_valid() and op_n > 0 and body.ir.operands[op_s].is_valid():
+                if (
+                    not init_orig.is_valid()
+                    and op_n > 0
+                    and body.ir.operands[op_s].is_valid()
+                ):
                     var op0 = body.ir.operands[op_s]
                     if case .some(rhs_o) = value_to_origin.find(op0.raw):
                         init_orig = rhs_o
@@ -600,7 +604,9 @@ def check_lifetimes_cfg_with_contracts(
                     if _is_owned_interior_origin(table.table, init_orig):
                         var cpath = String("")
                         if op_n > 0 and body.ir.operands[op_s].is_valid():
-                            if case .some(rp) = value_to_path.find(body.ir.operands[op_s].raw):
+                            if case .some(rp) = value_to_path.find(
+                                body.ir.operands[op_s].raw
+                            ):
                                 cpath = rp
                         if cpath.byte_length() == 0:
                             if case .some(irec) = table.get(init_orig):
@@ -610,13 +616,14 @@ def check_lifetimes_cfg_with_contracts(
                                     )
                                     for kv in value_to_origin.items():
                                         if kv.value == root_o:
-                                            if case .some(pn) = value_to_path.find(kv.key):
+                                            if case .some(
+                                                pn
+                                            ) = value_to_path.find(kv.key):
                                                 cpath = pn
                                                 break
                         var lbl = (
-                            String(t'{cpath}["element"]')
-                            if cpath.byte_length() > 0
-                            else op_name
+                            String(t'{cpath}["element"]') if cpath.byte_length()
+                            > 0 else op_name
                         )
                         var iid_opt = tracker.register_from_origin_table(
                             table.table, init_orig, lbl, cpath, op_indet
@@ -626,7 +633,9 @@ def check_lifetimes_cfg_with_contracts(
                                 op_name, iid_opt.value(), res_vid, op_indet
                             )
                             if op_n > 0 and body.ir.operands[op_s].is_valid():
-                                tracker.alias_value(op_name, body.ir.operands[op_s])
+                                tracker.alias_value(
+                                    op_name, body.ir.operands[op_s]
+                                )
 
             elif op_ref.kind == CoreOpKind.LIT_REF:
                 if res_vid.is_valid():
@@ -647,7 +656,9 @@ def check_lifetimes_cfg_with_contracts(
                                 and op_name in local_names
                             ):
                                 local_origins.add(res_orig.raw)
-                    if _is_ref_or_pointer_type(body, op_ref.type_id) or _is_ref_or_pointer_type(
+                    if _is_ref_or_pointer_type(
+                        body, op_ref.type_id
+                    ) or _is_ref_or_pointer_type(
                         body, _value_type(body, res_vid)
                     ):
                         value_is_ref.add(res_vid.raw)
@@ -658,9 +669,8 @@ def check_lifetimes_cfg_with_contracts(
                     ):
                         var cpath = _root_of_path(op_name)
                         var lbl = (
-                            String(t'{cpath}["element"]')
-                            if cpath.byte_length() > 0
-                            else op_name
+                            String(t'{cpath}["element"]') if cpath.byte_length()
+                            > 0 else op_name
                         )
                         var iid_opt = tracker.register_from_origin_table(
                             table.table, res_orig, lbl, cpath, op_indet
@@ -687,7 +697,10 @@ def check_lifetimes_cfg_with_contracts(
                             base_orig = bo
                         else:
                             base_orig = _value_origin(body, op0)
-                    if base_path.byte_length() > 0 and op_name.byte_length() > 0:
+                    if (
+                        base_path.byte_length() > 0
+                        and op_name.byte_length() > 0
+                    ):
                         value_to_path[res_vid.raw] = String(
                             t"{base_path}.{op_name}"
                         )
@@ -706,7 +719,9 @@ def check_lifetimes_cfg_with_contracts(
                     if res_orig.is_valid() and _is_owned_interior_origin(
                         table.table, res_orig
                     ):
-                        var fp = value_to_path.find(res_vid.raw).or_else(op_name)
+                        var fp = value_to_path.find(res_vid.raw).or_else(
+                            op_name
+                        )
                         var iid_opt = tracker.register_from_origin_table(
                             table.table,
                             res_orig,
@@ -715,7 +730,9 @@ def check_lifetimes_cfg_with_contracts(
                             op_indet,
                         )
                         if iid_opt:
-                            tracker.bind_ref(fp, iid_opt.value(), res_vid, op_indet)
+                            tracker.bind_ref(
+                                fp, iid_opt.value(), res_vid, op_indet
+                            )
 
             elif op_ref.kind == CoreOpKind.LIT_LOAD:
                 if res_vid.is_valid():
@@ -742,14 +759,16 @@ def check_lifetimes_cfg_with_contracts(
                         if _is_owned_interior_origin(table.table, res_orig):
                             var cpath = String("")
                             if op_n > 0 and body.ir.operands[op_s].is_valid():
-                                if case .some(ap) = value_to_path.find(body.ir.operands[op_s].raw):
+                                if case .some(ap) = value_to_path.find(
+                                    body.ir.operands[op_s].raw
+                                ):
                                     cpath = ap
                             if cpath.byte_length() > 0:
                                 value_to_path[res_vid.raw] = cpath
-                            var lbl = (
-                                String(t'{cpath}["element"]')
-                                if cpath.byte_length() > 0
-                                else _find_callee_name(body, op_ref)
+                            var lbl = String(
+                                t'{cpath}["element"]'
+                            ) if cpath.byte_length() > 0 else _find_callee_name(
+                                body, op_ref
                             )
                             var iid_opt = tracker.register_from_origin_table(
                                 table.table, res_orig, lbl, cpath, op_indet
@@ -768,15 +787,23 @@ def check_lifetimes_cfg_with_contracts(
                                     and op_n > 0
                                     and body.ir.operands[op_s].is_valid()
                                 ):
-                                    if case .some(ap) = value_to_path.find(body.ir.operands[op_s].raw):
+                                    if case .some(ap) = value_to_path.find(
+                                        body.ir.operands[op_s].raw
+                                    ):
                                         if ap.byte_length() > 0:
                                             value_to_path[res_vid.raw] = ap
-                    if _is_ref_or_pointer_type(body, op_ref.type_id) or _is_ref_or_pointer_type(
+                    if _is_ref_or_pointer_type(
+                        body, op_ref.type_id
+                    ) or _is_ref_or_pointer_type(
                         body, _value_type(body, res_vid)
                     ):
                         value_is_ref.add(res_vid.raw)
                         # Propagate local origin if call returned a ref/pointer derived from a local.
-                        if not res_orig.is_valid() and op_n > 0 and body.ir.operands[op_s].is_valid():
+                        if (
+                            not res_orig.is_valid()
+                            and op_n > 0
+                            and body.ir.operands[op_s].is_valid()
+                        ):
                             var op0 = body.ir.operands[op_s]
                             if op0.raw in value_is_local:
                                 value_is_local.add(res_vid.raw)
@@ -869,11 +896,9 @@ def check_lifetimes_cfg_with_contracts(
                 var res_vid = body.ir.get_op_result(op_id, 0)
                 var op_span_ready = False
                 var op_span = TextSpan.unknown()
-                var op_name = (
-                    body.ir.resolve_str(op_ref.name_sym)
-                    if op_ref.name_sym.is_valid()
-                    else String("")
-                )
+                var op_name = body.ir.resolve_str(
+                    op_ref.name_sym
+                ) if op_ref.name_sym.is_valid() else String("")
 
                 if op_ref.kind == CoreOpKind.LIT_ALLOCA:
                     if op_name.byte_length() > 0:
@@ -915,7 +940,10 @@ def check_lifetimes_cfg_with_contracts(
                                 next_diag_id,
                                 d_int.value().copy(),
                             )
-                        elif src_path.byte_length() > 0 and not src_orig.is_valid():
+                        elif (
+                            src_path.byte_length() > 0
+                            and not src_orig.is_valid()
+                        ):
                             var d_int2 = tracker.check_use(
                                 src_path, op_span, src_indet
                             )
@@ -967,10 +995,10 @@ def check_lifetimes_cfg_with_contracts(
                     var is_one_op_named = (
                         op_n == 1 and op_name.byte_length() > 0
                     )
-                    var rhs_vid = (
-                        body.ir.operands[op_s + 1]
-                        if op_n >= 2
-                        else (body.ir.operands[op_s] if is_one_op_named else ValueId.INVALID)
+                    var rhs_vid = body.ir.operands[op_s + 1] if op_n >= 2 else (
+                        body.ir.operands[
+                            op_s
+                        ] if is_one_op_named else ValueId.INVALID
                     )
                     op_span = _resolve_span(
                         body, op_ref.span_start, op_ref.span_end, line_index
@@ -980,9 +1008,9 @@ def check_lifetimes_cfg_with_contracts(
                         var rhs_path = value_to_path.find(rhs_vid.raw).or_else(
                             String("")
                         )
-                        var rhs_orig = value_to_origin.find(rhs_vid.raw).or_else(
-                            OriginRef.INVALID
-                        )
+                        var rhs_orig = value_to_origin.find(
+                            rhs_vid.raw
+                        ).or_else(OriginRef.INVALID)
                         var d_rhs = tracker.check_value_use(
                             rhs_vid, op_span, rhs_indet
                         )
@@ -1100,11 +1128,11 @@ def check_lifetimes_cfg_with_contracts(
                     elif op_name.byte_length() > 0:
                         var ra_target = body.get_ref_alias(op_id)
                         var eff_dst_n = (
-                            ra_target if ra_target.byte_length() > 0 else op_name
+                            ra_target if ra_target.byte_length()
+                            > 0 else op_name
                         )
-                        var dst_indet_n = (
-                            (op_name in indet_names)
-                            or (eff_dst_n in indet_names)
+                        var dst_indet_n = (op_name in indet_names) or (
+                            eff_dst_n in indet_names
                         )
                         if is_final_pass and fn_contract.has_contract:
                             var dcwn = check_access_contract(
@@ -1182,10 +1210,11 @@ def check_lifetimes_cfg_with_contracts(
                             String("")
                         )
                         var field_path = (
-                            String(t"{base_path}.{op_name}")
-                            if base_path.byte_length() > 0
-                            and op_name.byte_length() > 0
-                            else op_name
+                            String(
+                                t"{base_path}.{op_name}"
+                            ) if base_path.byte_length()
+                            > 0
+                            and op_name.byte_length() > 0 else op_name
                         )
                         if is_final_pass and fn_contract.has_contract:
                             if field_path.byte_length() > 0:
@@ -1203,9 +1232,9 @@ def check_lifetimes_cfg_with_contracts(
                                         next_diag_id,
                                         dcs.value().copy(),
                                     )
-                            var base_orig = value_to_origin.find(base.raw).or_else(
-                                op_ref.origin
-                            )
+                            var base_orig = value_to_origin.find(
+                                base.raw
+                            ).or_else(op_ref.origin)
                             if base_orig.is_valid():
                                 var dcso = check_access_contract_origin(
                                     fn_contract,
@@ -1244,15 +1273,16 @@ def check_lifetimes_cfg_with_contracts(
                     var call_meta_opt = body.get_call_origin_meta(op_id)
                     var nested_code = UInt8(0)
                     if callee_name.byte_length() > 0:
-                        if case .some(nc) = body.callee_nested_origin_access.find(
-                            callee_name
-                        ):
+                        if case .some(
+                            nc
+                        ) = body.callee_nested_origin_access.find(callee_name):
                             nested_code = nc
                     if case .some(ref cm) = call_meta_opt:
                         if cm.nested_origin_access > nested_code:
                             nested_code = cm.nested_origin_access
                     var eff_nested_rn = (
-                        callee_contract.nested_read_none or nested_code == UInt8(2)
+                        callee_contract.nested_read_none
+                        or nested_code == UInt8(2)
                     )
                     var eff_nested_ro = (
                         callee_contract.nested_read_only
@@ -1273,42 +1303,45 @@ def check_lifetimes_cfg_with_contracts(
                     op_span = _resolve_span(
                         body, op_ref.span_start, op_ref.span_end, line_index
                     )
-                    var call_diag_span = (
-                        _call_diag_span(
-                            body, op_ref, callee_name, op_span, line_index
-                        )
-                        if is_final_pass
-                        else TextSpan.unknown()
-                    )
+                    var call_diag_span = _call_diag_span(
+                        body, op_ref, callee_name, op_span, line_index
+                    ) if is_final_pass else TextSpan.unknown()
 
                     # Determine whether any `__accesses(...)` entry refines a storage arg path.
                     var has_storage_contract = False
                     var arg_names_cache = List[String](capacity=op_n)
                     for ai_n in range(op_n):
                         var av_n = body.ir.operands[op_s + ai_n]
-                        var ao_n = (
-                            value_to_origin.find(av_n.raw).or_else(
-                                _value_origin(body, av_n)
-                            )
-                            if av_n.is_valid()
-                            else OriginRef.INVALID
-                        )
-                        var info_n = (
-                            _lookup_call_arg_info(
-                                body, table, op_ref, ai_n, av_n, ao_n
-                            )
-                            if av_n.is_valid()
-                            else (AccessKind.READ, String(""), False)
+                        var ao_n = value_to_origin.find(av_n.raw).or_else(
+                            _value_origin(body, av_n)
+                        ) if av_n.is_valid() else OriginRef.INVALID
+                        var info_n = _lookup_call_arg_info(
+                            body, table, op_ref, ai_n, av_n, ao_n
+                        ) if av_n.is_valid() else (
+                            AccessKind.READ,
+                            String(""),
+                            False,
                         )
                         arg_names_cache.append(info_n[1])
-                        if callee_contract.has_contract and not callee_contract.is_indeterminate:
+                        if (
+                            callee_contract.has_contract
+                            and not callee_contract.is_indeterminate
+                        ):
                             for cei in range(len(callee_contract.entries)):
                                 var er = callee_contract.entries[cei].root()
-                                if info_n[1].byte_length() > 0 and er == info_n[1]:
+                                if (
+                                    info_n[1].byte_length() > 0
+                                    and er == info_n[1]
+                                ):
                                     has_storage_contract = True
                                     break
-                                if info_n[1].byte_length() == 0 and av_n.is_valid():
-                                    var ap_n = value_to_path.find(av_n.raw).or_else(String(""))
+                                if (
+                                    info_n[1].byte_length() == 0
+                                    and av_n.is_valid()
+                                ):
+                                    var ap_n = value_to_path.find(
+                                        av_n.raw
+                                    ).or_else(String(""))
                                     if ap_n.byte_length() > 0 and er == ap_n:
                                         has_storage_contract = True
                                         break
@@ -1339,14 +1372,27 @@ def check_lifetimes_cfg_with_contracts(
                         var aname = arg_info[1]
                         var is_imm_reg = arg_info[2]
                         var excl_indet = a_indet
-                        if excl_indet and aorig.is_valid() and apath.byte_length() > 0:
+                        if (
+                            excl_indet
+                            and aorig.is_valid()
+                            and apath.byte_length() > 0
+                        ):
                             var ap_root = apath
                             var ap_bs = apath.as_bytes()
                             for api in range(len(ap_bs)):
-                                if ap_bs[api] == UInt8(ord(".")) or ap_bs[api] == UInt8(ord("[")):
-                                    ap_root = String(StringSpan(unsafe_from_utf8=ap_bs[0:api]))
+                                if ap_bs[api] == UInt8(ord(".")) or ap_bs[
+                                    api
+                                ] == UInt8(ord("[")):
+                                    ap_root = String(
+                                        StringSpan(
+                                            unsafe_from_utf8=ap_bs[0:api]
+                                        )
+                                    )
                                     break
-                            if apath in body.known_origin_params or ap_root in body.known_origin_params:
+                            if (
+                                apath in body.known_origin_params
+                                or ap_root in body.known_origin_params
+                            ):
                                 excl_indet = False
                         var is_star_arg = False
                         if case .some(ref cm) = call_meta_opt:
@@ -1359,7 +1405,13 @@ def check_lifetimes_cfg_with_contracts(
                                 is_imm_reg = True
                             if is_imm_reg:
                                 for ei_m in range(len(cm.embedded)):
-                                    if not cm.embedded[ei_m].is_capture and cm.embedded[ei_m].arg_idx == UInt32(ai):
+                                    if not cm.embedded[
+                                        ei_m
+                                    ].is_capture and cm.embedded[
+                                        ei_m
+                                    ].arg_idx == UInt32(
+                                        ai
+                                    ):
                                         is_imm_reg = False
                                         break
 
@@ -1465,15 +1517,21 @@ def check_lifetimes_cfg_with_contracts(
                                 if eo.is_capture:
                                     # Distinct synthetic unit per captured binding so
                                     # `values` (imm) vs `pointer`'s embedded `values[]` (mut) conflict.
-                                    eo_arg_idx = Optional(UInt32(0xFFFF_0000) + eo.arg_idx)
+                                    eo_arg_idx = Optional(
+                                        UInt32(0xFFFF_0000) + eo.arg_idx
+                                    )
                                 else:
                                     eo_arg_idx = Optional(eo.arg_idx)
                                     if Int(eo.arg_idx) < len(arg_names_cache):
-                                        eo_arg_name = arg_names_cache[Int(eo.arg_idx)]
-                                    var ovr = excl.contract_override_for_embedded(
-                                        callee_contract,
-                                        eo.formal_origin_param,
-                                        eo.place_label,
+                                        eo_arg_name = arg_names_cache[
+                                            Int(eo.arg_idx)
+                                        ]
+                                    var ovr = (
+                                        excl.contract_override_for_embedded(
+                                            callee_contract,
+                                            eo.formal_origin_param,
+                                            eo.place_label,
+                                        )
                                     )
                                     if case .some(ovk) = ovr:
                                         if ovk == AccessKind.NONE:
@@ -1485,14 +1543,11 @@ def check_lifetimes_cfg_with_contracts(
                                 # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:3050-3066
                                 if fn_contract.has_contract:
                                     var eo_req = (
-                                        AccessKind.MUT
-                                        if eo_mut
-                                        else AccessKind.READ
+                                        AccessKind.MUT if eo_mut else AccessKind.READ
                                     )
                                     var eo_lbl = (
-                                        eo.place_label
-                                        if eo.place_label.byte_length() > 0
-                                        else eo.formal_origin_param
+                                        eo.place_label if eo.place_label.byte_length()
+                                        > 0 else eo.formal_origin_param
                                     )
                                     var dceo = check_access_contract_origin(
                                         fn_contract,
@@ -1740,30 +1795,36 @@ def check_lifetimes_cfg_with_contracts(
                                 var esc_is_indet = esc_check.is_indeterminate()
                                 var esc_has_local = False
                                 if esc_check.is_known():
-                                    if case .some(ref inner_opt) = esc_check.value:
+                                    if case .some(
+                                        ref inner_opt
+                                    ) = esc_check.value:
                                         esc_has_local = Bool(inner_opt)
-                                var is_local_escape = esc_has_local or (
-                                    rv.raw in value_is_local
-                                    and not (rroot in param_names)
-                                ) or (
-                                    rroot.byte_length() > 0
-                                    and rroot in local_names
-                                    and not (rroot in param_names)
+                                var is_local_escape = (
+                                    esc_has_local
+                                    or (
+                                        rv.raw in value_is_local
+                                        and not (rroot in param_names)
+                                    )
+                                    or (
+                                        rroot.byte_length() > 0
+                                        and rroot in local_names
+                                        and not (rroot in param_names)
+                                    )
                                 )
                                 if is_local_escape:
                                     var esc_name = (
-                                        rpath
-                                        if rpath.byte_length() > 0
-                                        else String("<local>")
+                                        rpath if rpath.byte_length()
+                                        > 0 else String("<local>")
                                     )
                                     var notes = List[DiagNote]()
-                                    if case .some(lspan) = local_decl_spans.find(
-                                        rroot
-                                    ):
+                                    if case .some(
+                                        lspan
+                                    ) = local_decl_spans.find(rroot):
                                         notes.append(
                                             DiagNote(
                                                 String(
-                                                    t"local variable '{rroot}' declared here"
+                                                    t"local variable '{rroot}'"
+                                                    t" declared here"
                                                 ),
                                                 lspan,
                                             )
@@ -1789,7 +1850,11 @@ def check_lifetimes_cfg_with_contracts(
                                         next_diag_id,
                                         esc_diag^,
                                     )
-                                elif not esc_is_indet and strict_origins and rorig.is_valid():
+                                elif (
+                                    not esc_is_indet
+                                    and strict_origins
+                                    and rorig.is_valid()
+                                ):
                                     if case .some(rr) = table.get(rorig):
                                         if rr.kind == OriginKind.ANY:
                                             var w_diag = Diagnostic(
@@ -1828,7 +1893,10 @@ def check_lifetimes_cfg_with_contracts(
                             continue
                         if not op_span_ready:
                             op_span = _resolve_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             op_span_ready = True
                         var a_indet = av.raw in value_is_indet

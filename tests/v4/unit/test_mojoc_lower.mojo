@@ -904,7 +904,10 @@ def test_lower_real_std_mojoc() raises:
                         saw_array_deinit_prop = True
     assert_true(
         saw_array_deinit_prop,
-        "expected Array -> Deinitable formal proposition 'conforms_to(T, Deinitable)'",
+        (
+            "expected Array -> Deinitable formal proposition 'conforms_to(T,"
+            " Deinitable)'"
+        ),
     )
     for di in range(img.decl_count()):
         var dr_opt = img.decl_record(UInt32(di))
@@ -1191,7 +1194,9 @@ def test_pow_parens_and_origin_debruijn_bounds() raises:
     d.type_id = int_alias
     _ = mod.add_decl(d)
 
-    var tmp_img = String("/tmp/mo_v4_test_pow_parens_", posix_getpid(), ".moimg")
+    var tmp_img = String(
+        "/tmp/mo_v4_test_pow_parens_", posix_getpid(), ".moimg"
+    )
     _ = BaseImageBuilder.write_atomic(mod, tmp_img)
     var img = FrozenBaseImage.open(tmp_img, verify_checksum=False)
     _ = posix_unlink(tmp_img)
@@ -1245,9 +1250,15 @@ def test_pow_parens_and_origin_debruijn_bounds() raises:
 
     # PARAM_INDEX_REF_ATTR lowering: negative/overflow return INVALID; OOB emits debruijn; T0* emits param_ref.
     var db_mod = CoreModule()
-    assert_false(lower_param_index_ref_attr(db_mod, db_scopes, -1, -1).is_valid())
-    assert_false(lower_param_index_ref_attr(db_mod, db_scopes, -1, 0).is_valid())
-    assert_false(lower_param_index_ref_attr(db_mod, db_scopes, 0, -1).is_valid())
+    assert_false(
+        lower_param_index_ref_attr(db_mod, db_scopes, -1, -1).is_valid()
+    )
+    assert_false(
+        lower_param_index_ref_attr(db_mod, db_scopes, -1, 0).is_valid()
+    )
+    assert_false(
+        lower_param_index_ref_attr(db_mod, db_scopes, 0, -1).is_valid()
+    )
     assert_false(
         lower_param_index_ref_attr(
             db_mod, db_scopes, Int64(0x1_0000_0000), 0

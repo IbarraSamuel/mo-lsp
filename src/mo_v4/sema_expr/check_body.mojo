@@ -4450,7 +4450,11 @@ def _peek_type_decl_name(arena: GreenArena, decl_handle: GreenHandle) -> String:
     while len(stack) > 0:
         var h = stack.pop()
         var hk = arena.child_kind(h)
-        if hk == SyntaxKind.TRIVIA_GROUP or hk.is_trivia():
+        if (
+            hk == SyntaxKind.TRIVIA_GROUP
+            or hk.is_trivia()
+            or hk == SyntaxKind.DECORATOR
+        ):
             continue
         if h.is_token():
             if (

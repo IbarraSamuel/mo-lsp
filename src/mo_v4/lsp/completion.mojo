@@ -42,6 +42,7 @@ from mo_v4.base import (
     FNV1A_64_OFFSET_BASIS,
     FileId,
     FileLineIndex,
+    FrozenArc,
     INVALID_RAW_ID,
     LspPosition,
     StringInterner,
@@ -69,7 +70,10 @@ from mo_v4.lsp.protocol import (
     fs_path_to_uri,
 )
 from mo_v4.lsp.syntax_features import (
+    MlSpansIndex,
+    _collect_multiline_string_spans,
     _is_byte_in_string_or_comment,
+    build_ml_spans_index,
     make_mojoc_virtual_uri,
 )
 from mo_v4.mojoc_base import FrozenBaseImage
@@ -1043,7 +1047,8 @@ def _advance_line_triple_state(
     mut triple_raw: Bool,
     mut is_single_cont: Bool,
 ):
-    """Advance triple-quoted and backslash-continued string state across `bs[ls:le]`."""
+    """Advance triple-quoted and backslash-continued string state across `bs[ls:le]`.
+    """
     var content_le = le
     if content_le > ls and bs[content_le - 1] == UInt8(ord("\r")):
         content_le -= 1
@@ -1059,9 +1064,8 @@ def _advance_line_triple_state(
                         if i + 1 == content_le:
                             return
                         if triple_raw:
-                            if (
-                                bs[i + 1] == triple_q
-                                or bs[i + 1] == UInt8(ord("\\"))
+                            if bs[i + 1] == triple_q or bs[i + 1] == UInt8(
+                                ord("\\")
                             ):
                                 i += 2
                             else:
@@ -1085,8 +1089,7 @@ def _advance_line_triple_state(
             if b == UInt8(ord("\\")):
                 if triple_raw:
                     if i + 1 < content_le and (
-                        bs[i + 1] == triple_q
-                        or bs[i + 1] == UInt8(ord("\\"))
+                        bs[i + 1] == triple_q or bs[i + 1] == UInt8(ord("\\"))
                     ):
                         i += 2
                     else:
@@ -1132,10 +1135,7 @@ def _advance_line_triple_state(
                             is_single_cont = True
                             return
                         if is_raw:
-                            if (
-                                bs[i + 1] == q
-                                or bs[i + 1] == UInt8(ord("\\"))
-                            ):
+                            if bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\")):
                                 i += 2
                             else:
                                 i += 1
@@ -1154,108 +1154,9 @@ def _advance_line_triple_state(
         is_single_cont = False
 
 
-def _collect_multiline_string_spans(
-    bs: Span[UInt8, _], limit: Int
-) -> List[Tuple[Int, Int]]:
-    """Collect `[open_start, close_end)` byte spans of multiline/continued strings in `bs[0:limit]`."""
-    var out = List[Tuple[Int, Int]]()
-    var end = min(limit, len(bs))
-    var i = 0
-    while i < end:
-        var b = bs[i]
-        if b == UInt8(ord("#")):
-            while i < end and bs[i] != UInt8(ord("\n")):
-                i += 1
-            continue
-        if b == UInt8(ord("`")):
-            i += 1
-            while (
-                i < end
-                and bs[i] != UInt8(ord("`"))
-                and bs[i] != UInt8(ord("\n"))
-            ):
-                i += 1
-            if i < end and bs[i] == UInt8(ord("`")):
-                i += 1
-            continue
-        var mp = _cm_match_str_prefix(bs, i, end)
-        if mp[0]:
-            var open_start = i
-            var pref_len = mp[1]
-            var is_raw = mp[2]
-            var q = mp[3]
-            var is_triple = mp[4]
-            i += pref_len + (3 if is_triple else 1)
-            var saw_nl = False
-            while i < end:
-                var c = bs[i]
-                if c == UInt8(ord("\\")):
-                    if is_raw:
-                        if i + 1 < end and (
-                            bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\"))
-                        ):
-                            i += 2
-                        elif (
-                            not is_triple
-                            and i + 1 < end
-                            and (
-                                bs[i + 1] == UInt8(ord("\n"))
-                                or bs[i + 1] == UInt8(ord("\r"))
-                            )
-                        ):
-                            if (
-                                bs[i + 1] == UInt8(ord("\r"))
-                                and i + 2 < end
-                                and bs[i + 2] == UInt8(ord("\n"))
-                            ):
-                                i += 3
-                            else:
-                                i += 2
-                            saw_nl = True
-                        else:
-                            i += 1
-                    else:
-                        if i + 1 < end and (
-                            bs[i + 1] == UInt8(ord("\n"))
-                            or bs[i + 1] == UInt8(ord("\r"))
-                        ):
-                            if (
-                                bs[i + 1] == UInt8(ord("\r"))
-                                and i + 2 < end
-                                and bs[i + 2] == UInt8(ord("\n"))
-                            ):
-                                i += 3
-                            else:
-                                i += 2
-                            saw_nl = True
-                        else:
-                            i += 2 if i + 1 < end else 1
-                    continue
-                if is_triple:
-                    if _cm_is_triple_at(bs, i, end, q):
-                        i += 3
-                        break
-                    if c == UInt8(ord("\n")):
-                        saw_nl = True
-                    i += 1
-                else:
-                    if c == q:
-                        i += 1
-                        break
-                    if c == UInt8(ord("\n")):
-                        break
-                    i += 1
-            if saw_nl:
-                out.append((open_start, i))
-            continue
-        i += 1
-    return out^
-
-
-def _is_line_in_multiline_spans(
-    spans: List[Tuple[Int, Int]], ls: Int
-) -> Bool:
-    """Binary-search whether line start `ls` falls strictly inside a multiline string."""
+def _is_line_in_multiline_spans(spans: List[Tuple[Int, Int]], ls: Int) -> Bool:
+    """Binary-search whether line start `ls` falls strictly inside a multiline string.
+    """
     var lo = 0
     var hi = len(spans)
     while lo < hi:
@@ -1276,13 +1177,12 @@ def _is_line_in_or_starts_multiline_string(
     le: Int,
     spans: List[Tuple[Int, Int]],
 ) -> Bool:
-    """Return True if `ls` is inside a multiline string or opens one as its first token."""
+    """Return True if `ls` is inside a multiline string or opens one as its first token.
+    """
     if _is_line_in_multiline_spans(spans, ls):
         return True
     var lp = ls
-    while lp < le and (
-        bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
-    ):
+    while lp < le and (bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))):
         lp += 1
     if lp >= le:
         return False
@@ -1499,7 +1399,9 @@ def _match_multiline_fn_header_closing_line(
 
 
 def extract_enclosing_block_slice(
-    src: String, byte_off: Int
+    src: String,
+    byte_off: Int,
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> Tuple[Int, Int, String, String]:
     """Return `(block_start, block_end, enclosing_fn_name, enclosing_type_name)`.
 
@@ -1522,7 +1424,10 @@ def extract_enclosing_block_slice(
     var cur_le = cur
     while cur_le < n and bs[cur_le] != UInt8(ord("\n")):
         cur_le += 1
-    var ml_spans = _collect_multiline_string_spans(bs, cur_le)
+    var ml_spans_local = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
+        MlSpansIndex
+    ](build_ml_spans_index(bs, cur_le))
+    ref ml_spans = ml_spans_local.get().spans
     var cur_in_ml = _is_line_in_multiline_spans(ml_spans, cur_ls)
     var cur_is_blank = cur_in_ml or _is_blank_or_comment_line(
         bs, cur_ls, cur_le
@@ -2535,6 +2440,7 @@ def analyze_completion_cursor(
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage] = None,
     hooks: CompletionHooks = CompletionHooks(),
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> CompletionCursorContext:
     """Classify the cursor into one of the 5 completion modes using prefix scanning.
     """
@@ -2547,7 +2453,14 @@ def analyze_completion_cursor(
     if cur > n:
         cur = n
 
-    var binfo = extract_enclosing_block_slice(src, cur)
+    var cur_le = cur
+    while cur_le < n and bs[cur_le] != UInt8(ord("\n")):
+        cur_le += 1
+    var eff_ml_spans = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
+        MlSpansIndex
+    ](build_ml_spans_index(bs, cur_le))
+    var eff_ml_opt = Optional(eff_ml_spans)
+    var binfo = extract_enclosing_block_slice(src, cur, ml_spans_opt=eff_ml_opt)
     ctx.block_start_byte = UInt32(binfo[0])
     ctx.block_end_byte = UInt32(binfo[1])
     ctx.enclosing_fn_name = binfo[2].copy()
@@ -2556,7 +2469,9 @@ def analyze_completion_cursor(
     var ls = cur
     while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
         ls -= 1
-    if _is_byte_in_string_or_comment(bs, cur, exclude_open_start=True):
+    if _is_byte_in_string_or_comment(
+        bs, cur, exclude_open_start=True, ml_spans_opt=eff_ml_opt
+    ):
         ctx.in_comment_or_string = True
         return ctx^
 
@@ -3579,7 +3494,10 @@ def _complete_member_access(
                                                     )
                                                 except err:
                                                     _log_completion_warn(
-                                                        "cache miss open_doc_versions",
+                                                        (
+                                                            "cache miss"
+                                                            " open_doc_versions"
+                                                        ),
                                                         err,
                                                     )
                                             m_data = _make_cst_data_json(
@@ -4269,12 +4187,9 @@ def _complete_lexical_scope(
                 LspCompletionKind.constant if b.is_comptime else LspCompletionKind.variable
             )
         )
-        var det = String(
-            "local function"
-        ) if b.is_func else (
-            b.type_name if b.type_name.byte_length() > 0 else (
-                String("parameter") if b.is_param else String("local")
-            )
+        var det = String("local function") if b.is_func else (
+            b.type_name if b.type_name.byte_length()
+            > 0 else (String("parameter") if b.is_param else String("local"))
         )
         _add_candidate(
             out,
@@ -4364,13 +4279,21 @@ def _compute_completions_impl(
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
     open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> LspCompletionList:
     var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
     if not off_opt:
         return LspCompletionList(False, List[LspCompletionItem]())
     var byte_off = Int(off_opt.value())
     var ctx = analyze_completion_cursor(
-        src, byte_off, tree, item_tree, interner, base_image, hooks
+        src,
+        byte_off,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        hooks,
+        ml_spans_opt=ml_spans_opt,
     )
     var out = List[LspCompletionItem]()
     if ctx.in_comment_or_string:
@@ -4619,6 +4542,7 @@ def compute_completions_with_ctx_snap(
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
     open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> LspCompletionList:
     """Zero-copy variant of `compute_completions_with_ctx` borrowing `sem_snapshot`.
     """
@@ -4644,6 +4568,7 @@ def compute_completions_with_ctx_snap(
         doc_uri,
         doc_version,
         open_doc_versions,
+        ml_spans_opt,
     )
 
 

@@ -307,10 +307,9 @@ def _is_non_dec_method_recovery_starter(
     return False
 
 
-def _is_named_decl_starter(
-    bytes: Span[UInt8, _], pos: Int, end: Int
-) -> Bool:
-    """True for non-decorator decl starters, excluding anonymous `def(`/`fn(` closures."""
+def _is_named_decl_starter(bytes: Span[UInt8, _], pos: Int, end: Int) -> Bool:
+    """True for non-decorator decl starters, excluding anonymous `def(`/`fn(` closures.
+    """
     if not _is_non_dec_method_recovery_starter(bytes, pos, end):
         return False
     var kw_end = pos
@@ -339,7 +338,8 @@ def _is_named_decl_starter(
 def _is_decorator_followed_by_decl(
     bytes: Span[UInt8, _], pos: Int, end: Int, dec_indent: Int
 ) -> Bool:
-    """True iff `@<ident>` (plus stacked/parenthesized decorators) precedes a decl starter."""
+    """True iff `@<ident>` (plus stacked/parenthesized decorators) precedes a decl starter.
+    """
     if pos + 1 >= end or not _is_ident_start(bytes[pos + 1]):
         return False
     var p = pos + 1
@@ -353,18 +353,12 @@ def _is_decorator_followed_by_decl(
             while p < end and not _is_eol(bytes[p]):
                 p += 1
             continue
-        if (
-            b == UInt8(ord("("))
-            or b == UInt8(ord("["))
-            or b == UInt8(ord("{"))
-        ):
+        if b == UInt8(ord("(")) or b == UInt8(ord("[")) or b == UInt8(ord("{")):
             paren_bal += 1
             p += 1
             continue
         if (
-            b == UInt8(ord(")"))
-            or b == UInt8(ord("]"))
-            or b == UInt8(ord("}"))
+            b == UInt8(ord(")")) or b == UInt8(ord("]")) or b == UInt8(ord("}"))
         ) and paren_bal > 0:
             paren_bal -= 1
             p += 1
@@ -459,7 +453,8 @@ def _is_method_recovery_starter(
     if bytes[pos] == UInt8(ord("@")):
         var ls = pos
         while ls > 0 and (
-            bytes[ls - 1] == UInt8(ord(" ")) or bytes[ls - 1] == UInt8(ord("\t"))
+            bytes[ls - 1] == UInt8(ord(" "))
+            or bytes[ls - 1] == UInt8(ord("\t"))
         ):
             ls -= 1
         if ls > 0 and not _is_eol(bytes[ls - 1]):

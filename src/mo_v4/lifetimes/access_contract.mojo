@@ -40,10 +40,7 @@ struct AccessKind(Equatable, Hashable, TrivialRegisterPassable, Writable):
     @always_inline
     def is_mutating(self) -> Bool:
         return (
-            self.code == 1
-            or self.code == 2
-            or self.code == 3
-            or self.code == 4
+            self.code == 1 or self.code == 2 or self.code == 3 or self.code == 4
         )
 
     def allows(self, required: AccessKind) -> Bool:
@@ -161,11 +158,7 @@ def _strip_quotes(s: String) -> Tuple[String, Bool]:
 
 
 def _is_valid_ident_start_byte(b: UInt8) -> Bool:
-    return (
-        (b >= 0x61 and b <= 0x7A)
-        or (b >= 0x41 and b <= 0x5A)
-        or b == 0x5F
-    )
+    return (b >= 0x61 and b <= 0x7A) or (b >= 0x41 and b <= 0x5A) or b == 0x5F
 
 
 def _is_valid_ident_cont_byte(b: UInt8) -> Bool:
@@ -545,7 +538,9 @@ def parse_accesses_contract(
                 t"invalid origin path '{path_str}' in '__accesses'"
             )
             continue
-        contract.add_entry(path_str, kind_opt.value(), OriginRef.INVALID, clause_span)
+        contract.add_entry(
+            path_str, kind_opt.value(), OriginRef.INVALID, clause_span
+        )
 
     return contract^
 
@@ -583,7 +578,9 @@ def _make_contract_diag(
 ) -> Diagnostic:
     var notes = List[DiagNote]()
     if clause_span.file_path != "<unknown>" or clause_span.start_byte != 0:
-        notes.append(DiagNote(String("access contract declared here"), clause_span))
+        notes.append(
+            DiagNote(String("access contract declared here"), clause_span)
+        )
     # upstream: Mojo/lib/LowerLIT/CheckLifetimes.cpp:1521-1523
     var msg = String(
         t"function access contract does not permit {required.verb_str()}"
@@ -624,9 +621,7 @@ def check_access_contract(
     if contract.allows_access(path, required):
         return None
     return Optional(
-        _make_contract_diag(
-            path, required, span, contract.clause_span, diag_id
-        )
+        _make_contract_diag(path, required, span, contract.clause_span, diag_id)
     )
 
 
@@ -717,10 +712,9 @@ def check_access_contract_origin(
             root_matches = True
             if ent.path.byte_length() > 0:
                 matched_label = ent.path
-            if (
-                _origin_matches_entry(table, ent.origin, cur)
-                and ent.kind.allows(required)
-            ):
+            if _origin_matches_entry(
+                table, ent.origin, cur
+            ) and ent.kind.allows(required):
                 permitted = True
                 break
         if root_matches and not permitted:

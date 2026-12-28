@@ -124,14 +124,13 @@ struct SlotLifeState(Equatable, Hashable, TrivialRegisterPassable, Writable):
 
 @always_inline
 def _range_word_mask(w_base: Int, s: Int, e: Int) -> UInt64:
-    """Bitmask of bits in `[s, e)` overlapping the 64-bit word starting at `w_base`."""
+    """Bitmask of bits in `[s, e)` overlapping the 64-bit word starting at `w_base`.
+    """
     var lo = s - w_base if s > w_base else 0
     var hi = e - w_base if e < w_base + 64 else 64
     var lo_mask = (~UInt64(0)) << UInt64(lo)
-    var hi_mask = (
-        (~UInt64(0))
-        if hi >= 64
-        else ((UInt64(1) << UInt64(hi)) - UInt64(1))
+    var hi_mask = (~UInt64(0)) if hi >= 64 else (
+        (UInt64(1) << UInt64(hi)) - UInt64(1)
     )
     return lo_mask & hi_mask
 
@@ -365,11 +364,9 @@ struct InitBitvectorState(Copyable, Equatable, Movable):
         if len(other.lo_words) < nw:
             nw = len(other.lo_words)
         var tail_bits = self.n_bits & 63
-        var tail_mask = (
-            (UInt64(1) << UInt64(tail_bits)) - UInt64(1)
-            if tail_bits != 0
-            else ~UInt64(0)
-        )
+        var tail_mask = (UInt64(1) << UInt64(tail_bits)) - UInt64(
+            1
+        ) if tail_bits != 0 else ~UInt64(0)
         var last_self_w = len(self.lo_words) - 1
         var changed = False
         for w in range(nw):
@@ -491,7 +488,8 @@ struct VarLifeMeta(Copyable, Movable):
 
 
 struct AsapDeinitPoint(Copyable, Equatable, Movable):
-    """Scheduled ASAP `__deinit__` insertion point inside a `SemanticCFG` block."""
+    """Scheduled ASAP `__deinit__` insertion point inside a `SemanticCFG` block.
+    """
 
     var block_id: CfgBlockId
     var after_op_idx: Int
@@ -635,7 +633,9 @@ struct _SlotInfo(Copyable, Movable):
                 var fb = fnm.as_bytes()
                 for pi in range(len(fb)):
                     if fb[pi] == Byte(ord(".")):
-                        var prefix = String(StringSpan(unsafe_from_utf8=fb[0:pi]))
+                        var prefix = String(
+                            StringSpan(unsafe_from_utf8=fb[0:pi])
+                        )
                         self._record_path_bit(prefix, bit)
                 self.end_bit += 1
             if self.end_bit == start_bit:
@@ -691,10 +691,8 @@ struct _SlotInfo(Copyable, Movable):
             return base
         var bpath = self.place_path_str(base)
         var full = (
-            (bpath + "." + field_name)
-            if bpath.byte_length() > 0
-            else field_name
-        )
+            bpath + "." + field_name
+        ) if bpath.byte_length() > 0 else field_name
         var pidx = self.find_path(full)
         if pidx >= 0:
             var rng = self.path_ranges[pidx]
@@ -880,7 +878,8 @@ def _resolve_setattr_target(
     name_to_slot: Dict[String, Int],
     val_to_place: Dict[UInt32, _PlaceRef],
 ) -> _PlaceRef:
-    """Resolve target of `LIT_STORE` / `LIT_SETATTR`, honoring `name_sym` on `LIT_SETATTR`."""
+    """Resolve target of `LIT_STORE` / `LIT_SETATTR`, honoring `name_sym` on `LIT_SETATTR`.
+    """
     if op_ref.kind == CoreOpKind.LIT_SETATTR:
         if op_count >= 2:
             var base = _resolve_value_place(
@@ -941,7 +940,10 @@ def _build_place_map_and_write_only_refs(
             var op_start = Int(ir_op.operand_start)
             var op_count = Int(ir_op.operand_count)
             var res_v = body.ir.get_op_result(op_id, 0)
-            if op_ref.kind == CoreOpKind.LIT_REF or op_ref.kind == CoreOpKind.LIT_ALLOCA:
+            if (
+                op_ref.kind == CoreOpKind.LIT_REF
+                or op_ref.kind == CoreOpKind.LIT_ALLOCA
+            ):
                 var p = _resolve_sym_place(
                     op_ref.name_sym, body, slots, name_to_slot, op_ref.op_id
                 )
@@ -959,7 +961,10 @@ def _build_place_map_and_write_only_refs(
                             p = slots[base.slot_idx].extend_place(base, fnm)
                         else:
                             p = _PlaceRef(
-                                base.slot_idx, base.field_idx, base.path_idx, True
+                                base.slot_idx,
+                                base.field_idx,
+                                base.path_idx,
+                                True,
                             )
                 else:
                     p = _resolve_dotted_sym_place(
@@ -1030,7 +1035,9 @@ def _place_label(slots: List[_SlotInfo], place: _PlaceRef) -> String:
     return s.name
 
 
-def _place_label_for_bit(slots: List[_SlotInfo], slot_idx: Int, bit: Int) -> String:
+def _place_label_for_bit(
+    slots: List[_SlotInfo], slot_idx: Int, bit: Int
+) -> String:
     ref s = slots[slot_idx]
     if len(s.field_names) > 0:
         var fidx = bit - s.start_bit
@@ -1190,10 +1197,10 @@ def _emit_linear_abandoned(
     var label = _place_label(slots, _PlaceRef.make(slot_idx, field_idx))
     if field_idx >= 0 and field_idx < len(s.field_else_msgs):
         custom_msg = s.field_else_msgs[field_idx].copy()
-    var msg = (
-        String("value abandoned without being explicitly destroyed: ")
-        if s.is_unnamed_target and field_idx < 0
-        else (String("'") + label + "' abandoned without being explicitly destroyed: ")
+    var msg = String(
+        "value abandoned without being explicitly destroyed: "
+    ) if s.is_unnamed_target and field_idx < 0 else (
+        String("'") + label + "' abandoned without being explicitly destroyed: "
     )
     var notes = List[DiagNote]()
     if case .some(ref cmsg) = custom_msg:
@@ -1213,12 +1220,18 @@ def _emit_linear_abandoned(
             # upstream: Mojo/lib/LITDialect/LITOps.cpp:1243-1254
             msg += "type '"
             msg += tname
-            msg += "' does not conditionally conform to 'Deinitable' for these parameters"
+            msg += (
+                "' does not conditionally conform to 'Deinitable' for these"
+                " parameters"
+            )
         else:
             # upstream: Mojo/lib/LITDialect/LITOps.cpp:1243-1254
             msg += "type '"
             msg += tname
-            msg += "' does not conform to 'Deinitable' and must be explicitly destroyed"
+            msg += (
+                "' does not conform to 'Deinitable' and must be explicitly"
+                " destroyed"
+            )
         # upstream: CheckLifetimes.cpp:4085-4107, 4149-4150
         if field_idx < 0 and not s.is_trait_bound:
             for mi in range(len(s.deinit_methods)):
@@ -1228,14 +1241,10 @@ def _emit_linear_abandoned(
                     and s.deinit_method_has_args[mi]
                 )
                 var arg_sig = String("(...)") if has_extra else String("()")
-                var mspan = (
-                    s.deinit_method_spans[mi].copy()
-                    if (
-                        mi < len(s.deinit_method_spans)
-                        and s.deinit_method_spans[mi].file_path.byte_length() > 0
-                    )
-                    else s.decl_span.copy()
-                )
+                var mspan = s.deinit_method_spans[mi].copy() if (
+                    mi < len(s.deinit_method_spans)
+                    and s.deinit_method_spans[mi].file_path.byte_length() > 0
+                ) else s.decl_span.copy()
                 notes.append(
                     DiagNote(
                         String("call '")
@@ -1380,17 +1389,19 @@ def _handle_exit_slot_cleanup(
                     or s.name == "(call result)"
                     or s.name.startswith("__lin_tmp_")
                 )
-                var lin_span = (
-                    s.decl_span.copy()
-                    if (
-                        (is_empty_implicit_exit or is_temp_slot)
-                        and not on_throw_edge
-                        and s.decl_span.file_path.byte_length() > 0
-                    )
-                    else span.copy()
-                )
+                var lin_span = s.decl_span.copy() if (
+                    (is_empty_implicit_exit or is_temp_slot)
+                    and not on_throw_edge
+                    and s.decl_span.file_path.byte_length() > 0
+                ) else span.copy()
                 _emit_linear_abandoned(
-                    slots, si, -1, lin_span, on_throw_edge, depends_on_indet, res
+                    slots,
+                    si,
+                    -1,
+                    lin_span,
+                    on_throw_edge,
+                    depends_on_indet,
+                    res,
                 )
             state.mark_range_deinited(s.start_bit, s.end_bit)
             continue
@@ -1428,21 +1439,24 @@ def _handle_exit_slot_cleanup(
                 var bad_bit = s.start_bit
                 for b in range(s.start_bit, s.end_bit):
                     var bst = state.state_at(b)
-                    if bst == SlotLifeState.MOVED or bst == SlotLifeState.DEINITED:
+                    if (
+                        bst == SlotLifeState.MOVED
+                        or bst == SlotLifeState.DEINITED
+                    ):
                         bad_bit = b
                         break
                 var lbl = _place_label_for_bit(slots, si, bad_bit)
                 var dspan = (
-                    s.decl_span.copy()
-                    if s.decl_span.file_path.byte_length() > 0
-                    else span.copy()
+                    s.decl_span.copy() if s.decl_span.file_path.byte_length()
+                    > 0 else span.copy()
                 )
                 _emit_life_diag(
                     res,
                     String("E_PARTIAL_MOVE_DTOR"),
                     String("field '")
                     + lbl
-                    + "' destroyed out of the middle of a value, preventing the overall value from being destroyed",
+                    + "' destroyed out of the middle of a value, preventing the"
+                    " overall value from being destroyed",
                     dspan,
                     List[DiagNote](),
                     depends_on_indet or s.is_indeterminate,
@@ -1459,15 +1473,11 @@ def _handle_exit_slot_cleanup(
             var is_cond = not state.is_init(b)
             if fmode.is_linear() or (s.is_linear_obligation and fidx < 0):
                 if emit_diags:
-                    var lin_span = (
-                        s.decl_span.copy()
-                        if (
-                            is_empty_implicit_exit
-                            and not on_throw_edge
-                            and s.decl_span.file_path.byte_length() > 0
-                        )
-                        else span.copy()
-                    )
+                    var lin_span = s.decl_span.copy() if (
+                        is_empty_implicit_exit
+                        and not on_throw_edge
+                        and s.decl_span.file_path.byte_length() > 0
+                    ) else span.copy()
                     _emit_linear_abandoned(
                         slots,
                         si,
@@ -1480,11 +1490,9 @@ def _handle_exit_slot_cleanup(
                 state.mark_deinited(b)
             elif fmode.needs_deinit():
                 if emit_diags:
-                    var fnm = (
-                        s.field_names[fidx]
-                        if fidx >= 0 and fidx < len(s.field_names)
-                        else String("")
-                    )
+                    var fnm = s.field_names[fidx] if fidx >= 0 and fidx < len(
+                        s.field_names
+                    ) else String("")
                     res.asap_deinit_points.append(
                         AsapDeinitPoint(
                             bb_id,
@@ -1595,7 +1603,11 @@ def _compute_op_used_bits(
             for b in range(r[0], r[1]):
                 used.append(b)
         return
-    if k == CoreOpKind.LIT_CALL or k == CoreOpKind.LIT_RETURN or k == CoreOpKind.LIT_YIELD:
+    if (
+        k == CoreOpKind.LIT_CALL
+        or k == CoreOpKind.LIT_RETURN
+        or k == CoreOpKind.LIT_YIELD
+    ):
         for oi in range(op_count):
             var p = _resolve_value_place(
                 body.ir.operands[op_start + oi], val_to_place
@@ -1689,7 +1701,10 @@ def _compute_backward_liveness(
                         var r = slots[p.slot_idx].range_for_place(p)
                         for b in range(r[0], r[1]):
                             d[b >> 6] |= UInt64(1) << UInt64(b & 63)
-            elif op_ref.kind == CoreOpKind.LIT_STORE or op_ref.kind == CoreOpKind.LIT_SETATTR:
+            elif (
+                op_ref.kind == CoreOpKind.LIT_STORE
+                or op_ref.kind == CoreOpKind.LIT_SETATTR
+            ):
                 var p = _resolve_setattr_target(
                     op_ref,
                     op_start,
@@ -1823,13 +1838,24 @@ def _transfer_block(
                     if emit_diags and not rhs_errored:
                         if not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
                         _ = _check_place_readable(
-                            state, slots, rhs, cached_span, indet, res, emit_diags
+                            state,
+                            slots,
+                            rhs,
+                            cached_span,
+                            indet,
+                            res,
+                            emit_diags,
                         )
-                    if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not rhs.is_opaque_subfield:
+                    if (flags & LIFE_FLAG_CONSUME) != UInt8(
+                        0
+                    ) and not rhs.is_opaque_subfield:
                         var rr = slots[rhs.slot_idx].range_for_place(rhs)
                         state.mark_range_moved(rr[0], rr[1])
             var is_ref_alias_def = (
@@ -1844,8 +1870,7 @@ def _transfer_block(
                 if target.is_valid() and not target.is_opaque_subfield:
                     var tr = slots[target.slot_idx].range_for_place(target)
                     var has_init = (flags & LIFE_FLAG_HAS_INIT) != UInt8(0) or (
-                        (flags & LIFE_FLAG_NO_INIT) == UInt8(0)
-                        and op_count > 0
+                        (flags & LIFE_FLAG_NO_INIT) == UInt8(0) and op_count > 0
                     )
                     if has_init:
                         state.mark_range_init(tr[0], tr[1])
@@ -1854,7 +1879,13 @@ def _transfer_block(
 
         elif k == CoreOpKind.LIT_STORE or k == CoreOpKind.LIT_SETATTR:
             var target = _resolve_setattr_target(
-                op_ref, op_start, op_count, body, slots, name_to_slot, val_to_place
+                op_ref,
+                op_start,
+                op_count,
+                body,
+                slots,
+                name_to_slot,
+                val_to_place,
             )
             var rhs = _PlaceRef.invalid()
             var rhs_vid = ValueId.INVALID
@@ -1880,7 +1911,9 @@ def _transfer_block(
                     _ = _check_place_readable(
                         state, slots, rhs, cached_span, indet, res, emit_diags
                     )
-                if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not rhs.is_opaque_subfield:
+                if (flags & LIFE_FLAG_CONSUME) != UInt8(
+                    0
+                ) and not rhs.is_opaque_subfield:
                     var rr = slots[rhs.slot_idx].range_for_place(rhs)
                     state.mark_range_moved(rr[0], rr[1])
 
@@ -1897,7 +1930,10 @@ def _transfer_block(
                     if is_lin:
                         if not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
                         _emit_linear_abandoned(
@@ -1939,22 +1975,43 @@ def _transfer_block(
                     if emit_diags:
                         if not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
                     _check_deinit_op(
-                        state, slots, target, cached_span, indet, res, emit_diags
+                        state,
+                        slots,
+                        target,
+                        cached_span,
+                        indet,
+                        res,
+                        emit_diags,
                     )
                 elif (flags & LIFE_FLAG_CONSUME) != UInt8(0):
                     if emit_diags:
                         if not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
-                        if _check_place_readable(
-                            state, slots, target, cached_span, indet, res, emit_diags
-                        ) and res_v.is_valid():
+                        if (
+                            _check_place_readable(
+                                state,
+                                slots,
+                                target,
+                                cached_span,
+                                indet,
+                                res,
+                                emit_diags,
+                            )
+                            and res_v.is_valid()
+                        ):
                             errored_ssa_vals.add(res_v.raw)
                     if not target.is_opaque_subfield:
                         var tr = slots[target.slot_idx].range_for_place(target)
@@ -1966,17 +2023,35 @@ def _transfer_block(
                     if emit_diags and not is_addr_only:
                         if not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
-                        if _check_place_readable(
-                            state, slots, target, cached_span, indet, res, emit_diags
-                        ) and res_v.is_valid():
+                        if (
+                            _check_place_readable(
+                                state,
+                                slots,
+                                target,
+                                cached_span,
+                                indet,
+                                res,
+                                emit_diags,
+                            )
+                            and res_v.is_valid()
+                        ):
                             errored_ssa_vals.add(res_v.raw)
 
         elif k == CoreOpKind.LIT_LOAD:
             var target = _resolve_op_target(
-                op_ref, op_start, op_count, body, slots, name_to_slot, val_to_place
+                op_ref,
+                op_start,
+                op_count,
+                body,
+                slots,
+                name_to_slot,
+                val_to_place,
             )
             var base_errored = (
                 len(errored_ssa_vals) > 0
@@ -1994,17 +2069,34 @@ def _transfer_block(
                             body, op_ref.span_start, op_ref.span_end, line_index
                         )
                         span_ready = True
-                    if _check_place_readable(
-                        state, slots, target, cached_span, indet, res, emit_diags
-                    ) and res_v.is_valid():
+                    if (
+                        _check_place_readable(
+                            state,
+                            slots,
+                            target,
+                            cached_span,
+                            indet,
+                            res,
+                            emit_diags,
+                        )
+                        and res_v.is_valid()
+                    ):
                         errored_ssa_vals.add(res_v.raw)
-                if (flags & LIFE_FLAG_CONSUME) != UInt8(0) and not target.is_opaque_subfield:
+                if (flags & LIFE_FLAG_CONSUME) != UInt8(
+                    0
+                ) and not target.is_opaque_subfield:
                     var tr = slots[target.slot_idx].range_for_place(target)
                     state.mark_range_moved(tr[0], tr[1])
 
         elif k == CoreOpKind.LIT_DROP:
             var target = _resolve_op_target(
-                op_ref, op_start, op_count, body, slots, name_to_slot, val_to_place
+                op_ref,
+                op_start,
+                op_count,
+                body,
+                slots,
+                name_to_slot,
+                val_to_place,
             )
             if emit_diags:
                 if not span_ready:
@@ -2032,8 +2124,7 @@ def _transfer_block(
                     continue
                 handled = True
                 var arg_errored = (
-                    len(errored_ssa_vals) > 0
-                    and opv.raw in errored_ssa_vals
+                    len(errored_ssa_vals) > 0 and opv.raw in errored_ssa_vals
                 )
                 if (flags & LIFE_FLAG_EXPLICIT_DEINIT) != UInt8(0):
                     if emit_diags and not span_ready:
@@ -2048,11 +2139,20 @@ def _transfer_block(
                     if emit_diags and not arg_errored:
                         if not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
                         _ = _check_place_readable(
-                            state, slots, arg_p, cached_span, indet, res, emit_diags
+                            state,
+                            slots,
+                            arg_p,
+                            cached_span,
+                            indet,
+                            res,
+                            emit_diags,
                         )
                     if not arg_p.is_opaque_subfield:
                         var ar = slots[arg_p.slot_idx].range_for_place(arg_p)
@@ -2065,24 +2165,44 @@ def _transfer_block(
                     if (flags & LIFE_FLAG_EXPLICIT_DEINIT) != UInt8(0):
                         if emit_diags and not span_ready:
                             cached_span = _make_span(
-                                body, op_ref.span_start, op_ref.span_end, line_index
+                                body,
+                                op_ref.span_start,
+                                op_ref.span_end,
+                                line_index,
                             )
                             span_ready = True
                         _check_deinit_op(
-                            state, slots, named, cached_span, indet, res, emit_diags
+                            state,
+                            slots,
+                            named,
+                            cached_span,
+                            indet,
+                            res,
+                            emit_diags,
                         )
                     elif (flags & LIFE_FLAG_CONSUME) != UInt8(0):
                         if emit_diags:
                             if not span_ready:
                                 cached_span = _make_span(
-                                    body, op_ref.span_start, op_ref.span_end, line_index
+                                    body,
+                                    op_ref.span_start,
+                                    op_ref.span_end,
+                                    line_index,
                                 )
                                 span_ready = True
                             _ = _check_place_readable(
-                                state, slots, named, cached_span, indet, res, emit_diags
+                                state,
+                                slots,
+                                named,
+                                cached_span,
+                                indet,
+                                res,
+                                emit_diags,
                             )
                         if not named.is_opaque_subfield:
-                            var nr = slots[named.slot_idx].range_for_place(named)
+                            var nr = slots[named.slot_idx].range_for_place(
+                                named
+                            )
                             state.mark_range_moved(nr[0], nr[1])
             if (
                 blk.terminator.kind == CfgTerminatorKind.UNREACHABLE
@@ -2104,11 +2224,20 @@ def _transfer_block(
                         if emit_diags and not rv_errored:
                             if not span_ready:
                                 cached_span = _make_span(
-                                    body, op_ref.span_start, op_ref.span_end, line_index
+                                    body,
+                                    op_ref.span_start,
+                                    op_ref.span_end,
+                                    line_index,
                                 )
                                 span_ready = True
                             _ = _check_place_readable(
-                                state, slots, rv, cached_span, indet, res, emit_diags
+                                state,
+                                slots,
+                                rv,
+                                cached_span,
+                                indet,
+                                res,
+                                emit_diags,
                             )
                         if not rv.is_opaque_subfield:
                             var rr = slots[rv.slot_idx].range_for_place(rv)
@@ -2203,12 +2332,12 @@ def _transfer_block(
                     var fmode = _slot_destroy_mode_for_bit(slots, si, b)
                     if not fmode.needs_deinit():
                         continue
-                    var fidx = (b - s.start_bit) if len(s.field_names) > 0 else -1
-                    var fnm = (
-                        s.field_names[fidx]
-                        if fidx >= 0 and fidx < len(s.field_names)
-                        else String("")
-                    )
+                    var fidx = (b - s.start_bit) if len(
+                        s.field_names
+                    ) > 0 else -1
+                    var fnm = s.field_names[fidx] if fidx >= 0 and fidx < len(
+                        s.field_names
+                    ) else String("")
                     if not span_ready:
                         cached_span = _make_span(
                             body, op_ref.span_start, op_ref.span_end, line_index
@@ -2331,9 +2460,10 @@ def check_init_deinit_and_asap(
             if not cfg.blocks[bi].is_reachable:
                 continue
             var in_state = (
-                init_state.copy()
-                if bi == entry_idx
-                else InitBitvectorState(total_bits, reachable=False)
+                init_state.copy() if bi
+                == entry_idx else InitBitvectorState(
+                    total_bits, reachable=False
+                )
             )
             ref preds = cfg.blocks[bi].preds
             for pi in range(len(preds)):
@@ -2367,7 +2497,10 @@ def check_init_deinit_and_asap(
     for ri in range(len(cfg.rpo_order)):
         var bb_id = cfg.rpo_order[ri]
         var bi = bb_id.index()
-        if not cfg.blocks[bi].is_reachable or not res.entry_states[bi].reachable:
+        if (
+            not cfg.blocks[bi].is_reachable
+            or not res.entry_states[bi].reachable
+        ):
             continue
         var final_state = res.entry_states[bi].copy()
         _transfer_block(

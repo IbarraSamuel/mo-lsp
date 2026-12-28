@@ -393,9 +393,11 @@ def check_operand_convention(
     if expected == ArgConvention.MUT:
         if operand.is_mut_unknown and not operand.is_rvalue:
             return None
-        var is_mut_ok = operand.convention == ArgConvention.MUT or (
-            operand.convention == ArgConvention.MUT_REF
-        ) or (operand.is_mutable and not operand.is_rvalue)
+        var is_mut_ok = (
+            operand.convention == ArgConvention.MUT
+            or (operand.convention == ArgConvention.MUT_REF)
+            or (operand.is_mutable and not operand.is_rvalue)
+        )
         if operand.is_rvalue and operand.convention != ArgConvention.MUT:
             return Optional[Diagnostic](
                 Diagnostic(
@@ -615,11 +617,7 @@ def match_call_operands(
     # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:775-779
     # Static methods drop the leading receiver `self` operand before matching.
     var effective_has_self = has_self_operand
-    if (
-        not effective_has_self
-        and num_operands > 0
-        and operands[0].is_self
-    ):
+    if not effective_has_self and num_operands > 0 and operands[0].is_self:
         effective_has_self = True
     if effective_has_self and is_static_method and num_operands > 0:
         op_idx = 1
@@ -673,16 +671,14 @@ def match_call_operands(
         if (
             arg.variadic_kind == VariadicKind.POS_VARARG
             or arg.variadic_kind == VariadicKind.PACK_VARARG
-            or (
-                arg.is_variadic
-                and arg.variadic_kind != VariadicKind.KW_VARARG
-            )
+            or (arg.is_variadic and arg.variadic_kind != VariadicKind.KW_VARARG)
         ):
             result.arg_to_operand.append(ASSIGN_VARIADIC)
             while op_idx < num_operands:
                 if (
                     not operands[op_idx].is_keyword()
-                    and operands[op_idx].unpack_style != ArgUnpackStyle.STAR_STAR
+                    and operands[op_idx].unpack_style
+                    != ArgUnpackStyle.STAR_STAR
                 ):
                     result.pos_variadic_idxs.append(op_idx)
                     var needs_orig = False
@@ -875,9 +871,7 @@ def match_call_operands(
                 if pos_only_names[p_idx] == kw_name:
                     notes.append(
                         DiagNote(
-                            String(
-                                t"argument '{kw_name}' is positional-only"
-                            ),
+                            String(t"argument '{kw_name}' is positional-only"),
                             bad_op.span,
                         )
                     )
