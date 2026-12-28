@@ -15,7 +15,7 @@ Guarantees:
 
 from std.atomic import Atomic, Ordering
 from std.collections import Array, Dict, ImmSpan, List, Optional, Set
-from std.ffi import c_int, external_call
+from std.ffi import c_int, c_size_t, c_uint, external_call
 from std.memory import (
     Allocation,
     ArcPointer,
@@ -429,7 +429,11 @@ def _posix_poll(
     nfds: UInt64,
     timeout_ms: c_int,
 ) -> c_int:
-    return external_call["poll", c_int](fds, nfds, timeout_ms)
+    var ptr = fds.unsafe_bitcast[NoneType]()
+    comptime if CompilationTarget.is_macos():
+        return external_call["poll", c_int](ptr, c_uint(nfds), timeout_ms)
+    else:
+        return external_call["poll", c_int](ptr, c_size_t(nfds), timeout_ms)
 
 
 struct _PtMutex(Defaultable, Deinitable, not Movable):
