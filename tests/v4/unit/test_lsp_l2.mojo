@@ -1474,7 +1474,7 @@ def test_incremental_sema_tables_parity() raises:
             '"}}}'
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 1. Transient unbalanced delimiter inside edit_me (line 12).
     _ = srv.handle_message(
@@ -1486,7 +1486,7 @@ def test_incremental_sema_tables_parity() raises:
             '"end":{"line":12,"character":17}},"text":"    var _broken_0 = ("}]}}'
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 2. Recover to multi-line clean body (shifts tail() downward by +2 lines).
     _ = srv.handle_message(
@@ -1498,7 +1498,7 @@ def test_incremental_sema_tables_parity() raises:
             '"end":{"line":12,"character":21}},"text":"    # clean line 1\\n    var ok_v = 1\\n    _ = ok_v"}]}}'
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 3. Edit tail() AFTER edit_me shifted tail's abs_off (tests offset-shift guard).
     _ = srv.handle_message(
@@ -1510,7 +1510,7 @@ def test_incremental_sema_tables_parity() raises:
             '"end":{"line":18,"character":28}},"text":"    var t: Int = z"}]}}'
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 4. Edit struct method Box.get() body (tests container root_child_idx & item_tree patch).
     _ = srv.handle_message(
@@ -1522,7 +1522,7 @@ def test_incremental_sema_tables_parity() raises:
             '"end":{"line":8,"character":30}},"text":"        var bad: Int = self.v"}]}}'
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # Verify documentSymbol remains accurate after in-place ItemTree handle patching.
     var dsym = srv.handle_message(
@@ -3382,6 +3382,199 @@ def test_ws3_b1_lexer_dot_regressions() raises:
 
 
 
+def test_wave4_lsp_regressions_and_notebooks() raises:
+    # 1. B-IT5-1: backticked decl write-kind classification
+    var bt_src = String(
+        "def `copy`() -> Int:\n"
+        "    return 1\n"
+        "def caller() -> Int:\n"
+        "    return `copy`()\n"
+    )
+    var bt_li = FileLineIndex(bt_src)
+    var bt_tree = parse_source(bt_src, PARSE_FULL)
+    var bt_int = StringInterner()
+    var bt_itree = extract_item_tree_from_tree(FileId(UInt32(0)), bt_tree, bt_int)
+    var bt_hls = compute_document_highlight(
+        bt_src, bt_li, LspPosition(UInt32(0), UInt32(6)), bt_tree, bt_itree, bt_int
+    )
+    assert_equal(len(bt_hls), 2)
+    var saw_bt_write = False
+    var saw_bt_read = False
+    for hi in range(len(bt_hls)):
+        if bt_hls[hi].range.start.line == UInt32(0):
+            assert_equal(bt_hls[hi].kind, LSP_HIGHLIGHT_WRITE)
+            saw_bt_write = True
+        elif bt_hls[hi].range.start.line == UInt32(3):
+            assert_equal(bt_hls[hi].kind, LSP_HIGHLIGHT_READ)
+            saw_bt_read = True
+    assert_true(saw_bt_write and saw_bt_read)
+
+    # 2. B-IT5-2: nested fn inside struct method & completion local function visibility
+    var nf_src = String(
+        "struct S:\n"
+        "    def run(self) -> Int:\n"
+        "        def helper(secret_p: Int) -> Int:\n"
+        "            return secret_p + 1\n"
+        "        var y = \n"
+        "        return helper(y)\n"
+    )
+    var nf_li = FileLineIndex(nf_src)
+    var nf_tree = parse_source(nf_src, PARSE_FULL)
+    var nf_int = StringInterner()
+    var nf_itree = extract_item_tree_from_tree(FileId(UInt32(0)), nf_tree, nf_int)
+    var nf_hls = compute_document_highlight(
+        nf_src, nf_li, LspPosition(UInt32(2), UInt32(13)), nf_tree, nf_itree, nf_int
+    )
+    assert_equal(len(nf_hls), 2)
+    var ccache = CompletionCache()
+    var cl = compute_completions(
+        String("/tmp/nf.mojo"),
+        nf_src,
+        nf_li,
+        LspPosition(UInt32(4), UInt32(16)),
+        nf_tree,
+        nf_itree,
+        nf_int,
+        ccache,
+    )
+    var saw_helper_fn = False
+    var saw_secret_p = False
+    for ci in range(len(cl.items)):
+        if cl.items[ci].label == "helper":
+            saw_helper_fn = (cl.items[ci].kind == LspCompletionKind.function)
+        if cl.items[ci].label == "secret_p":
+            saw_secret_p = True
+    assert_true(saw_helper_fn, "outer method must see nested fn helper as function")
+    assert_false(saw_secret_p, "nested fn param secret_p must NOT leak into outer method")
+
+    # 3. Col-0 triple-quoted string inside function does not terminate enclosing block
+    var tq_src = String(
+        "def outer(arg_x: Int) -> Int:\n"
+        "    var doc = \"\"\"\n"
+        "def fake():\n"
+        "    pass\n"
+        "\"\"\"\n"
+        "    return arg_x\n"
+    )
+    var tq_li = FileLineIndex(tq_src)
+    var tq_tree = parse_source(tq_src, PARSE_FULL)
+    var tq_int = StringInterner()
+    var tq_itree = extract_item_tree_from_tree(FileId(UInt32(0)), tq_tree, tq_int)
+    var tq_cl = compute_completions(
+        String("/tmp/tq.mojo"),
+        tq_src,
+        tq_li,
+        LspPosition(UInt32(5), UInt32(11)),
+        tq_tree,
+        tq_itree,
+        tq_int,
+        ccache,
+    )
+    var saw_arg_x = False
+    for ci in range(len(tq_cl.items)):
+        if tq_cl.items[ci].label == "arg_x":
+            saw_arg_x = True
+    assert_true(saw_arg_x, "arg_x must remain visible after col-0 triple-quoted string")
+
+    # 4. Numeric & string-prefix literal skipping in MentionIndexSnapshot & highlights
+    var lit_src = String(
+        "var x = 1e5 + 1.e2 + 1.j + .5j + 0x1f\n"
+        "var s = r\"foo\" + b\"bar\" + f\"baz\"\n"
+        "var rng = 1..10\n"
+        "var e5 = 1\n"
+        "var r = 2\n"
+        "var b = 3\n"
+    )
+    var lit_files = List[WorkspaceFileDoc]()
+    lit_files.append(WorkspaceFileDoc(String("file:///tmp/lit.mojo"), String("/tmp/lit.mojo"), lit_src, True))
+    var midx = build_mention_index_snapshot(lit_files)
+    assert_equal(len(midx.candidate_uris(String("j"))), 0)
+    assert_equal(len(midx.candidate_uris(String("x1f"))), 0)
+    var lit_li = FileLineIndex(lit_src)
+    var lit_tree = parse_source(lit_src, PARSE_FULL)
+    var lit_int = StringInterner()
+    var lit_itree = extract_item_tree_from_tree(FileId(UInt32(0)), lit_tree, lit_int)
+    var r_hls = compute_document_highlight(
+        lit_src, lit_li, LspPosition(UInt32(4), UInt32(4)), lit_tree, lit_itree, lit_int
+    )
+    assert_equal(len(r_hls), 1, "r prefix in r\"foo\" must not match var r")
+    var e5_hls = compute_document_highlight(
+        lit_src, lit_li, LspPosition(UInt32(3), UInt32(5)), lit_tree, lit_itree, lit_int
+    )
+    assert_equal(len(e5_hls), 1, "e5 in 1e5 must not match var e5")
+
+    # 5. CLI --max-workspace-files parsing
+    var cli_args = List[String]()
+    cli_args.append(String("--max-workspace-files"))
+    cli_args.append(String("512"))
+    var parsed_cli = parse_lsp_v4_cli_args(cli_args)
+    assert_true(parsed_cli.ok)
+    assert_equal(parsed_cli.config.max_workspace_files, 512)
+    var bad_args = List[String]()
+    bad_args.append(String("--max-workspace-files=0"))
+    assert_false(parse_lsp_v4_cli_args(bad_args).ok)
+
+    # 6. Full notebook lifecycle + cross-cell hover/def/diagnostics + leak-free didClose
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var nb_open_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_nb.ipynb","notebookType":"jupyter-notebook","version":1,'
+            '"cells":['
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c0"},'
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"}'
+            ']},'
+            '"cellTextDocuments":['
+            '{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c0","languageId":"mojo","version":1,"text":"def add_nb(a: Int, b: Int) -> Int:\\n    return a + b"},'
+            '{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1","languageId":"mojo","version":1,"text":"var res: Int = add_nb(1, 2)"}'
+            ']}}'
+        )
+    )
+    assert_equal(len(srv.notebooks), 1)
+    assert_equal(len(srv.cell_to_notebook), 2)
+    assert_equal(len(srv.virtual_to_notebook), 1)
+    assert_true(len(nb_open_out) >= 2)
+    # Cross-cell hover from c1 onto add_nb defined in c0
+    var nb_hov = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{'
+            '"textDocument":{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"},'
+            '"position":{"line":0,"character":16}}}'
+        )
+    )
+    assert_true(len(nb_hov) == 1 and "add_nb" in nb_hov[0])
+    # Cross-cell definition from c1 jumps to c0 line 0
+    var nb_def = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{'
+            '"textDocument":{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"},'
+            '"position":{"line":0,"character":16}}}'
+        )
+    )
+    assert_true(len(nb_def) == 1 and "vscode-notebook-cell:/tmp/w4_nb.ipynb#c0" in nb_def[0])
+    # Leak-free notebookDocument/didClose empties all tracking tables
+    var nb_close_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_nb.ipynb"},'
+            '"cellTextDocuments":['
+            '{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c0"},'
+            '{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"}'
+            ']}}'
+        )
+    )
+    assert_true(len(nb_close_out) == 2)
+    assert_equal(len(srv.notebooks), 0)
+    assert_equal(len(srv.cell_to_notebook), 0)
+    assert_equal(len(srv.virtual_to_notebook), 0)
+    assert_equal(len(srv.docs), 0)
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -3407,4 +3600,5 @@ def main() raises:
     r.run("ws3a_lsp_protocol_lifecycle_and_resolve", test_ws3a_lsp_protocol_lifecycle_and_resolve)
     r.run("ws3_b1_member_rename_and_uri_edge_cases", test_ws3_b1_member_rename_and_uri_edge_cases)
     r.run("ws3_b1_lexer_dot_regressions", test_ws3_b1_lexer_dot_regressions)
+    r.run("wave4_lsp_regressions_and_notebooks", test_wave4_lsp_regressions_and_notebooks)
     r.finish()

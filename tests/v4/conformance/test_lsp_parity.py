@@ -838,12 +838,216 @@ def test_did_change_horizontal_ws_parity() -> None:
     print("[PASS] test_did_change_horizontal_ws_parity (F3-H push+pull start/end ranges vs batch)")
 
 
+def test_wave4_cancel_notebook_and_ws_symbols() -> None:
+    with tempfile.TemporaryDirectory(prefix="mo_lsp_w4_") as td:
+        td_path = Path(td)
+        # 1. Closed-file workspace/symbol (never opened via didOpen)
+        closed_file = td_path / "hidden_mod.mojo"
+        closed_file.write_text(
+            "struct Wave4ClosedWidget:\n    var val: Int\n", encoding="utf-8"
+        )
+        client = LspClient(
+            "mo-lsp",
+            [
+                str(DEFAULT_V4_BIN),
+                "--disable-prebuilt-packages",
+                "--max-workspace-files",
+                "64",
+                "-I",
+                str(td_path),
+            ],
+            os.environ.copy(),
+            td_path,
+        )
+        try:
+            init = client.initialize(td_path.as_uri(), timeout=15.0)
+            _assert("error" not in init, f"init failed: {init}")
+            ws_resp = client.request(
+                "workspace/symbol", {"query": "Wave4ClosedWidget"}, timeout=15.0
+            )
+            names = _symbol_names(ws_resp)
+            _assert(
+                "Wave4ClosedWidget" in names,
+                f"expected closed-file symbol Wave4ClosedWidget in {names}",
+            )
+
+            # 2. Notebook round-trip over stdio
+            nb_uri = (td_path / "demo.ipynb").as_uri()
+            c0 = f"vscode-notebook-cell:{(td_path / 'demo.ipynb').as_posix()}#c0"
+            c1 = f"vscode-notebook-cell:{(td_path / 'demo.ipynb').as_posix()}#c1"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": nb_uri,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [
+                            {"kind": 2, "document": c0},
+                            {"kind": 2, "document": c1},
+                        ],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": c0,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": "def nb_helper() -> Int:\n    return 7",
+                        },
+                        {
+                            "uri": c1,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": "var bad_nb: Int = \"oops\"\nvar ok_nb = nb_helper()",
+                        },
+                    ],
+                },
+            )
+            sync = client.request("$/sync", {}, timeout=15.0)
+            _assert("error" not in sync, f"$/sync failed: {sync}")
+            hov_nb = client.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": c1},
+                    "position": {"line": 1, "character": 14},
+                },
+                timeout=15.0,
+            )
+            _assert(
+                "nb_helper" in _hover_text(hov_nb),
+                f"notebook cross-cell hover failed: {hov_nb}",
+            )
+            def_nb = client.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": c1},
+                    "position": {"line": 1, "character": 14},
+                },
+                timeout=15.0,
+            )
+            _assert(
+                any(u == c0 for u, _ in _def_targets(def_nb)),
+                f"notebook cross-cell definition failed: {def_nb}",
+            )
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": nb_uri, "version": 2},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {"start": 1, "deleteCount": 1, "cells": []},
+                                "didClose": [{"uri": c1}],
+                            }
+                        }
+                    },
+                },
+            )
+            # Deleted cell c1 must receive an empty publishDiagnostics notification
+            deadline_c1 = time.monotonic() + 10.0
+            while time.monotonic() < deadline_c1:
+                if c1 in client.diagnostics and len(client.diagnostics[c1]) == 0:
+                    break
+                msg_c1 = client.read_message(min(0.5, max(0.05, deadline_c1 - time.monotonic())))
+                if msg_c1 is None:
+                    break
+            _assert(
+                c1 in client.diagnostics and len(client.diagnostics[c1]) == 0,
+                f"expected deleted notebook cell c1 diagnostics cleared, got {client.diagnostics.get(c1)!r}",
+            )
+            client.notify(
+                "notebookDocument/didClose",
+                {
+                    "notebookDocument": {"uri": nb_uri},
+                    "cellTextDocuments": [{"uri": c0}],
+                },
+            )
+
+            # 3. Fast Phase-A visible-range publish + live in-flight $/cancelRequest on >2000-line file
+            big = td_path / "big_cancel.mojo"
+            big_lines = ["def bad_top() -> Int:\n    return (\n\n"]
+            big_lines.extend(
+                [f"def fn_{i}(x: Int) -> Int:\n    return x + {i}\n" for i in range(1100)]
+            )
+            big_txt = "".join(big_lines)
+            big.write_text(big_txt, encoding="utf-8")
+            t_open = time.monotonic()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": big.as_uri(),
+                        "languageId": "mojo",
+                        "version": 1,
+                        "text": big_txt,
+                    }
+                },
+            )
+            req_id = client._next_id
+            client._next_id += 1
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "textDocument/diagnostic",
+                    "params": {"textDocument": {"uri": big.as_uri()}},
+                }
+            )
+            client.notify("$/cancelRequest", {"id": req_id})
+            t0 = time.monotonic()
+            deadline = t0 + 15.0
+            resp: dict[str, object] = {}
+            while time.monotonic() < deadline:
+                msg_r = client.read_message(min(0.5, max(0.05, deadline - time.monotonic())))
+                if msg_r is None:
+                    break
+                if msg_r.get("id") == req_id:
+                    resp = msg_r
+                    break
+            elapsed = time.monotonic() - t0
+            _assert(bool(resp), f"did not receive response for cancelled request {req_id}")
+            _assert(
+                elapsed < 10.0,
+                f"cancelled diagnostic took too long: {elapsed:.2f}s",
+            )
+            # Either -32800 (cancelled) or completed quickly before cancel raced in
+            if "error" in resp:
+                err_obj = resp["error"]
+                assert isinstance(err_obj, dict)
+                _assert(
+                    err_obj["code"] == -32800,
+                    f"expected -32800 RequestCancelled, got {resp}",
+                )
+            _ = t_open
+        finally:
+            rc = client.shutdown()
+            _assert(rc == 0, f"expected clean exit 0, got {rc}")
+
+        # 4. exit without shutdown must return 1
+        proc = subprocess.Popen(
+            [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        msg = json.dumps({"jsonrpc": "2.0", "method": "exit", "params": None}).encode("utf-8")
+        frame = f"Content-Length: {len(msg)}\r\n\r\n".encode("ascii") + msg
+        assert proc.stdin is not None
+        proc.stdin.write(frame)
+        proc.stdin.flush()
+        proc.stdin.close()
+        exit_rc = proc.wait(timeout=10.0)
+        _assert(exit_rc == 1, f"exit without shutdown expected 1, got {exit_rc}")
+    print("[PASS] test_wave4_cancel_notebook_and_ws_symbols")
+
+
 def main() -> int:
     test_workspace_parity()
     test_did_change_trivia_shift_parity()
     test_did_change_horizontal_ws_parity()
     test_diff_harness()
     test_live_burst_latency()
+    test_wave4_cancel_notebook_and_ws_symbols()
     return 0
 
 

@@ -191,6 +191,184 @@ def _trim_ascii_ws(s: String) -> String:
     return String(s[byte=lo:hi])
 
 
+@always_inline
+def _sf_is_eol(b: UInt8) -> Bool:
+    return b == UInt8(ord("\n")) or b == UInt8(ord("\r"))
+
+
+@always_inline
+def _sf_consume_eol(bs: Span[UInt8, _], pos: Int, end: Int) -> Int:
+    if (
+        pos < end
+        and bs[pos] == UInt8(ord("\r"))
+        and pos + 1 < end
+        and bs[pos + 1] == UInt8(ord("\n"))
+    ):
+        return pos + 2
+    return pos + 1
+
+
+@always_inline
+def _sf_is_quote(b: UInt8) -> Bool:
+    return b == UInt8(ord('"')) or b == UInt8(ord("'"))
+
+
+@always_inline
+def _sf_is_triple_at(
+    bs: Span[UInt8, _], pos: Int, end: Int, quote: UInt8
+) -> Bool:
+    return (
+        pos + 2 < end
+        and bs[pos] == quote
+        and bs[pos + 1] == quote
+        and bs[pos + 2] == quote
+    )
+
+
+def _is_byte_in_string_or_comment(
+    bs: Span[UInt8, _], target: Int, exclude_open_start: Bool = False
+) -> Bool:
+    """Zero-alloc scan matching lexer string/comment/backtick rules up to `target`."""
+    var n = len(bs)
+    if n == 0 or target < 0 or target > n:
+        return False
+    var pos = 0
+    while pos < n and pos <= target:
+        var b = bs[pos]
+        if b == UInt8(ord("#")):
+            var start = pos
+            pos += 1
+            while pos < n and not _sf_is_eol(bs[pos]):
+                pos += 1
+            var in_cmt_start = (
+                target > start if exclude_open_start else target >= start
+            )
+            if in_cmt_start and target <= pos:
+                return True
+            continue
+        if b == UInt8(ord("`")):
+            var start = pos
+            pos += 1
+            while (
+                pos < n and bs[pos] != UInt8(ord("`")) and not _sf_is_eol(bs[pos])
+            ):
+                pos += 1
+            if pos < n and bs[pos] == UInt8(ord("`")):
+                pos += 1
+            if target >= start and target < pos:
+                return False
+            continue
+
+        var pref_len = 0
+        var is_raw = False
+        var matched = False
+        var quote: UInt8 = 0
+        var is_triple = False
+        if _sf_is_quote(b):
+            matched = True
+            quote = b
+            is_triple = _sf_is_triple_at(bs, pos, n, b)
+        elif pos == 0 or not _is_ident_char(bs[pos - 1]):
+            var l0 = _ascii_lower(b)
+            var is_p0 = (
+                l0 == UInt8(ord("r"))
+                or l0 == UInt8(ord("b"))
+                or l0 == UInt8(ord("f"))
+                or l0 == UInt8(ord("t"))
+            )
+            if is_p0 and pos + 1 < n and _sf_is_quote(bs[pos + 1]):
+                matched = True
+                pref_len = 1
+                is_raw = l0 == UInt8(ord("r"))
+                quote = bs[pos + 1]
+                is_triple = _sf_is_triple_at(bs, pos + 1, n, quote)
+            elif is_p0 and pos + 2 < n and _sf_is_quote(bs[pos + 2]):
+                var l1 = _ascii_lower(bs[pos + 1])
+                var r0 = l0 == UInt8(ord("r"))
+                var r1 = l1 == UInt8(ord("r"))
+                var o1 = (
+                    l1 == UInt8(ord("t"))
+                    or l1 == UInt8(ord("f"))
+                    or l1 == UInt8(ord("b"))
+                )
+                var o0 = (
+                    l0 == UInt8(ord("t"))
+                    or l0 == UInt8(ord("f"))
+                    or l0 == UInt8(ord("b"))
+                )
+                if (r0 and o1) or (o0 and r1):
+                    matched = True
+                    pref_len = 2
+                    is_raw = True
+                    quote = bs[pos + 2]
+                    is_triple = _sf_is_triple_at(bs, pos + 2, n, quote)
+
+        if matched:
+            var open_start = pos
+            pos += pref_len + (3 if is_triple else 1)
+            var closed = False
+            while pos < n:
+                var c = bs[pos]
+                if c == UInt8(ord("\\")):
+                    if is_raw:
+                        if pos + 1 < n and (
+                            bs[pos + 1] == quote
+                            or bs[pos + 1] == UInt8(ord("\\"))
+                        ):
+                            pos += 2
+                        elif (
+                            not is_triple
+                            and pos + 1 < n
+                            and _sf_is_eol(bs[pos + 1])
+                        ):
+                            pos = _sf_consume_eol(bs, pos + 1, n)
+                        else:
+                            pos += 1
+                    else:
+                        if pos + 1 < n and _sf_is_eol(bs[pos + 1]):
+                            pos = _sf_consume_eol(bs, pos + 1, n)
+                        elif pos + 1 < n:
+                            pos += 2
+                        else:
+                            pos += 1
+                    continue
+                if is_triple:
+                    if _sf_is_triple_at(bs, pos, n, quote):
+                        pos += 3
+                        closed = True
+                        break
+                    if _sf_is_eol(c):
+                        pos = _sf_consume_eol(bs, pos, n)
+                    else:
+                        pos += 1
+                else:
+                    if c == quote:
+                        pos += 1
+                        closed = True
+                        break
+                    if _sf_is_eol(c):
+                        break
+                    pos += 1
+            var in_start = (
+                target > open_start
+                if exclude_open_start
+                else target >= open_start
+            )
+            if closed:
+                if in_start and target < pos:
+                    return True
+            else:
+                if is_triple:
+                    if in_start:
+                        return True
+                else:
+                    if in_start and target <= pos:
+                        return True
+            continue
+        pos += 1
+    return False
+
+
 def _extract_ident_at_byte(
     src: String, byte_off: Int
 ) -> Tuple[String, Int, Int, String]:
@@ -198,15 +376,31 @@ def _extract_ident_at_byte(
     """
     var bs = src.as_bytes()
     var n = len(bs)
-    if n == 0:
+    if n == 0 or byte_off < 0 or byte_off > n:
         return (String(""), 0, 0, String(""))
     var pos = byte_off
-    if pos < 0:
-        pos = 0
-    if pos >= n:
+    if pos == n:
+        var prev = bs[n - 1]
+        if (
+            prev == UInt8(ord("\n"))
+            or prev == UInt8(ord("\r"))
+            or not _is_ident_char(prev)
+        ):
+            return (String(""), pos, pos, String(""))
         pos = n - 1
-    if not _is_ident_char(bs[pos]) and pos > 0 and _is_ident_char(bs[pos - 1]):
+    if _is_byte_in_string_or_comment(bs, pos):
+        return (String(""), pos, pos, String(""))
+    var ls = pos
+    while (
+        ls > 0
+        and bs[ls - 1] != UInt8(ord("\n"))
+        and bs[ls - 1] != UInt8(ord("\r"))
+    ):
+        ls -= 1
+    if not _is_ident_char(bs[pos]) and pos > ls and _is_ident_char(bs[pos - 1]):
         pos -= 1
+        if _is_byte_in_string_or_comment(bs, pos):
+            return (String(""), pos, pos, String(""))
     if not _is_ident_char(bs[pos]):
         return (String(""), pos, pos, String(""))
 
@@ -503,11 +697,35 @@ def _base_decl_module_qname(
     return String("std")
 
 
-def _print_base_decl_signature(
+def _append_decl_meta_md(mut md: String, sig: DeclSignature):
+    """Append deprecation, unavailability, and since-version metadata after module/location line."""
+    if sig.is_deprecated:
+        md.write("\n\n**Deprecated**")
+        if sig.deprecated_message.byte_length() > 0:
+            md.write(": ")
+            md.write(sig.deprecated_message)
+        if sig.deprecated_replacement.byte_length() > 0:
+            md.write(" (use `")
+            md.write(sig.deprecated_replacement)
+            md.write("`)")
+    if sig.is_unavailable:
+        md.write("\n\n**Unavailable**")
+        if sig.unavailable_reason.byte_length() > 0:
+            md.write(": ")
+            md.write(sig.unavailable_reason)
+        if sig.unavailable_replacement.byte_length() > 0:
+            md.write(" (use `")
+            md.write(sig.unavailable_replacement)
+            md.write("`)")
+    if sig.since_version.byte_length() > 0:
+        md.write("\n\nSince: ")
+        md.write(sig.since_version)
+
+
+def _print_base_decl_signature_with_sig(
     img: FrozenBaseImage, decl_idx: UInt32
-) -> Tuple[String, String, String]:
-    """Return `(decl_name, signature_text, module_qname)` via `mo_v4.sig.DeclSignaturePrinter`.
-    """
+) -> Tuple[String, String, String, Optional[DeclSignature]]:
+    """Return `(decl_name, signature_text, module_qname, sig_opt)` via `mo_v4.sig`."""
     var decl_name = String("")
     var mod_qname = String("std")
     if case .some(rec) = img.decl_record(decl_idx):
@@ -515,18 +733,29 @@ def _print_base_decl_signature(
         mod_qname = _base_decl_module_qname(img, rec)
     var sres = build_decl_signature_from_base_image(img, DeclId(decl_idx))
     if sres.is_known():
-        var rendered = print_decl_signature(sres.value.value())
+        var sig_copy = sres.value.value().copy()
+        var rendered = print_decl_signature(sig_copy)
         if rendered.byte_length() > 0:
-            return (decl_name^, rendered^, mod_qname^)
-    return (decl_name^, decl_name, mod_qname^)
+            return (decl_name^, rendered^, mod_qname^, Optional(sig_copy^))
+        return (decl_name^, decl_name, mod_qname^, Optional(sig_copy^))
+    return (decl_name^, decl_name, mod_qname^, None)
 
 
-def _print_cst_item_signature(
+def _print_base_decl_signature(
+    img: FrozenBaseImage, decl_idx: UInt32
+) -> Tuple[String, String, String]:
+    """Return `(decl_name, signature_text, module_qname)` via `mo_v4.sig.DeclSignaturePrinter`.
+    """
+    var info = _print_base_decl_signature_with_sig(img, decl_idx)
+    return (info[0], info[1], info[2])
+
+
+def _print_cst_item_signature_with_sig(
     tree: GreenTree,
     item_tree: ItemTree,
     interner: StringInterner,
     item_idx: Int,
-) -> String:
+) -> Tuple[String, Optional[DeclSignature]]:
     ref it = item_tree.items[item_idx]
     var owner = String("")
     if it.parent_idx >= 0:
@@ -540,10 +769,26 @@ def _print_cst_item_signature(
         it.parent_idx >= 0 and it.kind == ItemKind.FUNC,
     )
     if sres.is_known():
-        var rendered = print_decl_signature(sres.value.value())
+        var sig_copy = sres.value.value().copy()
+        var rendered = print_decl_signature(sig_copy)
         if rendered.byte_length() > 0:
-            return rendered^
-    return _node_header_summary(tree.arena[], it.node_handle)
+            return (rendered^, Optional(sig_copy^))
+        return (
+            _node_header_summary(tree.arena[], it.node_handle),
+            Optional(sig_copy^),
+        )
+    return (_node_header_summary(tree.arena[], it.node_handle), None)
+
+
+def _print_cst_item_signature(
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    item_idx: Int,
+) -> String:
+    return _print_cst_item_signature_with_sig(
+        tree, item_tree, interner, item_idx
+    )[0]
 
 
 def _item_selection_range_with_offset(
@@ -2378,7 +2623,10 @@ def compute_hover_local(
     base_image: Optional[FrozenBaseImage] = None,
 ) -> Optional[LspHover]:
     """L1 hover over local `ItemTree` and optional `FrozenBaseImage`."""
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var ident_info = _extract_ident_at_byte(src, byte_off)
     var name = ident_info[0]
     if name.byte_length() == 0:
@@ -2393,18 +2641,29 @@ def compute_hover_local(
             continue
         var iname = interner.resolve(it.name)
         if iname == name:
-            var sig = _print_cst_item_signature(tree, item_tree, interner, i)
-            var md = String("```mojo\n", sig, "\n```\nDeclared in `", uri, "`")
+            var sig_info = _print_cst_item_signature_with_sig(
+                tree, item_tree, interner, i
+            )
+            var md = String(
+                "```mojo\n", sig_info[0], "\n```\nDeclared in `", uri, "`"
+            )
+            if case .some(ref dsig) = sig_info[1]:
+                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
-                    sig, None, None, md^, Optional(tok_range), DeclId(UInt32(i))
+                    sig_info[0],
+                    None,
+                    None,
+                    md^,
+                    Optional(tok_range),
+                    DeclId(UInt32(i)),
                 )
             )
 
     if case .some(img) = base_image:
         var matches = img.lookup_decls_by_name_global(name)
         if len(matches) > 0:
-            var info = _print_base_decl_signature(img, matches[0].raw)
+            var info = _print_base_decl_signature_with_sig(img, matches[0].raw)
             var vuri = make_mojoc_virtual_uri(info[2], info[0])
             var md = String(
                 "```mojo\n",
@@ -2415,6 +2674,8 @@ def compute_hover_local(
                 vuri,
                 "`)",
             )
+            if case .some(ref dsig) = info[3]:
+                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
                     info[1], None, None, md^, Optional(tok_range), matches[0]
@@ -2435,7 +2696,9 @@ def _hover_for_resolved_symbol(
         and sym.base_decl_idx != INVALID_RAW_ID
     ):
         if case .some(img) = base_image:
-            var info = _print_base_decl_signature(img, sym.base_decl_idx)
+            var info = _print_base_decl_signature_with_sig(
+                img, sym.base_decl_idx
+            )
             var vuri = make_mojoc_virtual_uri(info[2], info[0])
             var md = String(
                 "```mojo\n",
@@ -2446,6 +2709,8 @@ def _hover_for_resolved_symbol(
                 vuri,
                 "`)",
             )
+            if case .some(ref dsig) = info[3]:
+                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
                     info[1],
@@ -2501,6 +2766,8 @@ def _hover_for_resolved_symbol(
                         tpath,
                         "`",
                     )
+                    if sres.is_known():
+                        _append_decl_meta_md(md, sres.value.value())
                     return Optional(
                         LspHover(
                             sig_txt,
@@ -2530,7 +2797,10 @@ def _compute_hover_l1_impl(
 ) -> Optional[LspHover]:
     """L1 hover resolving qualifier/local/snapshot/rctx/overloads via `mo_v4.resolve`, `sema_overload`, and `sig`.
     """
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var ident_info = _extract_ident_at_byte(src, byte_off)
     var name = ident_info[0]
     if name.byte_length() == 0:
@@ -2571,11 +2841,17 @@ def _compute_hover_l1_impl(
                 True,
                 sem_snapshot,
             )
-            var sig = _print_cst_item_signature(tree, item_tree, interner, idx)
-            var md = String("```mojo\n", sig, "\n```\nDeclared in `", uri, "`")
+            var sig_info = _print_cst_item_signature_with_sig(
+                tree, item_tree, interner, idx
+            )
+            var md = String(
+                "```mojo\n", sig_info[0], "\n```\nDeclared in `", uri, "`"
+            )
+            if case .some(ref dsig) = sig_info[1]:
+                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
-                    sig,
+                    sig_info[0],
                     None,
                     None,
                     md^,
@@ -2686,7 +2962,7 @@ def _compute_hover_l1_impl(
                         interner,
                         sem_snapshot,
                     )
-                    var info = _print_base_decl_signature(
+                    var info = _print_base_decl_signature_with_sig(
                         img, member_dids[widx].raw
                     )
                     var vuri = make_mojoc_virtual_uri(info[2], info[0])
@@ -2699,6 +2975,8 @@ def _compute_hover_l1_impl(
                         vuri,
                         "`)",
                     )
+                    if case .some(ref dsig) = info[3]:
+                        _append_decl_meta_md(md, dsig)
                     return Optional(
                         LspHover(
                             info[1],
@@ -2742,7 +3020,10 @@ def _compute_hover_l1_impl(
             False,
             sem_snapshot,
         )
-        var sig = _print_cst_item_signature(tree, item_tree, interner, idx)
+        var sig_info = _print_cst_item_signature_with_sig(
+            tree, item_tree, interner, idx
+        )
+        var sig = sig_info[0].copy()
         if item_tree.items[idx].kind == ItemKind.ALIAS:
             if sem_snapshot.valid:
                 if case .some(rhs) = sem_snapshot.local_alias_targets.find(
@@ -2751,6 +3032,8 @@ def _compute_hover_l1_impl(
                     if rhs.byte_length() > 0 and not (rhs in sig):
                         sig = String(sig, " # -> ", rhs)
         var md = String("```mojo\n", sig, "\n```\nDeclared in `", uri, "`")
+        if case .some(ref dsig) = sig_info[1]:
+            _append_decl_meta_md(md, dsig)
         return Optional(
             LspHover(
                 sig, None, None, md^, Optional(tok_range), DeclId(UInt32(idx))
@@ -2830,7 +3113,7 @@ def _compute_hover_l1_impl(
                 chosen_did = kept[widx]
             elif len(kept) == 1:
                 chosen_did = kept[0]
-            var info = _print_base_decl_signature(img, chosen_did.raw)
+            var info = _print_base_decl_signature_with_sig(img, chosen_did.raw)
             var vuri = make_mojoc_virtual_uri(info[2], info[0])
             var md = String(
                 "```mojo\n",
@@ -2841,6 +3124,8 @@ def _compute_hover_l1_impl(
                 vuri,
                 "`)",
             )
+            if case .some(ref dsig) = info[3]:
+                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
                     info[1], None, None, md^, Optional(tok_range), chosen_did
@@ -2861,7 +3146,10 @@ def compute_definition_local(
 ) -> Optional[LspDefinitionTarget]:
     """L1 goto-definition over local `ItemTree` and optional `FrozenBaseImage`.
     """
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var ident_info = _extract_ident_at_byte(src, byte_off)
     var name = ident_info[0]
     if name.byte_length() == 0:
@@ -3146,7 +3434,10 @@ def _compute_definition_l1_impl(
 ) -> Optional[LspDefinitionTarget]:
     """L1 goto-definition resolving qualifier/local/snapshot/rctx/overloads to `.mojo` or `mojoc://`.
     """
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var ident_info = _extract_ident_at_byte(src, byte_off)
     var name = ident_info[0]
     if name.byte_length() == 0:

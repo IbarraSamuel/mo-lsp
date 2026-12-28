@@ -38,6 +38,7 @@ from mo_v4.lsp.semantic_features import compute_lsp_module_name
 from mo_v4.lsp.server import LspServerV4, LspV4CliConfig
 from mo_v4.lsp.syntax_features import (
     SemanticTokensCache,
+    _is_byte_in_string_or_comment,
     collect_file_workspace_symbols,
     compute_definition_l1,
     compute_definition_local,
@@ -554,6 +555,79 @@ def test_hover_def_qualifier_and_overload(bimg: Optional[FrozenBaseImage]) raise
     assert_equal(def_p.value().location.value().range.start.line, UInt32(10))
 
 
+def test_bit5_strings_eof_and_hover_meta() raises:
+    # B-IT5-4: multiline, raw, escaped, CRLF, backtick strings
+    var s = String(
+        "var a = r\"foo\\bar\"\r\n"
+        "var b = \"esc\\\"quote\"\r\n"
+        "var c = \"\"\"\n"
+        "    hidden_sym\n"
+        "\"\"\"\n"
+        "def `copy`() -> Int:\n"
+        "    return 1\n"
+    )
+    var bs = s.as_bytes()
+    assert_true(_is_byte_in_string_or_comment(bs, 11))  # inside r"foo\bar"
+    assert_true(_is_byte_in_string_or_comment(bs, 31))  # inside "esc\"quote"
+    var h_idx = s.find("hidden_sym").value()
+    assert_true(_is_byte_in_string_or_comment(bs, h_idx))
+    var c_idx = s.find("copy").value()
+    assert_false(_is_byte_in_string_or_comment(bs, c_idx))  # backtick ident is NOT string
+
+    var li = FileLineIndex(s)
+    var tree = parse_source(s, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+    var uri = String("file:///tmp/bit5.mojo")
+
+    # Hover inside multiline string must return None
+    var h_pos = li.utf16_pos(s, UInt32(h_idx))
+    assert_false(Bool(compute_hover_local(uri, tree, itree, interner, s, li, h_pos)))
+    assert_false(Bool(compute_definition_local(uri, tree, itree, interner, s, li, h_pos)))
+
+    # B-IT5-3: EOF after trailing newline and out-of-range UTF-16 pos return None
+    assert_false(
+        Bool(compute_hover_local(uri, tree, itree, interner, s, li, LspPosition(UInt32(7), UInt32(0))))
+    )
+    assert_false(
+        Bool(compute_hover_local(uri, tree, itree, interner, s, li, LspPosition(UInt32(0), UInt32(999))))
+    )
+    assert_false(
+        Bool(compute_definition_local(uri, tree, itree, interner, s, li, LspPosition(UInt32(99), UInt32(0))))
+    )
+
+    # Backticked identifier hover works
+    var c_pos = li.utf16_pos(s, UInt32(c_idx))
+    var hov_copy = compute_hover_local(uri, tree, itree, interner, s, li, c_pos)
+    assert_true(Bool(hov_copy))
+    assert_true("copy" in hov_copy.value().signature)
+
+    # Hover metadata parity: deprecated + since_version after Declared in line
+    var meta_src = String(
+        "@deprecated(\"use new_fn instead\")\n"
+        "def old_fn() -> Int:\n"
+        "    return 1\n"
+    )
+    var m_li = FileLineIndex(meta_src)
+    var m_tree = parse_source(meta_src, PARSE_FULL)
+    var m_int = StringInterner()
+    var m_itree = extract_item_tree_from_tree(FileId(UInt32(0)), m_tree, m_int)
+    var m_hov = compute_hover_local(
+        String("file:///tmp/meta.mojo"),
+        m_tree,
+        m_itree,
+        m_int,
+        meta_src,
+        m_li,
+        LspPosition(UInt32(1), UInt32(5)),
+    )
+    assert_true(Bool(m_hov))
+    var md = m_hov.value().contents
+    assert_true("Declared in" in md)
+    assert_true("**Deprecated**" in md)
+    assert_true("use new_fn instead" in md)
+
+
 def main() raises:
     var shared_bimg = load_or_build_base_image().image
     var runner = TestRunner("mo_v4.lsp.l1")
@@ -568,4 +642,5 @@ def main() raises:
     runner.run("pull_diagnostics_and_server_lifecycle", test_pull_diagnostics_and_server_lifecycle)
     runner.run("sync_returns_null_and_module_name", test_sync_returns_null_and_module_name)
     _run_bimg_test(runner, "hover_def_qualifier_and_overload", shared_bimg, test_hover_def_qualifier_and_overload)
+    runner.run("bit5_strings_eof_and_hover_meta", test_bit5_strings_eof_and_hover_meta)
     runner.finish()

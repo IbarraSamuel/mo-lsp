@@ -35,6 +35,7 @@ from std.memory import MutPointer, Pointer
 from std.os.path import basename, dirname, normpath
 
 from mo_v4.base import (
+    CancelToken,
     DeclId,
     FileId,
     FileLineIndex,
@@ -63,11 +64,11 @@ from mo_v4.lifetimes import (
 )
 from mo_v4.lsp.completion import (
     CompletionLocalBinding,
+    _classify_header_line,
     _find_enclosing_call_context,
     _follow_base_alias_chain,
     _is_ident_char,
     _is_ident_start,
-    _is_inside_string_or_comment,
     _line_indent_cols,
     _lookup_field_type_on_type,
     _lookup_fn_return_type,
@@ -101,6 +102,7 @@ from mo_v4.lsp.protocol import (
     LspWorkspaceEdit,
 )
 from mo_v4.lsp.syntax_features import (
+    _is_byte_in_string_or_comment,
     compute_item_byte_offsets,
     find_item_byte_offset,
     make_mojoc_virtual_uri,
@@ -141,6 +143,7 @@ from mo_v4.syntax import (
     ItemKind,
     ItemTree,
     PARSE_FULL,
+    PARSE_LAZY_DECL,
     SyntaxKind,
     extract_item_tree_from_tree,
     lex_source,
@@ -203,8 +206,14 @@ struct MentionIndexSnapshot(Copyable, Movable):
                 while i < n and bs[i] != UInt8(ord("\n")):
                     i += 1
                 continue
-            if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-                i = _skip_string_literal(bs, i, n)
+            var str_pref = _match_str_prefix_sf(bs, i, n)
+            if str_pref[0]:
+                i = _skip_string_literal_at(
+                    bs, i + str_pref[1], n, str_pref[2]
+                )
+                continue
+            if _is_number_start(bs, i, n):
+                i = _skip_number_literal(bs, i, n)
                 continue
             if _is_ident_start(b):
                 var s = i
@@ -251,13 +260,156 @@ def build_mention_index_snapshot(
 # ---------------------------------------------------------------------------
 
 
-def _skip_string_literal(bs: Span[UInt8, _], start: Int, n: Int) -> Int:
+@always_inline
+def _sf2_ascii_lower(b: UInt8) -> UInt8:
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
+        return b + UInt8(32)
+    return b
+
+
+@always_inline
+def _sf2_is_digit(b: UInt8) -> Bool:
+    return b >= UInt8(ord("0")) and b <= UInt8(ord("9"))
+
+
+@always_inline
+def _sf2_is_hex_digit(b: UInt8) -> Bool:
+    var l = _sf2_ascii_lower(b)
+    return _sf2_is_digit(b) or (l >= UInt8(ord("a")) and l <= UInt8(ord("f")))
+
+
+@always_inline
+def _sf2_is_quote(b: UInt8) -> Bool:
+    return b == UInt8(ord('"')) or b == UInt8(ord("'"))
+
+
+def _match_str_prefix_sf(
+    bs: Span[UInt8, _], pos: Int, n: Int
+) -> Tuple[Bool, Int, Bool]:
+    """Return `(matched, prefix_len, is_raw)` for 0/1/2-char string prefixes (never backticks)."""
+    var b = bs[pos]
+    if _sf2_is_quote(b):
+        return (True, 0, False)
+    if pos > 0 and _is_ident_char(bs[pos - 1]):
+        return (False, 0, False)
+    var l0 = _sf2_ascii_lower(b)
+    var is_p0 = (
+        l0 == UInt8(ord("r"))
+        or l0 == UInt8(ord("b"))
+        or l0 == UInt8(ord("f"))
+        or l0 == UInt8(ord("t"))
+    )
+    if not is_p0:
+        return (False, 0, False)
+    if pos + 1 < n and _sf2_is_quote(bs[pos + 1]):
+        return (True, 1, l0 == UInt8(ord("r")))
+    if pos + 2 < n and _sf2_is_quote(bs[pos + 2]):
+        var l1 = _sf2_ascii_lower(bs[pos + 1])
+        var r0 = l0 == UInt8(ord("r"))
+        var r1 = l1 == UInt8(ord("r"))
+        var o1 = (
+            l1 == UInt8(ord("t"))
+            or l1 == UInt8(ord("f"))
+            or l1 == UInt8(ord("b"))
+        )
+        var o0 = (
+            l0 == UInt8(ord("t"))
+            or l0 == UInt8(ord("f"))
+            or l0 == UInt8(ord("b"))
+        )
+        if (r0 and o1) or (o0 and r1):
+            return (True, 2, True)
+    return (False, 0, False)
+
+
+@always_inline
+def _is_number_start(bs: Span[UInt8, _], pos: Int, n: Int) -> Bool:
+    var b = bs[pos]
+    if _sf2_is_digit(b):
+        return True
+    if b == UInt8(ord(".")) and pos + 1 < n and _sf2_is_digit(bs[pos + 1]):
+        return True
+    return False
+
+
+def _skip_number_literal(bs: Span[UInt8, _], start: Int, n: Int) -> Int:
+    """Skip decimal/hex/bin/oct/float/exp/imaginary literal without crossing `..`."""
+    var i = start
+    if (
+        bs[i] == UInt8(ord("0"))
+        and i + 1 < n
+        and (
+            _sf2_ascii_lower(bs[i + 1]) == UInt8(ord("x"))
+            or _sf2_ascii_lower(bs[i + 1]) == UInt8(ord("b"))
+            or _sf2_ascii_lower(bs[i + 1]) == UInt8(ord("o"))
+        )
+    ):
+        var base_ch = _sf2_ascii_lower(bs[i + 1])
+        i += 2
+        while i < n:
+            var c = bs[i]
+            if c == UInt8(ord("_")):
+                i += 1
+                continue
+            if base_ch == UInt8(ord("x")):
+                if not _sf2_is_hex_digit(c):
+                    break
+            elif base_ch == UInt8(ord("b")):
+                if c != UInt8(ord("0")) and c != UInt8(ord("1")):
+                    break
+            else:
+                if c < UInt8(ord("0")) or c > UInt8(ord("7")):
+                    break
+            i += 1
+        return i
+
+    var saw_dot = False
+    if bs[i] == UInt8(ord(".")):
+        saw_dot = True
+        i += 1
+    while i < n and (_sf2_is_digit(bs[i]) or bs[i] == UInt8(ord("_"))):
+        i += 1
+    if (
+        not saw_dot
+        and i < n
+        and bs[i] == UInt8(ord("."))
+        and not (i + 1 < n and bs[i + 1] == UInt8(ord(".")))
+    ):
+        i += 1
+        while i < n and (_sf2_is_digit(bs[i]) or bs[i] == UInt8(ord("_"))):
+            i += 1
+    if i < n and _sf2_ascii_lower(bs[i]) == UInt8(ord("e")):
+        var ei = i + 1
+        if ei < n and (
+            bs[ei] == UInt8(ord("+")) or bs[ei] == UInt8(ord("-"))
+        ):
+            ei += 1
+        if ei < n and _sf2_is_digit(bs[ei]):
+            i = ei + 1
+            while i < n and (
+                _sf2_is_digit(bs[i]) or bs[i] == UInt8(ord("_"))
+            ):
+                i += 1
+    if i < n and _sf2_ascii_lower(bs[i]) == UInt8(ord("j")):
+        i += 1
+    return i
+
+
+def _skip_string_literal_at(
+    bs: Span[UInt8, _], start: Int, n: Int, is_raw: Bool
+) -> Int:
     var q = bs[start]
     if start + 2 < n and bs[start + 1] == q and bs[start + 2] == q:
         var i = start + 3
         while i + 2 < n:
             if bs[i] == UInt8(ord("\\")):
-                i += 2
+                if is_raw:
+                    if bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\")):
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 2
                 continue
             if bs[i] == q and bs[i + 1] == q and bs[i + 2] == q:
                 return i + 3
@@ -267,14 +419,28 @@ def _skip_string_literal(bs: Span[UInt8, _], start: Int, n: Int) -> Int:
     while i < n:
         var b = bs[i]
         if b == UInt8(ord("\\")) and i + 1 < n:
-            if (
-                i + 2 < n
-                and bs[i + 1] == UInt8(ord("\r"))
-                and bs[i + 2] == UInt8(ord("\n"))
-            ):
-                i += 3
+            if is_raw:
+                if bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\")):
+                    i += 2
+                elif (
+                    bs[i + 1] == UInt8(ord("\r"))
+                    and i + 2 < n
+                    and bs[i + 2] == UInt8(ord("\n"))
+                ):
+                    i += 3
+                elif bs[i + 1] == UInt8(ord("\n")) or bs[i + 1] == UInt8(ord("\r")):
+                    i += 2
+                else:
+                    i += 1
             else:
-                i += 2
+                if (
+                    i + 2 < n
+                    and bs[i + 1] == UInt8(ord("\r"))
+                    and bs[i + 2] == UInt8(ord("\n"))
+                ):
+                    i += 3
+                else:
+                    i += 2
             continue
         if b == q:
             return i + 1
@@ -282,6 +448,10 @@ def _skip_string_literal(bs: Span[UInt8, _], start: Int, n: Int) -> Int:
             return i + 1
         i += 1
     return n
+
+
+def _skip_string_literal(bs: Span[UInt8, _], start: Int, n: Int) -> Int:
+    return _skip_string_literal_at(bs, start, n, False)
 
 
 def _is_valid_identifier(name: String) -> Bool:
@@ -325,21 +495,32 @@ def _extract_ident_span_at_byte(
     """Return `(ident, start_byte, end_byte, qualifier_before_dot)` or empty if in comment/string."""
     var bs = src.as_bytes()
     var n = len(bs)
-    if n == 0:
+    if n == 0 or byte_off < 0 or byte_off > n:
         return (String(""), 0, 0, String(""))
     var pos = byte_off
-    if pos < 0:
-        pos = 0
-    if pos >= n:
+    if pos == n:
+        var prev = bs[n - 1]
+        if (
+            prev == UInt8(ord("\n"))
+            or prev == UInt8(ord("\r"))
+            or not _is_ident_char(prev)
+        ):
+            return (String(""), pos, pos, String(""))
         pos = n - 1
     var ls = pos
-    while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
+    while (
+        ls > 0
+        and bs[ls - 1] != UInt8(ord("\n"))
+        and bs[ls - 1] != UInt8(ord("\r"))
+    ):
         ls -= 1
-    if _is_inside_string_or_comment(bs, ls, pos):
+    if _is_byte_in_string_or_comment(bs, pos):
         return (String(""), pos, pos, String(""))
 
-    if not _is_ident_char(bs[pos]) and pos > 0 and _is_ident_char(bs[pos - 1]):
+    if not _is_ident_char(bs[pos]) and pos > ls and _is_ident_char(bs[pos - 1]):
         pos -= 1
+        if _is_byte_in_string_or_comment(bs, pos):
+            return (String(""), pos, pos, String(""))
     if not _is_ident_char(bs[pos]):
         return (String(""), pos, pos, String(""))
 
@@ -914,14 +1095,14 @@ def _compute_signature_help_impl(
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
 ) -> Optional[LspSignatureHelp]:
     """Compute LSP `SignatureHelp` with overload selection and `activeParameter`."""
-    var cursor = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return None
+    var cursor = Int(off_opt.value())
     var bs = src.as_bytes()
     if cursor < 0 or cursor > len(bs):
         return None
-    var ls = cursor
-    while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
-        ls -= 1
-    if _is_inside_string_or_comment(bs, ls, cursor):
+    if _is_byte_in_string_or_comment(bs, cursor, exclude_open_start=True):
         return None
 
     var binfo = extract_enclosing_block_slice(src, cursor)
@@ -1856,8 +2037,11 @@ def _is_write_occurrence(
     bs: Span[UInt8, _], tok_start: Int, tok_end: Int, line_start: Int, line_end: Int
 ) -> Bool:
     """Classify identifier token occurrence as WRITE vs READ."""
-    # Check declaration keyword immediately preceding token (`var`, `def`, `fn`, `struct`, etc.).
+    # Check declaration keyword immediately preceding token (`var`, `def`, `fn`, `struct`, etc.),
+    # skipping an optional leading backtick for quoted decl names such as ``def `copy`():``.
     var p = tok_start
+    if p > line_start and bs[p - 1] == UInt8(ord("`")):
+        p -= 1
     while p > line_start and (bs[p - 1] == UInt8(ord(" ")) or bs[p - 1] == UInt8(ord("\t"))):
         p -= 1
     var kw_e = p
@@ -1880,8 +2064,11 @@ def _is_write_occurrence(
         ):
             return True
 
-    # Check assignment operator immediately after token (`=`, `+=`, `-=`, etc., NOT `==`).
+    # Check assignment operator immediately after token (`=`, `+=`, `-=`, etc., NOT `==`),
+    # skipping an optional trailing backtick.
     var q = tok_end
+    if q < line_end and bs[q] == UInt8(ord("`")):
+        q += 1
     while q < line_end and (bs[q] == UInt8(ord(" ")) or bs[q] == UInt8(ord("\t"))):
         q += 1
     if q < line_end:
@@ -1941,8 +2128,12 @@ def _find_token_occurrences_in_slice(
             while i < n and bs[i] != UInt8(ord("\n")):
                 i += 1
             continue
-        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-            i = _skip_string_literal(bs, i, n)
+        var str_pref = _match_str_prefix_sf(bs, i, n)
+        if str_pref[0]:
+            i = _skip_string_literal_at(bs, i + str_pref[1], n, str_pref[2])
+            continue
+        if _is_number_start(bs, i, n):
+            i = _skip_number_literal(bs, i, n)
             continue
         if _is_ident_start(b):
             var s = i
@@ -1986,6 +2177,52 @@ def _is_top_level_decl_name(
     return False
 
 
+def _promote_nested_fn_block(
+    src: String,
+    binfo: Tuple[Int, Int, String, String],
+    name: String,
+) -> Tuple[Int, Int, String, String]:
+    """If cursor is on a nested `def`/`fn` declaration name, promote block to its enclosing fn."""
+    if binfo[2].byte_length() == 0 or binfo[2] != name:
+        return binfo
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var b_start = binfo[0]
+    if b_start <= 0 or b_start >= n:
+        return binfo
+    var b_le = b_start
+    while b_le < n and bs[b_le] != UInt8(ord("\n")):
+        b_le += 1
+    var b_ind = _line_indent_cols(bs, b_start, b_le)
+    if b_ind == 0:
+        return binfo
+    var scan_end = b_start
+    while scan_end > 0:
+        var ls = scan_end - 1
+        while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
+            ls -= 1
+        var le = scan_end - 1
+        scan_end = ls
+        var lp = ls
+        while lp < le and (
+            bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
+        ):
+            lp += 1
+        if lp >= le or bs[lp] == UInt8(ord("#")):
+            continue
+        var ind = _line_indent_cols(bs, ls, le)
+        if ind >= b_ind:
+            continue
+        var hdr = _classify_header_line(src, bs, ls, le)
+        if hdr[0] == 1:
+            return extract_enclosing_block_slice(src, ls)
+        if hdr[0] == 2:
+            return binfo
+        if ind == 0:
+            return binfo
+    return binfo
+
+
 def compute_document_highlight(
     src: String,
     line_index: FileLineIndex,
@@ -1996,14 +2233,19 @@ def compute_document_highlight(
 ) -> List[LspDocumentHighlight]:
     """Compute LSP `DocumentHighlight[]` (read/write occurrences) within current file."""
     var out = List[LspDocumentHighlight]()
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return out^
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(src, byte_off)
     var name = info[0]
     var qual = info[3]
     if name.byte_length() == 0 or _is_mojo_keyword(name):
         return out^
 
-    var binfo = extract_enclosing_block_slice(src, byte_off)
+    var binfo = _promote_nested_fn_block(
+        src, extract_enclosing_block_slice(src, byte_off), name
+    )
     var dot_offsets = _collect_dot_preceded_ident_offsets(src)
     var item_offsets = compute_item_byte_offsets(tree, item_tree)
     var member_decl_offsets = Set[Int]()
@@ -2240,6 +2482,33 @@ def _find_active_local_binding_offset(
                 or _line_starts_with_ascii_lit(bs, lp, le, "async fn ")
             )
             if is_nested_fn:
+                var nhdr_cls = _classify_header_line(src, bs, lp, le)
+                if nhdr_cls[0] == 1 and nhdr_cls[1] == var_name:
+                    var np = lp
+                    var kw_skip = 0
+                    if _line_starts_with_ascii_lit(bs, np, le, "async "):
+                        np += 6
+                        while np < le and (
+                            bs[np] == UInt8(ord(" "))
+                            or bs[np] == UInt8(ord("\t"))
+                        ):
+                            np += 1
+                    if _line_starts_with_ascii_lit(bs, np, le, "def "):
+                        kw_skip = 4
+                    elif _line_starts_with_ascii_lit(bs, np, le, "fn "):
+                        kw_skip = 3
+                    np += kw_skip
+                    while np < le and (
+                        bs[np] == UInt8(ord(" "))
+                        or bs[np] == UInt8(ord("\t"))
+                    ):
+                        np += 1
+                    if np < le and bs[np] == UInt8(ord("`")):
+                        np += 1
+                    if np <= target_off:
+                        # Nested fn name lives in enclosing fn scope (`ind`), not its body (`ind + 1`).
+                        stack_ind.append(ind)
+                        stack_off.append(np)
                 var nhdr = _find_fn_param_binding_offset(src, bs, lp, n, var_name)
                 if nhdr[0] >= 0 and nhdr[0] <= target_off:
                     # Push `ind + 1` so sibling statements after the nested fn pop it.
@@ -2354,9 +2623,13 @@ def _compute_workspace_references_impl(
     cur_module_name: String,
     sem_snapshot: Optional[LspSemanticSnapshot],
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
+    cancel: CancelToken = CancelToken.none(),
 ) -> List[LspLocation]:
     var results = List[LspLocation]()
-    var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(cur_src, pos)
+    if not off_opt:
+        return results^
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
     var name = info[0]
     var qual = info[3]
@@ -2366,7 +2639,9 @@ def _compute_workspace_references_impl(
     var cur_tree = parse_source(cur_src, PARSE_FULL)
     var cur_int = StringInterner()
     var cur_itree = extract_item_tree_from_tree(FileId(UInt32(0)), cur_tree, cur_int)
-    var binfo = extract_enclosing_block_slice(cur_src, byte_off)
+    var binfo = _promote_nested_fn_block(
+        cur_src, extract_enclosing_block_slice(cur_src, byte_off), name
+    )
 
     # Detect if cursor is directly on a member or top-level declaration name.
     var decl_member_owner = String("")
@@ -2506,6 +2781,8 @@ def _compute_workspace_references_impl(
             allowed.add(cands[i].copy())
 
     for fi in range(len(workspace_files)):
+        if cancel.is_cancelled():
+            return List[LspLocation]()
         ref wf = workspace_files[fi]
         if wf.uri not in allowed and wf.uri != cur_uri:
             continue
@@ -2719,6 +2996,7 @@ def compute_workspace_references_with_ctx(
     include_declaration: Bool = True,
     mentions: Optional[MentionIndexSnapshot] = None,
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    cancel: CancelToken = CancelToken.none(),
 ) -> List[LspLocation]:
     """Workspace-wide references resolved to canonical `ResolverContext` symbol identity."""
     var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
@@ -2736,6 +3014,7 @@ def compute_workspace_references_with_ctx(
         cur_module_name,
         sem_snapshot,
         Optional(rctx_ptr),
+        cancel,
     )
 
 
@@ -2775,7 +3054,10 @@ def _prepare_rename_impl(
     cur_module_name: String,
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
 ) -> Optional[LspPrepareRenameResult]:
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(src, byte_off)
     var name = info[0]
     if name.byte_length() == 0 or _is_mojo_keyword(name):
@@ -2860,7 +3142,9 @@ def _prepare_rename_impl(
             ):
                 in_local_or_ws = True
                 break
-        var binfo = extract_enclosing_block_slice(src, byte_off)
+        var binfo = _promote_nested_fn_block(
+            src, extract_enclosing_block_slice(src, byte_off), name
+        )
         if not in_local_or_ws and binfo[2].byte_length() > 0:
             if _is_fn_local_symbol(src, binfo[0], binfo[1], name):
                 in_local_or_ws = True
@@ -2954,6 +3238,7 @@ def _compute_rename_impl(
     cur_module_name: String,
     sem_snapshot: Optional[LspSemanticSnapshot],
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
+    cancel: CancelToken = CancelToken.none(),
 ) -> Tuple[Optional[LspWorkspaceEdit], String]:
     if not _is_valid_identifier(new_name):
         return (None, String("invalid identifier name: '", new_name, "'"))
@@ -2983,7 +3268,10 @@ def _compute_rename_impl(
         return (Optional(LspWorkspaceEdit()), String(""))
 
     # Collision guards scoped to the same owner / enclosing function.
-    var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(cur_src, pos)
+    if not off_opt:
+        return (None, String("position out of range"))
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
     var decl_member_owner = String("")
     var is_member_decl = False
@@ -3017,7 +3305,9 @@ def _compute_rename_impl(
         target_owner = _resolve_member_owner_in_file(
             cur_src, byte_off, info[3], cur_itree, cur_int, sem_snapshot
         )
-    var binfo = extract_enclosing_block_slice(cur_src, byte_off)
+    var binfo = _promote_nested_fn_block(
+        cur_src, extract_enclosing_block_slice(cur_src, byte_off), old_name
+    )
     var target_bind_off = -1
     if not is_member and not is_top_level_decl and binfo[2].byte_length() > 0:
         target_bind_off = _find_active_local_binding_offset(
@@ -3105,7 +3395,10 @@ def _compute_rename_impl(
         cur_module_name,
         sem_snapshot,
         rctx_opt,
+        cancel,
     )
+    if cancel.is_cancelled():
+        return (None, String("request cancelled"))
     if len(locs) == 0:
         return (None, String("no renameable occurrences found"))
 
@@ -3181,6 +3474,7 @@ def compute_rename_with_ctx(
     base_image: Optional[FrozenBaseImage] = None,
     mentions: Optional[MentionIndexSnapshot] = None,
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    cancel: CancelToken = CancelToken.none(),
 ) -> Tuple[Optional[LspWorkspaceEdit], String]:
     """Compute canonical-identity workspace-wide `LspWorkspaceEdit` via `ResolverContext`."""
     var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
@@ -3197,6 +3491,7 @@ def compute_rename_with_ctx(
         cur_module_name,
         sem_snapshot,
         Optional(rctx_ptr),
+        cancel,
     )
 
 
@@ -3215,7 +3510,7 @@ def _resolve_type_decl_target(
         return None
     for fi in range(len(workspace_files)):
         ref wf = workspace_files[fi]
-        var wtree = parse_source(wf.src, PARSE_FULL)
+        var wtree = parse_source(wf.src, PARSE_LAZY_DECL)
         var wint = StringInterner()
         var witree = extract_item_tree_from_tree(FileId(UInt32(fi)), wtree, wint)
         var wli = FileLineIndex(wf.src)
@@ -3344,7 +3639,10 @@ def compute_type_definition(
     extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
 ) -> Optional[LspDefinitionTarget]:
     """Resolve `textDocument/typeDefinition` for variable, parameter, field, or call."""
-    var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(cur_src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
     var name = info[0]
     var qual = info[3]
@@ -3389,7 +3687,10 @@ def compute_type_definition_with_ctx(
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> Optional[LspDefinitionTarget]:
     """Resolve `textDocument/typeDefinition` using `LspSemanticSnapshot` and `ResolverContext`."""
-    var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(cur_src, pos)
+    if not off_opt:
+        return None
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
     var name = info[0]
     var qual = info[3]
@@ -3469,10 +3770,14 @@ def _compute_implementation_impl(
     module_name: String,
     sem_snapshot: Optional[LspSemanticSnapshot],
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]] = None,
+    cancel: CancelToken = CancelToken.none(),
 ) -> List[LspDefinitionTarget]:
     """Find trait conformances (`sema_traits.conforms_by_name`), `__extension` blocks, and overrides."""
     var out = List[LspDefinitionTarget]()
-    var byte_off = Int(line_index.byte_offset_from_utf16(cur_src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(cur_src, pos)
+    if not off_opt:
+        return out^
+    var byte_off = Int(off_opt.value())
     var info = _extract_ident_span_at_byte(cur_src, byte_off)
     var name = info[0]
     if name.byte_length() == 0:
@@ -3482,11 +3787,16 @@ def _compute_implementation_impl(
     if canon_name.byte_length() == 0:
         canon_name = name.copy()
 
-    # Classify target across workspace files + `rctx` + `FrozenBaseImage`.
+    # Single `PARSE_LAZY_DECL` pass across workspace files (reused for classification & matching).
     var is_trait = False
     var is_method = False
+    var parsed_trees = List[GreenTree](capacity=len(workspace_files))
+    var parsed_ints = List[StringInterner](capacity=len(workspace_files))
+    var parsed_itrees = List[ItemTree](capacity=len(workspace_files))
     for fi in range(len(workspace_files)):
-        var wt = parse_source(workspace_files[fi].src, PARSE_FULL)
+        if cancel.is_cancelled():
+            return out^
+        var wt = parse_source(workspace_files[fi].src, PARSE_LAZY_DECL)
         var wi = StringInterner()
         var wit = extract_item_tree_from_tree(FileId(UInt32(fi)), wt, wi)
         for ii in range(len(wit.items)):
@@ -3496,6 +3806,9 @@ def _compute_implementation_impl(
                     is_trait = True
                 elif it.kind == ItemKind.FUNC and it.parent_idx >= 0:
                     is_method = True
+        parsed_trees.append(wt^)
+        parsed_ints.append(wi^)
+        parsed_itrees.append(wit^)
 
     if not is_trait:
         if case .some(rcp) = rctx_opt:
@@ -3534,10 +3847,12 @@ def _compute_implementation_impl(
                     break
 
     for fi in range(len(workspace_files)):
+        if cancel.is_cancelled():
+            return out^
         ref wf = workspace_files[fi]
-        var wtree = parse_source(wf.src, PARSE_FULL)
-        var wint = StringInterner()
-        var witree = extract_item_tree_from_tree(FileId(UInt32(fi)), wtree, wint)
+        ref wtree = parsed_trees[fi]
+        ref wint = parsed_ints[fi]
+        ref witree = parsed_itrees[fi]
         var wli = FileLineIndex(wf.src)
         var wf_mod = compute_lsp_module_name(wf.path, include_roots)
         for ii in range(len(witree.items)):
@@ -3703,6 +4018,7 @@ def compute_implementation_with_ctx(
     module_name: String = "",
     base_image: Optional[FrozenBaseImage] = None,
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    cancel: CancelToken = CancelToken.none(),
 ) -> List[LspDefinitionTarget]:
     """Find trait conformances (via `mo_v4.sema_traits.conforms_by_name`), `__extension`s, and overrides."""
     var rctx_ptr = Pointer(to=rctx).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
@@ -3716,6 +4032,7 @@ def compute_implementation_with_ctx(
         module_name,
         sem_snapshot,
         Optional(rctx_ptr),
+        cancel,
     )
 
 

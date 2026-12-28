@@ -14,6 +14,7 @@ from mo_v4.lsp.json import (
     JsonWriter,
     bytes_to_lossy_utf8,
 )
+from mo_v4.lsp.notebook import OpenNotebook, partition_diagnostics_by_cell
 from mo_v4.lsp.protocol import (
     CONTENT_MODIFIED,
     DocumentSymbolTree,
@@ -73,6 +74,10 @@ from mo_v4.lsp.protocol import (
     decode_initialize_client_caps,
     decode_initialize_roots,
     decode_jsonrpc_message,
+    decode_notebook_did_change,
+    decode_notebook_did_close,
+    decode_notebook_did_open,
+    decode_notebook_did_save,
     decode_reference_params,
     decode_rename_params,
     decode_selection_range_params,
@@ -1047,6 +1052,142 @@ def test_lsp317_protocol_codecs() raises:
     assert_equal(ritem.data_json, String('{"id":42}'))
 
 
+def test_notebook_codecs_and_translation() raises:
+    # URI passthrough for notebook & virtual schemes
+    var cell_uri = String("vscode-notebook-cell:/tmp/demo.ipynb#W0sZmlsZQ%3D%3D")
+    assert_equal(fs_path_to_uri(cell_uri), cell_uri)
+    assert_equal(fs_path_to_uri(String("test:///a.mojo")), String("test:///a.mojo"))
+    assert_equal(fs_path_to_uri(String("untitled:nb1")), String("untitled:nb1"))
+    assert_equal(
+        fs_path_to_uri(String("mo-notebook://abc/demo.mojo")),
+        String("mo-notebook://abc/demo.mojo"),
+    )
+
+    # Default initialize capability shape (including notebookDocumentSync) preserved
+    var init_json = encode_initialize_result()
+    assert_true(
+        '"notebookDocumentSync":{"notebookSelector":[{"cells":[{"language":"mojo"}],"notebook":{"notebookType":"jupyter-notebook","scheme":"file"}}]}'
+        in init_json
+    )
+    assert_false('"typeDefinitionProvider"' in init_json)
+    assert_false('"workspaceSymbolProvider"' in init_json)
+
+    # Total decoders return None on empty {}
+    var empty_msg = decode_jsonrpc_message(
+        String('{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{}}')
+    )
+    assert_false(Bool(decode_notebook_did_open(empty_msg.doc, empty_msg.params_node)))
+    assert_false(Bool(decode_notebook_did_change(empty_msg.doc, empty_msg.params_node)))
+    assert_false(Bool(decode_notebook_did_save(empty_msg.doc, empty_msg.params_node)))
+    assert_false(Bool(decode_notebook_did_close(empty_msg.doc, empty_msg.params_node)))
+
+    # Full didOpen + markdown cell + 2 Mojo cells + bijective translation
+    var open_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/demo.ipynb","notebookType":"jupyter-notebook","version":1,'
+            '"cells":['
+            '{"kind":1,"document":"vscode-notebook-cell:/tmp/demo.ipynb#md"},'
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/demo.ipynb#c0"},'
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/demo.ipynb#c1"}'
+            ']},'
+            '"cellTextDocuments":['
+            '{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#md","languageId":"markdown","version":1,"text":"# title"},'
+            '{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c0","languageId":"mojo","version":1,"text":"def foo() -> Int:\\n    return 1"},'
+            '{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1","languageId":"mojo","version":2,"text":"var x = foo()"}'
+            ']}}'
+        )
+    )
+    var open_p = decode_notebook_did_open(open_msg.doc, open_msg.params_node)
+    assert_true(Bool(open_p))
+    var nb = OpenNotebook(open_p.value())
+    assert_true(nb.virtual_uri.startswith("mo-notebook://"))
+    assert_true("/.mo_nb_" in nb.virtual_fs_path)
+    var vp_c0 = nb.cell_to_virtual_pos(
+        String("vscode-notebook-cell:/tmp/demo.ipynb#c0"),
+        LspPosition(UInt32(1), UInt32(4)),
+    )
+    assert_true(Bool(vp_c0))
+    assert_equal(vp_c0.value().line, UInt32(1))
+    assert_equal(vp_c0.value().col, UInt32(4))
+    var vp_c1 = nb.cell_to_virtual_pos(
+        String("vscode-notebook-cell:/tmp/demo.ipynb#c1"),
+        LspPosition(UInt32(0), UInt32(8)),
+    )
+    assert_true(Bool(vp_c1))
+    assert_equal(vp_c1.value().line, UInt32(2))
+    assert_equal(vp_c1.value().col, UInt32(8))
+    assert_false(
+        Bool(
+            nb.cell_to_virtual_pos(
+                String("vscode-notebook-cell:/tmp/demo.ipynb#md"),
+                LspPosition(UInt32(0), UInt32(0)),
+            )
+        )
+    )
+    var back_c1 = nb.virtual_pos_to_cell(vp_c1.value())
+    assert_true(Bool(back_c1))
+    assert_equal(
+        back_c1.value()[0], String("vscode-notebook-cell:/tmp/demo.ipynb#c1")
+    )
+    assert_equal(back_c1.value()[1].line, UInt32(0))
+    assert_equal(back_c1.value()[1].col, UInt32(8))
+
+    var d_c1 = LspDiagnostic(
+        nb.virtual_fs_path,
+        LspRange(LspPosition(UInt32(2), UInt32(8)), LspPosition(UInt32(2), UInt32(11))),
+        Severity.ERROR,
+        String("E_TEST"),
+        String("boom"),
+    )
+    var dlist = List[LspDiagnostic]()
+    dlist.append(d_c1^)
+    var parts = partition_diagnostics_by_cell(nb.cell_diag_slices(), dlist)
+    assert_equal(len(parts), 2)
+    assert_equal(len(parts[0][2]), 0)
+    assert_equal(len(parts[1][2]), 1)
+    assert_equal(parts[1][2][0].range.start.line, UInt32(0))
+    assert_equal(parts[1][2][0].range.start.col, UInt32(8))
+
+    # didChange (textContent + structure delete cell 0)
+    var ch_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/demo.ipynb","version":2},'
+            '"change":{"cells":{'
+            '"structure":{"array":{"start":1,"deleteCount":1,"cells":[]},'
+            '"didClose":[{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c0"}]},'
+            '"textContent":[{"document":{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1","version":3},'
+            '"changes":[{"text":"var x = 42"}]}]'
+            '}}}}'
+        )
+    )
+    var ch_p = decode_notebook_did_change(ch_msg.doc, ch_msg.params_node)
+    assert_true(Bool(ch_p))
+    var removed = nb.apply_change(ch_p.value())
+    assert_equal(len(removed), 1)
+    assert_equal(removed[0], String("vscode-notebook-cell:/tmp/demo.ipynb#c0"))
+    var vp_c1_after = nb.cell_to_virtual_pos(
+        String("vscode-notebook-cell:/tmp/demo.ipynb#c1"),
+        LspPosition(UInt32(0), UInt32(0)),
+    )
+    assert_equal(vp_c1_after.value().line, UInt32(0))
+
+    var save_msg = decode_jsonrpc_message(
+        String('{"jsonrpc":"2.0","method":"notebookDocument/didSave","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb"}}}')
+    )
+    assert_equal(
+        decode_notebook_did_save(save_msg.doc, save_msg.params_node).value().notebook_uri,
+        String("file:///tmp/demo.ipynb"),
+    )
+    var close_msg = decode_jsonrpc_message(
+        String('{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb"},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1"}]}}')
+    )
+    var cl_p = decode_notebook_did_close(close_msg.doc, close_msg.params_node)
+    assert_true(Bool(cl_p))
+    assert_equal(len(cl_p.value().cell_uris), 1)
+
+
 def main() raises:
     var args = argv()
     var filt = String("")
@@ -1062,4 +1203,5 @@ def main() raises:
     runner.run("utf16_incremental_edits", test_utf16_incremental_edits)
     runner.run("rfc3986_uris", test_rfc3986_uris)
     runner.run("lsp317_protocol_codecs", test_lsp317_protocol_codecs)
+    runner.run("notebook_codecs_and_translation", test_notebook_codecs_and_translation)
     runner.finish()

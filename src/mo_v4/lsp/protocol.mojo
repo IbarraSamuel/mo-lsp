@@ -993,7 +993,14 @@ def uri_to_fs_path(uri: String) -> Optional[String]:
 
 def fs_path_to_uri(path: String) -> String:
     """Convert a local filesystem path to a percent-encoded RFC 3986 `file://` URI."""
-    if path.startswith("file://") or path.startswith("mojoc://"):
+    if (
+        path.startswith("file://")
+        or path.startswith("mojoc://")
+        or path.startswith("vscode-notebook-cell:")
+        or path.startswith("test://")
+        or path.startswith("untitled:")
+        or path.startswith("mo-notebook://")
+    ):
         return path.copy()
     var encoded = percent_encode_path(path)
     if encoded.byte_length() > 0 and encoded.as_bytes()[0] == UInt8(0x2F):
@@ -1332,6 +1339,388 @@ def decode_did_save_params(
 
 def decode_did_close_uri(doc: JsonDoc, params_id: Int) -> Optional[String]:
     return decode_text_doc_uri(doc, params_id)
+
+
+# ---------------------------------------------------------------------------
+# LSP 3.17 `notebookDocument/*` Codecs (total: return `None` on empty `{}`)
+# ---------------------------------------------------------------------------
+
+
+struct NotebookCellOpenParam(Copyable, Movable):
+    var uri: String
+    var kind: Int64
+    var language_id: String
+    var text: String
+    var version: Int64
+
+    def __init__(
+        out self,
+        uri: String,
+        kind: Int64 = Int64(2),
+        language_id: String = "mojo",
+        text: String = "",
+        version: Int64 = Int64(0),
+    ):
+        self.uri = uri.copy()
+        self.kind = kind
+        self.language_id = language_id.copy()
+        self.text = text.copy()
+        self.version = version
+
+    def __init__(out self, *, copy: Self):
+        self.uri = copy.uri.copy()
+        self.kind = copy.kind
+        self.language_id = copy.language_id.copy()
+        self.text = copy.text.copy()
+        self.version = copy.version
+
+
+struct NotebookDidOpenParams(Copyable, Movable):
+    var notebook_uri: String
+    var notebook_type: String
+    var version: Int64
+    var cells: List[NotebookCellOpenParam]
+
+    def __init__(
+        out self,
+        notebook_uri: String,
+        notebook_type: String,
+        version: Int64,
+        var cells: List[NotebookCellOpenParam],
+    ):
+        self.notebook_uri = notebook_uri.copy()
+        self.notebook_type = notebook_type.copy()
+        self.version = version
+        self.cells = cells^
+
+    def __init__(out self, *, copy: Self):
+        self.notebook_uri = copy.notebook_uri.copy()
+        self.notebook_type = copy.notebook_type.copy()
+        self.version = copy.version
+        self.cells = copy.cells.copy()
+
+
+struct NotebookCellTextChange(Copyable, Movable):
+    var uri: String
+    var version: Int64
+    var changes: List[TextDocumentContentChange]
+
+    def __init__(
+        out self,
+        uri: String,
+        version: Int64,
+        var changes: List[TextDocumentContentChange],
+    ):
+        self.uri = uri.copy()
+        self.version = version
+        self.changes = changes^
+
+    def __init__(out self, *, copy: Self):
+        self.uri = copy.uri.copy()
+        self.version = copy.version
+        self.changes = copy.changes.copy()
+
+
+struct NotebookDidChangeParams(Copyable, Movable):
+    var notebook_uri: String
+    var version: Int64
+    var has_structure: Bool
+    var structure_start: Int
+    var structure_delete_count: Int
+    var added_cells: List[NotebookCellOpenParam]
+    var text_changes: List[NotebookCellTextChange]
+    var removed_cell_uris: List[String]
+
+    def __init__(
+        out self,
+        notebook_uri: String,
+        version: Int64,
+        has_structure: Bool,
+        structure_start: Int,
+        structure_delete_count: Int,
+        var added_cells: List[NotebookCellOpenParam],
+        var text_changes: List[NotebookCellTextChange],
+        var removed_cell_uris: List[String],
+    ):
+        self.notebook_uri = notebook_uri.copy()
+        self.version = version
+        self.has_structure = has_structure
+        self.structure_start = structure_start
+        self.structure_delete_count = structure_delete_count
+        self.added_cells = added_cells^
+        self.text_changes = text_changes^
+        self.removed_cell_uris = removed_cell_uris^
+
+    def __init__(out self, *, copy: Self):
+        self.notebook_uri = copy.notebook_uri.copy()
+        self.version = copy.version
+        self.has_structure = copy.has_structure
+        self.structure_start = copy.structure_start
+        self.structure_delete_count = copy.structure_delete_count
+        self.added_cells = copy.added_cells.copy()
+        self.text_changes = copy.text_changes.copy()
+        self.removed_cell_uris = copy.removed_cell_uris.copy()
+
+
+struct NotebookDidSaveParams(Copyable, Movable):
+    var notebook_uri: String
+
+    def __init__(out self, notebook_uri: String):
+        self.notebook_uri = notebook_uri.copy()
+
+    def __init__(out self, *, copy: Self):
+        self.notebook_uri = copy.notebook_uri.copy()
+
+
+struct NotebookDidCloseParams(Copyable, Movable):
+    var notebook_uri: String
+    var cell_uris: List[String]
+
+    def __init__(
+        out self, notebook_uri: String, var cell_uris: List[String]
+    ):
+        self.notebook_uri = notebook_uri.copy()
+        self.cell_uris = cell_uris^
+
+    def __init__(out self, *, copy: Self):
+        self.notebook_uri = copy.notebook_uri.copy()
+        self.cell_uris = copy.cell_uris.copy()
+
+
+def _decode_nb_cell_text_docs(
+    doc: JsonDoc, arr_id: Int
+) -> List[NotebookCellOpenParam]:
+    var out = List[NotebookCellOpenParam]()
+    var n = doc.arr_len(arr_id)
+    for i in range(n):
+        var item = doc.arr_get(arr_id, i)
+        if doc.kind_of(item) != JsonKind.object:
+            continue
+        var uri_opt = doc.obj_get_string(item, "uri")
+        if not uri_opt:
+            continue
+        var lang = doc.obj_get_string(item, "languageId").or_else(
+            String("mojo")
+        )
+        var ver = doc.obj_get_int(item, "version").or_else(Int64(0))
+        var txt = doc.obj_get_string(item, "text").or_else(String(""))
+        out.append(
+            NotebookCellOpenParam(
+                uri_opt.value(), Int64(2), lang, txt, ver
+            )
+        )
+    return out^
+
+
+def decode_notebook_did_open(
+    doc: JsonDoc, params_id: Int
+) -> Optional[NotebookDidOpenParams]:
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    if not nb_opt:
+        return None
+    var nb_id = nb_opt.value()
+    var uri_opt = doc.obj_get_string(nb_id, "uri")
+    if not uri_opt:
+        return None
+    var nb_type = doc.obj_get_string(nb_id, "notebookType").or_else(
+        String("jupyter-notebook")
+    )
+    var ver = doc.obj_get_int(nb_id, "version").or_else(Int64(0))
+
+    var cells_out = List[NotebookCellOpenParam]()
+    var text_by_uri = Dict[String, Tuple[String, Int64]]()
+    if case .some(cts_id) = doc.obj_get_array(params_id, "cellTextDocuments"):
+        var parsed_tds = _decode_nb_cell_text_docs(doc, cts_id)
+        for ti in range(len(parsed_tds)):
+            text_by_uri[parsed_tds[ti].uri] = (
+                parsed_tds[ti].text.copy(),
+                parsed_tds[ti].version,
+            )
+
+    if case .some(cells_arr) = doc.obj_get_array(nb_id, "cells"):
+        var cn = doc.arr_len(cells_arr)
+        for ci in range(cn):
+            var cobj = doc.arr_get(cells_arr, ci)
+            if doc.kind_of(cobj) != JsonKind.object:
+                continue
+            var doc_uri_opt = doc.obj_get_string(cobj, "document")
+            if not doc_uri_opt:
+                continue
+            var curi = doc_uri_opt.take()
+            var ckind = doc.obj_get_int(cobj, "kind").or_else(Int64(2))
+            var ctxt = String("")
+            var cver = Int64(0)
+            if case .some(tv) = text_by_uri.find(curi):
+                ctxt = tv[0].copy()
+                cver = tv[1]
+            cells_out.append(
+                NotebookCellOpenParam(
+                    curi, ckind, String("mojo"), ctxt, cver
+                )
+            )
+    elif case .some(cts_id) = doc.obj_get_array(params_id, "cellTextDocuments"):
+        cells_out = _decode_nb_cell_text_docs(doc, cts_id)
+
+    return NotebookDidOpenParams(uri_opt.take(), nb_type, ver, cells_out^)
+
+
+def decode_notebook_did_change(
+    doc: JsonDoc, params_id: Int
+) -> Optional[NotebookDidChangeParams]:
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    if not nb_opt:
+        return None
+    var nb_id = nb_opt.value()
+    var uri_opt = doc.obj_get_string(nb_id, "uri")
+    if not uri_opt:
+        return None
+    var ver = doc.obj_get_int(nb_id, "version").or_else(Int64(0))
+
+    var has_structure = False
+    var struct_start = 0
+    var struct_del = 0
+    var added_cells = List[NotebookCellOpenParam]()
+    var text_changes = List[NotebookCellTextChange]()
+    var removed_uris = List[String]()
+
+    if case .some(ch_id) = doc.obj_get_object(params_id, "change"):
+        if case .some(cells_id) = doc.obj_get_object(ch_id, "cells"):
+            if case .some(st_id) = doc.obj_get_object(cells_id, "structure"):
+                var open_docs_map = Dict[String, NotebookCellOpenParam]()
+                if case .some(do_arr) = doc.obj_get_array(st_id, "didOpen"):
+                    var parsed_open = _decode_nb_cell_text_docs(doc, do_arr)
+                    for oi in range(len(parsed_open)):
+                        open_docs_map[parsed_open[oi].uri] = parsed_open[
+                            oi
+                        ].copy()
+                if case .some(dc_arr) = doc.obj_get_array(st_id, "didClose"):
+                    var dcn = doc.arr_len(dc_arr)
+                    for di in range(dcn):
+                        var item = doc.arr_get(dc_arr, di)
+                        if doc.kind_of(item) == JsonKind.object:
+                            if case .some(ru) = doc.obj_get_string(item, "uri"):
+                                removed_uris.append(ru.copy())
+                if case .some(arr_id) = doc.obj_get_object(st_id, "array"):
+                    has_structure = True
+                    struct_start = Int(
+                        doc.obj_get_int(arr_id, "start").or_else(Int64(0))
+                    )
+                    struct_del = Int(
+                        doc.obj_get_int(arr_id, "deleteCount").or_else(Int64(0))
+                    )
+                    if case .some(new_arr) = doc.obj_get_array(arr_id, "cells"):
+                        var nn = doc.arr_len(new_arr)
+                        for ni in range(nn):
+                            var nc = doc.arr_get(new_arr, ni)
+                            if doc.kind_of(nc) != JsonKind.object:
+                                continue
+                            var du_opt = doc.obj_get_string(nc, "document")
+                            if not du_opt:
+                                continue
+                            var du = du_opt.take()
+                            var ckind = doc.obj_get_int(nc, "kind").or_else(
+                                Int64(2)
+                            )
+                            var ctxt = String("")
+                            var cver = Int64(0)
+                            var clang = String("mojo")
+                            if case .some(od) = open_docs_map.find(du):
+                                ctxt = od.text.copy()
+                                cver = od.version
+                                clang = od.language_id.copy()
+                            added_cells.append(
+                                NotebookCellOpenParam(
+                                    du, ckind, clang, ctxt, cver
+                                )
+                            )
+            if case .some(tc_arr) = doc.obj_get_array(cells_id, "textContent"):
+                var tn = doc.arr_len(tc_arr)
+                for ti in range(tn):
+                    var tc = doc.arr_get(tc_arr, ti)
+                    if doc.kind_of(tc) != JsonKind.object:
+                        continue
+                    var doc_opt = doc.obj_get_object(tc, "document")
+                    if not doc_opt:
+                        continue
+                    var doc_id = doc_opt.value()
+                    var cu_opt = doc.obj_get_string(doc_id, "uri")
+                    if not cu_opt:
+                        continue
+                    var cver = doc.obj_get_int(doc_id, "version").or_else(
+                        Int64(0)
+                    )
+                    var chs = List[TextDocumentContentChange]()
+                    if case .some(cc_arr) = doc.obj_get_array(tc, "changes"):
+                        var ccn = doc.arr_len(cc_arr)
+                        for ci in range(ccn):
+                            var citem = doc.arr_get(cc_arr, ci)
+                            if doc.kind_of(citem) != JsonKind.object:
+                                continue
+                            var txt_opt = doc.obj_get_string(citem, "text")
+                            if not txt_opt:
+                                continue
+                            var rng_opt: Optional[LspRange] = None
+                            if case .some(rn) = doc.obj_get(citem, "range"):
+                                rng_opt = decode_range(doc, rn)
+                            chs.append(
+                                TextDocumentContentChange(
+                                    rng_opt, txt_opt.take()
+                                )
+                            )
+                    text_changes.append(
+                        NotebookCellTextChange(cu_opt.take(), cver, chs^)
+                    )
+
+    return NotebookDidChangeParams(
+        uri_opt.take(),
+        ver,
+        has_structure,
+        struct_start,
+        struct_del,
+        added_cells^,
+        text_changes^,
+        removed_uris^,
+    )
+
+
+def decode_notebook_did_save(
+    doc: JsonDoc, params_id: Int
+) -> Optional[NotebookDidSaveParams]:
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    if not nb_opt:
+        return None
+    var uri_opt = doc.obj_get_string(nb_opt.value(), "uri")
+    if not uri_opt:
+        return None
+    return NotebookDidSaveParams(uri_opt.take())
+
+
+def decode_notebook_did_close(
+    doc: JsonDoc, params_id: Int
+) -> Optional[NotebookDidCloseParams]:
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    if not nb_opt:
+        return None
+    var uri_opt = doc.obj_get_string(nb_opt.value(), "uri")
+    if not uri_opt:
+        return None
+    var cell_uris = List[String]()
+    if case .some(ct_arr) = doc.obj_get_array(params_id, "cellTextDocuments"):
+        var n = doc.arr_len(ct_arr)
+        for i in range(n):
+            var item = doc.arr_get(ct_arr, i)
+            if doc.kind_of(item) == JsonKind.object:
+                if case .some(cu) = doc.obj_get_string(item, "uri"):
+                    cell_uris.append(cu.copy())
+    return NotebookDidCloseParams(uri_opt.take(), cell_uris^)
 
 
 def decode_did_change_configuration(doc: JsonDoc, params_id: Int) -> Int:

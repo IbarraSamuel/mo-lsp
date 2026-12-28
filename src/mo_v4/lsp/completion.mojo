@@ -68,7 +68,10 @@ from mo_v4.lsp.protocol import (
     LspSemanticSnapshot,
     fs_path_to_uri,
 )
-from mo_v4.lsp.syntax_features import make_mojoc_virtual_uri
+from mo_v4.lsp.syntax_features import (
+    _is_byte_in_string_or_comment,
+    make_mojoc_virtual_uri,
+)
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.resolve import (
     PRELUDE_MODULE_NAME,
@@ -108,6 +111,10 @@ comptime MAX_ALIAS_UNWRAP_HOPS: Int = 8
 comptime MAX_IMPORTED_MEMBER_CACHE: Int = 128
 
 
+def _log_completion_warn(ctx: String, err: Error):
+    print("mo-lsp completion warn [", ctx, "]: ", err, file=stderr)
+
+
 # ---------------------------------------------------------------------------
 # Public Hook & Context Types
 # ---------------------------------------------------------------------------
@@ -133,6 +140,7 @@ struct CompletionLocalBinding(Copyable, Movable):
     var is_param: Bool
     var is_comptime: Bool
     var decl_offset: UInt32
+    var is_func: Bool
 
     def __init__(
         out self,
@@ -141,12 +149,14 @@ struct CompletionLocalBinding(Copyable, Movable):
         is_param: Bool = False,
         is_comptime: Bool = False,
         decl_offset: UInt32 = UInt32(0),
+        is_func: Bool = False,
     ):
         self.name = name.copy()
         self.type_name = type_name.copy()
         self.is_param = is_param
         self.is_comptime = is_comptime
         self.decl_offset = decl_offset
+        self.is_func = is_func
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name.copy()
@@ -154,6 +164,7 @@ struct CompletionLocalBinding(Copyable, Movable):
         self.is_param = copy.is_param
         self.is_comptime = copy.is_comptime
         self.decl_offset = copy.decl_offset
+        self.is_func = copy.is_func
 
 
 struct CompletionHooks(Copyable, Movable):
@@ -240,7 +251,9 @@ struct _ImportedMemberEntry(Copyable, Movable):
     var kind: LspCompletionKind
     var detail: String
     var prio: UInt8
-    var data_json: String
+    var item_idx: Int
+    var source_file_id: FileId
+    var source_uri: String
 
     def __init__(
         out self,
@@ -248,20 +261,26 @@ struct _ImportedMemberEntry(Copyable, Movable):
         kind: LspCompletionKind,
         detail: String,
         prio: UInt8,
-        data_json: String = "",
+        item_idx: Int = -1,
+        source_file_id: FileId = FileId.INVALID,
+        source_uri: String = "",
     ):
         self.name = name.copy()
         self.kind = kind
         self.detail = detail.copy()
         self.prio = prio
-        self.data_json = data_json.copy()
+        self.item_idx = item_idx
+        self.source_file_id = source_file_id
+        self.source_uri = source_uri.copy()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name.copy()
         self.kind = copy.kind
         self.detail = copy.detail.copy()
         self.prio = copy.prio
-        self.data_json = copy.data_json.copy()
+        self.item_idx = copy.item_idx
+        self.source_file_id = copy.source_file_id
+        self.source_uri = copy.source_uri.copy()
 
 
 struct _CachedImportedTypeMembers(Copyable, Movable):
@@ -937,6 +956,266 @@ def _classify_header_line(
     return (0, String(""))
 
 
+@always_inline
+def _cm_ascii_lower(b: UInt8) -> UInt8:
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
+        return b + UInt8(32)
+    return b
+
+
+@always_inline
+def _cm_is_quote(b: UInt8) -> Bool:
+    return b == UInt8(ord('"')) or b == UInt8(ord("'"))
+
+
+@always_inline
+def _cm_is_triple_at(
+    bs: Span[UInt8, _], pos: Int, end: Int, quote: UInt8
+) -> Bool:
+    return (
+        pos + 2 < end
+        and bs[pos] == quote
+        and bs[pos + 1] == quote
+        and bs[pos + 2] == quote
+    )
+
+
+def _cm_match_str_prefix(
+    bs: Span[UInt8, _], pos: Int, end: Int
+) -> Tuple[Bool, Int, Bool, UInt8, Bool]:
+    """Return `(matched, pref_len, is_raw, quote, is_triple)` at `pos`."""
+    var b = bs[pos]
+    if _cm_is_quote(b):
+        return (True, 0, False, b, _cm_is_triple_at(bs, pos, end, b))
+    if pos > 0 and _is_ident_char(bs[pos - 1]):
+        return (False, 0, False, UInt8(0), False)
+    var l0 = _cm_ascii_lower(b)
+    var is_p0 = (
+        l0 == UInt8(ord("r"))
+        or l0 == UInt8(ord("b"))
+        or l0 == UInt8(ord("f"))
+        or l0 == UInt8(ord("t"))
+    )
+    if not is_p0:
+        return (False, 0, False, UInt8(0), False)
+    if pos + 1 < end and _cm_is_quote(bs[pos + 1]):
+        var q = bs[pos + 1]
+        return (
+            True,
+            1,
+            l0 == UInt8(ord("r")),
+            q,
+            _cm_is_triple_at(bs, pos + 1, end, q),
+        )
+    if pos + 2 < end and _cm_is_quote(bs[pos + 2]):
+        var l1 = _cm_ascii_lower(bs[pos + 1])
+        var r0 = l0 == UInt8(ord("r"))
+        var r1 = l1 == UInt8(ord("r"))
+        var o1 = (
+            l1 == UInt8(ord("t"))
+            or l1 == UInt8(ord("f"))
+            or l1 == UInt8(ord("b"))
+        )
+        var o0 = (
+            l0 == UInt8(ord("t"))
+            or l0 == UInt8(ord("f"))
+            or l0 == UInt8(ord("b"))
+        )
+        if (r0 and o1) or (o0 and r1):
+            var q = bs[pos + 2]
+            return (True, 2, True, q, _cm_is_triple_at(bs, pos + 2, end, q))
+    return (False, 0, False, UInt8(0), False)
+
+
+def _advance_line_triple_state(
+    bs: Span[UInt8, _],
+    ls: Int,
+    le: Int,
+    mut triple_q: UInt8,
+    mut triple_raw: Bool,
+):
+    """Advance triple-quoted string state across line slice `bs[ls:le]`."""
+    var i = ls
+    while i < le:
+        var b = bs[i]
+        if triple_q != 0:
+            if b == UInt8(ord("\\")):
+                if triple_raw:
+                    if i + 1 < le and (
+                        bs[i + 1] == triple_q
+                        or bs[i + 1] == UInt8(ord("\\"))
+                    ):
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 2 if i + 1 < le else 1
+                continue
+            if _cm_is_triple_at(bs, i, le, triple_q):
+                triple_q = UInt8(0)
+                triple_raw = False
+                i += 3
+                continue
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            break
+        if b == UInt8(ord("`")):
+            i += 1
+            while i < le and bs[i] != UInt8(ord("`")):
+                i += 1
+            if i < le:
+                i += 1
+            continue
+        var mp = _cm_match_str_prefix(bs, i, le)
+        if mp[0]:
+            var pref_len = mp[1]
+            var is_raw = mp[2]
+            var q = mp[3]
+            var is_triple = mp[4]
+            i += pref_len + (3 if is_triple else 1)
+            if is_triple:
+                triple_q = q
+                triple_raw = is_raw
+            else:
+                while i < le:
+                    var c = bs[i]
+                    if c == UInt8(ord("\\")):
+                        if is_raw:
+                            if i + 1 < le and (
+                                bs[i + 1] == q
+                                or bs[i + 1] == UInt8(ord("\\"))
+                            ):
+                                i += 2
+                            else:
+                                i += 1
+                        else:
+                            i += 2 if i + 1 < le else 1
+                        continue
+                    if c == q:
+                        i += 1
+                        break
+                    i += 1
+            continue
+        i += 1
+
+
+def _collect_multiline_string_spans(
+    bs: Span[UInt8, _], limit: Int
+) -> List[Tuple[Int, Int]]:
+    """Collect `[open_start, close_end)` byte spans of triple-quoted strings in `bs[0:limit]`."""
+    var out = List[Tuple[Int, Int]]()
+    var end = min(limit, len(bs))
+    var i = 0
+    while i < end:
+        var b = bs[i]
+        if b == UInt8(ord("#")):
+            while i < end and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord("`")):
+            i += 1
+            while (
+                i < end
+                and bs[i] != UInt8(ord("`"))
+                and bs[i] != UInt8(ord("\n"))
+            ):
+                i += 1
+            if i < end and bs[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        var mp = _cm_match_str_prefix(bs, i, end)
+        if mp[0]:
+            var open_start = i
+            var pref_len = mp[1]
+            var is_raw = mp[2]
+            var q = mp[3]
+            var is_triple = mp[4]
+            i += pref_len + (3 if is_triple else 1)
+            var saw_nl = False
+            while i < end:
+                var c = bs[i]
+                if c == UInt8(ord("\\")):
+                    if is_raw:
+                        if i + 1 < end and (
+                            bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\"))
+                        ):
+                            i += 2
+                        elif (
+                            not is_triple
+                            and i + 1 < end
+                            and (
+                                bs[i + 1] == UInt8(ord("\n"))
+                                or bs[i + 1] == UInt8(ord("\r"))
+                            )
+                        ):
+                            if (
+                                bs[i + 1] == UInt8(ord("\r"))
+                                and i + 2 < end
+                                and bs[i + 2] == UInt8(ord("\n"))
+                            ):
+                                i += 3
+                            else:
+                                i += 2
+                            saw_nl = True
+                        else:
+                            i += 1
+                    else:
+                        if i + 1 < end and (
+                            bs[i + 1] == UInt8(ord("\n"))
+                            or bs[i + 1] == UInt8(ord("\r"))
+                        ):
+                            if (
+                                bs[i + 1] == UInt8(ord("\r"))
+                                and i + 2 < end
+                                and bs[i + 2] == UInt8(ord("\n"))
+                            ):
+                                i += 3
+                            else:
+                                i += 2
+                            saw_nl = True
+                        else:
+                            i += 2 if i + 1 < end else 1
+                    continue
+                if is_triple:
+                    if _cm_is_triple_at(bs, i, end, q):
+                        i += 3
+                        break
+                    if c == UInt8(ord("\n")):
+                        saw_nl = True
+                    i += 1
+                else:
+                    if c == q:
+                        i += 1
+                        break
+                    if c == UInt8(ord("\n")):
+                        break
+                    i += 1
+            if is_triple and saw_nl:
+                out.append((open_start, i))
+            continue
+        i += 1
+    return out^
+
+
+def _is_line_in_multiline_spans(
+    spans: List[Tuple[Int, Int]], ls: Int
+) -> Bool:
+    """Binary-search whether line start `ls` falls strictly inside a multiline string."""
+    var lo = 0
+    var hi = len(spans)
+    while lo < hi:
+        var mid = (lo + hi) >> 1
+        var sp = spans[mid]
+        if sp[1] <= ls:
+            lo = mid + 1
+        elif sp[0] >= ls:
+            hi = mid
+        else:
+            return True
+    return False
+
+
 def _find_fn_header_colon_line_end(
     bs: Span[UInt8, _], fn_start: Int, n: Int
 ) -> Int:
@@ -944,25 +1223,63 @@ def _find_fn_header_colon_line_end(
     """
     var pd = 0
     var bd = 0
-    var quote: UInt8 = 0
     var i = fn_start
     while i < n:
         var b = bs[i]
-        if quote != 0:
-            if b == UInt8(ord("\\")) and i + 1 < n:
-                i += 2
-                continue
-            if b == quote:
-                quote = 0
-            i += 1
-            continue
         if b == UInt8(ord("#")):
             while i < n and bs[i] != UInt8(ord("\n")):
                 i += 1
             continue
-        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-            quote = b
+        if b == UInt8(ord("`")):
             i += 1
+            while (
+                i < n and bs[i] != UInt8(ord("`")) and bs[i] != UInt8(ord("\n"))
+            ):
+                i += 1
+            if i < n and bs[i] == UInt8(ord("`")):
+                i += 1
+            continue
+        var mp = _cm_match_str_prefix(bs, i, n)
+        if mp[0]:
+            var pref_len = mp[1]
+            var is_raw = mp[2]
+            var q = mp[3]
+            var is_triple = mp[4]
+            i += pref_len + (3 if is_triple else 1)
+            while i < n:
+                var c = bs[i]
+                if c == UInt8(ord("\\")):
+                    if is_raw:
+                        if i + 1 < n and (
+                            bs[i + 1] == q or bs[i + 1] == UInt8(ord("\\"))
+                        ):
+                            i += 2
+                        elif (
+                            not is_triple
+                            and i + 1 < n
+                            and (
+                                bs[i + 1] == UInt8(ord("\n"))
+                                or bs[i + 1] == UInt8(ord("\r"))
+                            )
+                        ):
+                            i += 2
+                        else:
+                            i += 1
+                    else:
+                        i += 2 if i + 1 < n else 1
+                    continue
+                if is_triple:
+                    if _cm_is_triple_at(bs, i, n, q):
+                        i += 3
+                        break
+                    i += 1
+                else:
+                    if c == q:
+                        i += 1
+                        break
+                    if c == UInt8(ord("\n")):
+                        break
+                    i += 1
             continue
         if b == UInt8(ord("(")):
             pd += 1
@@ -1097,7 +1414,11 @@ def extract_enclosing_block_slice(
     var cur_le = cur
     while cur_le < n and bs[cur_le] != UInt8(ord("\n")):
         cur_le += 1
-    var cur_is_blank = _is_blank_or_comment_line(bs, cur_ls, cur_le)
+    var ml_spans = _collect_multiline_string_spans(bs, cur_le)
+    var cur_in_ml = _is_line_in_multiline_spans(ml_spans, cur_ls)
+    var cur_is_blank = cur_in_ml or _is_blank_or_comment_line(
+        bs, cur_ls, cur_le
+    )
     var cur_indent = _line_indent_cols(
         bs, cur_ls, cur_le
     ) if not cur_is_blank else 9999
@@ -1157,6 +1478,8 @@ def extract_enclosing_block_slice(
             ls -= 1
         var le = scan_end - 1
         scan_end = ls
+        if _is_line_in_multiline_spans(ml_spans, ls):
+            continue
         if _is_blank_or_comment_line(bs, ls, le):
             continue
         var ind = _line_indent_cols(bs, ls, le)
@@ -1220,6 +1543,17 @@ def extract_enclosing_block_slice(
         var colon_le = _find_fn_header_colon_line_end(bs, block_start, n)
         if colon_le > body_scan_le:
             body_scan_le = colon_le
+    var triple_q: UInt8 = 0
+    var triple_raw = False
+    var state_pos = block_start
+    while state_pos < body_scan_le and state_pos < n:
+        var state_nl = state_pos
+        while state_nl < n and bs[state_nl] != UInt8(ord("\n")):
+            state_nl += 1
+        _advance_line_triple_state(bs, state_pos, state_nl, triple_q, triple_raw)
+        if state_nl >= body_scan_le:
+            break
+        state_pos = state_nl + 1
     var pos = body_scan_le
     if pos < n and bs[pos] == UInt8(ord("\n")):
         pos += 1
@@ -1228,11 +1562,13 @@ def extract_enclosing_block_slice(
         var nl = pos
         while nl < n and bs[nl] != UInt8(ord("\n")):
             nl += 1
-        if not _is_blank_or_comment_line(bs, pos, nl):
+        var started_in_triple = triple_q != 0
+        if not started_in_triple and not _is_blank_or_comment_line(bs, pos, nl):
             var ind = _line_indent_cols(bs, pos, nl)
             if ind <= header_indent and pos > body_scan_le:
                 block_end = pos
                 break
+        _advance_line_triple_state(bs, pos, nl, triple_q, triple_raw)
         pos = nl + 1
 
     return (block_start, block_end, fn_name^, type_name^)
@@ -1615,13 +1951,29 @@ def scan_block_locals(
     if pos < 0:
         pos = 0
 
+    var saw_block_header = False
+    var block_is_fn = False
+    var block_indent = 0
+    var triple_q: UInt8 = 0
+    var triple_raw = False
+
     while pos < end:
         var nl = pos
         while nl < end and bs[nl] != UInt8(ord("\n")):
             nl += 1
+        if triple_q != 0:
+            _advance_line_triple_state(bs, pos, nl, triple_q, triple_raw)
+            pos = nl + 1
+            continue
         var line = String(src[byte=pos:nl])
         var trimmed = _trim_ws(line)
         if trimmed.byte_length() > 0 and not trimmed.startswith("#"):
+            var line_ind = _line_indent_cols(bs, pos, nl)
+            var line_hdr = _classify_header_line(src, bs, pos, nl)
+            if not saw_block_header:
+                saw_block_header = True
+                block_is_fn = line_hdr[0] == 1
+                block_indent = line_ind
             # Function parameters: `def f(a: T, b: U):` (including multiline header)
             if (
                 trimmed.startswith("def ")
@@ -1629,6 +1981,38 @@ def scan_block_locals(
                 or trimmed.startswith("async def ")
                 or trimmed.startswith("async fn ")
             ):
+                if block_is_fn and line_ind > block_indent:
+                    var nested_name = line_hdr[1].copy()
+                    if nested_name.byte_length() > 0:
+                        out.append(
+                            CompletionLocalBinding(
+                                nested_name,
+                                String(""),
+                                False,
+                                False,
+                                UInt32(pos),
+                                is_func=True,
+                            )
+                        )
+                    var n_colon_le = _find_fn_header_colon_line_end(
+                        bs, pos, end
+                    )
+                    pos = n_colon_le + 1
+                    var n_tq: UInt8 = 0
+                    var n_tr = False
+                    while pos < end:
+                        var nnl = pos
+                        while nnl < end and bs[nnl] != UInt8(ord("\n")):
+                            nnl += 1
+                        var n_in_ml = n_tq != 0
+                        if not n_in_ml and not _is_blank_or_comment_line(
+                            bs, pos, nnl
+                        ):
+                            if _line_indent_cols(bs, pos, nnl) <= line_ind:
+                                break
+                        _advance_line_triple_state(bs, pos, nnl, n_tq, n_tr)
+                        pos = nnl + 1
+                    continue
                 var hdr_end = nl
                 var hdr_pos = pos
                 var pd = 0
@@ -1735,6 +2119,12 @@ def scan_block_locals(
                                     )
                             ps = j + 1
                         j += 1
+                var outer_colon_le = _find_fn_header_colon_line_end(
+                    bs, pos, end
+                )
+                if outer_colon_le > nl:
+                    pos = outer_colon_le + 1
+                    continue
             elif (
                 trimmed.startswith("var ")
                 or trimmed.startswith("comptime ")
@@ -1803,6 +2193,7 @@ def scan_block_locals(
                                 UInt32(pos),
                             )
                         )
+        _advance_line_triple_state(bs, pos, nl, triple_q, triple_raw)
         pos = nl + 1
     return out^
 
@@ -2016,7 +2407,7 @@ def analyze_completion_cursor(
     var ls = cur
     while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
         ls -= 1
-    if _is_inside_string_or_comment(bs, ls, cur):
+    if _is_byte_in_string_or_comment(bs, cur, exclude_open_start=True):
         ctx.in_comment_or_string = True
         return ctx^
 
@@ -2736,6 +3127,7 @@ def _complete_member_access(
     ] = None,
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
+    open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
 ):
     """Mode 1: member completion (`foo.`) from struct/trait/extension/module/snapshot/BaseImage/rctx.
     """
@@ -2917,6 +3309,27 @@ def _complete_member_access(
                 if fresh:
                     for mi in range(len(cached.members)):
                         ref ent = cached.members[mi]
+                        var m_data = String("")
+                        if (
+                            ent.item_idx >= 0
+                            and ent.source_uri.byte_length() > 0
+                        ):
+                            var tver: Optional[Int64] = None
+                            if ent.source_file_id in open_doc_versions:
+                                try:
+                                    tver = Optional(
+                                        open_doc_versions[ent.source_file_id]
+                                    )
+                                except err:
+                                    _log_completion_warn(
+                                        "cache hit open_doc_versions", err
+                                    )
+                            m_data = _make_cst_data_json(
+                                ent.item_idx,
+                                ent.name,
+                                ent.source_uri,
+                                tver,
+                            )
                         _add_candidate(
                             out,
                             seen,
@@ -2925,7 +3338,7 @@ def _complete_member_access(
                             ent.detail,
                             ctx.prefix,
                             ent.prio,
-                            data_json=ent.data_json,
+                            data_json=m_data,
                             allow_private=True,
                             hide_dunder_unless_prefixed=True,
                         )
@@ -2998,6 +3411,7 @@ def _complete_member_access(
                                                 kit.kind, True
                                             )
                                         )
+                                        var m_uri = String("")
                                         var m_data = String("")
                                         var src_path_opt = (
                                             rcp[].state.vfs.path_for_file_id(
@@ -3005,10 +3419,25 @@ def _complete_member_access(
                                             )
                                         )
                                         if case .some(src_path) = src_path_opt:
+                                            m_uri = fs_path_to_uri(src_path)
+                                            var tver: Optional[Int64] = None
+                                            if sym.file_id in open_doc_versions:
+                                                try:
+                                                    tver = Optional(
+                                                        open_doc_versions[
+                                                            sym.file_id
+                                                        ]
+                                                    )
+                                                except err:
+                                                    _log_completion_warn(
+                                                        "cache miss open_doc_versions",
+                                                        err,
+                                                    )
                                             m_data = _make_cst_data_json(
                                                 kids[ki],
                                                 kname,
-                                                fs_path_to_uri(src_path),
+                                                m_uri,
+                                                tver,
                                             )
                                         entry.members.append(
                                             _ImportedMemberEntry(
@@ -3016,7 +3445,9 @@ def _complete_member_access(
                                                 ckind,
                                                 detail,
                                                 prio,
-                                                m_data,
+                                                kids[ki],
+                                                sym.file_id,
+                                                m_uri,
                                             )
                                         )
                                         _add_candidate(
@@ -3684,11 +4115,17 @@ def _complete_lexical_scope(
     var li = len(locals_list) - 1
     while li >= 0:
         ref b = locals_list[li]
-        var kind = LspCompletionKind.parameter if b.is_param else (
-            LspCompletionKind.constant if b.is_comptime else LspCompletionKind.variable
+        var kind = LspCompletionKind.function if b.is_func else (
+            LspCompletionKind.parameter if b.is_param else (
+                LspCompletionKind.constant if b.is_comptime else LspCompletionKind.variable
+            )
         )
-        var det = b.type_name if b.type_name.byte_length() > 0 else (
-            String("parameter") if b.is_param else String("local")
+        var det = String(
+            "local function"
+        ) if b.is_func else (
+            b.type_name if b.type_name.byte_length() > 0 else (
+                String("parameter") if b.is_param else String("local")
+            )
         )
         _add_candidate(
             out,
@@ -3777,8 +4214,12 @@ def _compute_completions_impl(
     rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
+    open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
 ) -> LspCompletionList:
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return LspCompletionList(False, List[LspCompletionItem]())
+    var byte_off = Int(off_opt.value())
     var ctx = analyze_completion_cursor(
         src, byte_off, tree, item_tree, interner, base_image, hooks
     )
@@ -3818,6 +4259,7 @@ def _compute_completions_impl(
             rctx_opt,
             doc_uri,
             doc_version,
+            open_doc_versions,
         )
     elif ctx.kind == CompletionContextKind.contextual_dot:
         _complete_contextual_dot(
@@ -4027,6 +4469,7 @@ def compute_completions_with_ctx_snap(
     limit: Int = DEFAULT_COMPLETION_LIMIT,
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
+    open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
 ) -> LspCompletionList:
     """Zero-copy variant of `compute_completions_with_ctx` borrowing `sem_snapshot`.
     """
@@ -4051,6 +4494,7 @@ def compute_completions_with_ctx_snap(
         Optional(rctx_ptr),
         doc_uri,
         doc_version,
+        open_doc_versions,
     )
 
 
@@ -4067,7 +4511,10 @@ def compute_completions_fast_block(
 ) -> LspCompletionList:
     """Fast completion path parsing ONLY the enclosing block prefix up to cursor.
     """
-    var byte_off = Int(line_index.byte_offset_from_utf16(src, pos))
+    var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
+    if not off_opt:
+        return LspCompletionList(False, List[LspCompletionItem]())
+    var byte_off = Int(off_opt.value())
     var block_tree = reparse_completion_block(
         None, src, byte_off, prefix_only=True
     )
@@ -4212,6 +4659,14 @@ def _resolve_non_cst_completion_item(
                     if sig.deprecated_message.byte_length() > 0:
                         md.write(": ")
                         md.write(sig.deprecated_message)
+                if sig.is_unavailable:
+                    md.write("\n\n**Unavailable**")
+                    if sig.unavailable_reason.byte_length() > 0:
+                        md.write(": ")
+                        md.write(sig.unavailable_reason)
+                if sig.since_version.byte_length() > 0:
+                    md.write("\n\nSince: ")
+                    md.write(sig.since_version)
                 out.docstring = Optional(md^)
         return True
 
@@ -4320,10 +4775,25 @@ def resolve_completion_item(
             owner,
             it.parent_idx >= 0 and it.kind == ItemKind.FUNC,
         )
+        var cst_meta = String("")
         if sres.is_known():
-            var rendered = print_decl_signature(sres.value.value())
+            ref sig = sres.value.value()
+            var rendered = print_decl_signature(sig)
             if rendered.byte_length() > 0:
                 out.detail = rendered^
+            if sig.is_deprecated:
+                cst_meta.write("\n\n**Deprecated**")
+                if sig.deprecated_message.byte_length() > 0:
+                    cst_meta.write(": ")
+                    cst_meta.write(sig.deprecated_message)
+            if sig.is_unavailable:
+                cst_meta.write("\n\n**Unavailable**")
+                if sig.unavailable_reason.byte_length() > 0:
+                    cst_meta.write(": ")
+                    cst_meta.write(sig.unavailable_reason)
+            if sig.since_version.byte_length() > 0:
+                cst_meta.write("\n\nSince: ")
+                cst_meta.write(sig.since_version)
         var start_b: UInt32 = 0
         if case .some(off) = _find_node_byte_off(
             tree.arena[], tree.root, it.node_handle, UInt32(0)
@@ -4333,7 +4803,13 @@ def resolve_completion_item(
             src, tree.arena[], it.node_handle, start_b
         )
         if ds:
-            out.docstring = ds^
+            var md = ds.take()
+            if cst_meta.byte_length() > 0:
+                md.write(cst_meta)
+            out.docstring = Optional(md^)
+        elif cst_meta.byte_length() > 0:
+            var trimmed_meta = _trim_ws(cst_meta)
+            out.docstring = Optional(trimmed_meta^)
         return out^
 
     return out^
