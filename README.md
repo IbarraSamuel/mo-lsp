@@ -165,7 +165,7 @@ Rendered by `render_json_v1` (`src/mo_v4/base/diag.mojo:631-711`). `summary.file
   "schema_version": 1,
   "tool": "mo-check",
   "exit_code": 0,
-  "summary": { "errors": 0, "warnings": 0, "files": 113 },
+  "summary": { "errors": 0, "warnings": 0, "files": 114 },
   "diagnostics": [
     {
       "id": 0,
@@ -204,7 +204,7 @@ Rendered by `render_modular_json` (`src/mo_v4/base/diag.mojo:713-850`), one JSON
 
 ## Verified Wave 5 Metrics & `-O3` Benchmarks
 
-Measured on Linux `x86_64` (`nproc=4`), `Mojo 1.3.0 (421b1046)`, against the release `-O3 --Werror` binaries built on branch `feat/close-remaining-gaps` (`138a5ff` + uncommitted Wave 5 targeted `mojo format`, Fixes 1–4, unit tests & docs; verbatim tables and open-items ledger in [`docs/v4/correctness_delivery.md`](docs/v4/correctness_delivery.md) and [`docs/v4/benchmarks.md`](docs/v4/benchmarks.md)):
+Measured on Linux `x86_64` (`nproc=4`), `Mojo 1.3.0 (421b1046)`, against the release `-O3 --Werror` binaries built on branch `feat/close-remaining-gaps` (`9fee860`, Wave 5 targeted `mojo format`, Fixes 1–4, unit tests & docs; verbatim tables and open-items ledger in [`docs/v4/correctness_delivery.md`](docs/v4/correctness_delivery.md) and [`docs/v4/benchmarks.md`](docs/v4/benchmarks.md)):
 
 - **Release Binaries (`-O3 --Werror`, `0` warnings)**: `bin/mo-check` `11,098,664` B (`sha256: 8c69a318998df643c868511c72579d467c6d3f901088eec7be946aaa9d296837`), `bin/mo-lsp` `13,614,640` B (`sha256: 3a83308ce0dacb959d081a8866bf2a786334a4db1b42965c0ebcc073c4f0e2d8`).
 - **Invariants & Codegen**: `lint_v4.py --strict-warnings` **`8 PASS, 0 WARN, 0 HARD FAIL`** (`46/46` `# upstream:` modules / `730` citations, `57` LSP `except` blocks / `0` silent); `gen_mojoc_decoders.py --check` **`OK (9 files match byte-for-byte)`**.

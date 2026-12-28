@@ -2,10 +2,10 @@
 
 - **Date**: 2026-12-28 · [Index](README.md)
 - **Branch**: `feat/close-remaining-gaps` off `main` (`4d38903`, PR #1 merged; `Mojo 1.3.0 (421b1046)`, `pixi 0.87.0`, `third_party/perno` `be7a4b2d9bcbca756ac83ba7f237149200341c99` / `v1.3.2`, CI `MO_V4_TARGET_CPU=x86-64-v2`)
-- **Commit History (`main..HEAD`)**: `dcbd1b8` (Wave 1) → `b4c33c7` (Wave 2) → `1ab37fc` (Wave 3) → `12767d4` (Wave 4) → `138a5ff` (Wave 4 R2–R5), plus uncommitted Wave 5 targeted `mojo format` (34 files), surgical Fixes 1–4, targeted unit tests, and refreshed docs pending final audit.
+- **Commit History (`main..HEAD`)**: `dcbd1b8` (Wave 1) → `b4c33c7` (Wave 2) → `1ab37fc` (Wave 3) → `12767d4` (Wave 4) → `138a5ff` (Wave 4 R2–R5) → `9fee860` (Wave 5: targeted `mojo format`, surgical Fixes 1–4, targeted unit tests, and refreshed docs).
 - **Architecture**: 17-layer `src/mo_v4/` acyclic DAG (**114 `.mojo` files, 193,666 LOC, 76 edges, 0 cycles**; `check_body.mojo`: **`37,333` LOC**). Legacy v3 (`src/mo_check/`, v3 `tests/`, v3 `tools/`) removed in PR #1 (`cd9d561`).
 - **Schema Salt & Flat Format**: **`"mov4-base-v9"`** (`src/mo_v4/engine/driver.mojo:92`), `MOV4BASE` v1 with **`31` sections** incl. `SEC_DECL_META = 31` (`src/mo_v4/core_ir/flat_format.mojo:61`) and `BASE_IMAGE_SECTION_COUNT = 31` (`src/mo_v4/mojoc_base/base_image.mojo:125`).
-- **LSP Version & Identity**: `MO_LSP_V4_VERSION = "0.4.0"` (`src/mo_v4/lsp/server.mojo:240`), `serverInfo.name = "mojo-lsp-server"`, `39` dispatched methods (13 notifications + 26 requests).
+- **LSP Version & Identity**: `MO_LSP_V4_VERSION = "0.4.0"` (`src/mo_v4/lsp/server.mojo:242`), `serverInfo.name = "mojo-lsp-server"`, `39` dispatched methods (13 notifications + 26 requests).
 - **Release Binaries (`-O3 --Werror`, `0` warnings, `bin/.mo-check.opt = -O3`, `bin/.mo-lsp.opt = -O3`)**:
   - `bin/mo-check`: **`11,098,664` B** (`Dec 28 03:35`), sha256 `8c69a318998df643c868511c72579d467c6d3f901088eec7be946aaa9d296837`
   - `bin/mo-lsp`: **`13,614,640` B** (`Dec 28 03:39`), sha256 `3a83308ce0dacb959d081a8866bf2a786334a4db1b42965c0ebcc073c4f0e2d8`
@@ -92,7 +92,7 @@
 | **Wave 2** | `b4c33c7` | 2026-12-27 | `try_byte_offset_from_utf16`, `Ordering.acquire`, `B-IT5-1` `_normalize_header_name`, method-level delimiter recovery, single-pass `_parse_block_contents`, COW delta `GreenArena`, `ref_type`/`REF_RESULT`/`POW`/supertrait pruning, `mojodoc` fixes, iterative walker, `sig` comments & `MUT_REF` |
 | **Wave 3** | `1ab37fc` | 2026-12-27 | `ref[...]` guards, `__accesses` comments, `_d3_resolve_fn_type_from_str_diag` kwargs, `_wc_expand_self_aliases` cap, `mov4-base-v9`, batch/body-edit cache persistence, method-level incremental checking, `UInt64` bitsets |
 | **Wave 4** | `12767d4`, `138a5ff` | 2026-12-28 | `B-IT5-1..4`, col-0 triple-quote & nested-fn isolation, hover metadata, dynamic `_ImportedMemberEntry` `"ver"`, Phase A `visPub`, `FrozenArc[String]`, `_LspDispatchWorker` live `$/cancelRequest`, closed-file `workspace/symbol` (`--max-workspace-files 2048`), full `notebookDocument/*` cell translation, Phase-B reset fixes |
-| **Wave 5** | *(uncommitted)* | 2026-12-28 | Targeted `mojo format` (34 files), Fixes 1–4 (`server.mojo:2703`, `origin_emit.mojo:785`, `check_body.mojo:4453`, `MlSpansIndex` cache), full `39/39` Mojo + `11/11` Python tests, `-O3 --Werror` release verification, all external oracles 0-regression, fresh `-O3` benchmarks `#1..#8` (`3 PASS, 5 MISS`), doc refresh (`mov4-base-v8` → `mov4-base-v9`, 0 stale doc hits) |
+| **Wave 5** | `9fee860` | 2026-12-28 | Targeted `mojo format` (34 files), Fixes 1–4 (`server.mojo:2703`, `origin_emit.mojo:785`, `check_body.mojo:4453`, `MlSpansIndex` cache), full `39/39` Mojo + `11/11` Python tests, `-O3 --Werror` release verification, all external oracles 0-regression, fresh `-O3` benchmarks `#1..#8` (`3 PASS, 5 MISS`), doc refresh (`mov4-base-v8` → `mov4-base-v9`, 0 stale doc hits) |
 
 ---
 

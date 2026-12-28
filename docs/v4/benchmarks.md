@@ -1,7 +1,7 @@
 # `mo-lsp` v4: `-O3` Release Benchmarks
 
 - **Generated (UTC)**: `2026-12-28T03:40:50Z` · [Index](README.md)
-- **Branch / State**: `feat/close-remaining-gaps` (`138a5ff` + uncommitted Wave 5 targeted `mojo format`, surgical Fixes 1–4, unit tests & docs; `Mojo 1.3.0 (421b1046)`, `pixi 0.87.0`, `third_party/perno` `be7a4b2d` / `v1.3.2`, CI `MO_V4_TARGET_CPU=x86-64-v2`)
+- **Branch / State**: `feat/close-remaining-gaps` (`9fee860`, Wave 5 targeted `mojo format`, surgical Fixes 1–4, unit tests & docs; `Mojo 1.3.0 (421b1046)`, `pixi 0.87.0`, `third_party/perno` `be7a4b2d` / `v1.3.2`, CI `MO_V4_TARGET_CPU=x86-64-v2`)
 - **Hardware**: Linux `x86_64`, **`nproc = 4`**
 - **Binaries (`-O3 --Werror`, `0` warnings, `bin/.mo-check.opt = -O3`, `bin/.mo-lsp.opt = -O3`)**:
   - `bin/mo-check`: **`11,098,664` B** (`Dec 28 03:35`), sha256 `8c69a318998df643c868511c72579d467c6d3f901088eec7be946aaa9d296837`
