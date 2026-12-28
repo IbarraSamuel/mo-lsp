@@ -65,14 +65,17 @@ from mo_v4.lifetimes import (
 from mo_v4.lsp.completion import (
     CompletionLocalBinding,
     _classify_header_line,
+    _collect_multiline_string_spans,
     _find_enclosing_call_context,
     _follow_base_alias_chain,
     _is_ident_char,
     _is_ident_start,
+    _is_line_in_or_starts_multiline_string,
     _line_indent_cols,
     _lookup_field_type_on_type,
     _lookup_fn_return_type,
     _lookup_local_type,
+    _match_multiline_fn_header_closing_line,
     _parse_type_expr_from_annotation,
     _strip_generic_args,
     _trim_ws,
@@ -2196,6 +2199,7 @@ def _promote_nested_fn_block(
     var b_ind = _line_indent_cols(bs, b_start, b_le)
     if b_ind == 0:
         return binfo
+    var ml_spans = _collect_multiline_string_spans(bs, b_start)
     var scan_end = b_start
     while scan_end > 0:
         var ls = scan_end - 1
@@ -2203,6 +2207,8 @@ def _promote_nested_fn_block(
             ls -= 1
         var le = scan_end - 1
         scan_end = ls
+        if _is_line_in_or_starts_multiline_string(bs, ls, le, ml_spans):
+            continue
         var lp = ls
         while lp < le and (
             bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
@@ -2219,6 +2225,11 @@ def _promote_nested_fn_block(
         if hdr[0] == 2:
             return binfo
         if ind == 0:
+            var ml_hdr = _match_multiline_fn_header_closing_line(
+                src, bs, ls, le, n, ml_spans
+            )
+            if ml_hdr[0] >= 0:
+                return extract_enclosing_block_slice(src, ml_hdr[0])
             return binfo
     return binfo
 
@@ -2459,10 +2470,14 @@ def _find_active_local_binding_offset(
     var cur_line_end = min(target_off, n)
     while cur_line_end < n and bs[cur_line_end] != UInt8(ord("\n")):
         cur_line_end += 1
+    var ml_spans = _collect_multiline_string_spans(bs, cur_line_end)
     while p <= cur_line_end and p < n:
         var le = p
         while le < n and bs[le] != UInt8(ord("\n")):
             le += 1
+        if _is_line_in_or_starts_multiline_string(bs, p, le, ml_spans):
+            p = le + 1
+            continue
         var ind = 0
         var lp = p
         while lp < le and (bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))):

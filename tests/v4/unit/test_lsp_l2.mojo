@@ -1,6 +1,11 @@
 """Unit & latency benchmark tests for L2 semantic LSP (`completion` & `semantic_features`)."""
 
+from std.atomic import Atomic, Ordering
 from std.collections import Dict, List, Optional
+from std.ffi import c_int, external_call
+from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.os import mkdir, remove, rmdir
+from std.sys import inlined_assembly
 from std.time import perf_counter_ns
 
 from mo_v4.base import (
@@ -19,8 +24,10 @@ from mo_v4.lsp.completion import (
     analyze_completion_cursor,
     compute_completions,
     compute_completions_fast_block,
+    extract_enclosing_block_slice,
     reparse_completion_block,
     resolve_completion_item,
+    scan_block_locals,
 )
 from mo_v4.lsp.protocol import (
     LSP_HIGHLIGHT_READ,
@@ -57,10 +64,14 @@ from mo_v4.lsp.server import (
     LspV4CliConfig,
     parse_lsp_v4_cli_args,
 )
-from mo_v4.lsp.syntax_features import compute_document_symbols
+from mo_v4.lsp.syntax_features import (
+    compute_document_symbols,
+    compute_hover_local,
+)
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
 from mo_v4.vfs import InMemoryFileSystem, VfsStore
+from perno.sys.thread import Thread
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 
@@ -3537,7 +3548,7 @@ def test_wave4_lsp_regressions_and_notebooks() raises:
     )
     assert_equal(len(srv.notebooks), 1)
     assert_equal(len(srv.cell_to_notebook), 2)
-    assert_equal(len(srv.virtual_to_notebook), 1)
+    assert_equal(len(srv.virtual_to_notebook), 2)
     assert_true(len(nb_open_out) >= 2)
     # Cross-cell hover from c1 onto add_nb defined in c0
     var nb_hov = srv.handle_message(
@@ -3574,6 +3585,1664 @@ def test_wave4_lsp_regressions_and_notebooks() raises:
     assert_equal(len(srv.virtual_to_notebook), 0)
     assert_equal(len(srv.docs), 0)
 
+    # Re-opening same notebook without didClose must clean up stale cell_to_notebook entries
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_reopen.ipynb","notebookType":"jupyter-notebook","version":1,'
+            '"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#old"}]},'
+            '"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#old","languageId":"mojo","version":1,"text":"var a = 1"}]}}'
+        )
+    )
+    assert_equal(len(srv.cell_to_notebook), 1)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_reopen.ipynb","notebookType":"jupyter-notebook","version":2,'
+            '"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#new"}]},'
+            '"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#new","languageId":"mojo","version":1,"text":"var b = 2"}]}}'
+        )
+    )
+    assert_equal(len(srv.cell_to_notebook), 1)
+    assert_false("vscode-notebook-cell:/tmp/w4_reopen.ipynb#old" in srv.cell_to_notebook)
+    assert_true("vscode-notebook-cell:/tmp/w4_reopen.ipynb#new" in srv.cell_to_notebook)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_reopen.ipynb"},'
+            '"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#new"}]}}'
+        )
+    )
+    assert_equal(len(srv.cell_to_notebook), 0)
+    assert_equal(len(srv.virtual_to_notebook), 0)
+
+
+def _lsp_l2_getpid() -> Int:
+    return Int(external_call["getpid", c_int]())
+
+
+def _extract_completion_item_ver(
+    resp_json: String, target_label: String
+) -> Optional[Int64]:
+    var parsed = JsonDoc.parse(resp_json)
+    if not parsed.ok:
+        return None
+    ref doc = parsed.doc
+    var res_opt = doc.obj_get_object(doc.root, "result")
+    if not res_opt:
+        return None
+    var items_opt = doc.obj_get_array(res_opt.value(), "items")
+    if not items_opt:
+        return None
+    var arr_id = items_opt.value()
+    for i in range(doc.arr_len(arr_id)):
+        var it = doc.arr_get(arr_id, i)
+        if doc.obj_get_string(it, "label").or_else(String("")) == target_label:
+            if case .some(d_id) = doc.obj_get_object(it, "data"):
+                return doc.obj_get_int(d_id, "ver")
+    return None
+
+
+def test_imported_member_dynamic_ver() raises:
+    var pid = _lsp_l2_getpid()
+    var dir = String(t"/tmp/mo_v4_test_lsp_impver_{pid}")
+    var pa = String(t"{dir}/mod_a.mojo")
+    var pb = String(t"{dir}/mod_b.mojo")
+    try:
+        try:
+            rmdir(dir)
+        except err:
+            _ = err
+        mkdir(dir)
+        var src_a = String(
+            "struct Widget:\n"
+            "    def ping(self) -> Int:\n"
+            "        return 1\n"
+        )
+        var src_b = String(
+            "from mod_a import Widget\n"
+            "def use_w(w: Widget) -> Int:\n"
+            "    return w.ping()\n"
+        )
+        with open(pa, "w") as fa:
+            fa.write(src_a)
+        with open(pb, "w") as fb:
+            fb.write(src_b)
+
+        var cfg = LspV4CliConfig()
+        cfg.disable_prebuilt_packages = True
+        cfg.include_roots.append(dir.copy())
+        var srv = LspServerV4(cfg^)
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://', dir, '"}}')
+        )
+        # Open mod_a at v7 and mod_b at v1
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://', pa, '","languageId":"mojo","version":7,"text":"struct Widget:\\n    def ping(self) -> Int:\\n        return 1\\n"}}}')
+        )
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://', pb, '","languageId":"mojo","version":1,"text":"from mod_a import Widget\\ndef use_w(w: Widget) -> Int:\\n    return w.ping()\\n"}}}')
+        )
+        var req_cmp = String('{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://', pb, '"},"position":{"line":2,"character":13}}}')
+        # MISS -> ver == 7
+        var r1 = srv.handle_message(req_cmp)
+        assert_equal(len(r1), 1)
+        var v1 = _extract_completion_item_ver(r1[0], String("ping"))
+        assert_true(Bool(v1) and v1.value() == Int64(7), String("expected MISS ver=7, got ", r1[0]))
+        # HIT -> ver == 7
+        var r2 = srv.handle_message(req_cmp)
+        assert_equal(len(r2), 1)
+        var v2 = _extract_completion_item_ver(r2[0], String("ping"))
+        assert_true(Bool(v2) and v2.value() == Int64(7), String("expected HIT ver=7, got ", r2[0]))
+
+        # Body-only edit to caller mod_b v9 -> target data.ver stays 7
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://', pb, '","version":9},"contentChanges":[{"text":"from mod_a import Widget\\ndef use_w(w: Widget) -> Int:\\n    var tmp = 1\\n    return w.ping()\\n"}]}}')
+        )
+        var r3 = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://', pb, '"},"position":{"line":3,"character":13}}}')
+        )
+        var v3 = _extract_completion_item_ver(r3[0], String("ping"))
+        assert_true(Bool(v3) and v3.value() == Int64(7), String("expected caller edit ver=7, got ", r3[0]))
+
+        # Bump imported target mod_a to v11 -> data.ver updates to 11 on MISS and HIT
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://', pa, '","version":11},"contentChanges":[{"text":"struct Widget:\\n    def ping(self) -> Int:\\n        return 2\\n"}]}}')
+        )
+        var r4 = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://', pb, '"},"position":{"line":3,"character":13}}}')
+        )
+        var v4 = _extract_completion_item_ver(r4[0], String("ping"))
+        assert_true(Bool(v4) and v4.value() == Int64(11), String("expected MISS ver=11, got ", r4[0]))
+        var r5 = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://', pb, '"},"position":{"line":3,"character":13}}}')
+        )
+        var v5 = _extract_completion_item_ver(r5[0], String("ping"))
+        assert_true(Bool(v5) and v5.value() == Int64(11), String("expected HIT ver=11, got ", r5[0]))
+
+        # didClose mod_a -> ver absent (None)
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file://', pa, '"}}}')
+        )
+        var r6 = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://', pb, '"},"position":{"line":3,"character":13}}}')
+        )
+        var v6 = _extract_completion_item_ver(r6[0], String("ping"))
+        assert_false(Bool(v6), String("expected ver absent after didClose mod_a, got ", r6[0]))
+    finally:
+        try:
+            remove(pa)
+        except err:
+            _ = err
+        try:
+            remove(pb)
+        except err:
+            _ = err
+        try:
+            rmdir(dir)
+        except err:
+            _ = err
+
+
+struct _MidCancelCtx(Deinitable, not Movable):
+    var srv_ptr: MutPointer[LspServerV4, MutUnsafeUntrackedOrigin]
+    var go_flag: Atomic[UInt64]
+    var cancelled_inflight: Atomic[UInt64]
+
+    def __init__(
+        out self,
+        srv_ptr: MutPointer[LspServerV4, MutUnsafeUntrackedOrigin],
+    ):
+        self.srv_ptr = srv_ptr
+        self.go_flag = Atomic[UInt64](UInt64(0))
+        self.cancelled_inflight = Atomic[UInt64](UInt64(0))
+
+
+def _mid_cancel_entry(
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
+    var ctx = arg.unsafe_bitcast[_MidCancelCtx]()
+    ctx[].go_flag.store[ordering=Ordering.release](UInt64(1))
+    var spins = 0
+    while spins < 20000000:
+        if ctx[].srv_ptr[].scheduler.requests.active_count() > 0:
+            var hit = ctx[].srv_ptr[].scheduler.submit_cancel(String("i:77"))
+            if hit:
+                ctx[].cancelled_inflight.store[ordering=Ordering.release](
+                    UInt64(1)
+                )
+            return None
+        spins += 1
+    return None
+
+
+def test_cancel_midflight_normal_return_emits_32800() raises:
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var big = String("")
+    for i in range(4000):
+        big.write(t"def fn_{i}(x: Int) -> Int:\\n    return x + {i}\\n")
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/mid_cancel.mojo","languageId":"mojo","version":1,"text":"', big, '"}}}')
+    )
+    var sp = MutPointer[LspServerV4, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(Pointer(to=srv))
+    )
+    var ctx = _MidCancelCtx(sp)
+    var cp = MutOpaquePointer[MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(Pointer(to=ctx))
+    )
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](sp.unsafe_bitcast[NoneType]())
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](cp)
+    var th = Thread.spawn_opt(_mid_cancel_entry, cp)
+    while ctx.go_flag.load[ordering=Ordering.acquire]() == UInt64(0):
+        pass
+    # textDocument/foldingRange does not abort early on cancel token; it returns normally
+    # so handle_message's post-dispatch cancel check MUST convert it to -32800.
+    var out = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":77,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":"file:///tmp/mid_cancel.mojo"}}}')
+    )
+    _ = th.join()
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](sp.unsafe_bitcast[NoneType]())
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](cp)
+    assert_equal(
+        ctx.cancelled_inflight.load[ordering=Ordering.acquire](),
+        UInt64(1),
+        "expected cancel to hit active in-flight request 77",
+    )
+    assert_equal(len(out), 1)
+    var parsed = JsonDoc.parse(out[0])
+    assert_true(parsed.ok, out[0])
+    var err_opt = parsed.doc.obj_get_object(parsed.doc.root, "error")
+    assert_true(Bool(err_opt), String("expected -32800 error, got ", out[0]))
+    assert_equal(
+        parsed.doc.obj_get_int(err_opt.value(), "code").value(), Int64(-32800)
+    )
+
+
+def test_wave4_r2_regressions() raises:
+    var ccache = CompletionCache()
+
+    # 1. Non-triple LF and CRLF backslash line-continuation strings (challenger_w4_1 #1)
+    var cont_lf = String(
+        "def f(param_x: Int) -> Int:\n"
+        "    var s = \"cont \\\n"
+        "loc\"\n"
+        "    return param_x\n"
+        "def g():\n"
+        "    var param_x = 9\n"
+    )
+    var cont_crlf = String(
+        "def f(param_x: Int) -> Int:\r\n"
+        "    var s = \"cont \\\r\n"
+        "loc\"\r\n"
+        "    return param_x\r\n"
+        "def g():\r\n"
+        "    var param_x = 9\r\n"
+    )
+    for variant in range(2):
+        var src = cont_lf if variant == 0 else cont_crlf
+        var li = FileLineIndex(src)
+        var tree = parse_source(src, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+        var cl = compute_completions(
+            String("/tmp/cont.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(3), UInt32(11)),
+            tree,
+            itree,
+            interner,
+            ccache,
+        )
+        assert_true(_has_label(cl.items, String("param_x")), "continuation string dropped param_x in completion")
+        var hls_hdr = compute_document_highlight(
+            src, li, LspPosition(UInt32(0), UInt32(8)), tree, itree, interner
+        )
+        assert_equal(len(hls_hdr), 2, "header highlight must reach past continuation string")
+        var hls_body = compute_document_highlight(
+            src, li, LspPosition(UInt32(3), UInt32(13)), tree, itree, interner
+        )
+        assert_equal(len(hls_body), 2, "body highlight must stay inside f and not leak to g")
+        var saw_l0 = False
+        var saw_l3 = False
+        for hi in range(len(hls_body)):
+            var ln = hls_body[hi].range.start.line
+            assert_true(ln == UInt32(0) or ln == UInt32(3), String("leaked highlight line ", ln))
+            if ln == UInt32(0):
+                saw_l0 = True
+            elif ln == UInt32(3):
+                saw_l3 = True
+        assert_true(saw_l0 and saw_l3)
+        var ren_files = List[WorkspaceFileDoc]()
+        ren_files.append(WorkspaceFileDoc(String("file:///tmp/cont.mojo"), String("/tmp/cont.mojo"), src, True))
+        var ren = compute_rename(
+            String("file:///tmp/cont.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(3), UInt32(13)),
+            String("px"),
+            ren_files,
+        )
+        assert_true(Bool(ren[0]), ren[1])
+        var wedit = ren[0].value().copy()
+        assert_equal(len(wedit.uris), 1)
+        assert_equal(wedit.uris[0], String("file:///tmp/cont.mojo"))
+        var re = wedit.edits[0].copy()
+        assert_equal(len(re), 2, "rename must include line 0 decl and line 3 use, not line 5")
+        assert_equal(re[0].range.start.line, UInt32(0))
+        assert_equal(re[1].range.start.line, UInt32(3))
+
+    # 2. Nested backtick-quoted function name (challenger_w4_1 #2)
+    var nbt_src = String(
+        "def outer():\n"
+        "    def `copy`():\n"
+        "        pass\n"
+        "    `copy`()\n"
+        "def other():\n"
+        "    var copy = 1\n"
+    )
+    var nbt_li = FileLineIndex(nbt_src)
+    var nbt_tree = parse_source(nbt_src, PARSE_FULL)
+    var nbt_int = StringInterner()
+    var nbt_it = extract_item_tree_from_tree(FileId(UInt32(0)), nbt_tree, nbt_int)
+    var nbt_cl = compute_completions(
+        String("/tmp/nbt.mojo"),
+        nbt_src,
+        nbt_li,
+        LspPosition(UInt32(3), UInt32(4)),
+        nbt_tree,
+        nbt_it,
+        nbt_int,
+        ccache,
+    )
+    var saw_bt_fn = False
+    for ci in range(len(nbt_cl.items)):
+        if nbt_cl.items[ci].label == "copy" and nbt_cl.items[ci].kind == LspCompletionKind.function:
+            saw_bt_fn = True
+    assert_true(saw_bt_fn, "nested backtick-quoted def `copy`() must appear in completion")
+    var nbt_hls = compute_document_highlight(
+        nbt_src, nbt_li, LspPosition(UInt32(1), UInt32(10)), nbt_tree, nbt_it, nbt_int
+    )
+    assert_equal(len(nbt_hls), 2, "nested def `copy`() highlight must isolate to lines 1 and 3")
+    assert_equal(nbt_hls[0].range.start.line, UInt32(1))
+    assert_equal(nbt_hls[1].range.start.line, UInt32(3))
+
+    # 3. B-IT5-1: backtick member decl / `x` = 1 WRITE vs READ
+    var bm_src = String(
+        "def f():\n"
+        "    var `x`: Int = 0\n"
+        "    `x` = 1\n"
+        "    var y = `x` + 2\n"
+    )
+    var bm_li = FileLineIndex(bm_src)
+    var bm_tree = parse_source(bm_src, PARSE_FULL)
+    var bm_int = StringInterner()
+    var bm_it = extract_item_tree_from_tree(FileId(UInt32(0)), bm_tree, bm_int)
+    var bm_hls = compute_document_highlight(
+        bm_src, bm_li, LspPosition(UInt32(2), UInt32(5)), bm_tree, bm_it, bm_int
+    )
+    assert_equal(len(bm_hls), 3)
+    assert_equal(bm_hls[0].kind, LSP_HIGHLIGHT_WRITE)
+    assert_equal(bm_hls[1].kind, LSP_HIGHLIGHT_WRITE)
+    assert_equal(bm_hls[2].kind, LSP_HIGHLIGHT_READ)
+
+    # 4. B-IT5-2: top-level nested def inner() + shadowing isolation
+    var sh_src = String(
+        "def outer() -> Int:\n"
+        "    var val = 10\n"
+        "    def inner(val: Int) -> Int:\n"
+        "        var inner_only = val + 1\n"
+        "        return inner_only\n"
+        "    var z = \n"
+        "    return inner(val)\n"
+    )
+    var sh_li = FileLineIndex(sh_src)
+    var sh_tree = parse_source(sh_src, PARSE_FULL)
+    var sh_int = StringInterner()
+    var sh_it = extract_item_tree_from_tree(FileId(UInt32(0)), sh_tree, sh_int)
+    var sh_cl = compute_completions(
+        String("/tmp/sh.mojo"),
+        sh_src,
+        sh_li,
+        LspPosition(UInt32(5), UInt32(12)),
+        sh_tree,
+        sh_it,
+        sh_int,
+        ccache,
+    )
+    assert_true(_has_label(sh_cl.items, String("inner")))
+    assert_false(_has_label(sh_cl.items, String("inner_only")))
+    var sh_files = List[WorkspaceFileDoc]()
+    sh_files.append(WorkspaceFileDoc(String("file:///tmp/sh.mojo"), String("/tmp/sh.mojo"), sh_src, True))
+    var outer_refs = compute_workspace_references(
+        String("file:///tmp/sh.mojo"),
+        sh_src,
+        sh_li,
+        LspPosition(UInt32(1), UInt32(9)),
+        sh_files,
+        True,
+    )
+    assert_equal(len(outer_refs), 2, "outer val refs must isolate to lines 1 and 6")
+    assert_equal(outer_refs[0].range.start.line, UInt32(1))
+    assert_equal(outer_refs[1].range.start.line, UInt32(6))
+
+    # 5. B-IT5-3: 0 / 1 / 2-newline EOF matrix
+    var eof_0 = String("var abc = 1\nvar z = abc")
+    var eof_1 = String("var abc = 1\nvar z = abc\n")
+    var eof_2 = String("var abc = 1\nvar z = abc\n\n")
+    var li0 = FileLineIndex(eof_0)
+    var t0 = parse_source(eof_0, PARSE_FULL)
+    var i0 = StringInterner()
+    var it0 = extract_item_tree_from_tree(FileId(UInt32(0)), t0, i0)
+    var hl0 = compute_document_highlight(eof_0, li0, LspPosition(UInt32(1), UInt32(11)), t0, it0, i0)
+    assert_equal(len(hl0), 2, "0-newline EOF step-back must find abc")
+    var li1 = FileLineIndex(eof_1)
+    var t1 = parse_source(eof_1, PARSE_FULL)
+    var i1 = StringInterner()
+    var it1 = extract_item_tree_from_tree(FileId(UInt32(0)), t1, i1)
+    assert_false(Bool(compute_hover_local(String("file:///tmp/e1.mojo"), t1, it1, i1, eof_1, li1, LspPosition(UInt32(2), UInt32(0)))))
+    assert_equal(len(compute_document_highlight(eof_1, li1, LspPosition(UInt32(2), UInt32(0)), t1, it1, i1)), 0)
+    var li2 = FileLineIndex(eof_2)
+    var t2 = parse_source(eof_2, PARSE_FULL)
+    var i2 = StringInterner()
+    var it2 = extract_item_tree_from_tree(FileId(UInt32(0)), t2, i2)
+    assert_false(Bool(compute_hover_local(String("file:///tmp/e2.mojo"), t2, it2, i2, eof_2, li2, LspPosition(UInt32(3), UInt32(0)))))
+    assert_equal(len(compute_document_highlight(eof_2, li2, LspPosition(UInt32(3), UInt32(0)), t2, it2, i2)), 0)
+
+    # 6. B-IT5-4: signatureHelp exclude_open_start=True (pick(1, |"hi")) and # loc| comment EOL
+    var sig_src = String(
+        "def pick(a: Int, b: String):\n"
+        "    pass\n"
+        "def caller():\n"
+        "    pick(1, \"hi\")\n"
+    )
+    var sig_li = FileLineIndex(sig_src)
+    var sig_tree = parse_source(sig_src, PARSE_FULL)
+    var sig_int = StringInterner()
+    var sig_it = extract_item_tree_from_tree(FileId(UInt32(0)), sig_tree, sig_int)
+    var sh_q = compute_signature_help(
+        sig_src, sig_li, LspPosition(UInt32(3), UInt32(12)), sig_tree, sig_it, sig_int
+    )
+    assert_true(Bool(sh_q), "signatureHelp must succeed right before opening quote")
+    assert_equal(sh_q.value().active_parameter, 1)
+
+    var cmt_src = String("def f():\n    var loc = 1\n    # loc\n")
+    var cmt_li = FileLineIndex(cmt_src)
+    var cmt_tree = parse_source(cmt_src, PARSE_FULL)
+    var cmt_int = StringInterner()
+    var cmt_it = extract_item_tree_from_tree(FileId(UInt32(0)), cmt_tree, cmt_int)
+    var cmt_cl = compute_completions(
+        String("/tmp/cmt.mojo"),
+        cmt_src,
+        cmt_li,
+        LspPosition(UInt32(2), UInt32(9)),
+        cmt_tree,
+        cmt_it,
+        cmt_int,
+        ccache,
+    )
+    assert_equal(len(cmt_cl.items), 0, "completion at # loc| comment EOL must be empty")
+
+    # 7. Numeric/prefix literals: explicit assertions for 1..10, 1..e, f"...", and b"..."
+    var np_src = String(
+        "var rng = 1..10\n"
+        "var s1 = b\"hello\"\n"
+        "var s2 = f\"world\"\n"
+        "var b = 1\n"
+        "var f = 2\n"
+        "var e = 3\n"
+        "var r2 = 1..e\n"
+    )
+    var np_li = FileLineIndex(np_src)
+    var np_tree = parse_source(np_src, PARSE_FULL)
+    var np_int = StringInterner()
+    var np_it = extract_item_tree_from_tree(FileId(UInt32(0)), np_tree, np_int)
+    var b_hls = compute_document_highlight(
+        np_src, np_li, LspPosition(UInt32(3), UInt32(4)), np_tree, np_it, np_int
+    )
+    assert_equal(len(b_hls), 1, "b prefix in b\"hello\" must not match var b")
+    var f_hls = compute_document_highlight(
+        np_src, np_li, LspPosition(UInt32(4), UInt32(4)), np_tree, np_it, np_int
+    )
+    assert_equal(len(f_hls), 1, "f prefix in f\"world\" must not match var f")
+    var e_hls = compute_document_highlight(
+        np_src, np_li, LspPosition(UInt32(5), UInt32(4)), np_tree, np_it, np_int
+    )
+    assert_equal(len(e_hls), 2, "1..e must stop before .. and highlight both var e and e")
+    assert_equal(e_hls[0].range.start.line, UInt32(5))
+    assert_equal(e_hls[1].range.start.line, UInt32(6))
+    var np_files = List[WorkspaceFileDoc]()
+    np_files.append(WorkspaceFileDoc(String("file:///tmp/np.mojo"), String("/tmp/np.mojo"), np_src, True))
+    var np_idx = build_mention_index_snapshot(np_files)
+    assert_equal(len(np_idx.candidate_uris(String("rng"))), 1)
+    assert_equal(len(np_idx.candidate_uris(String("e"))), 1)
+    assert_equal(len(np_idx.candidate_uris(String("hello"))), 0)
+    assert_equal(len(np_idx.candidate_uris(String("world"))), 0)
+
+
+def _nb_pub_has_diag_state(
+    msgs: List[String], target_uri: String, expect_empty: Bool
+) raises -> Bool:
+    for i in range(len(msgs)):
+        var parsed = JsonDoc.parse(msgs[i])
+        if not parsed.ok:
+            continue
+        ref doc = parsed.doc
+        if (
+            doc.obj_get_string(doc.root, "method").or_else(String(""))
+            != "textDocument/publishDiagnostics"
+        ):
+            continue
+        var p_opt = doc.obj_get_object(doc.root, "params")
+        if not p_opt:
+            continue
+        var uri = doc.obj_get_string(p_opt.value(), "uri").or_else(String(""))
+        if uri != target_uri:
+            continue
+        var d_opt = doc.obj_get_array(p_opt.value(), "diagnostics")
+        if not d_opt:
+            continue
+        var n_diags = doc.arr_len(d_opt.value())
+        if expect_empty and n_diags == 0:
+            return True
+        if not expect_empty and n_diags > 0:
+            return True
+    return False
+
+
+def test_wave4_r3_regressions() raises:
+    # 1. _promote_nested_fn_block must skip col-0 LF/CRLF continued strings and
+    #    col-0 triple-quoted strings (for plain & backtick nested fns and struct methods).
+    var sibling_src = String(
+        "def outer():\n"
+        "    def myfn():\n"
+        "        pass\n"
+        "    def `copy`():\n"
+        "        pass\n"
+    )
+    var sibling_uri = String("file:///tmp/w4r3_other.mojo")
+    var case_names = List[String]()
+    var case_srcs = List[String]()
+    var case_lines = List[UInt32]()
+    var case_cols = List[UInt32]()
+    var case_calls = List[UInt32]()
+    var case_placeholders = List[String]()
+
+    # (a) col-0 LF continued string + plain myfn / backtick `copy`
+    case_names.append(String("lf_cont_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(9))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("lf_cont_copy"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    def `copy`():\n"
+            "        pass\n"
+            "    `copy`()\n"
+            "def other():\n"
+            "    var copy = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(10))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("copy"))
+
+    # (b) col-0 CRLF continued string + plain myfn / backtick `copy`
+    case_names.append(String("crlf_cont_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\r\n"
+            "    var s = \"a\\\r\n"
+            "loc\"\r\n"
+            "    def myfn():\r\n"
+            "        pass\r\n"
+            "    myfn()\r\n"
+            "def other():\r\n"
+            "    var myfn = 1\r\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(9))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("crlf_cont_copy"))
+    case_srcs.append(
+        String(
+            "def outer():\r\n"
+            "    var s = \"a\\\r\n"
+            "loc\"\r\n"
+            "    def `copy`():\r\n"
+            "        pass\r\n"
+            "    `copy`()\r\n"
+            "def other():\r\n"
+            "    var copy = 1\r\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(10))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("copy"))
+
+    # (c) col-0 triple-quoted string + plain myfn / backtick `copy`
+    case_names.append(String("triple_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = \"\"\"a\n"
+            "loc\"\"\"\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(9))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("triple_copy"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = \"\"\"a\n"
+            "loc\"\"\"\n"
+            "    def `copy`():\n"
+            "        pass\n"
+            "    `copy`()\n"
+            "def other():\n"
+            "    var copy = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(10))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("copy"))
+
+    # (d) inside a struct method after a continued string
+    case_names.append(String("struct_cont_myfn"))
+    case_srcs.append(
+        String(
+            "struct S:\n"
+            "    def m(self):\n"
+            "        var s = \"a\\\n"
+            "loc\"\n"
+            "        def myfn():\n"
+            "            pass\n"
+            "        myfn()\n"
+            "    def other(self):\n"
+            "        var myfn = 1\n"
+        )
+    )
+    case_lines.append(UInt32(4))
+    case_cols.append(UInt32(13))
+    case_calls.append(UInt32(6))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("struct_cont_copy"))
+    case_srcs.append(
+        String(
+            "struct S:\n"
+            "    def m(self):\n"
+            "        var s = \"a\\\n"
+            "loc\"\n"
+            "        def `copy`():\n"
+            "            pass\n"
+            "        `copy`()\n"
+            "    def other(self):\n"
+            "        var copy = 1\n"
+        )
+    )
+    case_lines.append(UInt32(4))
+    case_cols.append(UInt32(14))
+    case_calls.append(UInt32(6))
+    case_placeholders.append(String("copy"))
+
+    for ci in range(len(case_names)):
+        var cname = case_names[ci]
+        var csrc = case_srcs[ci]
+        var decl_pos = LspPosition(case_lines[ci], case_cols[ci])
+        var call_ln = case_calls[ci]
+        var cur_uri = String("file:///tmp/w4r3_", cname, ".mojo")
+        var cur_path = String("/tmp/w4r3_", cname, ".mojo")
+        var li = FileLineIndex(csrc)
+        var tree = parse_source(csrc, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+
+        var pr = prepare_rename(csrc, li, decl_pos, tree, itree, interner)
+        assert_true(Bool(pr), String(cname, ": prepareRename must succeed"))
+        assert_equal(pr.value().placeholder, case_placeholders[ci], cname)
+
+        var hls = compute_document_highlight(
+            csrc, li, decl_pos, tree, itree, interner
+        )
+        assert_equal(
+            len(hls), 2, String(cname, ": highlight must isolate to decl+call")
+        )
+        assert_equal(hls[0].range.start.line, case_lines[ci], cname)
+        assert_equal(hls[1].range.start.line, call_ln, cname)
+
+        var files = List[WorkspaceFileDoc]()
+        files.append(WorkspaceFileDoc(cur_uri, cur_path, csrc, True))
+        files.append(
+            WorkspaceFileDoc(
+                sibling_uri, String("/tmp/w4r3_other.mojo"), sibling_src, True
+            )
+        )
+        var refs = compute_workspace_references(
+            cur_uri, csrc, li, decl_pos, files, True
+        )
+        assert_equal(len(refs), 2, String(cname, ": refs must stay isolated"))
+        assert_equal(refs[0].file_path, cur_uri, cname)
+        assert_equal(refs[1].file_path, cur_uri, cname)
+        assert_equal(refs[0].range.start.line, case_lines[ci], cname)
+        assert_equal(refs[1].range.start.line, call_ln, cname)
+
+        var ren = compute_rename(
+            cur_uri, csrc, li, decl_pos, String("zzz"), files
+        )
+        assert_true(Bool(ren[0]), String(cname, ": rename failed: ", ren[1]))
+        var wedit = ren[0].value().copy()
+        assert_equal(
+            len(wedit.uris), 1, String(cname, ": rename must not leak cross-file")
+        )
+        assert_equal(wedit.uris[0], cur_uri, cname)
+        assert_equal(
+            len(wedit.edits[0]),
+            2,
+            String(cname, ": rename must include decl+call only"),
+        )
+        assert_equal(wedit.edits[0][0].range.start.line, case_lines[ci], cname)
+        assert_equal(wedit.edits[0][1].range.start.line, call_ln, cname)
+
+    # 2. Notebook cell Mojo -> non-Mojo transition emits empty publishDiagnostics
+    #    while keeping cell URI in cell_to_notebook (both via didOpen and kind 2 -> 1).
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var flip_nb = String("file:///tmp/w4r3_flip.ipynb")
+    var f0 = String("vscode-notebook-cell:/tmp/w4r3_flip.ipynb#f0")
+    var f1 = String("vscode-notebook-cell:/tmp/w4r3_flip.ipynb#f1")
+    var f2 = String("vscode-notebook-cell:/tmp/w4r3_flip.ipynb#f2")
+    var flip_open = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"', flip_nb, '","notebookType":"jupyter-notebook","version":1,'
+            '"cells":['
+            '{"kind":2,"document":"', f0, '"},'
+            '{"kind":2,"document":"', f1, '"},'
+            '{"kind":2,"document":"', f2, '"}'
+            ']},'
+            '"cellTextDocuments":['
+            '{"uri":"', f0, '","languageId":"mojo","version":1,"text":"var x0: Int = \\"err0\\""},'
+            '{"uri":"', f1, '","languageId":"mojo","version":1,"text":"var x1: Int = \\"err1\\""},'
+            '{"uri":"', f2, '","languageId":"mojo","version":1,"text":"var ok2 = 1"}'
+            ']}}'
+        )
+    )
+    assert_true(_nb_pub_has_diag_state(flip_open, f0, False), "f0 initial error diag")
+    assert_true(_nb_pub_has_diag_state(flip_open, f1, False), "f1 initial error diag")
+
+    # (a) Mojo -> Python via cells.structure.array + didOpen
+    var flip_py_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+            '"notebookDocument":{"uri":"', flip_nb, '","version":2},'
+            '"change":{"cells":{"structure":{'
+            '"array":{"start":0,"deleteCount":1,"cells":[{"kind":2,"document":"', f0, '"}]},'
+            '"didOpen":[{"uri":"', f0, '","languageId":"python","version":2,"text":"x0 = 1"}]'
+            '}}}}}'
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_py_out, f0, True),
+        "flipping Mojo cell to Python must emit empty publishDiagnostics",
+    )
+    assert_true(f0 in srv.cell_to_notebook, "flipped Python cell stays in cell_to_notebook")
+    assert_true(_nb_pub_has_diag_state(flip_py_out, f1, False), "f1 keeps its error diag")
+
+    # (b) kind: 2 -> kind: 1 (markdown) without didOpen
+    var flip_md_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+            '"notebookDocument":{"uri":"', flip_nb, '","version":3},'
+            '"change":{"cells":{"structure":{'
+            '"array":{"start":1,"deleteCount":1,"cells":[{"kind":1,"document":"', f1, '"}]}'
+            '}}}}}'
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_md_out, f1, True),
+        "flipping Mojo cell kind 2 -> 1 must emit empty publishDiagnostics",
+    )
+    assert_true(f1 in srv.cell_to_notebook, "markdown cell stays in cell_to_notebook")
+
+    # Flipping kind: 1 -> kind: 2 restores text & diagnostics
+    var flip_back_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+            '"notebookDocument":{"uri":"', flip_nb, '","version":4},'
+            '"change":{"cells":{"structure":{'
+            '"array":{"start":1,"deleteCount":1,"cells":[{"kind":2,"document":"', f1, '"}]}'
+            '}}}}}'
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_back_out, f1, False),
+        "flipping cell back kind 1 -> 2 must restore diagnostics",
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"', flip_nb, '"},'
+            '"cellTextDocuments":[{"uri":"', f0, '"},{"uri":"', f1, '"},{"uri":"', f2, '"}]}}'
+        )
+    )
+
+    # 3. Unclosed notebook re-open [c0, c1] -> [c2] emits empty publishDiagnostics
+    #    for dropped c0 and c1.
+    var ro_nb = String("file:///tmp/w4r3_reopen.ipynb")
+    var rc0 = String("vscode-notebook-cell:/tmp/w4r3_reopen.ipynb#c0")
+    var rc1 = String("vscode-notebook-cell:/tmp/w4r3_reopen.ipynb#c1")
+    var rc2 = String("vscode-notebook-cell:/tmp/w4r3_reopen.ipynb#c2")
+    var ro_open1 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"', ro_nb, '","notebookType":"jupyter-notebook","version":1,'
+            '"cells":[{"kind":2,"document":"', rc0, '"},{"kind":2,"document":"', rc1, '"}]},'
+            '"cellTextDocuments":['
+            '{"uri":"', rc0, '","languageId":"mojo","version":1,"text":"var a: Int = \\"e0\\""},'
+            '{"uri":"', rc1, '","languageId":"mojo","version":1,"text":"var b: Int = \\"e1\\""}'
+            ']}}'
+        )
+    )
+    assert_true(_nb_pub_has_diag_state(ro_open1, rc0, False))
+    assert_true(_nb_pub_has_diag_state(ro_open1, rc1, False))
+    var ro_open2 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"', ro_nb, '","notebookType":"jupyter-notebook","version":2,'
+            '"cells":[{"kind":2,"document":"', rc2, '"}]},'
+            '"cellTextDocuments":['
+            '{"uri":"', rc2, '","languageId":"mojo","version":1,"text":"var ok = 2"}'
+            ']}}'
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(ro_open2, rc0, True),
+        "unclosed re-open must clear dropped cell c0 diagnostics",
+    )
+    assert_true(
+        _nb_pub_has_diag_state(ro_open2, rc1, True),
+        "unclosed re-open must clear dropped cell c1 diagnostics",
+    )
+    assert_false(rc0 in srv.cell_to_notebook)
+    assert_false(rc1 in srv.cell_to_notebook)
+    assert_true(rc2 in srv.cell_to_notebook)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"', ro_nb, '"},'
+            '"cellTextDocuments":[{"uri":"', rc2, '"}]}}'
+        )
+    )
+
+    # Overlapping unclosed re-open [oc0, oc1] -> [oc0] clears only dropped oc1
+    var ov_nb = String("file:///tmp/w4r3_ov.ipynb")
+    var oc0 = String("vscode-notebook-cell:/tmp/w4r3_ov.ipynb#oc0")
+    var oc1 = String("vscode-notebook-cell:/tmp/w4r3_ov.ipynb#oc1")
+    var ov_open1 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"', ov_nb, '","notebookType":"jupyter-notebook","version":1,'
+            '"cells":[{"kind":2,"document":"', oc0, '"},{"kind":2,"document":"', oc1, '"}]},'
+            '"cellTextDocuments":['
+            '{"uri":"', oc0, '","languageId":"mojo","version":1,"text":"var a: Int = \\"oe0\\""},'
+            '{"uri":"', oc1, '","languageId":"mojo","version":1,"text":"var b: Int = \\"oe1\\""}'
+            ']}}'
+        )
+    )
+    assert_true(_nb_pub_has_diag_state(ov_open1, oc0, False))
+    assert_true(_nb_pub_has_diag_state(ov_open1, oc1, False))
+    var ov_open2 = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+            '"notebookDocument":{"uri":"', ov_nb, '","notebookType":"jupyter-notebook","version":2,'
+            '"cells":[{"kind":2,"document":"', oc0, '"}]},'
+            '"cellTextDocuments":['
+            '{"uri":"', oc0, '","languageId":"mojo","version":2,"text":"var ok0 = 0"}'
+            ']}}'
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(ov_open2, oc1, True),
+        "overlapping unclosed re-open must clear dropped oc1 diagnostics",
+    )
+    assert_false(oc1 in srv.cell_to_notebook)
+    assert_true(oc0 in srv.cell_to_notebook)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"', ov_nb, '"},'
+            '"cellTextDocuments":[{"uri":"', oc0, '"}]}}'
+        )
+    )
+
+
+def test_wave4_r4_regressions() raises:
+    var sibling_src = String(
+        "def outer():\n"
+        "    def myfn():\n"
+        "        pass\n"
+        "    def `copy`():\n"
+        "        pass\n"
+        "    def mid():\n"
+        "        pass\n"
+        "    var myvar = 1\n"
+    )
+    var sibling_uri = String("file:///tmp/w4r4_other.mojo")
+    var case_names = List[String]()
+    var case_srcs = List[String]()
+    var case_dlines = List[UInt32]()
+    var case_dcols = List[UInt32]()
+    var case_clines = List[UInt32]()
+    var case_ccols = List[UInt32]()
+    var case_placeholders = List[String]()
+
+    # 1. Outer fn with col-0 multiline header closing line (`) -> None:`, `):`, `async def`, backtick)
+    case_names.append(String("ml_hdr_cont_myfn"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: Int,\n"
+            ") -> None:\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_no_ret_myfn"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: Int,\n"
+            "):\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(3))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_async_myfn"))
+    case_srcs.append(
+        String(
+            "async def outer(\n"
+            "    a: Int,\n"
+            ") -> None:\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(3))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_bt_copy"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: Int,\n"
+            ") -> None:\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    def `copy`():\n"
+            "        pass\n"
+            "    `copy`()\n"
+            "def other():\n"
+            "    var copy = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(10))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(6))
+    case_placeholders.append(String("copy"))
+
+    case_names.append(String("ml_hdr_cont_in_hdr_and_body"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: String = \"x\\\n"
+            "    y\",\n"
+            ") -> None:\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(6))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(8))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_col0_param_cont"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: String = \"x\\\n"
+            "y\",\n"
+            ") -> None:\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(6))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(8))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    # Control: outer header line starting with `def` and containing continued string must NOT be skipped
+    case_names.append(String("ml_hdr_col0_str_default_ctrl"))
+    case_srcs.append(
+        String(
+            "def outer(a: String = \"x\\\n"
+            "y\"):\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(2))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(4))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    # 2. Col-0 continued / triple-quoted strings between nested-fn decl and call (1-level & 2-level)
+    case_names.append(String("cont_between_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    var s = \"a\\\n"
+            "loc\"\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("trip_between_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    var s = \"\"\"a\n"
+            "loc\"\"\"\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("mid_2level_cont_between"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def mid():\n"
+            "        var s = \"a\\\n"
+            "loc\"\n"
+            "        def inner():\n"
+            "            pass\n"
+            "        inner()\n"
+            "    mid()\n"
+            "def other():\n"
+            "    var mid = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("mid"))
+
+    case_names.append(String("mid_2level_trip_between"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def mid():\n"
+            "        var s = \"\"\"a\n"
+            "loc\"\"\"\n"
+            "        def inner():\n"
+            "            pass\n"
+            "        inner()\n"
+            "    mid()\n"
+            "def other():\n"
+            "    var mid = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("mid"))
+
+    # 3. Unindented col-0 opening quote inside parens
+    case_names.append(String("paren_col0_cont"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = (\n"
+            "\"a\\\n"
+            "loc\"\n"
+            "    )\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("paren_col0_trip"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = (\n"
+            "\"\"\"a\n"
+            "loc\"\"\"\n"
+            "    )\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    # 4. Col-0 continued string between `var` decl and use (`p_var_between`)
+    case_names.append(String("var_between_cont"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var myvar = 1\n"
+            "    var t = \"b\\\n"
+            "loc2\"\n"
+            "    var y = myvar\n"
+            "def other():\n"
+            "    var myvar = 2\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(4))
+    case_ccols.append(UInt32(13))
+    case_placeholders.append(String("myvar"))
+
+    for ci in range(len(case_names)):
+        var cname = case_names[ci]
+        var csrc = case_srcs[ci]
+        var cur_uri = String("file:///tmp/w4r4_", cname, ".mojo")
+        var cur_path = String("/tmp/w4r4_", cname, ".mojo")
+        var li = FileLineIndex(csrc)
+        var tree = parse_source(csrc, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+        var files = List[WorkspaceFileDoc]()
+        files.append(WorkspaceFileDoc(cur_uri, cur_path, csrc, True))
+        files.append(
+            WorkspaceFileDoc(
+                sibling_uri, String("/tmp/w4r4_other.mojo"), sibling_src, True
+            )
+        )
+
+        for side in range(2):
+            var pos = LspPosition(
+                case_dlines[ci] if side == 0 else case_clines[ci],
+                case_dcols[ci] if side == 0 else case_ccols[ci],
+            )
+            var label = String(cname, " (decl)" if side == 0 else " (call)")
+            var pr = prepare_rename(csrc, li, pos, tree, itree, interner)
+            assert_true(Bool(pr), String(label, ": prepareRename must succeed"))
+            assert_equal(pr.value().placeholder, case_placeholders[ci], label)
+
+            var hls = compute_document_highlight(
+                csrc, li, pos, tree, itree, interner
+            )
+            assert_equal(len(hls), 2, String(label, ": highlight must isolate"))
+            assert_equal(hls[0].range.start.line, case_dlines[ci], label)
+            assert_equal(hls[1].range.start.line, case_clines[ci], label)
+
+            var refs = compute_workspace_references(
+                cur_uri, csrc, li, pos, files, True
+            )
+            assert_equal(len(refs), 2, String(label, ": refs must isolate"))
+            assert_equal(refs[0].file_path, cur_uri, label)
+            assert_equal(refs[1].file_path, cur_uri, label)
+            assert_equal(refs[0].range.start.line, case_dlines[ci], label)
+            assert_equal(refs[1].range.start.line, case_clines[ci], label)
+
+            var ren = compute_rename(
+                cur_uri, csrc, li, pos, String("zzz"), files
+            )
+            assert_true(Bool(ren[0]), String(label, ": rename failed: ", ren[1]))
+            var wedit = ren[0].value().copy()
+            assert_equal(
+                len(wedit.uris), 1, String(label, ": rename must not leak")
+            )
+            assert_equal(wedit.uris[0], cur_uri, label)
+            assert_equal(
+                len(wedit.edits[0]),
+                2,
+                String(label, ": rename must include decl+call only"),
+            )
+            assert_equal(wedit.edits[0][0].range.start.line, case_dlines[ci], label)
+            assert_equal(wedit.edits[0][1].range.start.line, case_clines[ci], label)
+
+
+def test_wave4_r5_regressions() raises:
+    # Wave 4 R5: `scan_block_locals` nested-fn body skip must advance
+    # multiline/continued string state before checking indent so col-0 and
+    # same-indent strings inside a nested `def` cannot leak nested bindings or
+    # member types into the enclosing function/method scope.
+    var names = List[String]()
+    var srcs = List[String]()
+    var cursor_needles = List[String]()
+    var forbidden_labels = List[List[String]]()
+    var required_labels = List[List[String]]()
+    var dot_leak_cases = List[Bool]()
+
+    # 1. Col-0 triple-quoted string inside parens
+    names.append(String("col0_paren_trip"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "\"\"\"a\n"
+            "b\"\"\"\n"
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 2. Col-0 backslash-continued string inside parens
+    names.append(String("col0_paren_cont"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "\"a\\\n"
+            "b\"\n"
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 3. Same-indent col-4 triple-quoted string inside parens
+    names.append(String("col4_same_indent_trip"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "    \"\"\"a\n"
+            "    b\"\"\"\n"
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 4. Same-indent col-4 backslash-continued string inside parens
+    names.append(String("col4_same_indent_cont"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "    \"a\\\n"
+            "    b\"\n"
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 5. Raw triple-quoted string with backslash and CRLF line endings
+    names.append(String("col0_raw_trip_crlf"))
+    srcs.append(
+        String(
+            "def outer():\r\n"
+            "    def helper():\r\n"
+            "        var s = (\r\n"
+            "r\"\"\"a\\\r\n"
+            "b\"\"\"\r\n"
+            "        )\r\n"
+            "        def leaked_fn():\r\n"
+            "            pass\r\n"
+            "        _ = s\r\n"
+            "        leaked_fn()\r\n"
+            "    helper()\r\n"
+            "    var outer_after = 1\r\n"
+            "    _ = lea\r\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 6. Single-quoted raw continued string with CRLF line endings
+    names.append(String("col0_raw_single_cont_crlf"))
+    srcs.append(
+        String(
+            "def outer():\r\n"
+            "    def helper():\r\n"
+            "        var s = (\r\n"
+            "r'a\\\r\n"
+            "b'\r\n"
+            "        )\r\n"
+            "        def leaked_fn():\r\n"
+            "            pass\r\n"
+            "        _ = s\r\n"
+            "        leaked_fn()\r\n"
+            "    helper()\r\n"
+            "    var outer_after = 1\r\n"
+            "    _ = lea\r\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 7. Closed string followed by open continued string on same line
+    names.append(String("col0_closed_plus_open_cont"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "\"a\" \"b\\\n"
+            "c\"\n"
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 8. Backtick-quoted nested function `def `copy`():`
+    names.append(String("col0_trip_backtick_copy"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "\"\"\"a\n"
+            "b\"\"\"\n"
+            "        )\n"
+            "        def `copy`():\n"
+            "            pass\n"
+            "        _ = s\n"
+            "        `copy`()\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = cop\n"
+        )
+    )
+    cursor_needles.append(String("_ = cop"))
+    forbidden_labels.append([String("copy")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 9. Struct method with nested fn containing col-0 triple-quoted string
+    names.append(String("struct_method_col0_trip"))
+    srcs.append(
+        String(
+            "struct Outer:\n"
+            "    def method(self):\n"
+            "        def helper():\n"
+            "            var s = (\n"
+            "\"\"\"a\n"
+            "b\"\"\"\n"
+            "            )\n"
+            "            def leaked_fn():\n"
+            "                pass\n"
+            "            var leaked_xyz = 1\n"
+            "            _ = s\n"
+            "            leaked_fn()\n"
+            "            _ = leaked_xyz\n"
+            "        helper()\n"
+            "        var outer_after = 1\n"
+            "        _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 10. Member-access leak (`leaked_box.` must not expose `secret_field`)
+    names.append(String("col0_trip_member_leak"))
+    srcs.append(
+        String(
+            "struct SecretBox:\n"
+            "    var secret_field: Int\n"
+            "    def __init__(out self):\n"
+            "        self.secret_field = 1\n"
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            "\"\"\"a\n"
+            "b\"\"\"\n"
+            "        )\n"
+            "        var leaked_box = SecretBox()\n"
+            "        _ = s\n"
+            "        _ = leaked_box\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    leaked_box.\n"
+        )
+    )
+    cursor_needles.append(String("leaked_box."))
+    forbidden_labels.append([String("leaked_box")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(True)
+
+    # 11. Control: outer-scope `var outer_s = """...` immediately after nested fn must NOT be swallowed
+    names.append(String("outer_var_opens_ml_after_nested"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        leaked_fn()\n"
+            "    var outer_s = \"\"\"hello\n"
+            "world\"\"\"\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append(
+        [String("helper"), String("outer_s"), String("outer_after")]
+    )
+    dot_leak_cases.append(False)
+
+    var bimg = _load_cached_base_image()
+    for ci in range(len(names)):
+        var cname = names[ci]
+        var csrc = srcs[ci]
+        var needle = cursor_needles[ci]
+        var n_pos = csrc.rfind(needle)
+        assert_true(Bool(n_pos), String(cname, ": needle not found"))
+        var cursor = n_pos.value() + needle.byte_length()
+        var binfo = extract_enclosing_block_slice(csrc, cursor)
+        var locals = scan_block_locals(csrc, binfo[0], cursor, binfo[3])
+        for fi in range(len(forbidden_labels[ci])):
+            var bad = forbidden_labels[ci][fi]
+            var found_bad = False
+            for li_idx in range(len(locals)):
+                if locals[li_idx].name == bad:
+                    found_bad = True
+                    break
+            assert_false(
+                found_bad,
+                String(cname, ": leaked local binding '", bad, "'"),
+            )
+        for ri in range(len(required_labels[ci])):
+            var req = required_labels[ci][ri]
+            var found_req = False
+            for li_idx in range(len(locals)):
+                if locals[li_idx].name == req:
+                    found_req = True
+                    break
+            assert_true(
+                found_req,
+                String(cname, ": missing expected outer binding '", req, "'"),
+            )
+
+        var li = FileLineIndex(csrc)
+        var pos = li.utf16_pos(csrc, UInt32(cursor))
+        var tree = parse_source(csrc, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(
+            FileId(UInt32(0)), tree, interner
+        )
+        var cache = CompletionCache()
+        var hooks = CompletionHooks()
+        var clist = compute_completions(
+            String("/tmp/w4r5_", cname, ".mojo"),
+            csrc,
+            li,
+            pos,
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            hooks=hooks,
+        )
+        ref items = clist.items
+        if dot_leak_cases[ci]:
+            assert_false(
+                _has_label(items, String("secret_field")),
+                String(cname, ": leaked member 'secret_field'"),
+            )
+        else:
+            for fi in range(len(forbidden_labels[ci])):
+                var bad = forbidden_labels[ci][fi]
+                assert_false(
+                    _has_label(items, bad),
+                    String(cname, ": leaked completion item '", bad, "'"),
+                )
+
 
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
@@ -3601,4 +5270,10 @@ def main() raises:
     r.run("ws3_b1_member_rename_and_uri_edge_cases", test_ws3_b1_member_rename_and_uri_edge_cases)
     r.run("ws3_b1_lexer_dot_regressions", test_ws3_b1_lexer_dot_regressions)
     r.run("wave4_lsp_regressions_and_notebooks", test_wave4_lsp_regressions_and_notebooks)
+    r.run("imported_member_dynamic_ver", test_imported_member_dynamic_ver)
+    r.run("cancel_midflight_normal_return_emits_32800", test_cancel_midflight_normal_return_emits_32800)
+    r.run("wave4_r2_regressions", test_wave4_r2_regressions)
+    r.run("wave4_r3_regressions", test_wave4_r3_regressions)
+    r.run("wave4_r4_regressions", test_wave4_r4_regressions)
+    r.run("wave4_r5_regressions", test_wave4_r5_regressions)
     r.finish()

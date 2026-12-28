@@ -780,6 +780,14 @@ def _extract_decl_name_after_kw(
         bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))
     ):
         p += 1
+    if p < line_end and bs[p] == UInt8(ord("`")):
+        var ns = p + 1
+        var q = ns
+        while q < line_end and _is_ident_char(bs[q]):
+            q += 1
+        if q > ns and q < line_end and bs[q] == UInt8(ord("`")):
+            return String(src[byte=ns:q])
+        return String("")
     var ns = p
     while p < line_end and _is_ident_char(bs[p]):
         p += 1
@@ -1033,15 +1041,50 @@ def _advance_line_triple_state(
     le: Int,
     mut triple_q: UInt8,
     mut triple_raw: Bool,
+    mut is_single_cont: Bool,
 ):
-    """Advance triple-quoted string state across line slice `bs[ls:le]`."""
+    """Advance triple-quoted and backslash-continued string state across `bs[ls:le]`."""
+    var content_le = le
+    if content_le > ls and bs[content_le - 1] == UInt8(ord("\r")):
+        content_le -= 1
     var i = ls
-    while i < le:
+    while i < content_le:
         var b = bs[i]
         if triple_q != 0:
+            if is_single_cont:
+                var closed = False
+                while i < content_le:
+                    var c = bs[i]
+                    if c == UInt8(ord("\\")):
+                        if i + 1 == content_le:
+                            return
+                        if triple_raw:
+                            if (
+                                bs[i + 1] == triple_q
+                                or bs[i + 1] == UInt8(ord("\\"))
+                            ):
+                                i += 2
+                            else:
+                                i += 1
+                        else:
+                            i += 2
+                        continue
+                    if c == triple_q:
+                        triple_q = UInt8(0)
+                        triple_raw = False
+                        is_single_cont = False
+                        i += 1
+                        closed = True
+                        break
+                    i += 1
+                if not closed:
+                    triple_q = UInt8(0)
+                    triple_raw = False
+                    is_single_cont = False
+                continue
             if b == UInt8(ord("\\")):
                 if triple_raw:
-                    if i + 1 < le and (
+                    if i + 1 < content_le and (
                         bs[i + 1] == triple_q
                         or bs[i + 1] == UInt8(ord("\\"))
                     ):
@@ -1049,11 +1092,12 @@ def _advance_line_triple_state(
                     else:
                         i += 1
                 else:
-                    i += 2 if i + 1 < le else 1
+                    i += 2 if i + 1 < content_le else 1
                 continue
-            if _cm_is_triple_at(bs, i, le, triple_q):
+            if _cm_is_triple_at(bs, i, content_le, triple_q):
                 triple_q = UInt8(0)
                 triple_raw = False
+                is_single_cont = False
                 i += 3
                 continue
             i += 1
@@ -1062,12 +1106,12 @@ def _advance_line_triple_state(
             break
         if b == UInt8(ord("`")):
             i += 1
-            while i < le and bs[i] != UInt8(ord("`")):
+            while i < content_le and bs[i] != UInt8(ord("`")):
                 i += 1
-            if i < le:
+            if i < content_le:
                 i += 1
             continue
-        var mp = _cm_match_str_prefix(bs, i, le)
+        var mp = _cm_match_str_prefix(bs, i, content_le)
         if mp[0]:
             var pref_len = mp[1]
             var is_raw = mp[2]
@@ -1077,12 +1121,18 @@ def _advance_line_triple_state(
             if is_triple:
                 triple_q = q
                 triple_raw = is_raw
+                is_single_cont = False
             else:
-                while i < le:
+                while i < content_le:
                     var c = bs[i]
                     if c == UInt8(ord("\\")):
+                        if i + 1 == content_le:
+                            triple_q = q
+                            triple_raw = is_raw
+                            is_single_cont = True
+                            return
                         if is_raw:
-                            if i + 1 < le and (
+                            if (
                                 bs[i + 1] == q
                                 or bs[i + 1] == UInt8(ord("\\"))
                             ):
@@ -1090,7 +1140,7 @@ def _advance_line_triple_state(
                             else:
                                 i += 1
                         else:
-                            i += 2 if i + 1 < le else 1
+                            i += 2
                         continue
                     if c == q:
                         i += 1
@@ -1098,12 +1148,16 @@ def _advance_line_triple_state(
                     i += 1
             continue
         i += 1
+    if triple_q != 0 and is_single_cont:
+        triple_q = UInt8(0)
+        triple_raw = False
+        is_single_cont = False
 
 
 def _collect_multiline_string_spans(
     bs: Span[UInt8, _], limit: Int
 ) -> List[Tuple[Int, Int]]:
-    """Collect `[open_start, close_end)` byte spans of triple-quoted strings in `bs[0:limit]`."""
+    """Collect `[open_start, close_end)` byte spans of multiline/continued strings in `bs[0:limit]`."""
     var out = List[Tuple[Int, Int]]()
     var end = min(limit, len(bs))
     var i = 0
@@ -1191,7 +1245,7 @@ def _collect_multiline_string_spans(
                     if c == UInt8(ord("\n")):
                         break
                     i += 1
-            if is_triple and saw_nl:
+            if saw_nl:
                 out.append((open_start, i))
             continue
         i += 1
@@ -1213,6 +1267,38 @@ def _is_line_in_multiline_spans(
             hi = mid
         else:
             return True
+    return False
+
+
+def _is_line_in_or_starts_multiline_string(
+    bs: Span[UInt8, _],
+    ls: Int,
+    le: Int,
+    spans: List[Tuple[Int, Int]],
+) -> Bool:
+    """Return True if `ls` is inside a multiline string or opens one as its first token."""
+    if _is_line_in_multiline_spans(spans, ls):
+        return True
+    var lp = ls
+    while lp < le and (
+        bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
+    ):
+        lp += 1
+    if lp >= le:
+        return False
+    if not _cm_match_str_prefix(bs, lp, le)[0]:
+        return False
+    var lo = 0
+    var hi = len(spans)
+    while lo < hi:
+        var mid = (lo + hi) >> 1
+        var sp = spans[mid]
+        if sp[1] <= lp:
+            lo = mid + 1
+        elif sp[0] >= le:
+            hi = mid
+        else:
+            return sp[0] >= lp and sp[0] < le
     return False
 
 
@@ -1262,11 +1348,26 @@ def _find_fn_header_colon_line_end(
                                 or bs[i + 1] == UInt8(ord("\r"))
                             )
                         ):
-                            i += 2
+                            if (
+                                bs[i + 1] == UInt8(ord("\r"))
+                                and i + 2 < n
+                                and bs[i + 2] == UInt8(ord("\n"))
+                            ):
+                                i += 3
+                            else:
+                                i += 2
                         else:
                             i += 1
                     else:
-                        i += 2 if i + 1 < n else 1
+                        if (
+                            i + 1 < n
+                            and bs[i + 1] == UInt8(ord("\r"))
+                            and i + 2 < n
+                            and bs[i + 2] == UInt8(ord("\n"))
+                        ):
+                            i += 3
+                        else:
+                            i += 2 if i + 1 < n else 1
                     continue
                 if is_triple:
                     if _cm_is_triple_at(bs, i, n, q):
@@ -1348,7 +1449,12 @@ def _line_has_unmatched_close_before_colon(
 
 
 def _match_multiline_fn_header_closing_line(
-    src: String, bs: Span[UInt8, _], ls: Int, le: Int, n: Int
+    src: String,
+    bs: Span[UInt8, _],
+    ls: Int,
+    le: Int,
+    n: Int,
+    ml_spans: List[Tuple[Int, Int]],
 ) -> Tuple[Int, String]:
     """Match a line closing a multi-line `def`/`fn` header to its opening header line.
 
@@ -1368,6 +1474,8 @@ def _match_multiline_fn_header_closing_line(
         var ole = up_end - 1
         up_end = ols
         steps += 1
+        if _is_line_in_or_starts_multiline_string(bs, ols, ole, ml_spans):
+            continue
         if _is_blank_or_comment_line(bs, ols, ole):
             continue
         var ohdr = _classify_header_line(src, bs, ols, ole)
@@ -1447,7 +1555,7 @@ def extract_enclosing_block_slice(
         else:
             # Handle closing line `) -> T:` or `last_param: T) -> T:` of a multi-line `def`.
             var cur_ml = _match_multiline_fn_header_closing_line(
-                src, bs, cur_ls, cur_le, n
+                src, bs, cur_ls, cur_le, n, ml_spans
             )
             if cur_ml[0] >= 0:
                 var ole = cur_ml[0]
@@ -1478,7 +1586,7 @@ def extract_enclosing_block_slice(
             ls -= 1
         var le = scan_end - 1
         scan_end = ls
-        if _is_line_in_multiline_spans(ml_spans, ls):
+        if _is_line_in_or_starts_multiline_string(bs, ls, le, ml_spans):
             continue
         if _is_blank_or_comment_line(bs, ls, le):
             continue
@@ -1508,7 +1616,7 @@ def extract_enclosing_block_slice(
             break
         else:
             var ml_hdr = _match_multiline_fn_header_closing_line(
-                src, bs, ls, le, n
+                src, bs, ls, le, n, ml_spans
             )
             if ml_hdr[0] >= 0:
                 if not found_fn:
@@ -1545,12 +1653,15 @@ def extract_enclosing_block_slice(
             body_scan_le = colon_le
     var triple_q: UInt8 = 0
     var triple_raw = False
+    var is_single_cont = False
     var state_pos = block_start
     while state_pos < body_scan_le and state_pos < n:
         var state_nl = state_pos
         while state_nl < n and bs[state_nl] != UInt8(ord("\n")):
             state_nl += 1
-        _advance_line_triple_state(bs, state_pos, state_nl, triple_q, triple_raw)
+        _advance_line_triple_state(
+            bs, state_pos, state_nl, triple_q, triple_raw, is_single_cont
+        )
         if state_nl >= body_scan_le:
             break
         state_pos = state_nl + 1
@@ -1563,12 +1674,27 @@ def extract_enclosing_block_slice(
         while nl < n and bs[nl] != UInt8(ord("\n")):
             nl += 1
         var started_in_triple = triple_q != 0
-        if not started_in_triple and not _is_blank_or_comment_line(bs, pos, nl):
+        _advance_line_triple_state(
+            bs, pos, nl, triple_q, triple_raw, is_single_cont
+        )
+        var starts_ml_str = False
+        if not started_in_triple and triple_q != 0:
+            var lp = pos
+            while lp < nl and (
+                bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
+            ):
+                lp += 1
+            if lp < nl and _cm_match_str_prefix(bs, lp, nl)[0]:
+                starts_ml_str = True
+        if (
+            not started_in_triple
+            and not starts_ml_str
+            and not _is_blank_or_comment_line(bs, pos, nl)
+        ):
             var ind = _line_indent_cols(bs, pos, nl)
             if ind <= header_indent and pos > body_scan_le:
                 block_end = pos
                 break
-        _advance_line_triple_state(bs, pos, nl, triple_q, triple_raw)
         pos = nl + 1
 
     return (block_start, block_end, fn_name^, type_name^)
@@ -1956,13 +2082,16 @@ def scan_block_locals(
     var block_indent = 0
     var triple_q: UInt8 = 0
     var triple_raw = False
+    var is_single_cont = False
 
     while pos < end:
         var nl = pos
         while nl < end and bs[nl] != UInt8(ord("\n")):
             nl += 1
         if triple_q != 0:
-            _advance_line_triple_state(bs, pos, nl, triple_q, triple_raw)
+            _advance_line_triple_state(
+                bs, pos, nl, triple_q, triple_raw, is_single_cont
+            )
             pos = nl + 1
             continue
         var line = String(src[byte=pos:nl])
@@ -2000,17 +2129,35 @@ def scan_block_locals(
                     pos = n_colon_le + 1
                     var n_tq: UInt8 = 0
                     var n_tr = False
+                    var n_sc = False
                     while pos < end:
                         var nnl = pos
                         while nnl < end and bs[nnl] != UInt8(ord("\n")):
                             nnl += 1
-                        var n_in_ml = n_tq != 0
-                        if not n_in_ml and not _is_blank_or_comment_line(
-                            bs, pos, nnl
+                        var started_in_ml = n_tq != 0
+                        _advance_line_triple_state(
+                            bs, pos, nnl, n_tq, n_tr, n_sc
+                        )
+                        var starts_ml_str = False
+                        if not started_in_ml and n_tq != 0:
+                            var lp = pos
+                            while lp < nnl and (
+                                bs[lp] == UInt8(ord(" "))
+                                or bs[lp] == UInt8(ord("\t"))
+                            ):
+                                lp += 1
+                            if (
+                                lp < nnl
+                                and _cm_match_str_prefix(bs, lp, nnl)[0]
+                            ):
+                                starts_ml_str = True
+                        if (
+                            not started_in_ml
+                            and not starts_ml_str
+                            and not _is_blank_or_comment_line(bs, pos, nnl)
                         ):
                             if _line_indent_cols(bs, pos, nnl) <= line_ind:
                                 break
-                        _advance_line_triple_state(bs, pos, nnl, n_tq, n_tr)
                         pos = nnl + 1
                     continue
                 var hdr_end = nl
@@ -2193,7 +2340,9 @@ def scan_block_locals(
                                 UInt32(pos),
                             )
                         )
-        _advance_line_triple_state(bs, pos, nl, triple_q, triple_raw)
+        _advance_line_triple_state(
+            bs, pos, nl, triple_q, triple_raw, is_single_cont
+        )
         pos = nl + 1
     return out^
 

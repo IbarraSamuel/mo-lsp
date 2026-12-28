@@ -1969,6 +1969,8 @@ struct _FileDiagSession(Deinitable, not Movable):
     var _retained_slot_match_diags: List[List[LspDiagnostic]]
     var _retained_other_diags: List[LspDiagnostic]
     var _retained_has_cross_file_diags: Bool
+    var _retained_sem_snapshot: LspSemanticSnapshot
+    var _retained_sem_snapshot_gen: UInt64
 
     def __init__(
         out self,
@@ -2023,6 +2025,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         self._retained_slot_match_diags = List[List[LspDiagnostic]]()
         self._retained_other_diags = List[LspDiagnostic]()
         self._retained_has_cross_file_diags = False
+        self._retained_sem_snapshot = LspSemanticSnapshot()
+        self._retained_sem_snapshot_gen = UInt64(0)
 
     def _clear_sema_tables(mut self):
         if case .some(tp) = self._tables_ptr:
@@ -2050,6 +2054,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         self._retained_slot_match_diags.clear()
         self._retained_other_diags.clear()
         self._retained_has_cross_file_diags = False
+        self._retained_sem_snapshot = LspSemanticSnapshot()
+        self._retained_sem_snapshot_gen = UInt64(0)
 
     def __deinit__(deinit self):
         if case .some(rtp) = self._retained_tables_ptr:
@@ -2364,30 +2370,32 @@ struct _FileDiagSession(Deinitable, not Movable):
                     self.file_path, text, List[LspDiagnostic]()
                 ),
             )
-        if not self._tables_ptr:
-            if self.imports_warm or self.edit_count > 0:
-                self._reset_engine()
-            self._clear_engine_diags()
-            if self.working_dir.byte_length() > 0:
-                self.engine_ptr[].resolver.set_working_dir(self.working_dir)
-            var new_tp = _alloc_prepared_sema_tables(
-                self.engine_ptr,
-                self.efid,
-                self.file_path,
-                text,
-                tree,
-                line_index,
-                cancel,
+        if self.imports_warm or self.edit_count > 0:
+            self._reset_engine()
+        else:
+            self._clear_retained_clean()
+            self._clear_sema_tables()
+        self._clear_engine_diags()
+        if self.working_dir.byte_length() > 0:
+            self.engine_ptr[].resolver.set_working_dir(self.working_dir)
+        var new_tp = _alloc_prepared_sema_tables(
+            self.engine_ptr,
+            self.efid,
+            self.file_path,
+            text,
+            tree,
+            line_index,
+            cancel,
+        )
+        self._tables_ptr = Optional(new_tp)
+        if cancel.is_cancelled():
+            self._clear_sema_tables()
+            return (
+                False,
+                build_diagnostics_result(
+                    self.file_path, text, List[LspDiagnostic]()
+                ),
             )
-            self._tables_ptr = Optional(new_tp)
-            if cancel.is_cancelled():
-                self._clear_sema_tables()
-                return (
-                    False,
-                    build_diagnostics_result(
-                        self.file_path, text, List[LspDiagnostic]()
-                    ),
-                )
         var tp = self._tables_ptr.value()
         self._clear_engine_diags()
         if self.working_dir.byte_length() > 0:
@@ -2521,6 +2529,8 @@ struct _FileDiagSession(Deinitable, not Movable):
                 )
                 self.last_other_diags = self._retained_other_diags.copy()
                 self.has_cross_file_diags = self._retained_has_cross_file_diags
+                self.last_sem_snapshot = self._retained_sem_snapshot.copy()
+                self.sem_snapshot_gen = self._retained_sem_snapshot_gen
                 self.imports_warm = True
                 self._has_retained_clean = False
                 self._retained_slot_offsets.clear()
@@ -2530,6 +2540,9 @@ struct _FileDiagSession(Deinitable, not Movable):
                 self._retained_slot_diags.clear()
                 self._retained_slot_match_diags.clear()
                 self._retained_other_diags.clear()
+                self._retained_has_cross_file_diags = False
+                self._retained_sem_snapshot = LspSemanticSnapshot()
+                self._retained_sem_snapshot_gen = UInt64(0)
                 new_snap = ret_snap_try^
                 restored_from_retained = True
 
@@ -2895,6 +2908,8 @@ struct _FileDiagSession(Deinitable, not Movable):
             self._retained_slot_match_diags = self.last_slot_match_diags.copy()
             self._retained_other_diags = self.last_other_diags.copy()
             self._retained_has_cross_file_diags = self.has_cross_file_diags
+            self._retained_sem_snapshot = self.last_sem_snapshot.copy()
+            self._retained_sem_snapshot_gen = self.sem_snapshot_gen
             var scratch_ep = _alloc_checker_engine(
                 self.include_roots,
                 self.disable_prebuilt_packages,
@@ -3316,9 +3331,19 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
         self._cv_work.signal()
         self._mu.unlock()
 
-    def enqueue(mut self, var job: _DiagJob):
+    def enqueue(mut self, var job: _DiagJob, reset_push_digest: Bool = False):
         self._mu.lock()
         self._uri_gens[job.uri] = job.generation
+        if reset_push_digest and job.uri in self._last_push_digest:
+            try:
+                _ = self._last_push_digest.pop(job.uri)
+            except err:
+                _log_stderr(
+                    "warn",
+                    String("diag_worker.enqueue.reset_digest"),
+                    job.uri,
+                    String(err),
+                )
         if self._busy and self._active_uri == job.uri:
             self._active_cancel.cancel()
         var match_idx = -1
@@ -5066,7 +5091,11 @@ struct LspServerV4(Deinitable, not Movable):
         return SemanticTokens(None, List[UInt32]())
 
     def _enqueue_or_run_diagnostics(
-        mut self, uri: String, force_full: Bool, mut outgoing: List[String]
+        mut self,
+        uri: String,
+        force_full: Bool,
+        mut outgoing: List[String],
+        reset_push_digest: Bool = False,
     ) raises:
         if uri not in self.docs:
             return
@@ -5091,8 +5120,10 @@ struct LspServerV4(Deinitable, not Movable):
                 arena_lineage_id=doc.arena_lineage_id,
                 notebook_cells=nb_cells,
             )
-            wp_val[].enqueue(job^)
+            wp_val[].enqueue(job^, reset_push_digest=reset_push_digest)
             return
+        if reset_push_digest:
+            self.docs[uri].has_published = False
         self._refresh_doc_diagnostics(uri, force_full=force_full)
         self._maybe_push_diagnostics(uri, outgoing)
 
@@ -5469,6 +5500,59 @@ struct LspServerV4(Deinitable, not Movable):
             return
         var p = params_opt.value().copy()
         var nb = OpenNotebook(p)
+        var stale_clear_uris = List[String]()
+        var seen_stale_clear = Set[String]()
+        if p.notebook_uri in self.notebooks:
+            var prev_nb = self.notebooks[p.notebook_uri].copy()
+            var new_cell_uris = Set[String]()
+            var new_mojo_uris = Set[String]()
+            for nci in range(len(nb.cells)):
+                new_cell_uris.add(nb.cells[nci].uri.copy())
+                if nb.cells[nci].is_mojo_code:
+                    new_mojo_uris.add(nb.cells[nci].uri.copy())
+            for oci in range(len(prev_nb.cells)):
+                var old_cu = prev_nb.cells[oci].uri
+                if old_cu in self.cell_to_notebook:
+                    try:
+                        _ = self.cell_to_notebook.pop(old_cu)
+                    except err:
+                        _log_stderr(
+                            "warn",
+                            String("notebook.didOpen.stale_cell_pop"),
+                            old_cu,
+                            String(err),
+                        )
+                var was_dropped = old_cu not in new_cell_uris
+                var flipped_non_mojo = (
+                    prev_nb.cells[oci].is_mojo_code
+                    and old_cu not in new_mojo_uris
+                )
+                if (
+                    (was_dropped or flipped_non_mojo)
+                    and old_cu not in seen_stale_clear
+                ):
+                    seen_stale_clear.add(old_cu.copy())
+                    stale_clear_uris.append(old_cu.copy())
+            if prev_nb.virtual_uri in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(prev_nb.virtual_uri)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didOpen.stale_vuri_pop"),
+                        prev_nb.virtual_uri,
+                        String(err),
+                    )
+            if prev_nb.virtual_fs_path in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(prev_nb.virtual_fs_path)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didOpen.stale_vpath_pop"),
+                        prev_nb.virtual_fs_path,
+                        String(err),
+                    )
         var vuri = nb.virtual_uri.copy()
         var vpath = nb.virtual_fs_path.copy()
         var v_arc = FrozenArc[String](nb.virtual_source.copy())
@@ -5476,6 +5560,7 @@ struct LspServerV4(Deinitable, not Movable):
         for ci in range(len(nb.cells)):
             self.cell_to_notebook[nb.cells[ci].uri] = p.notebook_uri.copy()
         self.virtual_to_notebook[vuri] = p.notebook_uri.copy()
+        self.virtual_to_notebook[vpath] = p.notebook_uri.copy()
         self.notebooks[p.notebook_uri] = nb^
 
         var fid = self.rctx.open_overlay(vpath, v_arc.get())
@@ -5500,8 +5585,19 @@ struct LspServerV4(Deinitable, not Movable):
             vuri, fid, vver.value(), v_arc
         )
         self._enqueue_or_run_diagnostics(
-            vuri, force_full=True, outgoing=outgoing
+            vuri,
+            force_full=True,
+            outgoing=outgoing,
+            reset_push_digest=(len(stale_clear_uris) > 0),
         )
+        for sci in range(len(stale_clear_uris)):
+            var clr_msg = encode_publish_diagnostics(
+                stale_clear_uris[sci], List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(clr_msg)
+            else:
+                outgoing.append(clr_msg)
 
     def _handle_notebook_did_change(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -5518,7 +5614,10 @@ struct LspServerV4(Deinitable, not Movable):
         var p = params_opt.value().copy()
         if p.notebook_uri not in self.notebooks:
             return
-        var removed_cells = self.notebooks[p.notebook_uri].apply_change(p)
+        var deactivated_cells = List[String]()
+        var removed_cells = self.notebooks[p.notebook_uri].apply_change_tracked(
+            p, deactivated_cells
+        )
         var vuri = self.notebooks[p.notebook_uri].virtual_uri.copy()
         var v_arc = FrozenArc[String](
             self.notebooks[p.notebook_uri].virtual_source.copy()
@@ -5536,13 +5635,6 @@ struct LspServerV4(Deinitable, not Movable):
                         ru,
                         String(err),
                     )
-            var clr_msg = encode_publish_diagnostics(
-                ru, List[LspDiagnostic](), None
-            )
-            if case .some(wp) = self._diag_worker_ptr:
-                wp[].write_frame_stdout(clr_msg)
-            else:
-                outgoing.append(clr_msg)
         for ci in range(len(self.notebooks[p.notebook_uri].cells)):
             self.cell_to_notebook[
                 self.notebooks[p.notebook_uri].cells[ci].uri
@@ -5557,8 +5649,29 @@ struct LspServerV4(Deinitable, not Movable):
             self.comp_cache.clear_imported_members()
             _ = self.scheduler.publish_snapshot_arc(vuri, fid, vver, v_arc)
             self._enqueue_or_run_diagnostics(
-                vuri, force_full=False, outgoing=outgoing
+                vuri,
+                force_full=False,
+                outgoing=outgoing,
+                reset_push_digest=(
+                    len(removed_cells) > 0 or len(deactivated_cells) > 0
+                ),
             )
+        for ri in range(len(removed_cells)):
+            var clr_msg = encode_publish_diagnostics(
+                removed_cells[ri], List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(clr_msg)
+            else:
+                outgoing.append(clr_msg)
+        for di in range(len(deactivated_cells)):
+            var clr_msg = encode_publish_diagnostics(
+                deactivated_cells[di], List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(clr_msg)
+            else:
+                outgoing.append(clr_msg)
 
     def _handle_notebook_did_save(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -5589,10 +5702,12 @@ struct LspServerV4(Deinitable, not Movable):
                 seen_clr.add(cu.copy())
                 clear_uris.append(cu.copy())
         var vuri = String("")
+        var vpath = String("")
         if p.notebook_uri in self.notebooks:
             try:
                 var nb = self.notebooks.pop(p.notebook_uri)
                 vuri = nb.virtual_uri.copy()
+                vpath = nb.virtual_fs_path.copy()
                 for ci in range(len(nb.cells)):
                     var cu = nb.cells[ci].uri
                     if cu not in seen_clr:
@@ -5634,6 +5749,16 @@ struct LspServerV4(Deinitable, not Movable):
                         "warn",
                         String("notebook.didClose.vmap_pop"),
                         vuri,
+                        String(err),
+                    )
+            if vpath.byte_length() > 0 and vpath in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(vpath)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didClose.vpath_pop"),
+                        vpath,
                         String(err),
                     )
             var closed_fid = Optional[FileId](None)

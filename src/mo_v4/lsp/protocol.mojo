@@ -1352,6 +1352,7 @@ struct NotebookCellOpenParam(Copyable, Movable):
     var language_id: String
     var text: String
     var version: Int64
+    var has_open_doc: Bool
 
     def __init__(
         out self,
@@ -1360,12 +1361,14 @@ struct NotebookCellOpenParam(Copyable, Movable):
         language_id: String = "mojo",
         text: String = "",
         version: Int64 = Int64(0),
+        has_open_doc: Bool = True,
     ):
         self.uri = uri.copy()
         self.kind = kind
         self.language_id = language_id.copy()
         self.text = text.copy()
         self.version = version
+        self.has_open_doc = has_open_doc
 
     def __init__(out self, *, copy: Self):
         self.uri = copy.uri.copy()
@@ -1373,6 +1376,7 @@ struct NotebookCellOpenParam(Copyable, Movable):
         self.language_id = copy.language_id.copy()
         self.text = copy.text.copy()
         self.version = copy.version
+        self.has_open_doc = copy.has_open_doc
 
 
 struct NotebookDidOpenParams(Copyable, Movable):
@@ -1530,13 +1534,14 @@ def decode_notebook_did_open(
     var ver = doc.obj_get_int(nb_id, "version").or_else(Int64(0))
 
     var cells_out = List[NotebookCellOpenParam]()
-    var text_by_uri = Dict[String, Tuple[String, Int64]]()
+    var text_by_uri = Dict[String, Tuple[String, Int64, String]]()
     if case .some(cts_id) = doc.obj_get_array(params_id, "cellTextDocuments"):
         var parsed_tds = _decode_nb_cell_text_docs(doc, cts_id)
         for ti in range(len(parsed_tds)):
             text_by_uri[parsed_tds[ti].uri] = (
                 parsed_tds[ti].text.copy(),
                 parsed_tds[ti].version,
+                parsed_tds[ti].language_id.copy(),
             )
 
     if case .some(cells_arr) = doc.obj_get_array(nb_id, "cells"):
@@ -1552,12 +1557,16 @@ def decode_notebook_did_open(
             var ckind = doc.obj_get_int(cobj, "kind").or_else(Int64(2))
             var ctxt = String("")
             var cver = Int64(0)
+            var clang = String("mojo")
+            var has_od = False
             if case .some(tv) = text_by_uri.find(curi):
                 ctxt = tv[0].copy()
                 cver = tv[1]
+                clang = tv[2].copy()
+                has_od = True
             cells_out.append(
                 NotebookCellOpenParam(
-                    curi, ckind, String("mojo"), ctxt, cver
+                    curi, ckind, clang, ctxt, cver, has_open_doc=has_od
                 )
             )
     elif case .some(cts_id) = doc.obj_get_array(params_id, "cellTextDocuments"):
@@ -1628,13 +1637,20 @@ def decode_notebook_did_change(
                             var ctxt = String("")
                             var cver = Int64(0)
                             var clang = String("mojo")
+                            var has_od = False
                             if case .some(od) = open_docs_map.find(du):
                                 ctxt = od.text.copy()
                                 cver = od.version
                                 clang = od.language_id.copy()
+                                has_od = True
                             added_cells.append(
                                 NotebookCellOpenParam(
-                                    du, ckind, clang, ctxt, cver
+                                    du,
+                                    ckind,
+                                    clang,
+                                    ctxt,
+                                    cver,
+                                    has_open_doc=has_od,
                                 )
                             )
             if case .some(tc_arr) = doc.obj_get_array(cells_id, "textContent"):

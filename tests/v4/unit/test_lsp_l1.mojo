@@ -1,7 +1,11 @@
 """Unit & DST tests for `mo_v4.lsp` scheduler, L1 syntax features, and server lifecycle."""
 
+from std.atomic import Atomic, Ordering
 from std.collections import List, Optional
-from std.sys import stderr
+from std.ffi import c_int, external_call
+from std.memory import ArcPointer, MutOpaquePointer, MutPointer, Pointer
+from std.os import mkdir, remove, rmdir
+from std.sys import inlined_assembly, stderr
 
 from mo_v4.base import (
     FileId,
@@ -14,6 +18,7 @@ from mo_v4.engine import load_or_build_base_image
 from mo_v4.lsp.json import JsonDoc
 from mo_v4.lsp.protocol import ERR_CONTENT_MODIFIED, ERR_REQUEST_CANCELLED
 from mo_v4.lsp.scheduler import (
+    ActiveRequestTable,
     AdaptiveDebouncer,
     CANCEL_CONTENT_MODIFIED,
     CANCEL_REQUESTED,
@@ -53,6 +58,7 @@ from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
 from perno import Duration, FiberIo, sim_run
 from perno.spi import SimProactor, WorkerHandle
+from perno.sys.thread import Thread
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 
@@ -602,7 +608,7 @@ def test_bit5_strings_eof_and_hover_meta() raises:
     assert_true(Bool(hov_copy))
     assert_true("copy" in hov_copy.value().signature)
 
-    # Hover metadata parity: deprecated + since_version after Declared in line
+    # Hover metadata parity: deprecated message + ordering after Declared in line + splitlines()[1]
     var meta_src = String(
         "@deprecated(\"use new_fn instead\")\n"
         "def old_fn() -> Int:\n"
@@ -626,6 +632,355 @@ def test_bit5_strings_eof_and_hover_meta() raises:
     assert_true("Declared in" in md)
     assert_true("**Deprecated**" in md)
     assert_true("use new_fn instead" in md)
+    assert_true(md.find("**Deprecated**").value() > md.find("Declared in").value())
+    var md_lines = md.splitlines()
+    assert_true(len(md_lines) >= 2 and "old_fn" in String(md_lines[1]))
+
+
+def test_hover_deprecated_and_since_version(
+    bimg: Optional[FrozenBaseImage],
+) raises:
+    var src = String(
+        "@deprecated(\"use new_fn instead\")\n"
+        "def old_fn() -> Int:\n"
+        "    return 1\n\n"
+        "@unavailable(\"not supported here\")\n"
+        "def dead_fn() -> Int:\n"
+        "    return 2\n\n"
+        "@stable(since=\"2.1\")\n"
+        "def stable_fn() -> Int:\n"
+        "    return 3\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+    var uri = String("file:///tmp/meta_all.mojo")
+
+    var h_dep = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(1), UInt32(5))
+    )
+    assert_true(Bool(h_dep))
+    var md_dep = h_dep.value().contents
+    assert_true("Declared in" in md_dep)
+    assert_true("**Deprecated**" in md_dep and "use new_fn instead" in md_dep)
+    assert_true(md_dep.find("**Deprecated**").value() > md_dep.find("Declared in").value())
+    var dep_lines = md_dep.splitlines()
+    assert_true(len(dep_lines) >= 2 and "old_fn" in String(dep_lines[1]))
+
+    var h_un = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(5), UInt32(5))
+    )
+    assert_true(Bool(h_un))
+    var md_un = h_un.value().contents
+    assert_true("Declared in" in md_un)
+    assert_true("**Unavailable**" in md_un and "not supported here" in md_un)
+    assert_true(md_un.find("**Unavailable**").value() > md_un.find("Declared in").value())
+    var un_lines = md_un.splitlines()
+    assert_true(len(un_lines) >= 2 and "dead_fn" in String(un_lines[1]))
+
+    var h_st = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(9), UInt32(5))
+    )
+    assert_true(Bool(h_st))
+    var md_st = h_st.value().contents
+    assert_true("Declared in" in md_st)
+    assert_true("Since: 2.1" in md_st)
+    assert_true(md_st.find("Since: 2.1").value() > md_st.find("Declared in").value())
+    var st_lines = md_st.splitlines()
+    assert_true(len(st_lines) >= 2 and "stable_fn" in String(st_lines[1]))
+
+    if Bool(bimg):
+        var cfg = LspV4CliConfig()
+        cfg.disable_prebuilt_packages = True
+        var srv = LspServerV4(cfg^)
+        var std_src = String("from std.simd import SIMD\nvar v: SIMD[DType.int32, 1] = 1\n")
+        var std_li = FileLineIndex(std_src)
+        var std_tree = parse_source(std_src, PARSE_FULL)
+        var std_int = StringInterner()
+        var std_it = extract_item_tree_from_tree(FileId(UInt32(0)), std_tree, std_int)
+        var h_std = compute_hover_l1(
+            String("file:///tmp/std_meta.mojo"),
+            String("/tmp/std_meta.mojo"),
+            std_tree,
+            std_it,
+            std_int,
+            std_src,
+            std_li,
+            LspPosition(UInt32(1), UInt32(8)),
+            bimg,
+            srv.rctx,
+            String("std_meta"),
+        )
+        assert_true(Bool(h_std), "expected hover for std.simd.SIMD")
+        var md_std = h_std.value().contents
+        var mod_pos = md_std.find("Module:")
+        assert_true(Bool(mod_pos), String("expected Module: in SIMD hover: ", md_std))
+        var since_pos = md_std.find("Since:")
+        assert_true(Bool(since_pos), String("expected Since: in SIMD hover: ", md_std))
+        assert_true(since_pos.value() > mod_pos.value())
+        var std_lines = md_std.splitlines()
+        assert_true(len(std_lines) >= 2 and "SIMD" in String(std_lines[1]))
+
+
+struct _ArtStressCtx(Deinitable, not Movable):
+    var table_ptr: MutPointer[ActiveRequestTable, MutUnsafeUntrackedOrigin]
+    var ws_rev: ArcPointer[Atomic[UInt64]]
+    var worker_id: Int
+    var iterations: Int
+    var finished_ok: Atomic[UInt64]
+
+    def __init__(
+        out self,
+        table_ptr: MutPointer[ActiveRequestTable, MutUnsafeUntrackedOrigin],
+        ws_rev: ArcPointer[Atomic[UInt64]],
+        worker_id: Int,
+        iterations: Int,
+    ):
+        self.table_ptr = table_ptr
+        self.ws_rev = ws_rev
+        self.worker_id = worker_id
+        self.iterations = iterations
+        self.finished_ok = Atomic[UInt64](UInt64(0))
+
+
+def _art_worker_entry(
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
+    var ctx = arg.unsafe_bitcast[_ArtStressCtx]()
+    var wh = WorkerHandle.standalone()
+    var uri_even = String("file:///tmp/art_a.mojo")
+    var uri_odd = String("file:///tmp/art_b.mojo")
+    for i in range(ctx[].iterations):
+        var rid = String(t"r{i % 16}")
+        var uri = uri_even if (i % 2 == 0) else uri_odd
+        var mode = (ctx[].worker_id + i) % 4
+        if mode == 0:
+            _ = ctx[].table_ptr[].begin_request(
+                rid, uri, PRIO_INTERACTIVE, ctx[].ws_rev, UInt64(1)
+            )
+            _ = ctx[].table_ptr[].pending_cancel_kind(rid)
+            _ = ctx[].table_ptr[].finish_request(rid)
+        elif mode == 1:
+            _ = ctx[].table_ptr[].cancel_request(rid, wh, CANCEL_REQUESTED)
+        elif mode == 2:
+            _ = ctx[].table_ptr[].cancel_for_uri(
+                uri, wh, PRIO_INTERACTIVE, CANCEL_CONTENT_MODIFIED
+            )
+        else:
+            _ = ctx[].table_ptr[].finish_request(rid)
+    ctx[].finished_ok.store[ordering=Ordering.release](UInt64(1))
+    return None
+
+
+def test_active_request_table_concurrent_cancel_finish() raises:
+    var table = ActiveRequestTable(max_cancelled_ids=64)
+    var ws_rev = ArcPointer(Atomic[UInt64](UInt64(1)))
+    var tptr = Pointer(to=table).unsafe_mut_cast[True]()
+    var tptr_u = MutPointer[ActiveRequestTable, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(tptr)
+    )
+    var c0 = _ArtStressCtx(tptr_u, ws_rev, 0, 1200)
+    var c1 = _ArtStressCtx(tptr_u, ws_rev, 1, 1200)
+    var c2 = _ArtStressCtx(tptr_u, ws_rev, 2, 1200)
+    var c3 = _ArtStressCtx(tptr_u, ws_rev, 3, 1200)
+    var p0 = MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=Int(Pointer(to=c0)))
+    var p1 = MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=Int(Pointer(to=c1)))
+    var p2 = MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=Int(Pointer(to=c2)))
+    var p3 = MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=Int(Pointer(to=c3)))
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p0)
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p1)
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p2)
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p3)
+    var th0 = Thread.spawn_opt(_art_worker_entry, p0)
+    var th1 = Thread.spawn_opt(_art_worker_entry, p1)
+    var th2 = Thread.spawn_opt(_art_worker_entry, p2)
+    var th3 = Thread.spawn_opt(_art_worker_entry, p3)
+    var wh = WorkerHandle.standalone()
+    for i in range(600):
+        var rid = String(t"r{i % 16}")
+        var reg = table.begin_request(
+            rid, String("file:///tmp/art_a.mojo"), PRIO_INTERACTIVE, ws_rev, UInt64(1)
+        )
+        _ = table.cancel_request(rid, wh, CANCEL_REQUESTED)
+        _ = reg[0].is_request_cancelled()
+        _ = table.finish_request(rid)
+    _ = th0.join()
+    _ = th1.join()
+    _ = th2.join()
+    _ = th3.join()
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p0)
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p1)
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p2)
+    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](p3)
+    assert_equal(c0.finished_ok.load[ordering=Ordering.acquire](), UInt64(1))
+    assert_equal(c1.finished_ok.load[ordering=Ordering.acquire](), UInt64(1))
+    assert_equal(c2.finished_ok.load[ordering=Ordering.acquire](), UInt64(1))
+    assert_equal(c3.finished_ok.load[ordering=Ordering.acquire](), UInt64(1))
+    # Drain any remaining active request IDs left by concurrent register/finish interleaving
+    for k in range(16):
+        _ = table.finish_request(String(t"r{k}"))
+    assert_equal(table.active_count(), 0)
+
+
+def _lsp_l1_getpid() -> Int:
+    return Int(external_call["getpid", c_int]())
+
+
+def _write_text_file(path: String, content: String) raises:
+    with open(path, "w") as fh:
+        fh.write(content)
+
+
+def _pad3(n: Int) -> String:
+    if n < 10:
+        return String(t"00{n}")
+    if n < 100:
+        return String(t"0{n}")
+    return String(n)
+
+
+def test_workspace_symbol_closed_files_and_invalidation() raises:
+    var pid = _lsp_l1_getpid()
+    var dir1 = String(t"/tmp/mo_v4_test_lsp_ws_{pid}_a")
+    var dir2 = String(t"/tmp/mo_v4_test_lsp_ws_{pid}_b")
+    var files1 = List[String]()
+    var files2 = List[String]()
+    try:
+        try:
+            rmdir(dir1)
+        except err:
+            _ = err
+        try:
+            rmdir(dir2)
+        except err:
+            _ = err
+        mkdir(dir1)
+        mkdir(dir2)
+        for i in range(300):
+            var tag = _pad3(i)
+            var fp = String(t"{dir1}/mod_{tag}.mojo")
+            _write_text_file(fp, String(t"def ClosedSym_{tag}() -> Int:\n    return {i}\n"))
+            files1.append(fp^)
+        var nb_fp = String(t"{dir1}/.mo_nb_deadbeef.mojo")
+        _write_text_file(nb_fp, String("def IgnoredNbSym() -> Int:\n    return 0\n"))
+        files1.append(nb_fp^)
+
+        var extra_fp = String(t"{dir2}/extra.mojo")
+        _write_text_file(extra_fp, String("def ExtraRootSym() -> Int:\n    return 7\n"))
+        files2.append(extra_fp^)
+
+        # 1. Default cap (2048 > 256): finds file #299 closed and ignores .mo_nb_*
+        var cfg = LspV4CliConfig()
+        cfg.disable_prebuilt_packages = True
+        var srv = LspServerV4(cfg^)
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://', dir1, '"}}')
+        )
+        var r299 = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"ClosedSym_299"}}')
+        )
+        assert_true(len(r299) == 1 and "ClosedSym_299" in r299[0], String("expected ClosedSym_299, got ", r299[0]))
+        var r_nb = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":{"query":"IgnoredNbSym"}}')
+        )
+        assert_true(len(r_nb) == 1 and "IgnoredNbSym" not in r_nb[0], String("unexpected IgnoredNbSym: ", r_nb[0]))
+
+        # 2. Capped at 50 files: file #000 found, file #299 excluded
+        var cfg_cap = LspV4CliConfig()
+        cfg_cap.disable_prebuilt_packages = True
+        cfg_cap.max_workspace_files = 50
+        var srv_cap = LspServerV4(cfg_cap^)
+        _ = srv_cap.handle_message(
+            String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://', dir1, '"}}')
+        )
+        var c000 = srv_cap.handle_message(
+            String('{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"ClosedSym_000"}}')
+        )
+        assert_true(len(c000) == 1 and "ClosedSym_000" in c000[0], String("expected ClosedSym_000, got ", c000[0]))
+        var c299 = srv_cap.handle_message(
+            String('{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":{"query":"ClosedSym_299"}}')
+        )
+        assert_true(len(c299) == 1 and "ClosedSym_299" not in c299[0], String("expected ClosedSym_299 capped out, got ", c299[0]))
+
+        # 3. Invalidation on didSave (open doc per LSP 3.17, overwrite on disk, didSave evicts cache, didClose reloads disk)
+        var f299 = String(t"{dir1}/mod_299.mojo")
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://', f299, '","languageId":"mojo","version":1,"text":"def ClosedSym_299() -> Int:\\n    return 299\\n"}}}')
+        )
+        _write_text_file(f299, String("def SavedSym_299() -> Int:\n    return 299\n"))
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"file://', f299, '"}}}')
+        )
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file://', f299, '"}}}')
+        )
+        var r_sav = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":4,"method":"workspace/symbol","params":{"query":"SavedSym_299"}}')
+        )
+        assert_true(len(r_sav) == 1 and "SavedSym_299" in r_sav[0], String("expected SavedSym_299 after didSave, got ", r_sav[0]))
+        var r_old = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":5,"method":"workspace/symbol","params":{"query":"ClosedSym_299"}}')
+        )
+        assert_true(len(r_old) == 1 and "ClosedSym_299" not in r_old[0], String("stale ClosedSym_299 after didSave: ", r_old[0]))
+
+        # 4. Invalidation on didClose (open unsaved wins, close reverts to disk)
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://', f299, '","languageId":"mojo","version":1,"text":"def UnsavedSym_299() -> Int:\\n    return 1\\n"}}}')
+        )
+        var r_op = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":6,"method":"workspace/symbol","params":{"query":"UnsavedSym_299"}}')
+        )
+        assert_true(len(r_op) == 1 and "UnsavedSym_299" in r_op[0], String("expected UnsavedSym_299, got ", r_op[0]))
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file://', f299, '"}}}')
+        )
+        var r_cl = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":7,"method":"workspace/symbol","params":{"query":"UnsavedSym_299"}}')
+        )
+        assert_true(len(r_cl) == 1 and "UnsavedSym_299" not in r_cl[0], String("stale UnsavedSym_299: ", r_cl[0]))
+        var r_rev = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":8,"method":"workspace/symbol","params":{"query":"SavedSym_299"}}')
+        )
+        assert_true(len(r_rev) == 1 and "SavedSym_299" in r_rev[0], String("expected SavedSym_299 after didClose, got ", r_rev[0]))
+
+        # 5. Invalidation on didChangeWatchedFiles
+        _write_text_file(f299, String("def WatchedSym_299() -> Int:\n    return 299\n"))
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file://', f299, '","type":2}]}}')
+        )
+        var r_wat = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":9,"method":"workspace/symbol","params":{"query":"WatchedSym_299"}}')
+        )
+        assert_true(len(r_wat) == 1 and "WatchedSym_299" in r_wat[0], String("expected WatchedSym_299, got ", r_wat[0]))
+
+        # 6. Invalidation on initialize root change
+        _ = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"rootUri":"file://', dir2, '"}}')
+        )
+        var r_ext = srv.handle_message(
+            String('{"jsonrpc":"2.0","id":11,"method":"workspace/symbol","params":{"query":"ExtraRootSym"}}')
+        )
+        assert_true(len(r_ext) == 1 and "ExtraRootSym" in r_ext[0], String("expected ExtraRootSym, got ", r_ext[0]))
+    finally:
+        for i in range(len(files1)):
+            try:
+                remove(files1[i])
+            except err:
+                _ = err
+        for i in range(len(files2)):
+            try:
+                remove(files2[i])
+            except err:
+                _ = err
+        try:
+            rmdir(dir1)
+        except err:
+            _ = err
+        try:
+            rmdir(dir2)
+        except err:
+            _ = err
 
 
 def main() raises:
@@ -643,4 +998,7 @@ def main() raises:
     runner.run("sync_returns_null_and_module_name", test_sync_returns_null_and_module_name)
     _run_bimg_test(runner, "hover_def_qualifier_and_overload", shared_bimg, test_hover_def_qualifier_and_overload)
     runner.run("bit5_strings_eof_and_hover_meta", test_bit5_strings_eof_and_hover_meta)
+    _run_bimg_test(runner, "hover_deprecated_and_since_version", shared_bimg, test_hover_deprecated_and_since_version)
+    runner.run("active_request_table_concurrent_cancel_finish", test_active_request_table_concurrent_cancel_finish)
+    runner.run("workspace_symbol_closed_files_and_invalidation", test_workspace_symbol_closed_files_and_invalidation)
     runner.finish()

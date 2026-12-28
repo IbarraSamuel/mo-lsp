@@ -7,7 +7,7 @@ completion, rename, semantic tokens, folding, and workspace symbols operate on a
 single coherent compilation unit.
 """
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional, Set
 from std.os.path import basename, dirname
 
 from mo_v4.base import (
@@ -88,6 +88,7 @@ struct NotebookCellDiagSlice(Copyable, Movable):
     var v_start_line: UInt32
     var v_end_line: UInt32
     var line_count: UInt32
+    var last_line_utf16_len: UInt32
 
     def __init__(
         out self,
@@ -96,12 +97,14 @@ struct NotebookCellDiagSlice(Copyable, Movable):
         v_start_line: UInt32,
         v_end_line: UInt32,
         line_count: UInt32,
+        last_line_utf16_len: UInt32 = UInt32(0),
     ):
         self.uri = uri.copy()
         self.version = version
         self.v_start_line = v_start_line
         self.v_end_line = v_end_line
         self.line_count = line_count
+        self.last_line_utf16_len = last_line_utf16_len
 
     def __init__(out self, *, copy: Self):
         self.uri = copy.uri.copy()
@@ -109,6 +112,7 @@ struct NotebookCellDiagSlice(Copyable, Movable):
         self.v_start_line = copy.v_start_line
         self.v_end_line = copy.v_end_line
         self.line_count = copy.line_count
+        self.last_line_utf16_len = copy.last_line_utf16_len
 
 
 def _count_logical_lines(text: String) -> UInt32:
@@ -118,6 +122,36 @@ def _count_logical_lines(text: String) -> UInt32:
         if bs[i] == UInt8(ord("\n")):
             count += 1
     return count
+
+
+def _last_line_utf16_len(text: String) -> UInt32:
+    """Return UTF-16 code-unit length of the final logical line of `text`."""
+    var bs = text.as_bytes()
+    var last_nl = -1
+    for i in range(len(bs)):
+        if bs[i] == UInt8(ord("\n")):
+            last_nl = i
+    var start = last_nl + 1
+    var end = len(bs)
+    if end > start and bs[end - 1] == UInt8(ord("\r")):
+        end -= 1
+    var units: UInt32 = 0
+    var i = start
+    while i < end:
+        var b = bs[i]
+        if b < UInt8(0x80):
+            units += 1
+            i += 1
+        elif b < UInt8(0xE0):
+            units += 1
+            i += 2
+        elif b < UInt8(0xF0):
+            units += 1
+            i += 3
+        else:
+            units += 2
+            i += 4
+    return units
 
 
 def _strip_notebook_ext(name: String) -> String:
@@ -242,6 +276,7 @@ struct OpenNotebook(Copyable, Movable):
                         c.v_start_line,
                         c.v_end_line,
                         c.line_count,
+                        _last_line_utf16_len(c.text),
                     )
                 )
         return out^
@@ -250,12 +285,28 @@ struct OpenNotebook(Copyable, Movable):
         mut self, params: NotebookDidChangeParams
     ) -> List[String]:
         """Apply structure & text changes; return URIs of removed cells."""
+        var ignored_deactivated = List[String]()
+        return self.apply_change_tracked(params, ignored_deactivated)
+
+    def apply_change_tracked(
+        mut self,
+        params: NotebookDidChangeParams,
+        mut deactivated_uris: List[String],
+    ) -> List[String]:
+        """Apply structure & text changes; return removed URIs and append surviving cells that flipped from Mojo code to non-Mojo to `deactivated_uris`."""
         self.version = params.version
-        var removed = List[String]()
+        var prev_mojo_uris = Set[String]()
+        for pi in range(len(self.cells)):
+            if self.cells[pi].is_mojo_code:
+                prev_mojo_uris.add(self.cells[pi].uri.copy())
+        var candidate_removed = List[String]()
         for ri in range(len(params.removed_cell_uris)):
-            removed.append(params.removed_cell_uris[ri].copy())
+            candidate_removed.append(params.removed_cell_uris[ri].copy())
 
         if params.has_structure:
+            var existing_by_uri = Dict[String, NotebookCellState]()
+            for ei in range(len(self.cells)):
+                existing_by_uri[self.cells[ei].uri] = self.cells[ei].copy()
             var start = params.structure_start
             if start < 0:
                 start = 0
@@ -267,14 +318,7 @@ struct OpenNotebook(Copyable, Movable):
             if start + del_n > len(self.cells):
                 del_n = len(self.cells) - start
             for di in range(start, start + del_n):
-                var u = self.cells[di].uri.copy()
-                var already = False
-                for rj in range(len(removed)):
-                    if removed[rj] == u:
-                        already = True
-                        break
-                if not already:
-                    removed.append(u^)
+                candidate_removed.append(self.cells[di].uri.copy())
             var next_cells = List[NotebookCellState](
                 capacity=len(self.cells) - del_n + len(params.added_cells)
             )
@@ -282,6 +326,18 @@ struct OpenNotebook(Copyable, Movable):
                 next_cells.append(self.cells[i].copy())
             for ai in range(len(params.added_cells)):
                 ref ac = params.added_cells[ai]
+                if not ac.has_open_doc:
+                    if case .some(prev) = existing_by_uri.find(ac.uri):
+                        next_cells.append(
+                            NotebookCellState(
+                                prev.uri,
+                                ac.kind,
+                                prev.language_id,
+                                prev.text,
+                                prev.version,
+                            )
+                        )
+                        continue
                 next_cells.append(
                     NotebookCellState(
                         ac.uri, ac.kind, ac.language_id, ac.text, ac.version
@@ -301,8 +357,33 @@ struct OpenNotebook(Copyable, Movable):
                     self.cells[ci].version = tc.version
                     break
 
+        var surviving = Set[String]()
+        for si in range(len(self.cells)):
+            surviving.add(self.cells[si].uri.copy())
+        var removed = List[String]()
+        var seen_removed = Set[String]()
+        for ri in range(len(candidate_removed)):
+            var u = candidate_removed[ri]
+            if u not in surviving and u not in seen_removed:
+                seen_removed.add(u.copy())
+                removed.append(u^)
+
         self.virtual_version += Int64(1)
         self.rebuild_virtual_source()
+        var surviving_mojo = Set[String]()
+        for si in range(len(self.cells)):
+            if self.cells[si].is_mojo_code:
+                surviving_mojo.add(self.cells[si].uri.copy())
+        var seen_deactivated = Set[String]()
+        for si in range(len(self.cells)):
+            var u = self.cells[si].uri
+            if (
+                u in prev_mojo_uris
+                and u not in surviving_mojo
+                and u not in seen_deactivated
+            ):
+                seen_deactivated.add(u.copy())
+                deactivated_uris.append(u^)
         return removed^
 
     def find_cell_index(self, cell_uri: String) -> Int:
@@ -360,9 +441,17 @@ struct OpenNotebook(Copyable, Movable):
                 if rng.end.line < c.v_end_line and rng.end.line >= c.v_start_line:
                     e_line = rng.end.line - c.v_start_line
                     e_col = rng.end.col
+                elif rng.end.line < c.v_start_line:
+                    e_line = s_line
+                    e_col = rng.start.col
                 else:
                     e_line = c.line_count - UInt32(1)
-                    e_col = UInt32(0)
+                    e_col = _last_line_utf16_len(c.text)
+                if e_line < s_line:
+                    e_line = s_line
+                    e_col = rng.start.col
+                elif e_line == s_line and e_col < rng.start.col:
+                    e_col = rng.start.col
                 return Optional(
                     (
                         c.uri.copy(),
@@ -416,9 +505,17 @@ def partition_diagnostics_by_cell(
                 ):
                     e_line = d.range.end.line - c.v_start_line
                     e_col = d.range.end.col
+                elif d.range.end.line < c.v_start_line:
+                    e_line = s_line
+                    e_col = d.range.start.col
                 else:
                     e_line = c.line_count - UInt32(1)
-                    e_col = UInt32(0)
+                    e_col = c.last_line_utf16_len
+                if e_line < s_line:
+                    e_line = s_line
+                    e_col = d.range.start.col
+                elif e_line == s_line and e_col < d.range.start.col:
+                    e_col = d.range.start.col
                 var mapped = d.copy()
                 mapped.range = LspRange(
                     LspPosition(s_line, d.range.start.col),
