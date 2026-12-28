@@ -89,7 +89,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
 
     @staticmethod
     def none() -> Self:
-        """Return a lightweight non-cancellable token with zero heap allocations."""
+        """Return a lightweight non-cancellable token with zero heap allocations.
+        """
         return Self()
 
     @staticmethod
@@ -99,7 +100,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
 
     @staticmethod
     def new(initial_rev: UInt64 = UInt64(0)) -> Self:
-        """Create a fresh active `CancelToken` with its own revision and request flag."""
+        """Create a fresh active `CancelToken` with its own revision and request flag.
+        """
         return Self(
             workspace_rev=ArcPointer(Atomic[UInt64](initial_rev)),
             request_cancelled=ArcPointer(Atomic[UInt64](UInt64(0))),
@@ -124,7 +126,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
         workspace_rev: ArcPointer[Atomic[UInt64]],
         expected_rev: UInt64,
     ) -> Self:
-        """Create a token observing both a `perno` `StopToken` and workspace revision."""
+        """Create a token observing both a `perno` `StopToken` and workspace revision.
+        """
         return Self(
             workspace_rev=workspace_rev,
             request_cancelled=ArcPointer(Atomic[UInt64](UInt64(0))),
@@ -138,7 +141,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
         workspace_rev: ArcPointer[Atomic[UInt64]],
         expected_rev: UInt64,
     ) -> Self:
-        """Create a per-request token bound to a shared workspace revision counter."""
+        """Create a per-request token bound to a shared workspace revision counter.
+        """
         return Self(
             workspace_rev=workspace_rev,
             request_cancelled=ArcPointer(Atomic[UInt64](UInt64(0))),
@@ -153,7 +157,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
         expected_rev: UInt64,
         stop_token: StopToken = StopToken(),
     ) -> Self:
-        """Create an active token from explicit shared atomics and optional `StopToken`."""
+        """Create an active token from explicit shared atomics and optional `StopToken`.
+        """
         return Self(
             workspace_rev=workspace_rev,
             request_cancelled=request_cancelled,
@@ -164,30 +169,32 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
 
     @inline(.always)
     def is_cancelled(self) -> Bool:
-        """Return True iff stopped via `StopToken`, explicit cancel, or revision bump."""
+        """Return True iff stopped via `StopToken`, explicit cancel, or revision bump.
+        """
         if not self.enabled:
             return False
         if self._stop_token.stop_requested():
             return True
         if case .some(req) = self._request_cancelled:
-            if req.ptr()[].load[ordering=Ordering.relaxed]() != 0:
+            if req.ptr()[].load[ordering=Ordering.acquire]() != 0:
                 return True
         if case .some(wrev) = self._workspace_rev:
             if (
-                wrev.ptr()[].load[ordering=Ordering.relaxed]()
+                wrev.ptr()[].load[ordering=Ordering.acquire]()
                 != self.expected_rev
             ):
                 return True
         return False
 
     def is_request_cancelled(self) -> Bool:
-        """Return True iff explicit per-request cancellation or `StopToken` fired."""
+        """Return True iff explicit per-request cancellation or `StopToken` fired.
+        """
         if not self.enabled:
             return False
         if self._stop_token.stop_requested():
             return True
         if case .some(req) = self._request_cancelled:
-            return req.ptr()[].load[ordering=Ordering.relaxed]() != 0
+            return req.ptr()[].load[ordering=Ordering.acquire]() != 0
         return False
 
     def stop_token(self) -> StopToken:
@@ -206,7 +213,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
         )
 
     def cancel(self):
-        """Mark this request as cancelled (visible immediately to all cloned tokens)."""
+        """Mark this request as cancelled (visible immediately to all cloned tokens).
+        """
         if not self.enabled:
             return
         if case .some(req) = self._request_cancelled:
@@ -217,11 +225,14 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
         self.cancel()
 
     def bump_rev(self) -> UInt64:
-        """Atomically increment the shared workspace revision, cancelling stale tokens."""
+        """Atomically increment the shared workspace revision, cancelling stale tokens.
+        """
         if not self.enabled:
             return self.expected_rev
         if case .some(wrev) = self._workspace_rev:
-            return wrev[].fetch_add[ordering=Ordering.acquire_release](UInt64(1)) + UInt64(1)
+            return wrev[].fetch_add[ordering=Ordering.acquire_release](
+                UInt64(1)
+            ) + UInt64(1)
         return self.expected_rev
 
     def current_rev(self) -> UInt64:
@@ -233,7 +244,8 @@ struct CancelToken(Copyable, Equatable, Movable, Send, Sync):
         return self.expected_rev
 
     def child_for_request(self) -> Self:
-        """Spawn a per-request token pinned to the current workspace revision."""
+        """Spawn a per-request token pinned to the current workspace revision.
+        """
         if not self.enabled:
             return Self.none()
         if case .some(wrev) = self._workspace_rev:

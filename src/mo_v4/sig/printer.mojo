@@ -625,7 +625,7 @@ def _merge_conforms_to_constraints(
 def _convention_keyword(conv: ArgConvention, show_read: Bool) -> StaticString:
     if conv == ArgConvention.READ or conv == ArgConvention.IMM_REF:
         return "read" if show_read else ""
-    if conv == ArgConvention.MUT or conv == ArgConvention.MUT_REF:
+    if conv == ArgConvention.MUT:
         return "mut"
     if conv == ArgConvention.VAR or conv == ArgConvention.OWNED:
         return "var"
@@ -633,7 +633,7 @@ def _convention_keyword(conv: ArgConvention, show_read: Bool) -> StaticString:
         return "out"
     if conv == ArgConvention.DEINIT:
         return "deinit"
-    if conv == ArgConvention.REF:
+    if conv == ArgConvention.REF or conv == ArgConvention.MUT_REF:
         return "ref"
     return ""
 
@@ -668,7 +668,10 @@ def _render_arg(mut out: String, a: ArgSig, show_read: Bool):
     var conv_kw = _convention_keyword(a.convention, show_read)
     if conv_kw.byte_length() > 0:
         out.write(conv_kw)
-        if a.convention == ArgConvention.REF and a.ref_prefix.byte_length() > 0:
+        if (
+            a.convention == ArgConvention.REF
+            or a.convention == ArgConvention.MUT_REF
+        ) and a.ref_prefix.byte_length() > 0:
             out.write(a.ref_prefix)
             if not _ends_with(a.ref_prefix, " "):
                 out.write(" ")
@@ -1256,7 +1259,13 @@ def print_type_name(
         return out^
     if k == CoreTypeKind.REF:
         var inner = print_type_name(img, rec.primary_type, depth + 1)
-        return inner^
+        if rec.param_expr != INVALID_RAW_ID:
+            var orig = img.format_param_expr(
+                rec.param_expr, depth + 1, quote_strings=False
+            )
+            if orig.byte_length() > 0:
+                return String(t"ref[{orig}] {inner}")
+        return String(t"ref {inner}")
     return img.format_type(type_id, depth)
 
 
@@ -1416,7 +1425,7 @@ def format_variadic_elem_type(elem_type: String) -> String:
 
 
 def _fn_type_conv_keyword(conv: ArgConvention) -> StaticString:
-    if conv == ArgConvention.MUT or conv == ArgConvention.MUT_REF:
+    if conv == ArgConvention.MUT:
         return "mut"
     if conv == ArgConvention.VAR or conv == ArgConvention.OWNED:
         return "var"
@@ -1424,7 +1433,7 @@ def _fn_type_conv_keyword(conv: ArgConvention) -> StaticString:
         return "out"
     if conv == ArgConvention.DEINIT:
         return "deinit"
-    if conv == ArgConvention.REF:
+    if conv == ArgConvention.REF or conv == ArgConvention.MUT_REF:
         return "ref"
     return ""
 
@@ -1460,7 +1469,10 @@ def print_fn_type_sig(
         var ck = _fn_type_conv_keyword(a.convention)
         if ck.byte_length() > 0:
             out.write(ck)
-            if a.convention == ArgConvention.REF and a.ref_prefix.byte_length() > 0:
+            if (
+                a.convention == ArgConvention.REF
+                or a.convention == ArgConvention.MUT_REF
+            ) and a.ref_prefix.byte_length() > 0:
                 out.write(a.ref_prefix)
                 if not _ends_with(a.ref_prefix, " "):
                     out.write(" ")

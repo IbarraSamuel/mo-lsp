@@ -1,6 +1,11 @@
 """Unit & latency benchmark tests for L2 semantic LSP (`completion` & `semantic_features`)."""
 
+from std.atomic import Atomic, Ordering
 from std.collections import Dict, List, Optional
+from std.ffi import c_int, external_call
+from std.memory import MutOpaquePointer, MutPointer, Pointer
+from std.os import mkdir, remove, rmdir
+from std.sys import inlined_assembly
 from std.time import perf_counter_ns
 
 from mo_v4.base import (
@@ -19,8 +24,10 @@ from mo_v4.lsp.completion import (
     analyze_completion_cursor,
     compute_completions,
     compute_completions_fast_block,
+    extract_enclosing_block_slice,
     reparse_completion_block,
     resolve_completion_item,
+    scan_block_locals,
 )
 from mo_v4.lsp.protocol import (
     LSP_HIGHLIGHT_READ,
@@ -57,10 +64,14 @@ from mo_v4.lsp.server import (
     LspV4CliConfig,
     parse_lsp_v4_cli_args,
 )
-from mo_v4.lsp.syntax_features import compute_document_symbols
+from mo_v4.lsp.syntax_features import (
+    compute_document_symbols,
+    compute_hover_local,
+)
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
 from mo_v4.vfs import InMemoryFileSystem, VfsStore
+from perno.sys.thread import Thread
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 
@@ -111,7 +122,7 @@ def test_completion_mode1_member_access() raises:
     var src = String(
         "trait Printable:\n"
         "    def show(self) -> String:\n"
-        "        return \"\"\n"
+        '        return ""\n'
         "\n"
         "@fieldwise_init\n"
         "struct Point(Printable):\n"
@@ -137,35 +148,82 @@ def test_completion_mode1_member_access() raises:
 
     # Local struct fields + method + inherited trait method.
     var r_p = compute_completions(
-        String("/demo.mojo"), src, li, LspPosition(UInt32(15), UInt32(14)),
-        tree, itree, interner, cache, bimg, None,
+        String("/demo.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(15), UInt32(14)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        None,
     )
     assert_true(_has_label(r_p.items, String("x")), "expected Point.x")
     assert_true(_has_label(r_p.items, String("y")), "expected Point.y")
     assert_true(_has_label(r_p.items, String("norm")), "expected Point.norm")
-    assert_true(_has_label(r_p.items, String("show")), "expected inherited Printable.show")
+    assert_true(
+        _has_label(r_p.items, String("show")),
+        "expected inherited Printable.show",
+    )
 
     # Chained member access `seg.start.`.
     var r_chain = compute_completions(
-        String("/demo.mojo"), src, li, LspPosition(UInt32(16), UInt32(22)),
-        tree, itree, interner, cache, bimg, None,
+        String("/demo.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(16), UInt32(22)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        None,
     )
-    assert_true(_has_label(r_chain.items, String("norm")), "expected Segment.start.norm")
+    assert_true(
+        _has_label(r_chain.items, String("norm")), "expected Segment.start.norm"
+    )
 
     # BaseImage `String.` and alias-unwrapped `Int.` (if cached base image available).
     if bimg:
         var r_s = compute_completions(
-            String("/demo.mojo"), src, li, LspPosition(UInt32(17), UInt32(14)),
-            tree, itree, interner, cache, bimg, None, CompletionHooks(), 500,
+            String("/demo.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(17), UInt32(14)),
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            None,
+            CompletionHooks(),
+            500,
         )
-        assert_true(len(r_s.items) > 0, "expected String members from BaseImage")
-        assert_true(_has_label(r_s.items, String("byte_length")) or _has_label(r_s.items, String("startswith")), "expected String method")
+        assert_true(
+            len(r_s.items) > 0, "expected String members from BaseImage"
+        )
+        assert_true(
+            _has_label(r_s.items, String("byte_length"))
+            or _has_label(r_s.items, String("startswith")),
+            "expected String method",
+        )
 
         var r_n = compute_completions(
-            String("/demo.mojo"), src, li, LspPosition(UInt32(18), UInt32(14)),
-            tree, itree, interner, cache, bimg, None,
+            String("/demo.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(18), UInt32(14)),
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            None,
         )
-        assert_true(len(r_n.items) > 0, "expected Int members from alias-unwrapped SIMD")
+        assert_true(
+            len(r_n.items) > 0, "expected Int members from alias-unwrapped SIMD"
+        )
 
 
 def test_completion_mode2_contextual_dot() raises:
@@ -193,8 +251,16 @@ def test_completion_mode2_contextual_dot() raises:
 
     # `var chosen: Color = .`
     var r_assign = compute_completions(
-        String("/color.mojo"), src, li, LspPosition(UInt32(6), UInt32(25)),
-        tree, itree, interner, cache, None, None,
+        String("/color.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(6), UInt32(25)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
     assert_true(_has_label(r_assign.items, String("Red")), "expected .Red")
     assert_true(_has_label(r_assign.items, String("Green")), "expected .Green")
@@ -202,24 +268,54 @@ def test_completion_mode2_contextual_dot() raises:
 
     # `case .` inside `match c:`
     var r_case = compute_completions(
-        String("/color.mojo"), src, li, LspPosition(UInt32(8), UInt32(14)),
-        tree, itree, interner, cache, None, None,
+        String("/color.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(8), UInt32(14)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
-    assert_true(_has_label(r_case.items, String("Red")), "expected .Red in case")
+    assert_true(
+        _has_label(r_case.items, String("Red")), "expected .Red in case"
+    )
 
     # `return .`
     var r_ret = compute_completions(
-        String("/color.mojo"), src, li, LspPosition(UInt32(10), UInt32(12)),
-        tree, itree, interner, cache, None, None,
+        String("/color.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(10), UInt32(12)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
-    assert_true(_has_label(r_ret.items, String("Blue")), "expected .Blue in return")
+    assert_true(
+        _has_label(r_ret.items, String("Blue")), "expected .Blue in return"
+    )
 
     # `paint(.`
     var r_arg = compute_completions(
-        String("/color.mojo"), src, li, LspPosition(UInt32(13), UInt32(15)),
-        tree, itree, interner, cache, None, None,
+        String("/color.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(13), UInt32(15)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
-    assert_true(_has_label(r_arg.items, String("Green")), "expected .Green in call arg")
+    assert_true(
+        _has_label(r_arg.items, String("Green")), "expected .Green in call arg"
+    )
 
 
 def test_completion_mode3_imports() raises:
@@ -228,7 +324,9 @@ def test_completion_mode3_imports() raises:
     mem.mkdir(String("/ws"))
     mem.mkdir(String("/ws/mypkg"))
     mem.write_file(String("/ws/mypkg/__init__.mojo"), String(""))
-    mem.write_file(String("/ws/mypkg/helpers.mojo"), String("def help():\n    pass\n"))
+    mem.write_file(
+        String("/ws/mypkg/helpers.mojo"), String("def help():\n    pass\n")
+    )
     var vfs_opt = Optional(VfsStore(mem^))
 
     var src = String(
@@ -248,34 +346,82 @@ def test_completion_mode3_imports() raises:
     hooks.include_roots.append(String("/ws"))
 
     var r_vfs = compute_completions(
-        String("/ws/main.mojo"), src, li, LspPosition(UInt32(2), UInt32(20)),
-        tree, itree, interner, cache, bimg, vfs_opt, hooks,
+        String("/ws/main.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(2), UInt32(20)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        vfs_opt,
+        hooks,
     )
-    assert_true(_has_label(r_vfs.items, String("helpers")), "expected VFS module helpers")
+    assert_true(
+        _has_label(r_vfs.items, String("helpers")),
+        "expected VFS module helpers",
+    )
 
     if bimg:
         var r_mod = compute_completions(
-            String("/ws/main.mojo"), src, li, LspPosition(UInt32(0), UInt32(12)),
-            tree, itree, interner, cache, bimg, vfs_opt, hooks,
+            String("/ws/main.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(0), UInt32(12)),
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            vfs_opt,
+            hooks,
         )
-        assert_true(_has_label(r_mod.items, String("collections")), "expected std.collections")
+        assert_true(
+            _has_label(r_mod.items, String("collections")),
+            "expected std.collections",
+        )
 
         var r_sym = compute_completions(
-            String("/ws/main.mojo"), src, li, LspPosition(UInt32(1), UInt32(30)),
-            tree, itree, interner, cache, bimg, vfs_opt, hooks,
+            String("/ws/main.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(1), UInt32(30)),
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            vfs_opt,
+            hooks,
         )
-        assert_true(_has_label(r_sym.items, String("List")), "expected List from std.collections")
+        assert_true(
+            _has_label(r_sym.items, String("List")),
+            "expected List from std.collections",
+        )
 
         var r_multi = compute_completions(
-            String("/ws/main.mojo"), src, li, LspPosition(UInt32(4), UInt32(6)),
-            tree, itree, interner, cache, bimg, vfs_opt, hooks,
+            String("/ws/main.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(4), UInt32(6)),
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            vfs_opt,
+            hooks,
         )
-        assert_true(_has_label(r_multi.items, String("Dict")), "expected Dict in multiline import")
+        assert_true(
+            _has_label(r_multi.items, String("Dict")),
+            "expected Dict in multiline import",
+        )
 
 
 def test_completion_mode4_kwargs() raises:
     var src = String(
-        "def draw(x: Int, y: Int, color: String = \"black\", width: Int = 1):\n"
+        'def draw(x: Int, y: Int, color: String = "black", width: Int = 1):\n'
         "    pass\n"
         "\n"
         "@fieldwise_init\n"
@@ -286,7 +432,7 @@ def test_completion_mode4_kwargs() raises:
         "        pass\n"
         "\n"
         "def caller(mut b: Box):\n"
-        "    draw(1, color=\"red\", )\n"
+        '    draw(1, color="red", )\n'
         "    b.resize(d\n"
         "    var _ = Box(w\n"
     )
@@ -298,29 +444,63 @@ def test_completion_mode4_kwargs() raises:
 
     # `draw(1, color="red", ` -> skips `x` (pos) and `color` (used kw), suggests `y=` & `width=`!
     var r_draw = compute_completions(
-        String("/kw.mojo"), src, li, LspPosition(UInt32(11), UInt32(25)),
-        tree, itree, interner, cache, None, None,
+        String("/kw.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(11), UInt32(25)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
-    assert_false(_has_label(r_draw.items, String("x=")), "x already supplied positionally")
-    assert_false(_has_label(r_draw.items, String("color=")), "color already supplied as kwarg")
+    assert_false(
+        _has_label(r_draw.items, String("x=")),
+        "x already supplied positionally",
+    )
+    assert_false(
+        _has_label(r_draw.items, String("color=")),
+        "color already supplied as kwarg",
+    )
     assert_true(_has_label(r_draw.items, String("y=")), "expected y=")
     assert_true(_has_label(r_draw.items, String("width=")), "expected width=")
 
     # `b.resize(d` -> skips `self`, suggests `dw=` & `dh=`
     var r_meth = compute_completions(
-        String("/kw.mojo"), src, li, LspPosition(UInt32(12), UInt32(14)),
-        tree, itree, interner, cache, None, None,
+        String("/kw.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(12), UInt32(14)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
-    assert_false(_has_label(r_meth.items, String("self=")), "self must be skipped")
+    assert_false(
+        _has_label(r_meth.items, String("self=")), "self must be skipped"
+    )
     assert_true(_has_label(r_meth.items, String("dw=")), "expected dw=")
     assert_true(_has_label(r_meth.items, String("dh=")), "expected dh=")
 
     # `@fieldwise_init` struct constructor `Box(w`
     var r_ctor = compute_completions(
-        String("/kw.mojo"), src, li, LspPosition(UInt32(13), UInt32(17)),
-        tree, itree, interner, cache, None, None,
+        String("/kw.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(13), UInt32(17)),
+        tree,
+        itree,
+        interner,
+        cache,
+        None,
+        None,
     )
-    assert_true(_has_label(r_ctor.items, String("w=")), "expected Box constructor w=")
+    assert_true(
+        _has_label(r_ctor.items, String("w=")), "expected Box constructor w="
+    )
 
 
 def test_completion_mode5_lexical_and_resolve() raises:
@@ -330,7 +510,7 @@ def test_completion_mode5_lexical_and_resolve() raises:
         "def my_adder(alpha: Int, beta: Int) -> Int:\n"
         "    var local_acc = alpha + beta\n"
         "    # loc\n"
-        "    var s = \"loc\"\n"
+        '    var s = "loc"\n'
         "    return loc\n"
     )
     var li = FileLineIndex(src)
@@ -341,37 +521,78 @@ def test_completion_mode5_lexical_and_resolve() raises:
 
     # Inside comment -> empty list.
     var r_cmt = compute_completions(
-        String("/lex.mojo"), src, li, LspPosition(UInt32(3), UInt32(9)),
-        tree, itree, interner, cache, bimg, None,
+        String("/lex.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(3), UInt32(9)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        None,
     )
     assert_equal(len(r_cmt.items), 0, "no completion in comment")
 
     # Inside string literal -> empty list.
     var r_str = compute_completions(
-        String("/lex.mojo"), src, li, LspPosition(UInt32(4), UInt32(16)),
-        tree, itree, interner, cache, bimg, None,
+        String("/lex.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(4), UInt32(16)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        None,
     )
     assert_equal(len(r_str.items), 0, "no completion in string")
 
     # Lexical prefix `loc` -> local `local_acc`
     var r_loc = compute_completions(
-        String("/lex.mojo"), src, li, LspPosition(UInt32(5), UInt32(14)),
-        tree, itree, interner, cache, bimg, None,
+        String("/lex.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(5), UInt32(14)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        None,
     )
-    assert_true(_has_label(r_loc.items, String("local_acc")), "expected local_acc")
+    assert_true(
+        _has_label(r_loc.items, String("local_acc")), "expected local_acc"
+    )
 
     # Module decl + lazy `completionItem/resolve`
     var r_mod = compute_completions(
-        String("/lex.mojo"), src, li, LspPosition(UInt32(5), UInt32(11)),
-        tree, itree, interner, cache, bimg, None, CompletionHooks(), 500,
+        String("/lex.mojo"),
+        src,
+        li,
+        LspPosition(UInt32(5), UInt32(11)),
+        tree,
+        itree,
+        interner,
+        cache,
+        bimg,
+        None,
+        CompletionHooks(),
+        500,
     )
     var add_item_opt = _find_item(r_mod.items, String("my_adder"))
     assert_true(Bool(add_item_opt), "expected module decl my_adder")
     var resolved = resolve_completion_item(
         add_item_opt.value(), src, tree, itree, interner, bimg
     )
-    assert_true("def my_adder" in resolved.detail, String("got detail: ", resolved.detail))
-    assert_true(Bool(resolved.docstring), "expected docstring on resolved CST item")
+    assert_true(
+        "def my_adder" in resolved.detail,
+        String("got detail: ", resolved.detail),
+    )
+    assert_true(
+        Bool(resolved.docstring), "expected docstring on resolved CST item"
+    )
     assert_true("Adds two integers" in resolved.docstring.value())
 
     # Prelude + BaseImage lazy resolve
@@ -386,16 +607,29 @@ def test_completion_mode5_lexical_and_resolve() raises:
         assert_true("mojoc://" in str_res.docstring.value())
 
     # Keywords present when empty prefix
-    assert_true(_has_label(r_mod.items, String("return")), "expected keyword return")
-    assert_true(_has_label(r_mod.items, String("comptime")), "expected keyword comptime")
+    assert_true(
+        _has_label(r_mod.items, String("return")), "expected keyword return"
+    )
+    assert_true(
+        _has_label(r_mod.items, String("comptime")), "expected keyword comptime"
+    )
 
     # Verify incremental block slice helper returns only enclosing function
-    var blk = reparse_completion_block(None, src, Int(li.byte_offset_from_utf16(src, LspPosition(UInt32(5), UInt32(14)))), prefix_only=True)
-    assert_true(Int(blk.text_len()) < src.byte_length(), "prefix block slice smaller than file")
+    var blk = reparse_completion_block(
+        None,
+        src,
+        Int(li.byte_offset_from_utf16(src, LspPosition(UInt32(5), UInt32(14)))),
+        prefix_only=True,
+    )
+    assert_true(
+        Int(blk.text_len()) < src.byte_length(),
+        "prefix block slice smaller than file",
+    )
 
 
 def test_completion_latency_p99() raises:
-    """Benchmark fast completion path over a 1000-line file; verify p99 <= 10.0 ms."""
+    """Benchmark fast completion path over a 1000-line file; verify p99 <= 10.0 ms.
+    """
     var bimg = _load_cached_base_image()
     var src = String(
         "enum Mode:\n"
@@ -413,7 +647,9 @@ def test_completion_latency_p99() raises:
     for i in range(250):
         src.write("def helper_")
         src.write(i)
-        src.write("(a: Int, b: Int) -> Int:\n    var tmp = a + b\n    return tmp\n\n")
+        src.write(
+            "(a: Int, b: Int) -> Int:\n    var tmp = a + b\n    return tmp\n\n"
+        )
     src.write(
         "def target_fn(mut m: Metric, mode: Mode):\n"
         "    var local_val = m.count\n"
@@ -434,33 +670,49 @@ def test_completion_latency_p99() raises:
         cache.ensure_base_modules(bimg.value())
 
     # Warm-up pass
-    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_member, cache, bimg, None)
-    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_dot, cache, bimg, None)
-    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_kw, cache, bimg, None)
-    _ = compute_completions_fast_block(String("/bench.mojo"), src, li, p_lex, cache, bimg, None)
+    _ = compute_completions_fast_block(
+        String("/bench.mojo"), src, li, p_member, cache, bimg, None
+    )
+    _ = compute_completions_fast_block(
+        String("/bench.mojo"), src, li, p_dot, cache, bimg, None
+    )
+    _ = compute_completions_fast_block(
+        String("/bench.mojo"), src, li, p_kw, cache, bimg, None
+    )
+    _ = compute_completions_fast_block(
+        String("/bench.mojo"), src, li, p_lex, cache, bimg, None
+    )
 
     var samples = List[Float64](capacity=160)
     for _ in range(40):
         var t0 = perf_counter_ns()
-        var r0 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_member, cache, bimg, None)
+        var r0 = compute_completions_fast_block(
+            String("/bench.mojo"), src, li, p_member, cache, bimg, None
+        )
         var t1 = perf_counter_ns()
         assert_true(len(r0.items) >= 0)
         samples.append(Float64(t1 - t0) / 1_000_000.0)
 
         var t2 = perf_counter_ns()
-        var r1 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_dot, cache, bimg, None)
+        var r1 = compute_completions_fast_block(
+            String("/bench.mojo"), src, li, p_dot, cache, bimg, None
+        )
         var t3 = perf_counter_ns()
         assert_true(len(r1.items) >= 0)
         samples.append(Float64(t3 - t2) / 1_000_000.0)
 
         var t4 = perf_counter_ns()
-        var r2 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_kw, cache, bimg, None)
+        var r2 = compute_completions_fast_block(
+            String("/bench.mojo"), src, li, p_kw, cache, bimg, None
+        )
         var t5 = perf_counter_ns()
         assert_true(len(r2.items) >= 0)
         samples.append(Float64(t5 - t4) / 1_000_000.0)
 
         var t6 = perf_counter_ns()
-        var r3 = compute_completions_fast_block(String("/bench.mojo"), src, li, p_lex, cache, bimg, None)
+        var r3 = compute_completions_fast_block(
+            String("/bench.mojo"), src, li, p_lex, cache, bimg, None
+        )
         var t7 = perf_counter_ns()
         assert_true(len(r3.items) > 0)
         samples.append(Float64(t7 - t6) / 1_000_000.0)
@@ -470,7 +722,19 @@ def test_completion_latency_p99() raises:
     var p50 = samples[(n * 50) // 100]
     var p95 = samples[(n * 95) // 100]
     var p99 = samples[(n * 99) // 100]
-    print("  [completion bench] n=", n, "lines=", total_lines, "p50=", p50, "ms p95=", p95, "ms p99=", p99, "ms")
+    print(
+        "  [completion bench] n=",
+        n,
+        "lines=",
+        total_lines,
+        "p50=",
+        p50,
+        "ms p95=",
+        p95,
+        "ms p99=",
+        p99,
+        "ms",
+    )
     assert_true(p99 <= 10.0, String("completion p99 exceeded 10 ms: ", p99))
 
 
@@ -502,7 +766,9 @@ def test_signature_help() raises:
     )
     assert_true(Bool(sh), "expected signatureHelp for combine")
     assert_equal(len(sh.value().signatures), 2, "expected 2 overloads")
-    assert_equal(sh.value().active_signature, 1, "expected 3-arg overload selected")
+    assert_equal(
+        sh.value().active_signature, 1, "expected 3-arg overload selected"
+    )
     assert_equal(sh.value().active_parameter, 1, "expected activeParameter=1")
 
     # `acc.add(10, )` cursor after comma -> strips self, active_parameter == 1 (`weight`)
@@ -510,7 +776,9 @@ def test_signature_help() raises:
         src, li, LspPosition(UInt32(13), UInt32(16)), tree, itree, interner
     )
     assert_true(Bool(sh_m), "expected signatureHelp for acc.add")
-    assert_equal(len(sh_m.value().signatures[0].parameters), 2, "self must be stripped")
+    assert_equal(
+        len(sh_m.value().signatures[0].parameters), 2, "self must be stripped"
+    )
     assert_equal(sh_m.value().active_parameter, 1)
 
 
@@ -526,7 +794,7 @@ def test_inlay_hints() raises:
         "\n"
         "def main():\n"
         "    var count = 42\n"
-        "    var title = \"ok\"\n"
+        '    var title = "ok"\n'
         "    var explicit: Int = 7\n"
         "    var p = Pair(1, 2)\n"
         "    _ = add_xy(10, height=20)\n"
@@ -535,7 +803,9 @@ def test_inlay_hints() raises:
     var tree = parse_source(src, PARSE_FULL)
     var interner = StringInterner()
     var itree = extract_item_tree_from_tree(FileId(UInt32(7)), tree, interner)
-    var full = LspRange(LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(20), UInt32(0)))
+    var full = LspRange(
+        LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(20), UInt32(0))
+    )
     var hints = compute_inlay_hints(src, li, full, tree, itree, interner)
 
     var saw_int = False
@@ -592,8 +862,16 @@ def test_references_rename_and_highlight() raises:
         "    return compute_total(41)\n"
     )
     var files = List[WorkspaceFileDoc]()
-    files.append(WorkspaceFileDoc(String("file:///mod_a.mojo"), String("/mod_a.mojo"), src_a, True))
-    files.append(WorkspaceFileDoc(String("file:///mod_b.mojo"), String("/mod_b.mojo"), src_b, False))
+    files.append(
+        WorkspaceFileDoc(
+            String("file:///mod_a.mojo"), String("/mod_a.mojo"), src_a, True
+        )
+    )
+    files.append(
+        WorkspaceFileDoc(
+            String("file:///mod_b.mojo"), String("/mod_b.mojo"), src_b, False
+        )
+    )
     var mentions = build_mention_index_snapshot(files)
     var li_a = FileLineIndex(src_a)
     var tree_a = parse_source(src_a, PARSE_FULL)
@@ -604,7 +882,9 @@ def test_references_rename_and_highlight() raises:
     var hls = compute_document_highlight(
         src_a, li_a, LspPosition(UInt32(1), UInt32(8)), tree_a, itree_a, int_a
     )
-    assert_equal(len(hls), 4, "expected 4 highlights for local acc inside compute_total")
+    assert_equal(
+        len(hls), 4, "expected 4 highlights for local acc inside compute_total"
+    )
     var writes = 0
     var reads = 0
     for i in range(len(hls)):
@@ -617,44 +897,90 @@ def test_references_rename_and_highlight() raises:
 
     # Workspace references on `compute_total` across open + unopened files
     var refs_all = compute_workspace_references(
-        String("file:///mod_a.mojo"), src_a, li_a,
-        LspPosition(UInt32(0), UInt32(6)), files, True, Optional(mentions.copy())
+        String("file:///mod_a.mojo"),
+        src_a,
+        li_a,
+        LspPosition(UInt32(0), UInt32(6)),
+        files,
+        True,
+        Optional(mentions.copy()),
     )
     assert_equal(len(refs_all), 3, "decl in mod_a + import & call in mod_b")
     var refs_no_decl = compute_workspace_references(
-        String("file:///mod_a.mojo"), src_a, li_a,
-        LspPosition(UInt32(0), UInt32(6)), files, False, Optional(mentions.copy())
+        String("file:///mod_a.mojo"),
+        src_a,
+        li_a,
+        LspPosition(UInt32(0), UInt32(6)),
+        files,
+        False,
+        Optional(mentions.copy()),
     )
     assert_equal(len(refs_no_decl), 2, "import & call without decl")
 
     # Prepare rename guards
     assert_false(
-        Bool(prepare_rename(src_a, li_a, LspPosition(UInt32(0), UInt32(1)), tree_a, itree_a, int_a, bimg)),
+        Bool(
+            prepare_rename(
+                src_a,
+                li_a,
+                LspPosition(UInt32(0), UInt32(1)),
+                tree_a,
+                itree_a,
+                int_a,
+                bimg,
+            )
+        ),
         "must reject renaming keyword def",
     )
     var prep_ok = prepare_rename(
-        src_a, li_a, LspPosition(UInt32(0), UInt32(6)), tree_a, itree_a, int_a, bimg
+        src_a,
+        li_a,
+        LspPosition(UInt32(0), UInt32(6)),
+        tree_a,
+        itree_a,
+        int_a,
+        bimg,
     )
     assert_true(Bool(prep_ok))
     assert_equal(prep_ok.value().placeholder, String("compute_total"))
 
     # Rename collision & keyword guards
     var r_kw = compute_rename(
-        String("file:///mod_a.mojo"), src_a, li_a, LspPosition(UInt32(0), UInt32(6)),
-        String("return"), files, bimg, Optional(mentions.copy())
+        String("file:///mod_a.mojo"),
+        src_a,
+        li_a,
+        LspPosition(UInt32(0), UInt32(6)),
+        String("return"),
+        files,
+        bimg,
+        Optional(mentions.copy()),
     )
     assert_false(Bool(r_kw[0]), "cannot rename to keyword")
 
     var r_coll = compute_rename(
-        String("file:///mod_a.mojo"), src_a, li_a, LspPosition(UInt32(0), UInt32(6)),
-        String("unrelated"), files, bimg, Optional(mentions.copy())
+        String("file:///mod_a.mojo"),
+        src_a,
+        li_a,
+        LspPosition(UInt32(0), UInt32(6)),
+        String("unrelated"),
+        files,
+        bimg,
+        Optional(mentions.copy()),
     )
-    assert_false(Bool(r_coll[0]), "must guard collision with existing top-level decl")
+    assert_false(
+        Bool(r_coll[0]), "must guard collision with existing top-level decl"
+    )
 
     # Valid workspace-wide rename
     var r_ok = compute_rename(
-        String("file:///mod_a.mojo"), src_a, li_a, LspPosition(UInt32(0), UInt32(6)),
-        String("sum_total"), files, bimg, Optional(mentions.copy())
+        String("file:///mod_a.mojo"),
+        src_a,
+        li_a,
+        LspPosition(UInt32(0), UInt32(6)),
+        String("sum_total"),
+        files,
+        bimg,
+        Optional(mentions.copy()),
     )
     assert_true(Bool(r_ok[0]), r_ok[1])
     var wedit = r_ok[0].value().copy()
@@ -687,7 +1013,14 @@ def test_type_definition_and_implementation() raises:
         "    _ = s\n"
     )
     var files = List[WorkspaceFileDoc]()
-    files.append(WorkspaceFileDoc(String("file:///shapes.mojo"), String("/shapes.mojo"), src_types, True))
+    files.append(
+        WorkspaceFileDoc(
+            String("file:///shapes.mojo"),
+            String("/shapes.mojo"),
+            src_types,
+            True,
+        )
+    )
     var li = FileLineIndex(src_types)
     var tree = parse_source(src_types, PARSE_FULL)
     var interner = StringInterner()
@@ -695,7 +1028,14 @@ def test_type_definition_and_implementation() raises:
 
     # `typeDefinition` on local `c` -> `struct Circle` at line 4
     var td_c = compute_type_definition(
-        src_types, li, LspPosition(UInt32(19), UInt32(8)), tree, itree, interner, files, bimg
+        src_types,
+        li,
+        LspPosition(UInt32(19), UInt32(8)),
+        tree,
+        itree,
+        interner,
+        files,
+        bimg,
     )
     assert_true(Bool(td_c), "expected typeDefinition for c")
     assert_false(td_c.value().is_mojoc)
@@ -704,7 +1044,14 @@ def test_type_definition_and_implementation() raises:
     # `typeDefinition` on `s: String` -> virtual `mojoc://` URI
     if bimg:
         var td_s = compute_type_definition(
-            src_types, li, LspPosition(UInt32(20), UInt32(8)), tree, itree, interner, files, bimg
+            src_types,
+            li,
+            LspPosition(UInt32(20), UInt32(8)),
+            tree,
+            itree,
+            interner,
+            files,
+            bimg,
         )
         assert_true(Bool(td_s), "expected typeDefinition for String param")
         assert_true(td_s.value().is_mojoc)
@@ -714,7 +1061,9 @@ def test_type_definition_and_implementation() raises:
     var impls = compute_implementation(
         src_types, li, LspPosition(UInt32(0), UInt32(8)), files, bimg
     )
-    assert_true(len(impls) >= 2, "expected Circle and Square implementing Drawable")
+    assert_true(
+        len(impls) >= 2, "expected Circle and Square implementing Drawable"
+    )
 
     # `implementation` on `struct Circle` -> `__extension Circle`
     var exts = compute_implementation(
@@ -749,7 +1098,10 @@ def test_code_actions_and_match_quickfix() raises:
     diags.append(
         LspDiagnostic(
             String("file:///fix.mojo"),
-            LspRange(LspPosition(UInt32(7), UInt32(8)), LspPosition(UInt32(7), UInt32(12))),
+            LspRange(
+                LspPosition(UInt32(7), UInt32(8)),
+                LspPosition(UInt32(7), UInt32(12)),
+            ),
             Severity.ERROR,
             String("E_UNKNOWN"),
             String("use of unknown declaration 'colr'"),
@@ -758,7 +1110,10 @@ def test_code_actions_and_match_quickfix() raises:
     diags.append(
         LspDiagnostic(
             String("file:///fix.mojo"),
-            LspRange(LspPosition(UInt32(9), UInt32(8)), LspPosition(UInt32(9), UInt32(12))),
+            LspRange(
+                LspPosition(UInt32(9), UInt32(8)),
+                LspPosition(UInt32(9), UInt32(12)),
+            ),
             Severity.WARNING,
             String("W_UNUSED"),
             String("unused variable 'temp'"),
@@ -767,14 +1122,19 @@ def test_code_actions_and_match_quickfix() raises:
     diags.append(
         LspDiagnostic(
             String("file:///fix.mojo"),
-            LspRange(LspPosition(UInt32(9), UInt32(15)), LspPosition(UInt32(9), UInt32(18))),
+            LspRange(
+                LspPosition(UInt32(9), UInt32(15)),
+                LspPosition(UInt32(9), UInt32(18)),
+            ),
             Severity.ERROR,
             String("E_COPY"),
             String("value cannot be implicitly copied"),
         )
     )
 
-    var req = LspRange(LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(13), UInt32(0)))
+    var req = LspRange(
+        LspPosition(UInt32(0), UInt32(0)), LspPosition(UInt32(13), UInt32(0))
+    )
     var actions = compute_code_actions(
         String("file:///fix.mojo"), src, li, req, diags, tree, itree, interner
     )
@@ -791,15 +1151,21 @@ def test_code_actions_and_match_quickfix() raises:
             assert_true("case .Green:" in txt, "missing .Green in scaffold")
             assert_true("case .Blue:" in txt, "missing .Blue in scaffold")
             assert_false("case .Red:" in txt, "must not duplicate .Red")
-            assert_false(txt.endswith("\n"), "upstream scaffold omits trailing newline")
+            assert_false(
+                txt.endswith("\n"), "upstream scaffold omits trailing newline"
+            )
     assert_true(saw_match_fix, "expected missing match cases refactor action")
     assert_true(_has_action_title_substr(actions, String("alias")))
     assert_true(_has_action_title_substr(actions, String("fn")))
     assert_true(_has_action_title_substr(actions, String("borrowed")))
     assert_true(_has_action_title_substr(actions, String("owned")))
     assert_true(_has_action_title_substr(actions, String("inout")))
-    assert_true(_has_action_title_substr(actions, String("Did you mean 'color'")))
-    assert_true(_has_action_title_substr(actions, String("Prefix unused 'temp'")))
+    assert_true(
+        _has_action_title_substr(actions, String("Did you mean 'color'"))
+    )
+    assert_true(
+        _has_action_title_substr(actions, String("Prefix unused 'temp'"))
+    )
     assert_true(_has_action_title_substr(actions, String(".copy()")))
     assert_true(_has_action_title_substr(actions, String("^")))
 
@@ -807,9 +1173,19 @@ def test_code_actions_and_match_quickfix() raises:
     var only_ref = List[String]()
     only_ref.append(String("refactor"))
     var ref_actions = compute_code_actions(
-        String("file:///fix.mojo"), src, li, req, diags, tree, itree, interner, only_ref
+        String("file:///fix.mojo"),
+        src,
+        li,
+        req,
+        diags,
+        tree,
+        itree,
+        interner,
+        only_ref,
     )
-    assert_equal(len(ref_actions), 1, "refactor filter must return only match refactor")
+    assert_equal(
+        len(ref_actions), 1, "refactor filter must return only match refactor"
+    )
     assert_equal(ref_actions[0].title, String("Add missing cases"))
     assert_equal(ref_actions[0].kind, String("refactor"))
 
@@ -826,12 +1202,18 @@ def test_upstream_initialize_and_diagnostics() raises:
         )
     )
     assert_equal(len(init_out), 1)
-    assert_true(init_out[0].startswith('{"id":0,"jsonrpc":"2.0","result":'), init_out[0])
+    assert_true(
+        init_out[0].startswith('{"id":0,"jsonrpc":"2.0","result":'), init_out[0]
+    )
     assert_true('"notebookDocumentSync"' in init_out[0], init_out[0])
     assert_true('"notebookType":"jupyter-notebook"' in init_out[0], init_out[0])
     assert_true('"scheme":"file"' in init_out[0], init_out[0])
     assert_true('"language":"mojo"' in init_out[0], init_out[0])
-    assert_true('"textDocumentSync":{"change":2,"openClose":true,"save":true}' in init_out[0], init_out[0])
+    assert_true(
+        '"textDocumentSync":{"change":2,"openClose":true,"save":true}'
+        in init_out[0],
+        init_out[0],
+    )
     assert_true('"name":"mojo-lsp-server"' in init_out[0], init_out[0])
     assert_false('"typeDefinitionProvider"' in init_out[0], init_out[0])
     assert_false('"workspaceSymbolProvider"' in init_out[0], init_out[0])
@@ -842,9 +1224,8 @@ def test_upstream_initialize_and_diagnostics() raises:
     # publishDiagnostics emits "diagnostics" before "uri" and "version".
     var open_out = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///empty.mojo","languageId":"mojo","version":1,'
-            '"text":"def foo(flag: Bool):\\n    match flag:\\n    print(flag)\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///empty.mojo","languageId":"mojo","version":1,"text":"def'
+            ' foo(flag: Bool):\\n    match flag:\\n    print(flag)\\n"}}}'
         )
     )
     assert_equal(len(open_out), 1)
@@ -855,22 +1236,24 @@ def test_upstream_initialize_and_diagnostics() raises:
         open_out[0],
     )
     assert_true('"source":"mojo"' in open_out[0], open_out[0])
-    assert_true('"uri":"test:///empty.mojo","version":1' in open_out[0], open_out[0])
+    assert_true(
+        '"uri":"test:///empty.mojo","version":1' in open_out[0], open_out[0]
+    )
     assert_false('"code":' in open_out[0], open_out[0])
 
     # Missing return diagnostic matches upstream diagnostics.test verbatim.
     var open_mr = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///foo.mojo","languageId":"mojo","version":1,'
-            '"text":"def foo() -> Int:\\n  var _i = 10"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///foo.mojo","languageId":"mojo","version":1,"text":"def'
+            ' foo() -> Int:\\n  var _i = 10"}}}'
         )
     )
     assert_equal(len(open_mr), 1)
     assert_true('"category":"Parse Error"' in open_mr[0], open_mr[0])
     assert_false('"code":' in open_mr[0], open_mr[0])
     assert_true(
-        '"message":"return expected at end of function with results"' in open_mr[0],
+        '"message":"return expected at end of function with results"'
+        in open_mr[0],
         open_mr[0],
     )
     assert_true(
@@ -879,9 +1262,13 @@ def test_upstream_initialize_and_diagnostics() raises:
         open_mr[0],
     )
     assert_true('"severity":1,"source":"mojo"' in open_mr[0], open_mr[0])
-    assert_true('"uri":"test:///foo.mojo","version":1' in open_mr[0], open_mr[0])
+    assert_true(
+        '"uri":"test:///foo.mojo","version":1' in open_mr[0], open_mr[0]
+    )
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
     assert_equal(srv.exit_code, 0)
 
@@ -891,14 +1278,15 @@ def test_upstream_unused_value_quickfix_and_uri_match() raises:
     cfg.disable_prebuilt_packages = True
     var srv = LspServerV4(cfg^)
     _ = srv.handle_message(
-        String('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}')
+        String(
+            '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}'
+        )
     )
     # Opens test:///foo.mojo, requests codeAction with file:///foo.mojo!
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///foo.mojo","languageId":"mojo","version":1,'
-            '"text":"from std.simd import Int\\ndef foo():\\n Int()\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///foo.mojo","languageId":"mojo","version":1,"text":"from'
+            ' std.simd import Int\\ndef foo():\\n Int()\\n"}}}'
         )
     )
     var ca = srv.handle_message(
@@ -907,7 +1295,8 @@ def test_upstream_unused_value_quickfix_and_uri_match() raises:
             '"textDocument":{"uri":"file:///foo.mojo"},'
             '"range":{"start":{"line":0,"character":8},"end":{"line":0,"character":10}},'
             '"context":{"diagnostics":[{"range":{"start":{"line":2,"character":1},"end":{"line":2,"character":6}},'
-            '"message":"\'Int\' value is unused; assign to \'_\' to discard the result",'
+            "\"message\":\"'Int' value is unused; assign to '_' to discard the"
+            ' result",'
             '"severity":2,"source":"mojo"}],"only":["quickfix"],"triggerKind":1}}}'
         )
     )
@@ -917,11 +1306,15 @@ def test_upstream_unused_value_quickfix_and_uri_match() raises:
     assert_true('"isPreferred":true' in ca[0], ca[0])
     assert_true('"kind":"quickfix"' in ca[0], ca[0])
     assert_true(
-        '"title":"\'Int\' value is unused; assign to \'_\' to discard the result"' in ca[0],
+        "\"title\":\"'Int' value is unused; assign to '_' to discard the"
+        ' result"'
+        in ca[0],
         ca[0],
     )
     assert_false('"category"' in ca[0], ca[0])
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -930,30 +1323,33 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
     cfg.disable_prebuilt_packages = True
     var srv = LspServerV4(cfg^)
     _ = srv.handle_message(
-        String('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}')
+        String(
+            '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}'
+        )
     )
 
     # 1. Optional[Int]: warning on line 1 col 4..9, refactor .none (no parens), no body hit.
     var d_opt = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///foo.mojo","languageId":"mojo","version":1,'
-            '"text":"def foo(x: Optional[Int]):\\n    match x:\\n    case .some(_):\\n        pass\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///foo.mojo","languageId":"mojo","version":1,"text":"def'
+            " foo(x: Optional[Int]):\\n    match x:\\n    case .some(_):\\n    "
+            '    pass\\n"}}}'
         )
     )
     assert_true(
-        "'match' is not exhaustive; missing case for 'none'" in d_opt[0], d_opt[0]
+        "'match' is not exhaustive; missing case for 'none'" in d_opt[0],
+        d_opt[0],
     )
     var ca_opt = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":1,"method":"textDocument/codeAction","params":{'
-            '"textDocument":{"uri":"test:///foo.mojo"},'
-            '"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},'
-            '"context":{"diagnostics":[{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},'
-            '"message":"\'match\' is not exhaustive; missing case for \'none\'","severity":2,"source":"mojo"}],"triggerKind":1}}}'
+            '{"jsonrpc":"2.0","id":1,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"test:///foo.mojo"},"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},"context":{"diagnostics":[{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},"message":"\'match\''
+            " is not exhaustive; missing case for"
+            ' \'none\'","severity":2,"source":"mojo"}],"triggerKind":1}}}'
         )
     )
-    assert_true('"newText":"\\n    case .none:\\n        pass"' in ca_opt[0], ca_opt[0])
+    assert_true(
+        '"newText":"\\n    case .none:\\n        pass"' in ca_opt[0], ca_opt[0]
+    )
     assert_true('"kind":"refactor"' in ca_opt[0], ca_opt[0])
     assert_false('"quickfix"' in ca_opt[0], ca_opt[0])
 
@@ -971,9 +1367,10 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
     # 2. Union payload arities (.eof(), .word(_), .span(_, _))
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///union.mojo","languageId":"mojo","version":1,'
-            '"text":"union Tok:\\n    case eof()\\n    case word(String)\\n    case span(Int, Int)\\n\\ndef foo(t: Tok):\\n    match t:\\n    print(1)\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///union.mojo","languageId":"mojo","version":1,"text":"union'
+            " Tok:\\n    case eof()\\n    case word(String)\\n    case"
+            " span(Int, Int)\\n\\ndef foo(t: Tok):\\n    match t:\\n   "
+            ' print(1)\\n"}}}'
         )
     )
     var ca_u = srv.handle_message(
@@ -985,7 +1382,8 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
         )
     )
     assert_true(
-        '\\n    case .eof():\\n        pass\\n    case .word(_):\\n        pass\\n    case .span(_, _):\\n        pass'
+        "\\n    case .eof():\\n        pass\\n    case .word(_):\\n       "
+        " pass\\n    case .span(_, _):\\n        pass"
         in ca_u[0],
         ca_u[0],
     )
@@ -993,13 +1391,13 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
     # 3. Incomplete comptime match
     var d_ct = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///comptime.mojo","languageId":"mojo","version":1,'
-            '"text":"def foo[flag: Bool]():\\n    comptime match flag:\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///comptime.mojo","languageId":"mojo","version":1,"text":"def'
+            ' foo[flag: Bool]():\\n    comptime match flag:\\n"}}}'
         )
     )
     assert_true(
-        "'match' statement must have at least one 'case' block" in d_ct[0], d_ct[0]
+        "'match' statement must have at least one 'case' block" in d_ct[0],
+        d_ct[0],
     )
     var ca_ct = srv.handle_message(
         String(
@@ -1010,7 +1408,8 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
         )
     )
     assert_true(
-        '"newText":"\\n    case False:\\n        pass\\n    case True:\\n        pass"'
+        '"newText":"\\n    case False:\\n        pass\\n    case True:\\n      '
+        '  pass"'
         in ca_ct[0],
         ca_ct[0],
     )
@@ -1019,9 +1418,9 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
     # 4. Large Tuple[Bool, Bool, Bool, Bool] capped at 8 cases
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///large.mojo","languageId":"mojo","version":1,'
-            '"text":"def foo(flags: Tuple[Bool, Bool, Bool, Bool]):\\n    match flags:\\n    print(flags)\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///large.mojo","languageId":"mojo","version":1,"text":"def'
+            " foo(flags: Tuple[Bool, Bool, Bool, Bool]):\\n    match flags:\\n "
+            '   print(flags)\\n"}}}'
         )
     )
     var ca_lg = srv.handle_message(
@@ -1039,9 +1438,11 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
     # 5. Styles: same-line body, bare tuple, struct keyword patterns
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///styles.mojo","languageId":"mojo","version":1,'
-            '"text":"@fieldwise_init\\nstruct Flags:\\n    var a: Bool\\n    var b: Bool\\n\\ndef foo(flag: Bool, f: Flags):\\n    match flag:\\n        case True: pass\\n\\n    match flag, flag:\\n    case True, _: pass\\n\\n    match f:\\n    case Flags(a=True, b=True): pass\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///styles.mojo","languageId":"mojo","version":1,"text":"@fieldwise_init\\nstruct'
+            " Flags:\\n    var a: Bool\\n    var b: Bool\\n\\ndef foo(flag:"
+            " Bool, f: Flags):\\n    match flag:\\n        case True:"
+            " pass\\n\\n    match flag, flag:\\n    case True, _: pass\\n\\n   "
+            ' match f:\\n    case Flags(a=True, b=True): pass\\n"}}}'
         )
     )
     var ca_s1 = srv.handle_message(
@@ -1052,7 +1453,10 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
             '"context":{"diagnostics":[],"triggerKind":1}}}'
         )
     )
-    assert_true('"newText":"\\n        case False:\\n            pass"' in ca_s1[0], ca_s1[0])
+    assert_true(
+        '"newText":"\\n        case False:\\n            pass"' in ca_s1[0],
+        ca_s1[0],
+    )
     var ca_s2 = srv.handle_message(
         String(
             '{"jsonrpc":"2.0","id":7,"method":"textDocument/codeAction","params":{'
@@ -1062,7 +1466,8 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
         )
     )
     assert_true(
-        '"newText":"\\n    case False, False:\\n        pass\\n    case False, True:\\n        pass"'
+        '"newText":"\\n    case False, False:\\n        pass\\n    case False,'
+        ' True:\\n        pass"'
         in ca_s2[0],
         ca_s2[0],
     )
@@ -1075,11 +1480,15 @@ def test_upstream_match_exhaustiveness_and_styles() raises:
         )
     )
     assert_true(
-        '"newText":"\\n    case Flags(a=False, b=False):\\n        pass\\n    case Flags(a=False, b=True):\\n        pass\\n    case Flags(a=True, b=False):\\n        pass"'
+        '"newText":"\\n    case Flags(a=False, b=False):\\n        pass\\n   '
+        " case Flags(a=False, b=True):\\n        pass\\n    case Flags(a=True,"
+        ' b=False):\\n        pass"'
         in ca_s3[0],
         ca_s3[0],
     )
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":9,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":9,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -1110,8 +1519,10 @@ def test_server_l2_dispatch() raises:
     )
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"file:///srv.mojo","languageId":"mojo","version":1,"text":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"file:///srv.mojo","languageId":"mojo","version":1,"text":"'
+            ),
             src,
             '"}}}',
         )
@@ -1135,12 +1546,19 @@ def test_server_l2_dispatch() raises:
     var mc_json = String("")
     for i in range(cdoc.arr_len(citems)):
         var node = cdoc.arr_get(citems, i)
-        if cdoc.obj_get_string(node, "label").or_else(String("")) == "make_circle":
+        if (
+            cdoc.obj_get_string(node, "label").or_else(String(""))
+            == "make_circle"
+        ):
             mc_json = cdoc.serialize_node(node)
             break
     assert_true(mc_json.byte_length() > 0, "expected make_circle item JSON")
     var res_out = srv.handle_message(
-        String('{"jsonrpc":"2.0","id":3,"method":"completionItem/resolve","params":', mc_json, '}')
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"completionItem/resolve","params":',
+            mc_json,
+            "}",
+        )
     )
     assert_equal(len(res_out), 1)
     assert_true("def make_circle" in res_out[0], res_out[0])
@@ -1233,17 +1651,16 @@ def test_server_l2_dispatch() raises:
     # codeAction (with client-sent unused diagnostic)
     var ca = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":12,"method":"textDocument/codeAction",'
-            '"params":{"textDocument":{"uri":"file:///srv.mojo"},'
-            '"range":{"start":{"line":12,"character":8},"end":{"line":12,"character":9}},'
-            '"context":{"diagnostics":[{"range":{"start":{"line":12,"character":8},"end":{"line":12,"character":9}},'
-            '"severity":2,"code":"W_UNUSED","message":"unused variable \'n\'"}]}}}'
+            '{"jsonrpc":"2.0","id":12,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///srv.mojo"},"range":{"start":{"line":12,"character":8},"end":{"line":12,"character":9}},"context":{"diagnostics":[{"range":{"start":{"line":12,"character":8},"end":{"line":12,"character":9}},"severity":2,"code":"W_UNUSED","message":"unused'
+            " variable 'n'\"}]}}}"
         )
     )
     assert_equal(len(ca), 1)
     assert_true("Prefix unused" in ca[0], ca[0])
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":13,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":13,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
     assert_equal(srv.exit_code, 0)
 
@@ -1251,9 +1668,15 @@ def test_server_l2_dispatch() raises:
 def test_prebuilt_packages_enabled_by_default() raises:
     var bimg = _load_cached_base_image()
     var cfg = LspV4CliConfig()
-    assert_false(cfg.disable_prebuilt_packages, "default CLI config must enable prebuilt packages")
+    assert_false(
+        cfg.disable_prebuilt_packages,
+        "default CLI config must enable prebuilt packages",
+    )
     var srv = LspServerV4(cfg^, bimg)
-    assert_false(srv.disable_prebuilt_packages, "LspServerV4 must keep prebuilt packages enabled")
+    assert_false(
+        srv.disable_prebuilt_packages,
+        "LspServerV4 must keep prebuilt packages enabled",
+    )
     if not bimg:
         return
 
@@ -1262,10 +1685,9 @@ def test_prebuilt_packages_enabled_by_default() raises:
     )
     var open_out = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///stdlib_check.mojo","languageId":"mojo","version":1,'
-            '"text":"from std.collections import Dict, List\\n'
-            'def make_list() -> List[Int]:\\n    var xs = List[Int]()\\n    return xs\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///stdlib_check.mojo","languageId":"mojo","version":1,"text":"from'
+            " std.collections import Dict, List\\ndef make_list() ->"
+            ' List[Int]:\\n    var xs = List[Int]()\\n    return xs\\n"}}}'
         )
     )
     assert_equal(len(open_out), 1)
@@ -1277,7 +1699,9 @@ def test_prebuilt_packages_enabled_by_default() raises:
         "cannot resolve module 'std.collections'" in open_out[0],
         String("unexpected std.collections error: ", open_out[0]),
     )
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -1294,9 +1718,9 @@ def test_isolated_per_file_diagnostics_and_edits() raises:
     # 1. File A has an unresolved import; File B must NOT inherit it.
     var out_a = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///dir_a/a.mojo","languageId":"mojo","version":1,'
-            '"text":"from nonexistent_pkg_a import foo\\ndef a() -> Int:\\n    return 1\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///dir_a/a.mojo","languageId":"mojo","version":1,"text":"from'
+            " nonexistent_pkg_a import foo\\ndef a() -> Int:\\n    return"
+            ' 1\\n"}}}'
         )
     )
     assert_equal(len(out_a), 1)
@@ -1304,22 +1728,26 @@ def test_isolated_per_file_diagnostics_and_edits() raises:
 
     var out_b = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///dir_b/b.mojo","languageId":"mojo","version":1,'
-            '"text":"def ok() -> Int:\\n    return 1\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///dir_b/b.mojo","languageId":"mojo","version":1,"text":"def'
+            ' ok() -> Int:\\n    return 1\\n"}}}'
         )
     )
     assert_equal(len(out_b), 1)
-    assert_false("nonexistent_pkg_a" in out_b[0], String("leaked diag from a.mojo: ", out_b[0]))
-    assert_true('"diagnostics":[]' in out_b[0], String("expected clean b.mojo: ", out_b[0]))
+    assert_false(
+        "nonexistent_pkg_a" in out_b[0],
+        String("leaked diag from a.mojo: ", out_b[0]),
+    )
+    assert_true(
+        '"diagnostics":[]' in out_b[0],
+        String("expected clean b.mojo: ", out_b[0]),
+    )
 
     # 2. Repeated body edits (trivia, stmt, syntax error, fix) must not accumulate diagnostics.
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"test:///dir_c/c.mojo","languageId":"mojo","version":1,'
-            '"text":"def keep(x: Int) -> Int:\\n    return x\\n\\n'
-            'def edit_me() -> Int:\\n    # start\\n    return 1\\n"}}}'
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///dir_c/c.mojo","languageId":"mojo","version":1,"text":"def'
+            " keep(x: Int) -> Int:\\n    return x\\n\\ndef edit_me() -> Int:\\n"
+            '    # start\\n    return 1\\n"}}}'
         )
     )
     var err_len_first = -1
@@ -1327,51 +1755,78 @@ def test_isolated_per_file_diagnostics_and_edits() raises:
     for i in range(5):
         var err_out = srv.handle_message(
             String(
-                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-                '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":',
+                (
+                    '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                    '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":'
+                ),
                 ver,
-                '},"contentChanges":[{"range":{"start":{"line":4,"character":0},'
-                '"end":{"line":4,"character":60}},"text":"    var _bad = ("}]}}'
+                (
+                    '},"contentChanges":[{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":60}},"text":"'
+                    '    var _bad = ("}]}}'
+                ),
             )
         )
         ver += 1
         assert_equal(len(err_out), 1)
-        assert_false('"diagnostics":[]' in err_out[0], String("expected syntax error: ", err_out[0]))
+        assert_false(
+            '"diagnostics":[]' in err_out[0],
+            String("expected syntax error: ", err_out[0]),
+        )
         var cur_diag_len = err_out[0].find(',"uri":').or_else(-1)
         assert_true(cur_diag_len > 0, err_out[0])
         if err_len_first < 0:
             err_len_first = cur_diag_len
         else:
-            assert_equal(cur_diag_len, err_len_first, "diagnostic payload grew across edits")
+            assert_equal(
+                cur_diag_len,
+                err_len_first,
+                "diagnostic payload grew across edits",
+            )
 
         var fix_out = srv.handle_message(
             String(
-                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-                '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":',
+                (
+                    '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                    '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":'
+                ),
                 ver,
-                '},"contentChanges":[{"range":{"start":{"line":4,"character":0},'
-                '"end":{"line":4,"character":60}},"text":"    # clean ',
+                (
+                    '},"contentChanges":[{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":60}},"text":"'
+                    "    # clean "
+                ),
                 i,
-                '"}]}}'
+                '"}]}}',
             )
         )
         ver += 1
         assert_equal(len(fix_out), 1)
-        assert_true('"diagnostics":[]' in fix_out[0], String("expected clean fix: ", fix_out[0]))
+        assert_true(
+            '"diagnostics":[]' in fix_out[0],
+            String("expected clean fix: ", fix_out[0]),
+        )
 
     # Trivia-only edit keeps clean diagnostics.
     var ws_out = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-            '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"test:///dir_c/c.mojo","version":'
+            ),
             ver,
-            '},"contentChanges":[{"range":{"start":{"line":4,"character":0},'
-            '"end":{"line":4,"character":60}},"text":"    "}]}}'
+            (
+                '},"contentChanges":[{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":60}},"text":"'
+                '    "}]}}'
+            ),
         )
     )
-    assert_true(len(ws_out) == 0 or '"diagnostics":[]' in ws_out[0], "trivia edit must stay clean")
+    assert_true(
+        len(ws_out) == 0 or '"diagnostics":[]' in ws_out[0],
+        "trivia edit must stay clean",
+    )
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -1388,15 +1843,19 @@ def _assert_diags_match_fresh(
     _ = fresh.handle_message(
         String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
     )
-    var escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    var escaped = (
+        text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    )
     _ = fresh.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             uri,
             '","languageId":"mojo","version":1,"text":"',
             escaped,
-            '"}}}'
+            '"}}}',
         )
     )
     var inc_doc = srv.docs[uri].copy()
@@ -1429,7 +1888,9 @@ def _assert_diags_match_fresh(
             fr_diags[i].message,
             String("message mismatch at diag ", i),
         )
-    _ = fresh.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = fresh.handle_message(
+        String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}')
+    )
     _ = fresh.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -1452,7 +1913,7 @@ def test_incremental_sema_tables_parity() raises:
         "    def __init__(out self, v: Int):\n"
         "        self.v = v\n"
         "    def get(self) -> Int:\n"
-        "        var bad: Int = \"oops\"\n"
+        '        var bad: Int = "oops"\n'
         "        return self.v\n"
         "\n"
         "def edit_me(a: Int) -> Int:\n"
@@ -1460,77 +1921,99 @@ def test_incremental_sema_tables_parity() raises:
         "    return a\n"
         "\n"
         "def tail(z: Int) -> Int:\n"
-        "    var t: Int = \"tail_err\"\n"
+        '    var t: Int = "tail_err"\n'
         "    return z\n"
     )
-    var esc = initial.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    var esc = (
+        initial.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    )
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             uri,
             '","languageId":"mojo","version":1,"text":"',
             esc,
-            '"}}}'
+            '"}}}',
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 1. Transient unbalanced delimiter inside edit_me (line 12).
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-            '{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"'
+            ),
             uri,
-            '","version":2},"contentChanges":[{"range":{"start":{"line":12,"character":0},'
-            '"end":{"line":12,"character":17}},"text":"    var _broken_0 = ("}]}}'
+            (
+                '","version":2},"contentChanges":[{"range":{"start":{"line":12,"character":0},"end":{"line":12,"character":17}},"text":"'
+                '    var _broken_0 = ("}]}}'
+            ),
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 2. Recover to multi-line clean body (shifts tail() downward by +2 lines).
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-            '{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"'
+            ),
             uri,
-            '","version":3},"contentChanges":[{"range":{"start":{"line":12,"character":0},'
-            '"end":{"line":12,"character":21}},"text":"    # clean line 1\\n    var ok_v = 1\\n    _ = ok_v"}]}}'
+            (
+                '","version":3},"contentChanges":[{"range":{"start":{"line":12,"character":0},"end":{"line":12,"character":21}},"text":"'
+                '    # clean line 1\\n    var ok_v = 1\\n    _ = ok_v"}]}}'
+            ),
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 3. Edit tail() AFTER edit_me shifted tail's abs_off (tests offset-shift guard).
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-            '{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"'
+            ),
             uri,
-            '","version":4},"contentChanges":[{"range":{"start":{"line":18,"character":0},'
-            '"end":{"line":18,"character":28}},"text":"    var t: Int = z"}]}}'
+            (
+                '","version":4},"contentChanges":[{"range":{"start":{"line":18,"character":0},"end":{"line":18,"character":28}},"text":"'
+                '    var t: Int = z"}]}}'
+            ),
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # 4. Edit struct method Box.get() body (tests container root_child_idx & item_tree patch).
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-            '{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"'
+            ),
             uri,
-            '","version":5},"contentChanges":[{"range":{"start":{"line":8,"character":0},'
-            '"end":{"line":8,"character":30}},"text":"        var bad: Int = self.v"}]}}'
+            (
+                '","version":5},"contentChanges":[{"range":{"start":{"line":8,"character":0},"end":{"line":8,"character":30}},"text":"'
+                '        var bad: Int = self.v"}]}}'
+            ),
         )
     )
-    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text, bimg)
+    _assert_diags_match_fresh(srv, uri, srv.docs[uri].text_arc.get(), bimg)
 
     # Verify documentSymbol remains accurate after in-place ItemTree handle patching.
     var dsym = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol",'
-            '"params":{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol",'
+                '"params":{"textDocument":{"uri":"'
+            ),
             uri,
-            '"}}}'
+            '"}}}',
         )
     )
     assert_equal(len(dsym), 1)
@@ -1539,7 +2022,9 @@ def test_incremental_sema_tables_parity() raises:
     assert_true('"name":"edit_me"' in dsym[0], dsym[0])
     assert_true('"name":"tail"' in dsym[0], dsym[0])
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -1565,7 +2050,7 @@ def test_semantic_snapshot_and_isolated_refs_rename() raises:
         "def driver(a: Alpha, b: Beta) -> Int:\n"
         "    var ra = a.run()\n"
         "    var rb = b.run()\n"
-        "    _ = pick(\"str\")\n"
+        '    _ = pick("str")\n'
         "    var outer = 1\n"
         "    if ra > 0:\n"
         "        var outer = 2\n"
@@ -1596,12 +2081,22 @@ def test_semantic_snapshot_and_isolated_refs_rename() raises:
         if ln == UInt32(7):
             saw_b_decl = True
     assert_true(saw_a_call, "expected a.run() in Alpha.run references")
-    assert_false(saw_b_call, "Beta call b.run() must NOT leak into Alpha.run references")
-    assert_false(saw_b_decl, "Beta.run decl must NOT leak into Alpha.run references")
+    assert_false(
+        saw_b_call, "Beta call b.run() must NOT leak into Alpha.run references"
+    )
+    assert_false(
+        saw_b_decl, "Beta.run decl must NOT leak into Alpha.run references"
+    )
 
     # 2. Rename Alpha.run must NOT rename b.run() or Beta.run.
     var ren_a = compute_rename(
-        uri, src, li, LspPosition(UInt32(2), UInt32(8)), String("alpha_run"), files, bimg
+        uri,
+        src,
+        li,
+        LspPosition(UInt32(2), UInt32(8)),
+        String("alpha_run"),
+        files,
+        bimg,
     )
     assert_true(Bool(ren_a[0]), ren_a[1])
     var a_edit = ren_a[0].value().copy()
@@ -1610,56 +2105,100 @@ def test_semantic_snapshot_and_isolated_refs_rename() raises:
 
     # 3. Shadowed local `outer` (decl at line 20, inner shadow at line 22).
     var ren_outer = compute_rename(
-        uri, src, li, LspPosition(UInt32(20), UInt32(8)), String("outer_v"), files, bimg
+        uri,
+        src,
+        li,
+        LspPosition(UInt32(20), UInt32(8)),
+        String("outer_v"),
+        files,
+        bimg,
     )
     assert_true(Bool(ren_outer[0]), ren_outer[1])
     var o_edits = ren_outer[0].value().edits[0].copy()
-    assert_equal(len(o_edits), 2, "outer decl (line 20) + return (line 24) only")
+    assert_equal(
+        len(o_edits), 2, "outer decl (line 20) + return (line 24) only"
+    )
     for ei in range(len(o_edits)):
-        assert_true(o_edits[ei].range.start.line != UInt32(22), "inner shadowed outer must stay untouched")
-        assert_true(o_edits[ei].range.start.line != UInt32(23), "inner shadowed use must stay untouched")
+        assert_true(
+            o_edits[ei].range.start.line != UInt32(22),
+            "inner shadowed outer must stay untouched",
+        )
+        assert_true(
+            o_edits[ei].range.start.line != UInt32(23),
+            "inner shadowed use must stay untouched",
+        )
 
     # 4. signatureHelp selects String overload at `pick(|"str")` via sema_overload.
     var sh = compute_signature_help(
-        src, li, LspPosition(UInt32(19), UInt32(13)), tree, itree, interner, bimg
+        src,
+        li,
+        LspPosition(UInt32(19), UInt32(13)),
+        tree,
+        itree,
+        interner,
+        bimg,
     )
     assert_true(Bool(sh), "expected signatureHelp for pick")
     var sh_v = sh.value().copy()
     assert_equal(len(sh_v.signatures), 2)
-    assert_true("String" in sh_v.signatures[sh_v.active_signature].label, sh_v.signatures[sh_v.active_signature].label)
+    assert_true(
+        "String" in sh_v.signatures[sh_v.active_signature].label,
+        sh_v.signatures[sh_v.active_signature].label,
+    )
 
     # 5. Stale-while-revalidate snapshot survives partial syntax edit inside LspServerV4.
     var cfg = LspV4CliConfig()
     cfg.disable_prebuilt_packages = not Bool(bimg)
     var srv = LspServerV4(cfg^, base_image_override=bimg)
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":'
-            '{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":'
+                '{"textDocument":{"uri":"'
+            ),
             uri,
-            '","languageId":"mojo","version":1,"text":"struct SnapBox:\\n    var val: Int\\n"}}}'
+            (
+                '","languageId":"mojo","version":1,"text":"struct SnapBox:\\n  '
+                '  var val: Int\\n"}}}'
+            ),
         )
     )
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"$/sync","params":{}}'))
-    assert_true(srv.docs[uri].sem_snapshot.valid, "expected valid LspSemanticSnapshot after full check")
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":2,"method":"$/sync","params":{}}')
+    )
+    assert_true(
+        srv.docs[uri].sem_snapshot.valid,
+        "expected valid LspSemanticSnapshot after full check",
+    )
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
-            '{"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":'
+                '{"textDocument":{"uri":"'
+            ),
             uri,
-            '","version":2},"contentChanges":[{"range":{"start":{"line":1,"character":16},'
-            '"end":{"line":1,"character":16}},"text":"\\n    def broken("}]}}'
+            (
+                '","version":2},"contentChanges":[{"range":{"start":{"line":1,"character":16},"end":{"line":1,"character":16}},"text":"\\n'
+                '    def broken("}]}}'
+            ),
         )
     )
-    assert_true(srv.docs[uri].sem_snapshot.valid, "stale-while-revalidate must preserve last good sem_snapshot")
+    assert_true(
+        srv.docs[uri].sem_snapshot.valid,
+        "stale-while-revalidate must preserve last good sem_snapshot",
+    )
 
     # 6. Snapshot alias & member completion + inlayHint return type lookup.
     var snap = LspSemanticSnapshot()
     snap.valid = True
     snap.local_alias_targets[String("MyAlpha")] = String("Alpha")
     var mdict = Dict[String, LspMemberSummary]()
-    mdict[String("ext_method")] = LspMemberSummary(String("() -> Int"), True, False, String(""), List[String]())
+    mdict[String("ext_method")] = LspMemberSummary(
+        String("() -> Int"), True, False, String(""), List[String]()
+    )
     snap.local_struct_members[String("Alpha")] = mdict^
     var fn_src = String("def use_alias(x: MyAlpha):\n    _ = x.\n")
     var fli = FileLineIndex(fn_src)
@@ -1668,12 +2207,28 @@ def test_semantic_snapshot_and_isolated_refs_rename() raises:
     var fit = extract_item_tree_from_tree(FileId(UInt32(21)), ftree, fint)
     var ccache = CompletionCache()
     var clist = compute_completions(
-        String("/alias.mojo"), fn_src, fli, LspPosition(UInt32(1), UInt32(10)),
-        ftree, fit, fint, ccache, bimg, None, CompletionHooks(), 100, Optional(snap.copy())
+        String("/alias.mojo"),
+        fn_src,
+        fli,
+        LspPosition(UInt32(1), UInt32(10)),
+        ftree,
+        fit,
+        fint,
+        ccache,
+        bimg,
+        None,
+        CompletionHooks(),
+        100,
+        Optional(snap.copy()),
     )
-    assert_true(_has_label(clist.items, String("ext_method")), "expected snapshot extension method after alias unwrap")
+    assert_true(
+        _has_label(clist.items, String("ext_method")),
+        "expected snapshot extension method after alias unwrap",
+    )
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":3,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
 
@@ -1692,12 +2247,18 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     )
     var dup_uri = String("file:///dup_b1.mojo")
     var dup_files = List[WorkspaceFileDoc]()
-    dup_files.append(WorkspaceFileDoc(dup_uri, String("/dup_b1.mojo"), dup_src, True))
+    dup_files.append(
+        WorkspaceFileDoc(dup_uri, String("/dup_b1.mojo"), dup_src, True)
+    )
     var dup_li = FileLineIndex(dup_src)
     var dup_tree = parse_source(dup_src, PARSE_FULL)
     var dup_int = StringInterner()
-    var dup_itree = extract_item_tree_from_tree(FileId(UInt32(30)), dup_tree, dup_int)
-    var dsyms = compute_document_symbols(dup_tree, dup_itree, dup_int, dup_src, dup_li)
+    var dup_itree = extract_item_tree_from_tree(
+        FileId(UInt32(30)), dup_tree, dup_int
+    )
+    var dsyms = compute_document_symbols(
+        dup_tree, dup_itree, dup_int, dup_src, dup_li
+    )
     var beta_val_line: UInt32 = 999
     for ri in range(len(dsyms.roots)):
         var r_idx = dsyms.roots[ri]
@@ -1706,20 +2267,38 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
             var c_idx = dsyms.nodes[r_idx].children[ci]
             if dsyms.nodes[c_idx].name == "val":
                 if pname == "Beta":
-                    beta_val_line = dsyms.nodes[c_idx].selection_range.start.line
+                    beta_val_line = dsyms.nodes[
+                        c_idx
+                    ].selection_range.start.line
                 elif pname == "Alpha":
-                    assert_equal(dsyms.nodes[c_idx].selection_range.start.line, UInt32(1))
-    assert_equal(beta_val_line, UInt32(4), "Beta.val documentSymbol must point to line 4, not Alpha.val")
+                    assert_equal(
+                        dsyms.nodes[c_idx].selection_range.start.line, UInt32(1)
+                    )
+    assert_equal(
+        beta_val_line,
+        UInt32(4),
+        "Beta.val documentSymbol must point to line 4, not Alpha.val",
+    )
 
     var ren_bv = compute_rename(
-        dup_uri, dup_src, dup_li, LspPosition(UInt32(4), UInt32(8)), String("beta_val"), dup_files, bimg
+        dup_uri,
+        dup_src,
+        dup_li,
+        LspPosition(UInt32(4), UInt32(8)),
+        String("beta_val"),
+        dup_files,
+        bimg,
     )
     assert_true(Bool(ren_bv[0]), ren_bv[1])
     var bv_edits = ren_bv[0].value().edits[0].copy()
-    assert_equal(len(bv_edits), 2, "only Beta.val decl (line 4) and self.val (line 6)")
+    assert_equal(
+        len(bv_edits), 2, "only Beta.val decl (line 4) and self.val (line 6)"
+    )
     for ei in range(len(bv_edits)):
         var ln = bv_edits[ei].range.start.line
-        assert_true(ln == UInt32(4) or ln == UInt32(6), "Alpha.val must NOT be renamed")
+        assert_true(
+            ln == UInt32(4) or ln == UInt32(6), "Alpha.val must NOT be renamed"
+        )
 
     # B2 & B3: top-level param, nested def param, and local shadowing top-level `def value()`.
     var sc_src = String(
@@ -1737,38 +2316,74 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     )
     var sc_uri = String("file:///scope_b2b3.mojo")
     var sc_files = List[WorkspaceFileDoc]()
-    sc_files.append(WorkspaceFileDoc(sc_uri, String("/scope_b2b3.mojo"), sc_src, True))
+    sc_files.append(
+        WorkspaceFileDoc(sc_uri, String("/scope_b2b3.mojo"), sc_src, True)
+    )
     var sc_li = FileLineIndex(sc_src)
 
     var ren_outer_x = compute_rename(
-        sc_uri, sc_src, sc_li, LspPosition(UInt32(6), UInt32(16)), String("outer_x"), sc_files, bimg
+        sc_uri,
+        sc_src,
+        sc_li,
+        LspPosition(UInt32(6), UInt32(16)),
+        String("outer_x"),
+        sc_files,
+        bimg,
     )
     assert_true(Bool(ren_outer_x[0]), ren_outer_x[1])
     var ox_edits = ren_outer_x[0].value().edits[0].copy()
-    assert_equal(len(ox_edits), 3, "test_scopes param (line 6) + 2 usages on line 10 only")
+    assert_equal(
+        len(ox_edits),
+        3,
+        "test_scopes param (line 6) + 2 usages on line 10 only",
+    )
     for ei in range(len(ox_edits)):
         var ln = ox_edits[ei].range.start.line
-        assert_true(ln == UInt32(6) or ln == UInt32(10), "other/inner x must NOT be renamed")
+        assert_true(
+            ln == UInt32(6) or ln == UInt32(10),
+            "other/inner x must NOT be renamed",
+        )
 
     var ren_inner_x = compute_rename(
-        sc_uri, sc_src, sc_li, LspPosition(UInt32(8), UInt32(14)), String("inner_x"), sc_files, bimg
+        sc_uri,
+        sc_src,
+        sc_li,
+        LspPosition(UInt32(8), UInt32(14)),
+        String("inner_x"),
+        sc_files,
+        bimg,
     )
     assert_true(Bool(ren_inner_x[0]), ren_inner_x[1])
     var ix_edits = ren_inner_x[0].value().edits[0].copy()
-    assert_equal(len(ix_edits), 2, "inner param (line 8) + inner body (line 9) only")
+    assert_equal(
+        len(ix_edits), 2, "inner param (line 8) + inner body (line 9) only"
+    )
     for ei in range(len(ix_edits)):
         var ln = ix_edits[ei].range.start.line
-        assert_true(ln == UInt32(8) or ln == UInt32(9), "outer x must NOT be renamed")
+        assert_true(
+            ln == UInt32(8) or ln == UInt32(9), "outer x must NOT be renamed"
+        )
 
     var ren_local_val = compute_rename(
-        sc_uri, sc_src, sc_li, LspPosition(UInt32(7), UInt32(8)), String("local_v"), sc_files, bimg
+        sc_uri,
+        sc_src,
+        sc_li,
+        LspPosition(UInt32(7), UInt32(8)),
+        String("local_v"),
+        sc_files,
+        bimg,
     )
     assert_true(Bool(ren_local_val[0]), ren_local_val[1])
     var lv_edits = ren_local_val[0].value().edits[0].copy()
-    assert_equal(len(lv_edits), 2, "local var value (line 7) + usage (line 10) only")
+    assert_equal(
+        len(lv_edits), 2, "local var value (line 7) + usage (line 10) only"
+    )
     for ei in range(len(lv_edits)):
         var ln = lv_edits[ei].range.start.line
-        assert_true(ln == UInt32(7) or ln == UInt32(10), "top-level def value() must NOT be renamed")
+        assert_true(
+            ln == UInt32(7) or ln == UInt32(10),
+            "top-level def value() must NOT be renamed",
+        )
 
     # R1 / W2-B1 & NB-1: multi-line top-level defs (incl. comment in param list and
     # trailing-`)` parameter line), multi-line struct methods, multi-line local
@@ -1815,102 +2430,203 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     )
     var ml_uri = String("file:///multiline_r1.mojo")
     var ml_files = List[WorkspaceFileDoc]()
-    ml_files.append(WorkspaceFileDoc(ml_uri, String("/multiline_r1.mojo"), ml_src, True))
+    ml_files.append(
+        WorkspaceFileDoc(ml_uri, String("/multiline_r1.mojo"), ml_src, True)
+    )
     var ml_li = FileLineIndex(ml_src)
 
     # Multi-line top-level `ml_a`: param `x` from body usage (line 13 -> param line 10).
     var refs_mla_x = compute_workspace_references(
         ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(14)), ml_files
     )
-    assert_equal(len(refs_mla_x), 2, "ml_a param x refs from body must be lines 10 & 13")
+    assert_equal(
+        len(refs_mla_x), 2, "ml_a param x refs from body must be lines 10 & 13"
+    )
     for ri in range(len(refs_mla_x)):
         var ln = refs_mla_x[ri].range.start.line
-        assert_true(ln == UInt32(10) or ln == UInt32(13), "ml_a param x leaked outside ml_a")
+        assert_true(
+            ln == UInt32(10) or ln == UInt32(13),
+            "ml_a param x leaked outside ml_a",
+        )
     var ren_mla_x = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(14)), String("x_a"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(13), UInt32(14)),
+        String("x_a"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_mla_x[0]), ren_mla_x[1])
     var mla_x_edits = ren_mla_x[0].value().edits[0].copy()
-    assert_equal(len(mla_x_edits), 2, "ml_a param x rename from body must hit lines 10 & 13 only")
+    assert_equal(
+        len(mla_x_edits),
+        2,
+        "ml_a param x rename from body must hit lines 10 & 13 only",
+    )
     for ei in range(len(mla_x_edits)):
         var ln = mla_x_edits[ei].range.start.line
-        assert_true(ln == UInt32(10) or ln == UInt32(13), "ml_a param x rename leaked")
+        assert_true(
+            ln == UInt32(10) or ln == UInt32(13), "ml_a param x rename leaked"
+        )
 
     # Multi-line top-level `ml_a`: local `var tmp` (isolated from ml_b, m1, m2).
     var refs_mla_tmp = compute_workspace_references(
         ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(8)), ml_files
     )
-    assert_equal(len(refs_mla_tmp), 2, "ml_a local tmp refs must be lines 13 & 15 only")
+    assert_equal(
+        len(refs_mla_tmp), 2, "ml_a local tmp refs must be lines 13 & 15 only"
+    )
     var ren_mla_tmp = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(13), UInt32(8)), String("tmp_a"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(13), UInt32(8)),
+        String("tmp_a"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_mla_tmp[0]), ren_mla_tmp[1])
     var mla_tmp_edits = ren_mla_tmp[0].value().edits[0].copy()
-    assert_equal(len(mla_tmp_edits), 2, "ml_a local tmp rename must hit lines 13 & 15 only")
+    assert_equal(
+        len(mla_tmp_edits),
+        2,
+        "ml_a local tmp rename must hit lines 13 & 15 only",
+    )
     for ei in range(len(mla_tmp_edits)):
         var ln = mla_tmp_edits[ei].range.start.line
-        assert_true(ln == UInt32(13) or ln == UInt32(15), "ml_a tmp leaked outside ml_a")
+        assert_true(
+            ln == UInt32(13) or ln == UInt32(15), "ml_a tmp leaked outside ml_a"
+        )
 
     # Multi-line `ml_b` with trailing `)` on last param line: `elem_e` from body (20 -> 19) and decl (19 -> 20).
     var ren_mlb_elem = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(20), UInt32(18)), String("el"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(20), UInt32(18)),
+        String("el"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_mlb_elem[0]), ren_mlb_elem[1])
     var mlb_el_edits = ren_mlb_elem[0].value().edits[0].copy()
-    assert_equal(len(mlb_el_edits), 2, "ml_b elem_e rename from body must hit lines 19 & 20")
+    assert_equal(
+        len(mlb_el_edits),
+        2,
+        "ml_b elem_e rename from body must hit lines 19 & 20",
+    )
     for ei in range(len(mlb_el_edits)):
         var ln = mlb_el_edits[ei].range.start.line
-        assert_true(ln == UInt32(19) or ln == UInt32(20), "ml_b elem_e rename wrong lines")
+        assert_true(
+            ln == UInt32(19) or ln == UInt32(20),
+            "ml_b elem_e rename wrong lines",
+        )
     var ren_mlb_elem_decl = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(19), UInt32(4)), String("el2"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(19), UInt32(4)),
+        String("el2"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_mlb_elem_decl[0]), ren_mlb_elem_decl[1])
     var mlb_eld_edits = ren_mlb_elem_decl[0].value().edits[0].copy()
-    assert_equal(len(mlb_eld_edits), 2, "ml_b elem_e rename from trailing-`)` line must hit 19 & 20")
+    assert_equal(
+        len(mlb_eld_edits),
+        2,
+        "ml_b elem_e rename from trailing-`)` line must hit 19 & 20",
+    )
 
     # Multi-line `struct BoxML` method `m1`: param `x` (29 -> 27) and local `var tmp` (29, 30).
     var refs_m1_x = compute_workspace_references(
         ml_uri, ml_src, ml_li, LspPosition(UInt32(29), UInt32(30)), ml_files
     )
-    assert_equal(len(refs_m1_x), 2, "BoxML.m1 param x refs must be lines 27 & 29 only")
+    assert_equal(
+        len(refs_m1_x), 2, "BoxML.m1 param x refs must be lines 27 & 29 only"
+    )
     var ren_m1_x = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(29), UInt32(30)), String("xm1"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(29), UInt32(30)),
+        String("xm1"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_m1_x[0]), ren_m1_x[1])
     var m1_x_edits = ren_m1_x[0].value().edits[0].copy()
-    assert_equal(len(m1_x_edits), 2, "BoxML.m1 param x rename must hit lines 27 & 29 only")
+    assert_equal(
+        len(m1_x_edits),
+        2,
+        "BoxML.m1 param x rename must hit lines 27 & 29 only",
+    )
     for ei in range(len(m1_x_edits)):
         var ln = m1_x_edits[ei].range.start.line
-        assert_true(ln == UInt32(27) or ln == UInt32(29), "BoxML.m1 param x leaked")
+        assert_true(
+            ln == UInt32(27) or ln == UInt32(29), "BoxML.m1 param x leaked"
+        )
 
     var ren_m1_tmp = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(29), UInt32(12)), String("tm1"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(29), UInt32(12)),
+        String("tm1"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_m1_tmp[0]), ren_m1_tmp[1])
     var m1_tmp_edits = ren_m1_tmp[0].value().edits[0].copy()
-    assert_equal(len(m1_tmp_edits), 2, "BoxML.m1 local tmp rename must hit lines 29 & 30 only")
+    assert_equal(
+        len(m1_tmp_edits),
+        2,
+        "BoxML.m1 local tmp rename must hit lines 29 & 30 only",
+    )
     for ei in range(len(m1_tmp_edits)):
         var ln = m1_tmp_edits[ei].range.start.line
         assert_true(ln == UInt32(29) or ln == UInt32(30), "BoxML.m1 tmp leaked")
 
     # Multi-line `def` local `var top_c` shadowing top-level `def top_c()`.
     var ren_ml_topc = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(14), UInt32(8)), String("local_tc"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(14), UInt32(8)),
+        String("local_tc"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_ml_topc[0]), ren_ml_topc[1])
     var ml_tc_edits = ren_ml_topc[0].value().edits[0].copy()
-    assert_equal(len(ml_tc_edits), 2, "multi-line local top_c must hit lines 14 & 15 only")
+    assert_equal(
+        len(ml_tc_edits),
+        2,
+        "multi-line local top_c must hit lines 14 & 15 only",
+    )
     for ei in range(len(ml_tc_edits)):
         var ln = ml_tc_edits[ei].range.start.line
-        assert_true(ln == UInt32(14) or ln == UInt32(15), "top-level def top_c() must NOT be renamed")
+        assert_true(
+            ln == UInt32(14) or ln == UInt32(15),
+            "top-level def top_c() must NOT be renamed",
+        )
 
     # NB-1: renaming top-level `def value()` must NOT touch `struct S: var value: Int`.
     var ren_top_val = compute_rename(
-        ml_uri, ml_src, ml_li, LspPosition(UInt32(3), UInt32(4)), String("top_value"), ml_files, bimg
+        ml_uri,
+        ml_src,
+        ml_li,
+        LspPosition(UInt32(3), UInt32(4)),
+        String("top_value"),
+        ml_files,
+        bimg,
     )
     assert_true(Bool(ren_top_val[0]), ren_top_val[1])
     var tv_edits = ren_top_val[0].value().edits[0].copy()
-    assert_equal(len(tv_edits), 1, "top-level def value() must NOT rename struct S.value")
+    assert_equal(
+        len(tv_edits), 1, "top-level def value() must NOT rename struct S.value"
+    )
     assert_equal(tv_edits[0].range.start.line, UInt32(3))
 
     # W3-B1: multi-line `) -> Tuple[\n...\n]:` return type must not terminate upward
@@ -1926,9 +2642,7 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
         "    return (toks, p_ml)\n"
     )
     var ml_tup_other = String(
-        "def other_toks() -> Int:\n"
-        "    var toks = 7\n"
-        "    return toks\n"
+        "def other_toks() -> Int:\n    var toks = 7\n    return toks\n"
     )
     var ml_tup_uri = String("file:///ml_tup.mojo")
     var ml_tup_other_uri = String("file:///ml_tup_other.mojo")
@@ -1960,7 +2674,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     )
     assert_equal(ren_tup_toks[0].value().uris[0], ml_tup_uri)
     var tup_toks_edits = ren_tup_toks[0].value().edits[0].copy()
-    assert_equal(len(tup_toks_edits), 2, "ml_tup local toks must hit lines 6 & 7 only")
+    assert_equal(
+        len(tup_toks_edits), 2, "ml_tup local toks must hit lines 6 & 7 only"
+    )
     var saw_t6 = False
     var saw_t7 = False
     for ei in range(len(tup_toks_edits)):
@@ -1971,7 +2687,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
             saw_t7 = True
         else:
             assert_true(False, "ml_tup toks wrong lines")
-    assert_true(saw_t6 and saw_t7, "ml_tup toks must cover distinct lines 6 and 7")
+    assert_true(
+        saw_t6 and saw_t7, "ml_tup toks must cover distinct lines 6 and 7"
+    )
 
     var ren_tup_p = compute_rename(
         ml_tup_uri,
@@ -1985,7 +2703,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     assert_true(Bool(ren_tup_p[0]), ren_tup_p[1])
     assert_equal(len(ren_tup_p[0].value().uris), 1)
     var tup_p_edits = ren_tup_p[0].value().edits[0].copy()
-    assert_equal(len(tup_p_edits), 3, "ml_tup param p_ml must hit lines 1, 6 & 7")
+    assert_equal(
+        len(tup_p_edits), 3, "ml_tup param p_ml must hit lines 1, 6 & 7"
+    )
     var saw_p1 = False
     var saw_p6 = False
     var saw_p7 = False
@@ -2021,7 +2741,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     var f_param_uri = String("file:///f_param.mojo")
     var f_param_files = List[WorkspaceFileDoc]()
     f_param_files.append(
-        WorkspaceFileDoc(f_param_uri, String("/f_param.mojo"), f_param_src, True)
+        WorkspaceFileDoc(
+            f_param_uri, String("/f_param.mojo"), f_param_src, True
+        )
     )
     f_param_files.append(
         WorkspaceFileDoc(
@@ -2046,7 +2768,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     )
     assert_equal(ren_fp_toks[0].value().uris[0], f_param_uri)
     var fp_toks_edits = ren_fp_toks[0].value().edits[0].copy()
-    assert_equal(len(fp_toks_edits), 2, "f_param local toks must hit lines 8 & 9 only")
+    assert_equal(
+        len(fp_toks_edits), 2, "f_param local toks must hit lines 8 & 9 only"
+    )
     var saw_fp8 = False
     var saw_fp9 = False
     for ei in range(len(fp_toks_edits)):
@@ -2057,7 +2781,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
             saw_fp9 = True
         else:
             assert_true(False, "f_param toks wrong lines")
-    assert_true(saw_fp8 and saw_fp9, "f_param toks must cover distinct lines 8 and 9")
+    assert_true(
+        saw_fp8 and saw_fp9, "f_param toks must cover distinct lines 8 and 9"
+    )
 
     var ren_fp_x = compute_rename(
         f_param_uri,
@@ -2104,7 +2830,9 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
     assert_equal(len(ren_fp_x_hdr[0].value().uris), 1)
     assert_equal(ren_fp_x_hdr[0].value().uris[0], f_param_uri)
     var fp_xh_edits = ren_fp_x_hdr[0].value().edits[0].copy()
-    assert_equal(len(fp_xh_edits), 3, "f_param header param x must hit lines 3, 8 & 9")
+    assert_equal(
+        len(fp_xh_edits), 3, "f_param header param x must hit lines 3, 8 & 9"
+    )
     var saw_xh3 = False
     var saw_xh8 = False
     var saw_xh9 = False
@@ -2122,6 +2850,7 @@ def test_b1_b2_b3_scoping_and_dedup_ranges() raises:
         saw_xh3 and saw_xh8 and saw_xh9,
         "f_param header x must cover distinct lines 3, 8, and 9",
     )
+
 
 def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     var bimg = _load_cached_base_image()
@@ -2141,7 +2870,9 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     assert_equal(len(ext_init), 1)
     assert_true('"typeDefinitionProvider":true' in ext_init[0], ext_init[0])
     assert_true('"workspaceSymbolProvider":true' in ext_init[0], ext_init[0])
-    _ = srv_ext.handle_message(String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}'))
+    _ = srv_ext.handle_message(
+        String('{"jsonrpc":"2.0","id":2,"method":"shutdown"}')
+    )
     _ = srv_ext.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
 
     var cfg = LspV4CliConfig()
@@ -2198,19 +2929,25 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     var dec_uri = String("file:///my dir/a b.mojo")
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             enc_uri,
-            '","languageId":"mojo","version":5,'
-            '"text":"def greet_user() -> Int:\\n    return 42\\n"}}}'
+            (
+                '","languageId":"mojo","version":5,'
+                '"text":"def greet_user() -> Int:\\n    return 42\\n"}}}'
+            ),
         )
     )
     var hov = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{'
+                '"textDocument":{"uri":"'
+            ),
             dec_uri,
-            '"},"position":{"line":0,"character":5}}}'
+            '"},"position":{"line":0,"character":5}}}',
         )
     )
     assert_equal(len(hov), 1)
@@ -2220,14 +2957,18 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     srv.comp_cache._imported_order.append(String("sentinel_entry"))
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{'
+                '"textDocument":{"uri":"'
+            ),
             dec_uri,
-            '"}}}'
+            '"}}}',
         )
     )
     var snap_no_text = srv.scheduler.latest_snapshot(enc_uri)
-    assert_true(Bool(snap_no_text), "expected snapshot after didSave without text")
+    assert_true(
+        Bool(snap_no_text), "expected snapshot after didSave without text"
+    )
     assert_equal(snap_no_text.value().get().version, Int64(5))
     assert_equal(
         len(srv.comp_cache._imported_order),
@@ -2238,14 +2979,18 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     # didSave with text still preserves version 5 and invalidates imported cache.
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{'
+                '"textDocument":{"uri":"'
+            ),
             dec_uri,
-            '"},"text":"def greet_user() -> Int:\\n    return 7\\n"}}'
+            '"},"text":"def greet_user() -> Int:\\n    return 7\\n"}}',
         )
     )
     var snap_with_text = srv.scheduler.latest_snapshot(enc_uri)
-    assert_true(Bool(snap_with_text), "expected snapshot after didSave with text")
+    assert_true(
+        Bool(snap_with_text), "expected snapshot after didSave with text"
+    )
     assert_equal(snap_with_text.value().get().version, Int64(5))
     assert_equal(
         len(srv.comp_cache._imported_order),
@@ -2256,19 +3001,23 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     # 5. didClose clears last_completion_uri for matching URI (including decoded variant).
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{'
+                '"textDocument":{"uri":"'
+            ),
             dec_uri,
-            '"},"position":{"line":1,"character":11}}}'
+            '"},"position":{"line":1,"character":11}}}',
         )
     )
     assert_equal(srv.last_completion_uri, enc_uri)
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{'
+                '"textDocument":{"uri":"'
+            ),
             dec_uri,
-            '"}}}'
+            '"}}}',
         )
     )
     assert_equal(srv.last_completion_uri, String(""))
@@ -2279,30 +3028,42 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     var uri_b = String("file:///file_b.mojo")
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             uri_a,
-            '","languageId":"mojo","version":1,'
-            '"text":"def alpha_fn() -> Int:\\n    \\"\\"\\"Doc from file A.\\"\\"\\"\\n    return 1\\n'
-            'def call_a() -> Int:\\n    var v = alpha_fn()\\n    return v\\n"}}}'
+            (
+                '","languageId":"mojo","version":1,"text":"def alpha_fn() ->'
+                ' Int:\\n    \\"\\"\\"Doc from file A.\\"\\"\\"\\n    return'
+                " 1\\ndef call_a() -> Int:\\n    var v = alpha_fn()\\n   "
+                ' return v\\n"}}}'
+            ),
         )
     )
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             uri_b,
-            '","languageId":"mojo","version":1,'
-            '"text":"def beta_fn() -> String:\\n    \\"\\"\\"Doc from file B.\\"\\"\\"\\n    return \\"b\\"\\n'
-            'def call_b() -> String:\\n    var w = beta_fn()\\n    return w\\n"}}}'
+            (
+                '","languageId":"mojo","version":1,"text":"def beta_fn() ->'
+                ' String:\\n    \\"\\"\\"Doc from file B.\\"\\"\\"\\n    return'
+                ' \\"b\\"\\ndef call_b() -> String:\\n    var w = beta_fn()\\n '
+                '   return w\\n"}}}'
+            ),
         )
     )
     var comp_a = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{'
+                '"textDocument":{"uri":"'
+            ),
             uri_a,
-            '"},"position":{"line":4,"character":17}}}'
+            '"},"position":{"line":4,"character":17}}}',
         )
     )
     assert_equal(len(comp_a), 1)
@@ -2312,7 +3073,10 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     var alpha_json = String("")
     for i in range(doc_a.arr_len(items_a)):
         var node = doc_a.arr_get(items_a, i)
-        if doc_a.obj_get_string(node, "label").or_else(String("")) == "alpha_fn":
+        if (
+            doc_a.obj_get_string(node, "label").or_else(String(""))
+            == "alpha_fn"
+        ):
             alpha_json = doc_a.serialize_node(node)
             break
     assert_true(alpha_json.byte_length() > 0, "expected alpha_fn item JSON")
@@ -2321,10 +3085,12 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
 
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{'
+                '"textDocument":{"uri":"'
+            ),
             uri_b,
-            '"},"position":{"line":4,"character":16}}}'
+            '"},"position":{"line":4,"character":16}}}',
         )
     )
     assert_equal(srv.last_completion_uri, uri_b)
@@ -2333,7 +3099,7 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
         String(
             '{"jsonrpc":"2.0","id":6,"method":"completionItem/resolve","params":',
             alpha_json,
-            '}',
+            "}",
         )
     )
     assert_equal(len(res_a), 1)
@@ -2344,18 +3110,23 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     # Stale version mismatch must not resolve against edited document.
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{'
+                '"textDocument":{"uri":"'
+            ),
             uri_a,
-            '","version":2},'
-            '"contentChanges":[{"text":"def alpha_fn() -> Int:\\n    \\"\\"\\"Doc from file A v2.\\"\\"\\"\\n    return 2\\n"}]}}'
+            (
+                '","version":2},"contentChanges":[{"text":"def alpha_fn() ->'
+                ' Int:\\n    \\"\\"\\"Doc from file A v2.\\"\\"\\"\\n    return'
+                ' 2\\n"}]}}'
+            ),
         )
     )
     var res_stale = srv.handle_message(
         String(
             '{"jsonrpc":"2.0","id":7,"method":"completionItem/resolve","params":',
             alpha_json,
-            '}',
+            "}",
         )
     )
     assert_equal(len(res_stale), 1)
@@ -2365,17 +3136,19 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     # Closed source file must not fall back to last_completion_uri (file B).
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{'
+                '"textDocument":{"uri":"'
+            ),
             uri_a,
-            '"}}}'
+            '"}}}',
         )
     )
     var res_closed = srv.handle_message(
         String(
             '{"jsonrpc":"2.0","id":8,"method":"completionItem/resolve","params":',
             alpha_json,
-            '}',
+            "}",
         )
     )
     assert_equal(len(res_closed), 1)
@@ -2386,20 +3159,28 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     var sync_uri = String("file:///sync_edit.mojo")
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             sync_uri,
-            '","languageId":"mojo","version":1,'
-            '"text":"def ok_fn() -> Int:\\n    return 1\\n"}}}'
+            (
+                '","languageId":"mojo","version":1,'
+                '"text":"def ok_fn() -> Int:\\n    return 1\\n"}}}'
+            ),
         )
     )
     var sync_chg = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{'
+                '"textDocument":{"uri":"'
+            ),
             sync_uri,
-            '","version":2},'
-            '"contentChanges":[{"text":"def ok_fn() -> Int:\\n    if True\\n        return 1\\n"}]}}'
+            (
+                '","version":2},"contentChanges":[{"text":"def ok_fn() ->'
+                ' Int:\\n    if True\\n        return 1\\n"}]}}'
+            ),
         )
     )
     assert_true(len(sync_chg) >= 1, "expected diagnostics after sync didChange")
@@ -2427,25 +3208,52 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
     var pr_li = FileLineIndex(pr_src)
     var pr_tree = parse_source(pr_src, PARSE_FULL)
     var pr_int = StringInterner()
-    var pr_itree = extract_item_tree_from_tree(FileId(UInt32(0)), pr_tree, pr_int)
+    var pr_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), pr_tree, pr_int
+    )
     var pr_top = prepare_rename(
-        pr_src, pr_li, LspPosition(UInt32(0), UInt32(6)), pr_tree, pr_itree, pr_int, bimg
+        pr_src,
+        pr_li,
+        LspPosition(UInt32(0), UInt32(6)),
+        pr_tree,
+        pr_itree,
+        pr_int,
+        bimg,
     )
     assert_true(Bool(pr_top), "top-level byte_length decl should be renameable")
     var pr_local_mem = prepare_rename(
-        pr_src, pr_li, LspPosition(UInt32(10), UInt32(10)), pr_tree, pr_itree, pr_int, bimg
+        pr_src,
+        pr_li,
+        LspPosition(UInt32(10), UInt32(10)),
+        pr_tree,
+        pr_itree,
+        pr_int,
+        bimg,
     )
-    assert_true(Bool(pr_local_mem), "local struct member p.x should be renameable")
+    assert_true(
+        Bool(pr_local_mem), "local struct member p.x should be renameable"
+    )
     if bimg:
         var pr_stdlib_mem = prepare_rename(
-            pr_src, pr_li, LspPosition(UInt32(11), UInt32(15)), pr_tree, pr_itree, pr_int, bimg
+            pr_src,
+            pr_li,
+            LspPosition(UInt32(11), UInt32(15)),
+            pr_tree,
+            pr_itree,
+            pr_int,
+            bimg,
         )
         assert_false(
             Bool(pr_stdlib_mem),
-            "stdlib member s.byte_length must not be renameable despite top-level def byte_length",
+            (
+                "stdlib member s.byte_length must not be renameable despite"
+                " top-level def byte_length"
+            ),
         )
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":9,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":9,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
     assert_equal(srv.exit_code, 0)
 
@@ -2493,18 +3301,32 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
     var b1_li = FileLineIndex(b1_src)
     var b1_tree = parse_source(b1_src, PARSE_FULL)
     var b1_int = StringInterner()
-    var b1_itree = extract_item_tree_from_tree(FileId(UInt32(0)), b1_tree, b1_int)
+    var b1_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), b1_tree, b1_int
+    )
     var b1_uri = String("file:///b1_member_rename.mojo")
     var b1_files = List[WorkspaceFileDoc]()
-    b1_files.append(WorkspaceFileDoc(b1_uri, String("/b1_member_rename.mojo"), b1_src, True))
+    b1_files.append(
+        WorkspaceFileDoc(b1_uri, String("/b1_member_rename.mojo"), b1_src, True)
+    )
 
     var rejected_positions = List[LspPosition]()
-    rejected_positions.append(LspPosition(UInt32(11), UInt32(27)))  # String('hi').copy()
-    rejected_positions.append(LspPosition(UInt32(12), UInt32(28)))  # String('hi').byte_length()
-    rejected_positions.append(LspPosition(UInt32(13), UInt32(24)))  # get_str().copy()
-    rejected_positions.append(LspPosition(UInt32(14), UInt32(21)))  # arr[0].copy()
+    rejected_positions.append(
+        LspPosition(UInt32(11), UInt32(27))
+    )  # String('hi').copy()
+    rejected_positions.append(
+        LspPosition(UInt32(12), UInt32(28))
+    )  # String('hi').byte_length()
+    rejected_positions.append(
+        LspPosition(UInt32(13), UInt32(24))
+    )  # get_str().copy()
+    rejected_positions.append(
+        LspPosition(UInt32(14), UInt32(21))
+    )  # arr[0].copy()
     rejected_positions.append(LspPosition(UInt32(15), UInt32(18)))  # (x).copy()
-    rejected_positions.append(LspPosition(UInt32(20), UInt32(10)))  # get_str().\n copy()
+    rejected_positions.append(
+        LspPosition(UInt32(20), UInt32(10))
+    )  # get_str().\n copy()
     for pi in range(len(rejected_positions)):
         var pos = rejected_positions[pi]
         var pr_with_img = prepare_rename(
@@ -2512,45 +3334,103 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
         )
         assert_false(
             Bool(pr_with_img),
-            String("prepare_rename (bimg) must reject non-ident receiver at idx ", pi),
+            String(
+                "prepare_rename (bimg) must reject non-ident receiver at idx ",
+                pi,
+            ),
         )
         var pr_no_img = prepare_rename(
             b1_src, b1_li, pos, b1_tree, b1_itree, b1_int, None
         )
         assert_false(
             Bool(pr_no_img),
-            String("prepare_rename (no bimg) must reject non-ident receiver at idx ", pi),
+            String(
+                (
+                    "prepare_rename (no bimg) must reject non-ident receiver at"
+                    " idx "
+                ),
+                pi,
+            ),
         )
         var rn_with_img = compute_rename(
             b1_uri, b1_src, b1_li, pos, String("my_renamed"), b1_files, bimg
         )
         assert_false(
             Bool(rn_with_img[0]),
-            String("compute_rename (bimg) must reject non-ident receiver at idx ", pi),
+            String(
+                "compute_rename (bimg) must reject non-ident receiver at idx ",
+                pi,
+            ),
         )
         var rn_no_img = compute_rename(
             b1_uri, b1_src, b1_li, pos, String("my_renamed"), b1_files, None
         )
         assert_false(
             Bool(rn_no_img[0]),
-            String("compute_rename (no bimg) must reject non-ident receiver at idx ", pi),
+            String(
+                (
+                    "compute_rename (no bimg) must reject non-ident receiver at"
+                    " idx "
+                ),
+                pi,
+            ),
         )
 
     # Ident-receiver member accesses and bare calls after comment-ending-with-dot still work.
     assert_true(
-        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(9), UInt32(21)), b1_tree, b1_itree, b1_int, bimg)),
+        Bool(
+            prepare_rename(
+                b1_src,
+                b1_li,
+                LspPosition(UInt32(9), UInt32(21)),
+                b1_tree,
+                b1_itree,
+                b1_int,
+                bimg,
+            )
+        ),
         "self.foo must remain renameable",
     )
     assert_true(
-        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(16), UInt32(17)), b1_tree, b1_itree, b1_int, bimg)),
+        Bool(
+            prepare_rename(
+                b1_src,
+                b1_li,
+                LspPosition(UInt32(16), UInt32(17)),
+                b1_tree,
+                b1_itree,
+                b1_int,
+                bimg,
+            )
+        ),
         "local_var mt.copy() must remain renameable",
     )
     assert_true(
-        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(17), UInt32(16)), b1_tree, b1_itree, b1_int, bimg)),
+        Bool(
+            prepare_rename(
+                b1_src,
+                b1_li,
+                LspPosition(UInt32(17), UInt32(16)),
+                b1_tree,
+                b1_itree,
+                b1_int,
+                bimg,
+            )
+        ),
         "local_var mt.foo must remain renameable",
     )
     assert_true(
-        Bool(prepare_rename(b1_src, b1_li, LspPosition(UInt32(23), UInt32(14)), b1_tree, b1_itree, b1_int, bimg)),
+        Bool(
+            prepare_rename(
+                b1_src,
+                b1_li,
+                LspPosition(UInt32(23), UInt32(14)),
+                b1_tree,
+                b1_itree,
+                b1_int,
+                bimg,
+            )
+        ),
         "bare copy() after comment ending with dot must remain renameable",
     )
 
@@ -2558,30 +3438,36 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
     var b1_esc = b1_src.replace("\n", "\\n")
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             b1_uri,
             '","languageId":"mojo","version":1,"text":"',
             b1_esc,
-            '"}}}'
+            '"}}}',
         )
     )
     var srv_pr = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{'
+                '"textDocument":{"uri":"'
+            ),
             b1_uri,
-            '"},"position":{"line":11,"character":27}}}'
+            '"},"position":{"line":11,"character":27}}}',
         )
     )
     assert_equal(len(srv_pr), 1)
     assert_true('"result":null' in srv_pr[0], srv_pr[0])
     var srv_rn = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{'
+                '"textDocument":{"uri":"'
+            ),
             b1_uri,
-            '"},"position":{"line":11,"character":27},"newName":"my_copy"}}'
+            '"},"position":{"line":11,"character":27},"newName":"my_copy"}}',
         )
     )
     assert_equal(len(srv_rn), 1)
@@ -2593,20 +3479,26 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
     var uri_b = String("file:///nb1_file_b.mojo")
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             uri_b,
-            '","languageId":"mojo","version":1,'
-            '"text":"def shared_sym() -> Int:\\n    \\"\\"\\"BETA DOC.\\"\\"\\"\\n    return 1\\n'
-            'def use_b() -> Int:\\n    return shared_sym()\\n"}}}'
+            (
+                '","languageId":"mojo","version":1,"text":"def shared_sym() ->'
+                ' Int:\\n    \\"\\"\\"BETA DOC.\\"\\"\\"\\n    return 1\\ndef'
+                ' use_b() -> Int:\\n    return shared_sym()\\n"}}}'
+            ),
         )
     )
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{'
-            '"textDocument":{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{'
+                '"textDocument":{"uri":"'
+            ),
             uri_b,
-            '"},"position":{"line":4,"character":15}}}'
+            '"},"position":{"line":4,"character":15}}}',
         )
     )
     assert_equal(srv.last_completion_uri, uri_b)
@@ -2655,11 +3547,15 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
     var pct_lower = String("file:///my%20dir/hello%2dworld.mojo")
     _ = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
-            '{"uri":"',
+            (
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":'
+                '{"uri":"'
+            ),
             pct_upper,
-            '","languageId":"mojo","version":1,'
-            '"text":"def ok_pct() -> Int:\\n    return 1\\n"}}}'
+            (
+                '","languageId":"mojo","version":1,'
+                '"text":"def ok_pct() -> Int:\\n    return 1\\n"}}}'
+            ),
         )
     )
     var wd_first = srv.handle_message(
@@ -2676,18 +3572,22 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
     for wi in range(wd_doc.arr_len(wd_items)):
         var witem = wd_doc.arr_get(wd_items, wi)
         if wd_doc.obj_get_string(witem, "uri").or_else(String("")) == pct_upper:
-            pct_rid = wd_doc.obj_get_string(witem, "resultId").or_else(String(""))
+            pct_rid = wd_doc.obj_get_string(witem, "resultId").or_else(
+                String("")
+            )
             break
     assert_true(pct_rid.byte_length() > 0, wd_first[0])
 
     var wd_second = srv.handle_message(
         String(
-            '{"jsonrpc":"2.0","id":10,"method":"workspace/diagnostic","params":{'
-            '"previousResultIds":[{"uri":"',
+            (
+                '{"jsonrpc":"2.0","id":10,"method":"workspace/diagnostic","params":{'
+                '"previousResultIds":[{"uri":"'
+            ),
             pct_lower,
             '","value":"',
             pct_rid,
-            '"}]}}'
+            '"}]}}',
         )
     )
     assert_equal(len(wd_second), 1)
@@ -2697,12 +3597,17 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
     var pct_kind = String("")
     for wi in range(wd2_doc.arr_len(wd2_items)):
         var witem = wd2_doc.arr_get(wd2_items, wi)
-        if wd2_doc.obj_get_string(witem, "uri").or_else(String("")) == pct_upper:
+        if (
+            wd2_doc.obj_get_string(witem, "uri").or_else(String(""))
+            == pct_upper
+        ):
             pct_kind = wd2_doc.obj_get_string(witem, "kind").or_else(String(""))
             break
     assert_equal(pct_kind, String("unchanged"), wd_second[0])
 
-    _ = srv.handle_message(String('{"jsonrpc":"2.0","id":11,"method":"shutdown"}'))
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":11,"method":"shutdown"}')
+    )
     _ = srv.handle_message(String('{"jsonrpc":"2.0","method":"exit"}'))
     assert_equal(srv.exit_code, 0)
 
@@ -2755,11 +3660,19 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
     var uri = String("file:///ws3_lex_dot.mojo")
     var files = List[WorkspaceFileDoc]()
-    files.append(WorkspaceFileDoc(uri, String("/ws3_lex_dot.mojo"), lex_src, True))
+    files.append(
+        WorkspaceFileDoc(uri, String("/ws3_lex_dot.mojo"), lex_src, True)
+    )
 
     # B1-R1: renaming bare `def copy()` must ONLY edit lines 0 and 35.
     var rn_bare = compute_rename(
-        uri, lex_src, li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), files, bimg
+        uri,
+        lex_src,
+        li,
+        LspPosition(UInt32(0), UInt32(5)),
+        String("my_copy"),
+        files,
+        bimg,
     )
     assert_true(Bool(rn_bare[0]), rn_bare[1])
     var bare_wedit = rn_bare[0].value().copy()
@@ -2767,7 +3680,10 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     assert_equal(
         len(bare_wedit.edits[0]),
         2,
-        "B1-R1: renaming bare def copy() must only touch def copy() (L0) and bare copy() (L35)",
+        (
+            "B1-R1: renaming bare def copy() must only touch def copy() (L0)"
+            " and bare copy() (L35)"
+        ),
     )
     var saw_l0 = False
     var saw_l35 = False
@@ -2795,34 +3711,70 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var crlf_li = FileLineIndex(crlf_src)
     var crlf_uri = String("file:///ws3_lex_crlf.mojo")
     var crlf_files = List[WorkspaceFileDoc]()
-    crlf_files.append(WorkspaceFileDoc(crlf_uri, String("/ws3_lex_crlf.mojo"), crlf_src, True))
+    crlf_files.append(
+        WorkspaceFileDoc(crlf_uri, String("/ws3_lex_crlf.mojo"), crlf_src, True)
+    )
     var rn_crlf = compute_rename(
-        crlf_uri, crlf_src, crlf_li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), crlf_files, bimg
+        crlf_uri,
+        crlf_src,
+        crlf_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        String("my_copy"),
+        crlf_files,
+        bimg,
     )
     assert_true(Bool(rn_crlf[0]), rn_crlf[1])
     var crlf_edits = rn_crlf[0].value().edits[0].copy()
-    assert_equal(len(crlf_edits), 2, "B1-R1 CRLF: only L0 and L5 may be renamed")
+    assert_equal(
+        len(crlf_edits), 2, "B1-R1 CRLF: only L0 and L5 may be renamed"
+    )
     for ei in range(len(crlf_edits)):
         assert_true(
             crlf_edits[ei].range.start.line == UInt32(0)
             or crlf_edits[ei].range.start.line == UInt32(5),
-            String("B1-R1 CRLF: unexpected line ", crlf_edits[ei].range.start.line),
+            String(
+                "B1-R1 CRLF: unexpected line ", crlf_edits[ei].range.start.line
+            ),
         )
 
     # B1-R2 + triple-quote + a1./arr[0].: prepareRename and rename must all reject.
     var bad_member_positions = List[LspPosition]()
-    bad_member_positions.append(LspPosition(UInt32(8), UInt32(21)))   # get_str().  copy()
-    bad_member_positions.append(LspPosition(UInt32(10), UInt32(9)))   # get_str().\n copy()
-    bad_member_positions.append(LspPosition(UInt32(11), UInt32(14)))  # mt.  copy()
-    bad_member_positions.append(LspPosition(UInt32(13), UInt32(9)))   # mt.\n copy()
-    bad_member_positions.append(LspPosition(UInt32(15), UInt32(9)))   # get_str().\\\n copy()
-    bad_member_positions.append(LspPosition(UInt32(17), UInt32(9)))   # (get_str(). # comment\n copy())
-    bad_member_positions.append(LspPosition(UInt32(20), UInt32(9)))   # (get_str().\n # comment\n copy())
-    bad_member_positions.append(LspPosition(UInt32(23), UInt32(9)))   # ("""a\nb""".\n copy())
-    bad_member_positions.append(LspPosition(UInt32(26), UInt32(9)))   # ('''a\nb'''.\n copy())
-    bad_member_positions.append(LspPosition(UInt32(29), UInt32(9)))   # ("""a\nline # x""" + "y".\n copy())
-    bad_member_positions.append(LspPosition(UInt32(31), UInt32(9)))   # a1.\n copy()
-    bad_member_positions.append(LspPosition(UInt32(33), UInt32(9)))   # arr[0].\n copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(8), UInt32(21))
+    )  # get_str().  copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(10), UInt32(9))
+    )  # get_str().\n copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(11), UInt32(14))
+    )  # mt.  copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(13), UInt32(9))
+    )  # mt.\n copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(15), UInt32(9))
+    )  # get_str().\\\n copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(17), UInt32(9))
+    )  # (get_str(). # comment\n copy())
+    bad_member_positions.append(
+        LspPosition(UInt32(20), UInt32(9))
+    )  # (get_str().\n # comment\n copy())
+    bad_member_positions.append(
+        LspPosition(UInt32(23), UInt32(9))
+    )  # ("""a\nb""".\n copy())
+    bad_member_positions.append(
+        LspPosition(UInt32(26), UInt32(9))
+    )  # ('''a\nb'''.\n copy())
+    bad_member_positions.append(
+        LspPosition(UInt32(29), UInt32(9))
+    )  # ("""a\nline # x""" + "y".\n copy())
+    bad_member_positions.append(
+        LspPosition(UInt32(31), UInt32(9))
+    )  # a1.\n copy()
+    bad_member_positions.append(
+        LspPosition(UInt32(33), UInt32(9))
+    )  # arr[0].\n copy()
     for pi in range(len(bad_member_positions)):
         var pos = bad_member_positions[pi]
         assert_false(
@@ -2833,12 +3785,16 @@ def test_ws3_b1_lexer_dot_regressions() raises:
             Bool(prepare_rename(lex_src, li, pos, tree, itree, interner, None)),
             String("B1-R2: prepare_rename (no bimg) must reject idx ", pi),
         )
-        var rn_b = compute_rename(uri, lex_src, li, pos, String("my_copy"), files, bimg)
+        var rn_b = compute_rename(
+            uri, lex_src, li, pos, String("my_copy"), files, bimg
+        )
         assert_false(
             Bool(rn_b[0]),
             String("B1-R2: compute_rename (bimg) must reject idx ", pi),
         )
-        var rn_n = compute_rename(uri, lex_src, li, pos, String("my_copy"), files, None)
+        var rn_n = compute_rename(
+            uri, lex_src, li, pos, String("my_copy"), files, None
+        )
         assert_false(
             Bool(rn_n[0]),
             String("B1-R2: compute_rename (no bimg) must reject idx ", pi),
@@ -2848,30 +3804,68 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var refs_str = compute_workspace_references(
         uri, lex_src, li, LspPosition(UInt32(34), UInt32(22)), files, True
     )
-    assert_true(len(refs_str) > 0, "expected member references for String('hi').copy()")
+    assert_true(
+        len(refs_str) > 0, "expected member references for String('hi').copy()"
+    )
     for ri in range(len(refs_str)):
         var ln = refs_str[ri].range.start.line
-        assert_true(ln != UInt32(0), "NB-R3: bare def copy() (L0) must NOT appear in String('hi').copy() refs")
-        assert_true(ln != UInt32(35), "NB-R3: bare copy() (L35) must NOT appear in String('hi').copy() refs")
+        assert_true(
+            ln != UInt32(0),
+            (
+                "NB-R3: bare def copy() (L0) must NOT appear in"
+                " String('hi').copy() refs"
+            ),
+        )
+        assert_true(
+            ln != UInt32(35),
+            (
+                "NB-R3: bare copy() (L35) must NOT appear in"
+                " String('hi').copy() refs"
+            ),
+        )
 
     var refs_spaced = compute_workspace_references(
         uri, lex_src, li, LspPosition(UInt32(8), UInt32(21)), files, True
     )
-    assert_true(len(refs_spaced) > 0, "expected member references for get_str().  copy()")
+    assert_true(
+        len(refs_spaced) > 0,
+        "expected member references for get_str().  copy()",
+    )
     for ri in range(len(refs_spaced)):
         var ln = refs_spaced[ri].range.start.line
-        assert_true(ln != UInt32(0), "NB-R3: bare def copy() (L0) must NOT appear in get_str().  copy() refs")
-        assert_true(ln != UInt32(35), "NB-R3: bare copy() (L35) must NOT appear in get_str().  copy() refs")
+        assert_true(
+            ln != UInt32(0),
+            (
+                "NB-R3: bare def copy() (L0) must NOT appear in get_str(). "
+                " copy() refs"
+            ),
+        )
+        assert_true(
+            ln != UInt32(35),
+            (
+                "NB-R3: bare copy() (L35) must NOT appear in get_str().  copy()"
+                " refs"
+            ),
+        )
 
     # documentHighlight on String('hi').copy() must exclude bare def copy() (L0) and bare copy() (L35).
     var hls_member = compute_document_highlight(
         lex_src, li, LspPosition(UInt32(34), UInt32(22)), tree, itree, interner
     )
-    assert_true(len(hls_member) > 0, "expected member highlights for String('hi').copy()")
+    assert_true(
+        len(hls_member) > 0,
+        "expected member highlights for String('hi').copy()",
+    )
     for hi in range(len(hls_member)):
         var ln = hls_member[hi].range.start.line
-        assert_true(ln != UInt32(0), "documentHighlight member must exclude bare def copy() (L0)")
-        assert_true(ln != UInt32(35), "documentHighlight member must exclude bare copy() (L35)")
+        assert_true(
+            ln != UInt32(0),
+            "documentHighlight member must exclude bare def copy() (L0)",
+        )
+        assert_true(
+            ln != UInt32(35),
+            "documentHighlight member must exclude bare copy() (L35)",
+        )
 
     # B2: trailing-dot float literals (`0.`, `1.`, `1_000.`) must NOT suppress rename/prepareRename on next line.
     var b2_src = String(
@@ -2899,55 +3893,108 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var b2_li = FileLineIndex(b2_src)
     var b2_tree = parse_source(b2_src, PARSE_FULL)
     var b2_int = StringInterner()
-    var b2_itree = extract_item_tree_from_tree(FileId(UInt32(0)), b2_tree, b2_int)
+    var b2_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), b2_tree, b2_int
+    )
     var b2_uri = String("file:///ws3_b2_float.mojo")
     var b2_files = List[WorkspaceFileDoc]()
-    b2_files.append(WorkspaceFileDoc(b2_uri, String("/ws3_b2_float.mojo"), b2_src, True))
+    b2_files.append(
+        WorkspaceFileDoc(b2_uri, String("/ws3_b2_float.mojo"), b2_src, True)
+    )
 
     assert_true(
-        Bool(prepare_rename(b2_src, b2_li, LspPosition(UInt32(4), UInt32(5)), b2_tree, b2_itree, b2_int, bimg)),
+        Bool(
+            prepare_rename(
+                b2_src,
+                b2_li,
+                LspPosition(UInt32(4), UInt32(5)),
+                b2_tree,
+                b2_itree,
+                b2_int,
+                bimg,
+            )
+        ),
         "B2: total after `0.` must allow prepare_rename",
     )
     var rn_total = compute_rename(
-        b2_uri, b2_src, b2_li, LspPosition(UInt32(4), UInt32(5)), String("sum_val"), b2_files, bimg
+        b2_uri,
+        b2_src,
+        b2_li,
+        LspPosition(UInt32(4), UInt32(5)),
+        String("sum_val"),
+        b2_files,
+        bimg,
     )
     assert_true(Bool(rn_total[0]), rn_total[1])
-    assert_equal(len(rn_total[0].value().edits[0]), 2, "B2: total rename edits L3 and L4")
+    assert_equal(
+        len(rn_total[0].value().edits[0]), 2, "B2: total rename edits L3 and L4"
+    )
 
     var b2_call_lines = List[UInt32]()
-    b2_call_lines.append(UInt32(7))   # after 1.
-    b2_call_lines.append(UInt32(9))   # after 1_000.
-    b2_call_lines.append(UInt32(11))  # after 1.   
+    b2_call_lines.append(UInt32(7))  # after 1.
+    b2_call_lines.append(UInt32(9))  # after 1_000.
+    b2_call_lines.append(UInt32(11))  # after 1.
     b2_call_lines.append(UInt32(13))  # after 'hi.'
     b2_call_lines.append(UInt32(15))  # after # comment.
     for bi in range(len(b2_call_lines)):
         var pos = LspPosition(b2_call_lines[bi], UInt32(5))
         assert_true(
-            Bool(prepare_rename(b2_src, b2_li, pos, b2_tree, b2_itree, b2_int, bimg)),
-            String("B2: prepare_rename must allow bare copy() on line ", b2_call_lines[bi]),
+            Bool(
+                prepare_rename(
+                    b2_src, b2_li, pos, b2_tree, b2_itree, b2_int, bimg
+                )
+            ),
+            String(
+                "B2: prepare_rename must allow bare copy() on line ",
+                b2_call_lines[bi],
+            ),
         )
         var rn_c = compute_rename(
             b2_uri, b2_src, b2_li, pos, String("my_copy"), b2_files, bimg
         )
         assert_true(
             Bool(rn_c[0]),
-            String("B2: compute_rename must allow bare copy() on line ", b2_call_lines[bi]),
+            String(
+                "B2: compute_rename must allow bare copy() on line ",
+                b2_call_lines[bi],
+            ),
         )
 
     # Local `var copy = 10` followed by `1.\n    _ = copy`.
     assert_true(
-        Bool(prepare_rename(b2_src, b2_li, LspPosition(UInt32(19), UInt32(9)), b2_tree, b2_itree, b2_int, bimg)),
+        Bool(
+            prepare_rename(
+                b2_src,
+                b2_li,
+                LspPosition(UInt32(19), UInt32(9)),
+                b2_tree,
+                b2_itree,
+                b2_int,
+                bimg,
+            )
+        ),
         "B2: local copy ref after `1.` must allow prepare_rename",
     )
     var rn_local = compute_rename(
-        b2_uri, b2_src, b2_li, LspPosition(UInt32(19), UInt32(9)), String("local_copy"), b2_files, bimg
+        b2_uri,
+        b2_src,
+        b2_li,
+        LspPosition(UInt32(19), UInt32(9)),
+        String("local_copy"),
+        b2_files,
+        bimg,
     )
     assert_true(Bool(rn_local[0]), rn_local[1])
     var loc_edits = rn_local[0].value().edits[0].copy()
-    assert_equal(len(loc_edits), 2, "B2: local copy rename must only edit L17 and L19")
+    assert_equal(
+        len(loc_edits), 2, "B2: local copy rename must only edit L17 and L19"
+    )
     for ei in range(len(loc_edits)):
         var ln = loc_edits[ei].range.start.line
-        assert_true(ln == UInt32(17) or ln == UInt32(19), String("B2: unexpected local edit line ", ln))
+        assert_true(
+            ln == UInt32(17) or ln == UInt32(19),
+            String("B2: unexpected local edit line ", ln),
+        )
 
     # B2 CRLF: `var x = 1.\r\n    copy()`.
     var b2_crlf = String(
@@ -2960,16 +4007,38 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var b2_crlf_li = FileLineIndex(b2_crlf)
     var b2_crlf_tree = parse_source(b2_crlf, PARSE_FULL)
     var b2_crlf_int = StringInterner()
-    var b2_crlf_itree = extract_item_tree_from_tree(FileId(UInt32(0)), b2_crlf_tree, b2_crlf_int)
+    var b2_crlf_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), b2_crlf_tree, b2_crlf_int
+    )
     var b2_crlf_uri = String("file:///ws3_b2_crlf.mojo")
     var b2_crlf_files = List[WorkspaceFileDoc]()
-    b2_crlf_files.append(WorkspaceFileDoc(b2_crlf_uri, String("/ws3_b2_crlf.mojo"), b2_crlf, True))
+    b2_crlf_files.append(
+        WorkspaceFileDoc(
+            b2_crlf_uri, String("/ws3_b2_crlf.mojo"), b2_crlf, True
+        )
+    )
     assert_true(
-        Bool(prepare_rename(b2_crlf, b2_crlf_li, LspPosition(UInt32(4), UInt32(5)), b2_crlf_tree, b2_crlf_itree, b2_crlf_int, bimg)),
+        Bool(
+            prepare_rename(
+                b2_crlf,
+                b2_crlf_li,
+                LspPosition(UInt32(4), UInt32(5)),
+                b2_crlf_tree,
+                b2_crlf_itree,
+                b2_crlf_int,
+                bimg,
+            )
+        ),
         "B2 CRLF: copy() after `1.` must allow prepare_rename",
     )
     var rn_b2_crlf = compute_rename(
-        b2_crlf_uri, b2_crlf, b2_crlf_li, LspPosition(UInt32(4), UInt32(5)), String("my_copy"), b2_crlf_files, bimg
+        b2_crlf_uri,
+        b2_crlf,
+        b2_crlf_li,
+        LspPosition(UInt32(4), UInt32(5)),
+        String("my_copy"),
+        b2_crlf_files,
+        bimg,
     )
     assert_true(Bool(rn_b2_crlf[0]), rn_b2_crlf[1])
 
@@ -2992,72 +4061,144 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var bt_li = FileLineIndex(bt_src)
     var bt_tree = parse_source(bt_src, PARSE_FULL)
     var bt_int = StringInterner()
-    var bt_itree = extract_item_tree_from_tree(FileId(UInt32(0)), bt_tree, bt_int)
+    var bt_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), bt_tree, bt_int
+    )
     var bt_uri = String("file:///ws3_bt_member.mojo")
     var bt_files = List[WorkspaceFileDoc]()
-    bt_files.append(WorkspaceFileDoc(bt_uri, String("/ws3_bt_member.mojo"), bt_src, True))
+    bt_files.append(
+        WorkspaceFileDoc(bt_uri, String("/ws3_bt_member.mojo"), bt_src, True)
+    )
 
     var bt_positions = List[LspPosition]()
-    bt_positions.append(LspPosition(UInt32(6), UInt32(12)))   # a.`copy`()
-    bt_positions.append(LspPosition(UInt32(8), UInt32(10)))   # a.\n        `copy`()
-    bt_positions.append(LspPosition(UInt32(9), UInt32(12)))   # s.`copy`()
-    bt_positions.append(LspPosition(UInt32(10), UInt32(23)))  # String('hi').`copy`()
+    bt_positions.append(LspPosition(UInt32(6), UInt32(12)))  # a.`copy`()
+    bt_positions.append(
+        LspPosition(UInt32(8), UInt32(10))
+    )  # a.\n        `copy`()
+    bt_positions.append(LspPosition(UInt32(9), UInt32(12)))  # s.`copy`()
+    bt_positions.append(
+        LspPosition(UInt32(10), UInt32(23))
+    )  # String('hi').`copy`()
     for bi in range(len(bt_positions)):
         var pos = bt_positions[bi]
         assert_false(
-            Bool(prepare_rename(bt_src, bt_li, pos, bt_tree, bt_itree, bt_int, bimg)),
-            String("backtick member: prepare_rename (bimg) must reject idx ", bi),
+            Bool(
+                prepare_rename(
+                    bt_src, bt_li, pos, bt_tree, bt_itree, bt_int, bimg
+                )
+            ),
+            String(
+                "backtick member: prepare_rename (bimg) must reject idx ", bi
+            ),
         )
         assert_false(
-            Bool(prepare_rename(bt_src, bt_li, pos, bt_tree, bt_itree, bt_int, None)),
-            String("backtick member: prepare_rename (no bimg) must reject idx ", bi),
+            Bool(
+                prepare_rename(
+                    bt_src, bt_li, pos, bt_tree, bt_itree, bt_int, None
+                )
+            ),
+            String(
+                "backtick member: prepare_rename (no bimg) must reject idx ", bi
+            ),
         )
-        var rn_bt_b = compute_rename(bt_uri, bt_src, bt_li, pos, String("my_copy"), bt_files, bimg)
+        var rn_bt_b = compute_rename(
+            bt_uri, bt_src, bt_li, pos, String("my_copy"), bt_files, bimg
+        )
         assert_false(
             Bool(rn_bt_b[0]),
-            String("backtick member: compute_rename (bimg) must reject idx ", bi),
+            String(
+                "backtick member: compute_rename (bimg) must reject idx ", bi
+            ),
         )
-        var rn_bt_n = compute_rename(bt_uri, bt_src, bt_li, pos, String("my_copy"), bt_files, None)
+        var rn_bt_n = compute_rename(
+            bt_uri, bt_src, bt_li, pos, String("my_copy"), bt_files, None
+        )
         assert_false(
             Bool(rn_bt_n[0]),
-            String("backtick member: compute_rename (no bimg) must reject idx ", bi),
+            String(
+                "backtick member: compute_rename (no bimg) must reject idx ", bi
+            ),
         )
 
     var rn_bt_bare = compute_rename(
-        bt_uri, bt_src, bt_li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), bt_files, bimg
+        bt_uri,
+        bt_src,
+        bt_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        String("my_copy"),
+        bt_files,
+        bimg,
     )
     assert_true(Bool(rn_bt_bare[0]), rn_bt_bare[1])
     var bt_edits = rn_bt_bare[0].value().edits[0].copy()
-    assert_equal(len(bt_edits), 2, "backtick member: bare def copy() rename must only edit L0 and L11")
+    assert_equal(
+        len(bt_edits),
+        2,
+        "backtick member: bare def copy() rename must only edit L0 and L11",
+    )
     for ei in range(len(bt_edits)):
         var ln = bt_edits[ei].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(11), String("backtick member: unexpected edit line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(11),
+            String("backtick member: unexpected edit line ", ln),
+        )
 
     var refs_bt_bare = compute_workspace_references(
         bt_uri, bt_src, bt_li, LspPosition(UInt32(0), UInt32(5)), bt_files, True
     )
-    assert_equal(len(refs_bt_bare), 2, "backtick member: bare def copy() refs must only include L0 and L11")
+    assert_equal(
+        len(refs_bt_bare),
+        2,
+        "backtick member: bare def copy() refs must only include L0 and L11",
+    )
     for ri in range(len(refs_bt_bare)):
         var ln = refs_bt_bare[ri].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(11), String("backtick member: unexpected ref line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(11),
+            String("backtick member: unexpected ref line ", ln),
+        )
 
     var hls_bt_bare = compute_document_highlight(
-        bt_src, bt_li, LspPosition(UInt32(0), UInt32(5)), bt_tree, bt_itree, bt_int
+        bt_src,
+        bt_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        bt_tree,
+        bt_itree,
+        bt_int,
     )
-    assert_equal(len(hls_bt_bare), 2, "backtick member: documentHighlight on bare def copy() must only match L0 and L11")
+    assert_equal(
+        len(hls_bt_bare),
+        2,
+        (
+            "backtick member: documentHighlight on bare def copy() must only"
+            " match L0 and L11"
+        ),
+    )
     var saw_bt0 = False
     var saw_bt11 = False
     for hi in range(len(hls_bt_bare)):
         var ln = hls_bt_bare[hi].range.start.line
         assert_true(
             ln == UInt32(0) or ln == UInt32(11),
-            String("backtick member: documentHighlight on bare def copy() unexpected line ", ln),
+            String(
+                (
+                    "backtick member: documentHighlight on bare def copy()"
+                    " unexpected line "
+                ),
+                ln,
+            ),
         )
         if ln == UInt32(0):
             saw_bt0 = True
         if ln == UInt32(11):
             saw_bt11 = True
-    assert_true(saw_bt0 and saw_bt11, "backtick member: documentHighlight on bare def copy() must include L0 and L11")
+    assert_true(
+        saw_bt0 and saw_bt11,
+        (
+            "backtick member: documentHighlight on bare def copy() must include"
+            " L0 and L11"
+        ),
+    )
 
     # Single-line string CRLF continuation (`"a\\\r\n    copy()\\\r\n    "`):
     # rename, references, and documentHighlight on bare `def copy()` must not match inside string literals.
@@ -3079,36 +4220,75 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var sc_li = FileLineIndex(str_crlf_src)
     var sc_tree = parse_source(str_crlf_src, PARSE_FULL)
     var sc_int = StringInterner()
-    var sc_itree = extract_item_tree_from_tree(FileId(UInt32(0)), sc_tree, sc_int)
+    var sc_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), sc_tree, sc_int
+    )
     var sc_uri = String("file:///ws3_str_crlf.mojo")
     var sc_files = List[WorkspaceFileDoc]()
-    sc_files.append(WorkspaceFileDoc(sc_uri, String("/ws3_str_crlf.mojo"), str_crlf_src, True))
+    sc_files.append(
+        WorkspaceFileDoc(
+            sc_uri, String("/ws3_str_crlf.mojo"), str_crlf_src, True
+        )
+    )
 
     var rn_sc = compute_rename(
-        sc_uri, str_crlf_src, sc_li, LspPosition(UInt32(0), UInt32(5)), String("my_copy"), sc_files, bimg
+        sc_uri,
+        str_crlf_src,
+        sc_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        String("my_copy"),
+        sc_files,
+        bimg,
     )
     assert_true(Bool(rn_sc[0]), rn_sc[1])
     var sc_edits = rn_sc[0].value().edits[0].copy()
-    assert_equal(len(sc_edits), 2, "CRLF string cont: rename must only edit L0 and L12")
+    assert_equal(
+        len(sc_edits), 2, "CRLF string cont: rename must only edit L0 and L12"
+    )
     for ei in range(len(sc_edits)):
         var ln = sc_edits[ei].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(12), String("CRLF string cont: unexpected edit line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(12),
+            String("CRLF string cont: unexpected edit line ", ln),
+        )
 
     var refs_sc = compute_workspace_references(
-        sc_uri, str_crlf_src, sc_li, LspPosition(UInt32(0), UInt32(5)), sc_files, True
+        sc_uri,
+        str_crlf_src,
+        sc_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        sc_files,
+        True,
     )
-    assert_equal(len(refs_sc), 2, "CRLF string cont: refs must only include L0 and L12")
+    assert_equal(
+        len(refs_sc), 2, "CRLF string cont: refs must only include L0 and L12"
+    )
     for ri in range(len(refs_sc)):
         var ln = refs_sc[ri].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(12), String("CRLF string cont: unexpected ref line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(12),
+            String("CRLF string cont: unexpected ref line ", ln),
+        )
 
     var hls_sc = compute_document_highlight(
-        str_crlf_src, sc_li, LspPosition(UInt32(0), UInt32(5)), sc_tree, sc_itree, sc_int
+        str_crlf_src,
+        sc_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        sc_tree,
+        sc_itree,
+        sc_int,
     )
-    assert_equal(len(hls_sc), 2, "CRLF string cont: documentHighlight must only include L0 and L12")
+    assert_equal(
+        len(hls_sc),
+        2,
+        "CRLF string cont: documentHighlight must only include L0 and L12",
+    )
     for hi in range(len(hls_sc)):
         var ln = hls_sc[hi].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(12), String("CRLF string cont: unexpected highlight line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(12),
+            String("CRLF string cont: unexpected highlight line ", ln),
+        )
 
     # documentHighlight on bare `def copy()` and bare `copy()` must exclude ALL member calls
     # (regular, spaced, multiline, backslash-cont, commented, triple-quote, and backtick).
@@ -3135,23 +4315,49 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var dh_li = FileLineIndex(dh_src)
     var dh_tree = parse_source(dh_src, PARSE_FULL)
     var dh_int = StringInterner()
-    var dh_itree = extract_item_tree_from_tree(FileId(UInt32(0)), dh_tree, dh_int)
+    var dh_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), dh_tree, dh_int
+    )
 
     var hls_def = compute_document_highlight(
-        dh_src, dh_li, LspPosition(UInt32(0), UInt32(5)), dh_tree, dh_itree, dh_int
+        dh_src,
+        dh_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        dh_tree,
+        dh_itree,
+        dh_int,
     )
-    assert_equal(len(hls_def), 2, "documentHighlight on bare def copy() must only match L0 and L5")
+    assert_equal(
+        len(hls_def),
+        2,
+        "documentHighlight on bare def copy() must only match L0 and L5",
+    )
     for hi in range(len(hls_def)):
         var ln = hls_def[hi].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(5), String("documentHighlight bare def leaked line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(5),
+            String("documentHighlight bare def leaked line ", ln),
+        )
 
     var hls_call = compute_document_highlight(
-        dh_src, dh_li, LspPosition(UInt32(5), UInt32(9)), dh_tree, dh_itree, dh_int
+        dh_src,
+        dh_li,
+        LspPosition(UInt32(5), UInt32(9)),
+        dh_tree,
+        dh_itree,
+        dh_int,
     )
-    assert_equal(len(hls_call), 2, "documentHighlight on bare copy() must only match L0 and L5")
+    assert_equal(
+        len(hls_call),
+        2,
+        "documentHighlight on bare copy() must only match L0 and L5",
+    )
     for hi in range(len(hls_call)):
         var ln = hls_call[hi].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(5), String("documentHighlight bare call leaked line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(5),
+            String("documentHighlight bare call leaked line ", ln),
+        )
 
     var bl_src = String(
         "def byte_length() -> Int:\n"  # 0
@@ -3167,14 +4373,28 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var bl_li = FileLineIndex(bl_src)
     var bl_tree = parse_source(bl_src, PARSE_FULL)
     var bl_int = StringInterner()
-    var bl_itree = extract_item_tree_from_tree(FileId(UInt32(0)), bl_tree, bl_int)
-    var hls_bl = compute_document_highlight(
-        bl_src, bl_li, LspPosition(UInt32(0), UInt32(5)), bl_tree, bl_itree, bl_int
+    var bl_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), bl_tree, bl_int
     )
-    assert_equal(len(hls_bl), 2, "documentHighlight on bare def byte_length() must only match L0 and L5")
+    var hls_bl = compute_document_highlight(
+        bl_src,
+        bl_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        bl_tree,
+        bl_itree,
+        bl_int,
+    )
+    assert_equal(
+        len(hls_bl),
+        2,
+        "documentHighlight on bare def byte_length() must only match L0 and L5",
+    )
     for hi in range(len(hls_bl)):
         var ln = hls_bl[hi].range.start.line
-        assert_true(ln == UInt32(0) or ln == UInt32(5), String("documentHighlight bare byte_length leaked line ", ln))
+        assert_true(
+            ln == UInt32(0) or ln == UInt32(5),
+            String("documentHighlight bare byte_length leaked line ", ln),
+        )
 
     var helper_src = String(
         "def helper() -> Int:\n"  # 0
@@ -3190,27 +4410,50 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var h_int = StringInterner()
     var h_itree = extract_item_tree_from_tree(FileId(UInt32(0)), h_tree, h_int)
     var hls_h = compute_document_highlight(
-        helper_src, h_li, LspPosition(UInt32(0), UInt32(5)), h_tree, h_itree, h_int
+        helper_src,
+        h_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        h_tree,
+        h_itree,
+        h_int,
     )
-    assert_equal(len(hls_h), 2, "documentHighlight on bare def helper() must only match L0 and L5")
+    assert_equal(
+        len(hls_h),
+        2,
+        "documentHighlight on bare def helper() must only match L0 and L5",
+    )
     var saw_h0 = False
     var saw_h5 = False
     for hi in range(len(hls_h)):
         var ln = hls_h[hi].range.start.line
         assert_true(
             ln == UInt32(0) or ln == UInt32(5),
-            String("documentHighlight on bare def helper() unexpected line ", ln),
+            String(
+                "documentHighlight on bare def helper() unexpected line ", ln
+            ),
         )
         if ln == UInt32(0):
             saw_h0 = True
         if ln == UInt32(5):
             saw_h5 = True
-    assert_true(saw_h0 and saw_h5, "documentHighlight on bare def helper() must include L0 and L5")
+    assert_true(
+        saw_h0 and saw_h5,
+        "documentHighlight on bare def helper() must include L0 and L5",
+    )
 
     var hls_box_h = compute_document_highlight(
-        helper_src, h_li, LspPosition(UInt32(3), UInt32(9)), h_tree, h_itree, h_int
+        helper_src,
+        h_li,
+        LspPosition(UInt32(3), UInt32(9)),
+        h_tree,
+        h_itree,
+        h_int,
     )
-    assert_equal(len(hls_box_h), 2, "documentHighlight on Box.helper decl must only match L3 and L6")
+    assert_equal(
+        len(hls_box_h),
+        2,
+        "documentHighlight on Box.helper decl must only match L3 and L6",
+    )
     var saw_bh3 = False
     var saw_bh6 = False
     for hi in range(len(hls_box_h)):
@@ -3223,7 +4466,10 @@ def test_ws3_b1_lexer_dot_regressions() raises:
             saw_bh3 = True
         if ln == UInt32(6):
             saw_bh6 = True
-    assert_true(saw_bh3 and saw_bh6, "documentHighlight on Box.helper decl must include L3 and L6")
+    assert_true(
+        saw_bh3 and saw_bh6,
+        "documentHighlight on Box.helper decl must include L3 and L6",
+    )
 
     # Struct field & method declarations must highlight dot-preceded usages (including backticks).
     var counter_src = String(
@@ -3243,9 +4489,16 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var c_itree = extract_item_tree_from_tree(FileId(UInt32(0)), c_tree, c_int)
 
     var hls_cnt = compute_document_highlight(
-        counter_src, c_li, LspPosition(UInt32(1), UInt32(9)), c_tree, c_itree, c_int
+        counter_src,
+        c_li,
+        LspPosition(UInt32(1), UInt32(9)),
+        c_tree,
+        c_itree,
+        c_int,
     )
-    assert_equal(len(hls_cnt), 4, "Counter.count decl must highlight L1, L3, L6, L7")
+    assert_equal(
+        len(hls_cnt), 4, "Counter.count decl must highlight L1, L3, L6, L7"
+    )
     var saw_c1 = False
     var saw_c3 = False
     var saw_c6 = False
@@ -3253,22 +4506,37 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     for hi in range(len(hls_cnt)):
         var ln = hls_cnt[hi].range.start.line
         assert_true(
-            ln == UInt32(1) or ln == UInt32(3) or ln == UInt32(6) or ln == UInt32(7),
+            ln == UInt32(1)
+            or ln == UInt32(3)
+            or ln == UInt32(6)
+            or ln == UInt32(7),
             String("Counter.count decl unexpected highlight line ", ln),
         )
         if ln == UInt32(1):
             saw_c1 = True
-            assert_equal(hls_cnt[hi].kind, LSP_HIGHLIGHT_WRITE, "Counter.count decl must be WRITE")
+            assert_equal(
+                hls_cnt[hi].kind,
+                LSP_HIGHLIGHT_WRITE,
+                "Counter.count decl must be WRITE",
+            )
         elif ln == UInt32(3):
             saw_c3 = True
         elif ln == UInt32(6):
             saw_c6 = True
         elif ln == UInt32(7):
             saw_c7 = True
-    assert_true(saw_c1 and saw_c3 and saw_c6 and saw_c7, "Counter.count decl missing expected highlight line")
+    assert_true(
+        saw_c1 and saw_c3 and saw_c6 and saw_c7,
+        "Counter.count decl missing expected highlight line",
+    )
 
     var hls_inc = compute_document_highlight(
-        counter_src, c_li, LspPosition(UInt32(2), UInt32(9)), c_tree, c_itree, c_int
+        counter_src,
+        c_li,
+        LspPosition(UInt32(2), UInt32(9)),
+        c_tree,
+        c_itree,
+        c_int,
     )
     assert_equal(len(hls_inc), 3, "Counter.inc decl must highlight L2, L5, L8")
     var saw_i2 = False
@@ -3282,12 +4550,19 @@ def test_ws3_b1_lexer_dot_regressions() raises:
         )
         if ln == UInt32(2):
             saw_i2 = True
-            assert_equal(hls_inc[hi].kind, LSP_HIGHLIGHT_WRITE, "Counter.inc decl must be WRITE")
+            assert_equal(
+                hls_inc[hi].kind,
+                LSP_HIGHLIGHT_WRITE,
+                "Counter.inc decl must be WRITE",
+            )
         elif ln == UInt32(5):
             saw_i5 = True
         elif ln == UInt32(8):
             saw_i8 = True
-    assert_true(saw_i2 and saw_i5 and saw_i8, "Counter.inc decl missing expected highlight line")
+    assert_true(
+        saw_i2 and saw_i5 and saw_i8,
+        "Counter.inc decl missing expected highlight line",
+    )
 
     # Struct method `S.copy` vs bare `def copy()` must remain strictly isolated in both directions.
     var scopy_src = String(
@@ -3306,12 +4581,23 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var scopy_li = FileLineIndex(scopy_src)
     var scopy_tree = parse_source(scopy_src, PARSE_FULL)
     var scopy_int = StringInterner()
-    var scopy_itree = extract_item_tree_from_tree(FileId(UInt32(0)), scopy_tree, scopy_int)
+    var scopy_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), scopy_tree, scopy_int
+    )
 
     var hls_scopy_decl = compute_document_highlight(
-        scopy_src, scopy_li, LspPosition(UInt32(3), UInt32(9)), scopy_tree, scopy_itree, scopy_int
+        scopy_src,
+        scopy_li,
+        LspPosition(UInt32(3), UInt32(9)),
+        scopy_tree,
+        scopy_itree,
+        scopy_int,
     )
-    assert_equal(len(hls_scopy_decl), 4, "S.copy decl must highlight L3, L6, L9, L10 only")
+    assert_equal(
+        len(hls_scopy_decl),
+        4,
+        "S.copy decl must highlight L3, L6, L9, L10 only",
+    )
     var saw_sc3 = False
     var saw_sc6 = False
     var saw_sc9 = False
@@ -3319,7 +4605,10 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     for hi in range(len(hls_scopy_decl)):
         var ln = hls_scopy_decl[hi].range.start.line
         assert_true(
-            ln == UInt32(3) or ln == UInt32(6) or ln == UInt32(9) or ln == UInt32(10),
+            ln == UInt32(3)
+            or ln == UInt32(6)
+            or ln == UInt32(9)
+            or ln == UInt32(10),
             String("S.copy decl leaked unexpected line ", ln),
         )
         if ln == UInt32(3):
@@ -3330,12 +4619,22 @@ def test_ws3_b1_lexer_dot_regressions() raises:
             saw_sc9 = True
         elif ln == UInt32(10):
             saw_sc10 = True
-    assert_true(saw_sc3 and saw_sc6 and saw_sc9 and saw_sc10, "S.copy decl missing expected highlight line")
+    assert_true(
+        saw_sc3 and saw_sc6 and saw_sc9 and saw_sc10,
+        "S.copy decl missing expected highlight line",
+    )
 
     var hls_scopy_bare = compute_document_highlight(
-        scopy_src, scopy_li, LspPosition(UInt32(0), UInt32(5)), scopy_tree, scopy_itree, scopy_int
+        scopy_src,
+        scopy_li,
+        LspPosition(UInt32(0), UInt32(5)),
+        scopy_tree,
+        scopy_itree,
+        scopy_int,
     )
-    assert_equal(len(hls_scopy_bare), 2, "bare def copy() must highlight L0 and L8 only")
+    assert_equal(
+        len(hls_scopy_bare), 2, "bare def copy() must highlight L0 and L8 only"
+    )
     var saw_sb0 = False
     var saw_sb8 = False
     for hi in range(len(hls_scopy_bare)):
@@ -3348,7 +4647,9 @@ def test_ws3_b1_lexer_dot_regressions() raises:
             saw_sb0 = True
         elif ln == UInt32(8):
             saw_sb8 = True
-    assert_true(saw_sb0 and saw_sb8, "bare def copy() missing expected highlight line")
+    assert_true(
+        saw_sb0 and saw_sb8, "bare def copy() missing expected highlight line"
+    )
 
     # Nested function inside `def` must not be misclassified as a struct/trait member declaration.
     var nested_src = String(
@@ -3363,9 +4664,16 @@ def test_ws3_b1_lexer_dot_regressions() raises:
     var n_itree = extract_item_tree_from_tree(FileId(UInt32(0)), n_tree, n_int)
 
     var hls_inner_decl = compute_document_highlight(
-        nested_src, n_li, LspPosition(UInt32(1), UInt32(9)), n_tree, n_itree, n_int
+        nested_src,
+        n_li,
+        LspPosition(UInt32(1), UInt32(9)),
+        n_tree,
+        n_itree,
+        n_int,
     )
-    assert_equal(len(hls_inner_decl), 2, "nested def inner() must highlight L1 and L3")
+    assert_equal(
+        len(hls_inner_decl), 2, "nested def inner() must highlight L1 and L3"
+    )
     var saw_in1 = False
     var saw_in3 = False
     for hi in range(len(hls_inner_decl)):
@@ -3378,33 +4686,2299 @@ def test_ws3_b1_lexer_dot_regressions() raises:
             saw_in1 = True
         elif ln == UInt32(3):
             saw_in3 = True
-    assert_true(saw_in1 and saw_in3, "nested def inner() missing expected highlight line")
+    assert_true(
+        saw_in1 and saw_in3,
+        "nested def inner() missing expected highlight line",
+    )
 
+
+def test_wave4_lsp_regressions_and_notebooks() raises:
+    # 1. B-IT5-1: backticked decl write-kind classification
+    var bt_src = String(
+        "def `copy`() -> Int:\n"
+        "    return 1\n"
+        "def caller() -> Int:\n"
+        "    return `copy`()\n"
+    )
+    var bt_li = FileLineIndex(bt_src)
+    var bt_tree = parse_source(bt_src, PARSE_FULL)
+    var bt_int = StringInterner()
+    var bt_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), bt_tree, bt_int
+    )
+    var bt_hls = compute_document_highlight(
+        bt_src,
+        bt_li,
+        LspPosition(UInt32(0), UInt32(6)),
+        bt_tree,
+        bt_itree,
+        bt_int,
+    )
+    assert_equal(len(bt_hls), 2)
+    var saw_bt_write = False
+    var saw_bt_read = False
+    for hi in range(len(bt_hls)):
+        if bt_hls[hi].range.start.line == UInt32(0):
+            assert_equal(bt_hls[hi].kind, LSP_HIGHLIGHT_WRITE)
+            saw_bt_write = True
+        elif bt_hls[hi].range.start.line == UInt32(3):
+            assert_equal(bt_hls[hi].kind, LSP_HIGHLIGHT_READ)
+            saw_bt_read = True
+    assert_true(saw_bt_write and saw_bt_read)
+
+    # 2. B-IT5-2: nested fn inside struct method & completion local function visibility
+    var nf_src = String(
+        "struct S:\n"
+        "    def run(self) -> Int:\n"
+        "        def helper(secret_p: Int) -> Int:\n"
+        "            return secret_p + 1\n"
+        "        var y = \n"
+        "        return helper(y)\n"
+    )
+    var nf_li = FileLineIndex(nf_src)
+    var nf_tree = parse_source(nf_src, PARSE_FULL)
+    var nf_int = StringInterner()
+    var nf_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), nf_tree, nf_int
+    )
+    var nf_hls = compute_document_highlight(
+        nf_src,
+        nf_li,
+        LspPosition(UInt32(2), UInt32(13)),
+        nf_tree,
+        nf_itree,
+        nf_int,
+    )
+    assert_equal(len(nf_hls), 2)
+    var ccache = CompletionCache()
+    var cl = compute_completions(
+        String("/tmp/nf.mojo"),
+        nf_src,
+        nf_li,
+        LspPosition(UInt32(4), UInt32(16)),
+        nf_tree,
+        nf_itree,
+        nf_int,
+        ccache,
+    )
+    var saw_helper_fn = False
+    var saw_secret_p = False
+    for ci in range(len(cl.items)):
+        if cl.items[ci].label == "helper":
+            saw_helper_fn = cl.items[ci].kind == LspCompletionKind.function
+        if cl.items[ci].label == "secret_p":
+            saw_secret_p = True
+    assert_true(
+        saw_helper_fn, "outer method must see nested fn helper as function"
+    )
+    assert_false(
+        saw_secret_p, "nested fn param secret_p must NOT leak into outer method"
+    )
+
+    # 3. Col-0 triple-quoted string inside function does not terminate enclosing block
+    var tq_src = String(
+        "def outer(arg_x: Int) -> Int:\n"
+        '    var doc = """\n'
+        "def fake():\n"
+        "    pass\n"
+        '"""\n'
+        "    return arg_x\n"
+    )
+    var tq_li = FileLineIndex(tq_src)
+    var tq_tree = parse_source(tq_src, PARSE_FULL)
+    var tq_int = StringInterner()
+    var tq_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), tq_tree, tq_int
+    )
+    var tq_cl = compute_completions(
+        String("/tmp/tq.mojo"),
+        tq_src,
+        tq_li,
+        LspPosition(UInt32(5), UInt32(11)),
+        tq_tree,
+        tq_itree,
+        tq_int,
+        ccache,
+    )
+    var saw_arg_x = False
+    for ci in range(len(tq_cl.items)):
+        if tq_cl.items[ci].label == "arg_x":
+            saw_arg_x = True
+    assert_true(
+        saw_arg_x, "arg_x must remain visible after col-0 triple-quoted string"
+    )
+
+    # 4. Numeric & string-prefix literal skipping in MentionIndexSnapshot & highlights
+    var lit_src = String(
+        "var x = 1e5 + 1.e2 + 1.j + .5j + 0x1f\n"
+        'var s = r"foo" + b"bar" + f"baz"\n'
+        "var rng = 1..10\n"
+        "var e5 = 1\n"
+        "var r = 2\n"
+        "var b = 3\n"
+    )
+    var lit_files = List[WorkspaceFileDoc]()
+    lit_files.append(
+        WorkspaceFileDoc(
+            String("file:///tmp/lit.mojo"),
+            String("/tmp/lit.mojo"),
+            lit_src,
+            True,
+        )
+    )
+    var midx = build_mention_index_snapshot(lit_files)
+    assert_equal(len(midx.candidate_uris(String("j"))), 0)
+    assert_equal(len(midx.candidate_uris(String("x1f"))), 0)
+    var lit_li = FileLineIndex(lit_src)
+    var lit_tree = parse_source(lit_src, PARSE_FULL)
+    var lit_int = StringInterner()
+    var lit_itree = extract_item_tree_from_tree(
+        FileId(UInt32(0)), lit_tree, lit_int
+    )
+    var r_hls = compute_document_highlight(
+        lit_src,
+        lit_li,
+        LspPosition(UInt32(4), UInt32(4)),
+        lit_tree,
+        lit_itree,
+        lit_int,
+    )
+    assert_equal(len(r_hls), 1, 'r prefix in r"foo" must not match var r')
+    var e5_hls = compute_document_highlight(
+        lit_src,
+        lit_li,
+        LspPosition(UInt32(3), UInt32(5)),
+        lit_tree,
+        lit_itree,
+        lit_int,
+    )
+    assert_equal(len(e5_hls), 1, "e5 in 1e5 must not match var e5")
+
+    # 5. CLI --max-workspace-files parsing
+    var cli_args = List[String]()
+    cli_args.append(String("--max-workspace-files"))
+    cli_args.append(String("512"))
+    var parsed_cli = parse_lsp_v4_cli_args(cli_args)
+    assert_true(parsed_cli.ok)
+    assert_equal(parsed_cli.config.max_workspace_files, 512)
+    var bad_args = List[String]()
+    bad_args.append(String("--max-workspace-files=0"))
+    assert_false(parse_lsp_v4_cli_args(bad_args).ok)
+
+    # 6. Full notebook lifecycle + cross-cell hover/def/diagnostics + leak-free didClose
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var nb_open_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"file:///tmp/w4_nb.ipynb","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c0"},{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"}]},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c0","languageId":"mojo","version":1,"text":"def'
+            " add_nb(a: Int, b: Int) -> Int:\\n    return a +"
+            ' b"},{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1","languageId":"mojo","version":1,"text":"var'
+            ' res: Int = add_nb(1, 2)"}]}}'
+        )
+    )
+    assert_equal(len(srv.notebooks), 1)
+    assert_equal(len(srv.cell_to_notebook), 2)
+    assert_equal(len(srv.virtual_to_notebook), 2)
+    assert_true(len(nb_open_out) >= 2)
+    # Cross-cell hover from c1 onto add_nb defined in c0
+    var nb_hov = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{'
+            '"textDocument":{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"},'
+            '"position":{"line":0,"character":16}}}'
+        )
+    )
+    assert_true(len(nb_hov) == 1 and "add_nb" in nb_hov[0])
+    # Cross-cell definition from c1 jumps to c0 line 0
+    var nb_def = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{'
+            '"textDocument":{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"},'
+            '"position":{"line":0,"character":16}}}'
+        )
+    )
+    assert_true(
+        len(nb_def) == 1
+        and "vscode-notebook-cell:/tmp/w4_nb.ipynb#c0" in nb_def[0]
+    )
+    # Leak-free notebookDocument/didClose empties all tracking tables
+    var nb_close_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_nb.ipynb"},'
+            '"cellTextDocuments":['
+            '{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c0"},'
+            '{"uri":"vscode-notebook-cell:/tmp/w4_nb.ipynb#c1"}'
+            "]}}"
+        )
+    )
+    assert_true(len(nb_close_out) == 2)
+    assert_equal(len(srv.notebooks), 0)
+    assert_equal(len(srv.cell_to_notebook), 0)
+    assert_equal(len(srv.virtual_to_notebook), 0)
+    assert_equal(len(srv.docs), 0)
+
+    # Re-opening same notebook without didClose must clean up stale cell_to_notebook entries
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"file:///tmp/w4_reopen.ipynb","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#old"}]},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#old","languageId":"mojo","version":1,"text":"var'
+            ' a = 1"}]}}'
+        )
+    )
+    assert_equal(len(srv.cell_to_notebook), 1)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"file:///tmp/w4_reopen.ipynb","notebookType":"jupyter-notebook","version":2,"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#new"}]},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#new","languageId":"mojo","version":1,"text":"var'
+            ' b = 2"}]}}'
+        )
+    )
+    assert_equal(len(srv.cell_to_notebook), 1)
+    assert_false(
+        "vscode-notebook-cell:/tmp/w4_reopen.ipynb#old" in srv.cell_to_notebook
+    )
+    assert_true(
+        "vscode-notebook-cell:/tmp/w4_reopen.ipynb#new" in srv.cell_to_notebook
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/w4_reopen.ipynb"},'
+            '"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/w4_reopen.ipynb#new"}]}}'
+        )
+    )
+    assert_equal(len(srv.cell_to_notebook), 0)
+    assert_equal(len(srv.virtual_to_notebook), 0)
+
+
+def _lsp_l2_getpid() -> Int:
+    return Int(external_call["getpid", c_int]())
+
+
+def _extract_completion_item_ver(
+    resp_json: String, target_label: String
+) -> Optional[Int64]:
+    var parsed = JsonDoc.parse(resp_json)
+    if not parsed.ok:
+        return None
+    ref doc = parsed.doc
+    var res_opt = doc.obj_get_object(doc.root, "result")
+    if not res_opt:
+        return None
+    var items_opt = doc.obj_get_array(res_opt.value(), "items")
+    if not items_opt:
+        return None
+    var arr_id = items_opt.value()
+    for i in range(doc.arr_len(arr_id)):
+        var it = doc.arr_get(arr_id, i)
+        if doc.obj_get_string(it, "label").or_else(String("")) == target_label:
+            if case .some(d_id) = doc.obj_get_object(it, "data"):
+                return doc.obj_get_int(d_id, "ver")
+    return None
+
+
+def test_imported_member_dynamic_ver() raises:
+    var pid = _lsp_l2_getpid()
+    var dir = String(t"/tmp/mo_v4_test_lsp_impver_{pid}")
+    var pa = String(t"{dir}/mod_a.mojo")
+    var pb = String(t"{dir}/mod_b.mojo")
+    try:
+        try:
+            rmdir(dir)
+        except err:
+            _ = err
+        mkdir(dir)
+        var src_a = String(
+            "struct Widget:\n    def ping(self) -> Int:\n        return 1\n"
+        )
+        var src_b = String(
+            "from mod_a import Widget\n"
+            "def use_w(w: Widget) -> Int:\n"
+            "    return w.ping()\n"
+        )
+        with open(pa, "w") as fa:
+            fa.write(src_a)
+        with open(pb, "w") as fb:
+            fb.write(src_b)
+
+        var cfg = LspV4CliConfig()
+        cfg.disable_prebuilt_packages = True
+        cfg.include_roots.append(dir.copy())
+        var srv = LspServerV4(cfg^)
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file://',
+                dir,
+                '"}}',
+            )
+        )
+        # Open mod_a at v7 and mod_b at v1
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://',
+                pa,
+                (
+                    '","languageId":"mojo","version":7,"text":"struct'
+                    " Widget:\\n    def ping(self) -> Int:\\n        return"
+                    ' 1\\n"}}}'
+                ),
+            )
+        )
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://',
+                pb,
+                (
+                    '","languageId":"mojo","version":1,"text":"from mod_a'
+                    " import Widget\\ndef use_w(w: Widget) -> Int:\\n    return"
+                    ' w.ping()\\n"}}}'
+                ),
+            )
+        )
+        var req_cmp = String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://',
+            pb,
+            '"},"position":{"line":2,"character":13}}}',
+        )
+        # MISS -> ver == 7
+        var r1 = srv.handle_message(req_cmp)
+        assert_equal(len(r1), 1)
+        var v1 = _extract_completion_item_ver(r1[0], String("ping"))
+        assert_true(
+            Bool(v1) and v1.value() == Int64(7),
+            String("expected MISS ver=7, got ", r1[0]),
+        )
+        # HIT -> ver == 7
+        var r2 = srv.handle_message(req_cmp)
+        assert_equal(len(r2), 1)
+        var v2 = _extract_completion_item_ver(r2[0], String("ping"))
+        assert_true(
+            Bool(v2) and v2.value() == Int64(7),
+            String("expected HIT ver=7, got ", r2[0]),
+        )
+
+        # Body-only edit to caller mod_b v9 -> target data.ver stays 7
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://',
+                pb,
+                (
+                    '","version":9},"contentChanges":[{"text":"from mod_a'
+                    " import Widget\\ndef use_w(w: Widget) -> Int:\\n    var"
+                    ' tmp = 1\\n    return w.ping()\\n"}]}}'
+                ),
+            )
+        )
+        var r3 = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://',
+                pb,
+                '"},"position":{"line":3,"character":13}}}',
+            )
+        )
+        var v3 = _extract_completion_item_ver(r3[0], String("ping"))
+        assert_true(
+            Bool(v3) and v3.value() == Int64(7),
+            String("expected caller edit ver=7, got ", r3[0]),
+        )
+
+        # Bump imported target mod_a to v11 -> data.ver updates to 11 on MISS and HIT
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://',
+                pa,
+                (
+                    '","version":11},"contentChanges":[{"text":"struct'
+                    " Widget:\\n    def ping(self) -> Int:\\n        return"
+                    ' 2\\n"}]}}'
+                ),
+            )
+        )
+        var r4 = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://',
+                pb,
+                '"},"position":{"line":3,"character":13}}}',
+            )
+        )
+        var v4 = _extract_completion_item_ver(r4[0], String("ping"))
+        assert_true(
+            Bool(v4) and v4.value() == Int64(11),
+            String("expected MISS ver=11, got ", r4[0]),
+        )
+        var r5 = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://',
+                pb,
+                '"},"position":{"line":3,"character":13}}}',
+            )
+        )
+        var v5 = _extract_completion_item_ver(r5[0], String("ping"))
+        assert_true(
+            Bool(v5) and v5.value() == Int64(11),
+            String("expected HIT ver=11, got ", r5[0]),
+        )
+
+        # didClose mod_a -> ver absent (None)
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file://',
+                pa,
+                '"}}}',
+            )
+        )
+        var r6 = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file://',
+                pb,
+                '"},"position":{"line":3,"character":13}}}',
+            )
+        )
+        var v6 = _extract_completion_item_ver(r6[0], String("ping"))
+        assert_false(
+            Bool(v6),
+            String("expected ver absent after didClose mod_a, got ", r6[0]),
+        )
+    finally:
+        try:
+            remove(pa)
+        except err:
+            _ = err
+        try:
+            remove(pb)
+        except err:
+            _ = err
+        try:
+            rmdir(dir)
+        except err:
+            _ = err
+
+
+struct _MidCancelCtx(Deinitable, not Movable):
+    var srv_ptr: MutPointer[LspServerV4, MutUnsafeUntrackedOrigin]
+    var go_flag: Atomic[UInt64]
+    var cancelled_inflight: Atomic[UInt64]
+
+    def __init__(
+        out self,
+        srv_ptr: MutPointer[LspServerV4, MutUnsafeUntrackedOrigin],
+    ):
+        self.srv_ptr = srv_ptr
+        self.go_flag = Atomic[UInt64](UInt64(0))
+        self.cancelled_inflight = Atomic[UInt64](UInt64(0))
+
+
+def _mid_cancel_entry(
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
+    var ctx = arg.unsafe_bitcast[_MidCancelCtx]()
+    ctx[].go_flag.store[ordering=Ordering.release](UInt64(1))
+    var spins = 0
+    while spins < 20000000:
+        if ctx[].srv_ptr[].scheduler.requests.active_count() > 0:
+            var hit = ctx[].srv_ptr[].scheduler.submit_cancel(String("i:77"))
+            if hit:
+                ctx[].cancelled_inflight.store[ordering=Ordering.release](
+                    UInt64(1)
+                )
+            return None
+        spins += 1
+    return None
+
+
+def test_cancel_midflight_normal_return_emits_32800() raises:
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var big = String("")
+    for i in range(4000):
+        big.write(t"def fn_{i}(x: Int) -> Int:\\n    return x + {i}\\n")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/mid_cancel.mojo","languageId":"mojo","version":1,"text":"',
+            big,
+            '"}}}',
+        )
+    )
+    var sp = MutPointer[LspServerV4, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(Pointer(to=srv))
+    )
+    var ctx = _MidCancelCtx(sp)
+    var cp = MutOpaquePointer[MutUnsafeUntrackedOrigin](
+        unsafe_from_address=Int(Pointer(to=ctx))
+    )
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](sp.unsafe_bitcast[NoneType]())
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](cp)
+    var th = Thread.spawn_opt(_mid_cancel_entry, cp)
+    while ctx.go_flag.load[ordering=Ordering.acquire]() == UInt64(0):
+        pass
+    # textDocument/foldingRange does not abort early on cancel token; it returns normally
+    # so handle_message's post-dispatch cancel check MUST convert it to -32800.
+    var out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":77,"method":"textDocument/foldingRange","params":{"textDocument":{"uri":"file:///tmp/mid_cancel.mojo"}}}'
+        )
+    )
+    _ = th.join()
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](sp.unsafe_bitcast[NoneType]())
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](cp)
+    assert_equal(
+        ctx.cancelled_inflight.load[ordering=Ordering.acquire](),
+        UInt64(1),
+        "expected cancel to hit active in-flight request 77",
+    )
+    assert_equal(len(out), 1)
+    var parsed = JsonDoc.parse(out[0])
+    assert_true(parsed.ok, out[0])
+    var err_opt = parsed.doc.obj_get_object(parsed.doc.root, "error")
+    assert_true(Bool(err_opt), String("expected -32800 error, got ", out[0]))
+    assert_equal(
+        parsed.doc.obj_get_int(err_opt.value(), "code").value(), Int64(-32800)
+    )
+
+
+def test_wave4_r2_regressions() raises:
+    var ccache = CompletionCache()
+
+    # 1. Non-triple LF and CRLF backslash line-continuation strings (challenger_w4_1 #1)
+    var cont_lf = String(
+        "def f(param_x: Int) -> Int:\n"
+        '    var s = "cont \\\n'
+        'loc"\n'
+        "    return param_x\n"
+        "def g():\n"
+        "    var param_x = 9\n"
+    )
+    var cont_crlf = String(
+        "def f(param_x: Int) -> Int:\r\n"
+        '    var s = "cont \\\r\n'
+        'loc"\r\n'
+        "    return param_x\r\n"
+        "def g():\r\n"
+        "    var param_x = 9\r\n"
+    )
+    for variant in range(2):
+        var src = cont_lf if variant == 0 else cont_crlf
+        var li = FileLineIndex(src)
+        var tree = parse_source(src, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(
+            FileId(UInt32(0)), tree, interner
+        )
+        var cl = compute_completions(
+            String("/tmp/cont.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(3), UInt32(11)),
+            tree,
+            itree,
+            interner,
+            ccache,
+        )
+        assert_true(
+            _has_label(cl.items, String("param_x")),
+            "continuation string dropped param_x in completion",
+        )
+        var hls_hdr = compute_document_highlight(
+            src, li, LspPosition(UInt32(0), UInt32(8)), tree, itree, interner
+        )
+        assert_equal(
+            len(hls_hdr),
+            2,
+            "header highlight must reach past continuation string",
+        )
+        var hls_body = compute_document_highlight(
+            src, li, LspPosition(UInt32(3), UInt32(13)), tree, itree, interner
+        )
+        assert_equal(
+            len(hls_body),
+            2,
+            "body highlight must stay inside f and not leak to g",
+        )
+        var saw_l0 = False
+        var saw_l3 = False
+        for hi in range(len(hls_body)):
+            var ln = hls_body[hi].range.start.line
+            assert_true(
+                ln == UInt32(0) or ln == UInt32(3),
+                String("leaked highlight line ", ln),
+            )
+            if ln == UInt32(0):
+                saw_l0 = True
+            elif ln == UInt32(3):
+                saw_l3 = True
+        assert_true(saw_l0 and saw_l3)
+        var ren_files = List[WorkspaceFileDoc]()
+        ren_files.append(
+            WorkspaceFileDoc(
+                String("file:///tmp/cont.mojo"),
+                String("/tmp/cont.mojo"),
+                src,
+                True,
+            )
+        )
+        var ren = compute_rename(
+            String("file:///tmp/cont.mojo"),
+            src,
+            li,
+            LspPosition(UInt32(3), UInt32(13)),
+            String("px"),
+            ren_files,
+        )
+        assert_true(Bool(ren[0]), ren[1])
+        var wedit = ren[0].value().copy()
+        assert_equal(len(wedit.uris), 1)
+        assert_equal(wedit.uris[0], String("file:///tmp/cont.mojo"))
+        var re = wedit.edits[0].copy()
+        assert_equal(
+            len(re),
+            2,
+            "rename must include line 0 decl and line 3 use, not line 5",
+        )
+        assert_equal(re[0].range.start.line, UInt32(0))
+        assert_equal(re[1].range.start.line, UInt32(3))
+
+    # 2. Nested backtick-quoted function name (challenger_w4_1 #2)
+    var nbt_src = String(
+        "def outer():\n"
+        "    def `copy`():\n"
+        "        pass\n"
+        "    `copy`()\n"
+        "def other():\n"
+        "    var copy = 1\n"
+    )
+    var nbt_li = FileLineIndex(nbt_src)
+    var nbt_tree = parse_source(nbt_src, PARSE_FULL)
+    var nbt_int = StringInterner()
+    var nbt_it = extract_item_tree_from_tree(
+        FileId(UInt32(0)), nbt_tree, nbt_int
+    )
+    var nbt_cl = compute_completions(
+        String("/tmp/nbt.mojo"),
+        nbt_src,
+        nbt_li,
+        LspPosition(UInt32(3), UInt32(4)),
+        nbt_tree,
+        nbt_it,
+        nbt_int,
+        ccache,
+    )
+    var saw_bt_fn = False
+    for ci in range(len(nbt_cl.items)):
+        if (
+            nbt_cl.items[ci].label == "copy"
+            and nbt_cl.items[ci].kind == LspCompletionKind.function
+        ):
+            saw_bt_fn = True
+    assert_true(
+        saw_bt_fn,
+        "nested backtick-quoted def `copy`() must appear in completion",
+    )
+    var nbt_hls = compute_document_highlight(
+        nbt_src,
+        nbt_li,
+        LspPosition(UInt32(1), UInt32(10)),
+        nbt_tree,
+        nbt_it,
+        nbt_int,
+    )
+    assert_equal(
+        len(nbt_hls),
+        2,
+        "nested def `copy`() highlight must isolate to lines 1 and 3",
+    )
+    assert_equal(nbt_hls[0].range.start.line, UInt32(1))
+    assert_equal(nbt_hls[1].range.start.line, UInt32(3))
+
+    # 3. B-IT5-1: backtick member decl / `x` = 1 WRITE vs READ
+    var bm_src = String(
+        "def f():\n    var `x`: Int = 0\n    `x` = 1\n    var y = `x` + 2\n"
+    )
+    var bm_li = FileLineIndex(bm_src)
+    var bm_tree = parse_source(bm_src, PARSE_FULL)
+    var bm_int = StringInterner()
+    var bm_it = extract_item_tree_from_tree(FileId(UInt32(0)), bm_tree, bm_int)
+    var bm_hls = compute_document_highlight(
+        bm_src, bm_li, LspPosition(UInt32(2), UInt32(5)), bm_tree, bm_it, bm_int
+    )
+    assert_equal(len(bm_hls), 3)
+    assert_equal(bm_hls[0].kind, LSP_HIGHLIGHT_WRITE)
+    assert_equal(bm_hls[1].kind, LSP_HIGHLIGHT_WRITE)
+    assert_equal(bm_hls[2].kind, LSP_HIGHLIGHT_READ)
+
+    # 4. B-IT5-2: top-level nested def inner() + shadowing isolation
+    var sh_src = String(
+        "def outer() -> Int:\n"
+        "    var val = 10\n"
+        "    def inner(val: Int) -> Int:\n"
+        "        var inner_only = val + 1\n"
+        "        return inner_only\n"
+        "    var z = \n"
+        "    return inner(val)\n"
+    )
+    var sh_li = FileLineIndex(sh_src)
+    var sh_tree = parse_source(sh_src, PARSE_FULL)
+    var sh_int = StringInterner()
+    var sh_it = extract_item_tree_from_tree(FileId(UInt32(0)), sh_tree, sh_int)
+    var sh_cl = compute_completions(
+        String("/tmp/sh.mojo"),
+        sh_src,
+        sh_li,
+        LspPosition(UInt32(5), UInt32(12)),
+        sh_tree,
+        sh_it,
+        sh_int,
+        ccache,
+    )
+    assert_true(_has_label(sh_cl.items, String("inner")))
+    assert_false(_has_label(sh_cl.items, String("inner_only")))
+    var sh_files = List[WorkspaceFileDoc]()
+    sh_files.append(
+        WorkspaceFileDoc(
+            String("file:///tmp/sh.mojo"), String("/tmp/sh.mojo"), sh_src, True
+        )
+    )
+    var outer_refs = compute_workspace_references(
+        String("file:///tmp/sh.mojo"),
+        sh_src,
+        sh_li,
+        LspPosition(UInt32(1), UInt32(9)),
+        sh_files,
+        True,
+    )
+    assert_equal(
+        len(outer_refs), 2, "outer val refs must isolate to lines 1 and 6"
+    )
+    assert_equal(outer_refs[0].range.start.line, UInt32(1))
+    assert_equal(outer_refs[1].range.start.line, UInt32(6))
+
+    # 5. B-IT5-3: 0 / 1 / 2-newline EOF matrix
+    var eof_0 = String("var abc = 1\nvar z = abc")
+    var eof_1 = String("var abc = 1\nvar z = abc\n")
+    var eof_2 = String("var abc = 1\nvar z = abc\n\n")
+    var li0 = FileLineIndex(eof_0)
+    var t0 = parse_source(eof_0, PARSE_FULL)
+    var i0 = StringInterner()
+    var it0 = extract_item_tree_from_tree(FileId(UInt32(0)), t0, i0)
+    var hl0 = compute_document_highlight(
+        eof_0, li0, LspPosition(UInt32(1), UInt32(11)), t0, it0, i0
+    )
+    assert_equal(len(hl0), 2, "0-newline EOF step-back must find abc")
+    var li1 = FileLineIndex(eof_1)
+    var t1 = parse_source(eof_1, PARSE_FULL)
+    var i1 = StringInterner()
+    var it1 = extract_item_tree_from_tree(FileId(UInt32(0)), t1, i1)
+    assert_false(
+        Bool(
+            compute_hover_local(
+                String("file:///tmp/e1.mojo"),
+                t1,
+                it1,
+                i1,
+                eof_1,
+                li1,
+                LspPosition(UInt32(2), UInt32(0)),
+            )
+        )
+    )
+    assert_equal(
+        len(
+            compute_document_highlight(
+                eof_1, li1, LspPosition(UInt32(2), UInt32(0)), t1, it1, i1
+            )
+        ),
+        0,
+    )
+    var li2 = FileLineIndex(eof_2)
+    var t2 = parse_source(eof_2, PARSE_FULL)
+    var i2 = StringInterner()
+    var it2 = extract_item_tree_from_tree(FileId(UInt32(0)), t2, i2)
+    assert_false(
+        Bool(
+            compute_hover_local(
+                String("file:///tmp/e2.mojo"),
+                t2,
+                it2,
+                i2,
+                eof_2,
+                li2,
+                LspPosition(UInt32(3), UInt32(0)),
+            )
+        )
+    )
+    assert_equal(
+        len(
+            compute_document_highlight(
+                eof_2, li2, LspPosition(UInt32(3), UInt32(0)), t2, it2, i2
+            )
+        ),
+        0,
+    )
+
+    # 6. B-IT5-4: signatureHelp exclude_open_start=True (pick(1, |"hi")) and # loc| comment EOL
+    var sig_src = String(
+        "def pick(a: Int, b: String):\n"
+        "    pass\n"
+        "def caller():\n"
+        '    pick(1, "hi")\n'
+    )
+    var sig_li = FileLineIndex(sig_src)
+    var sig_tree = parse_source(sig_src, PARSE_FULL)
+    var sig_int = StringInterner()
+    var sig_it = extract_item_tree_from_tree(
+        FileId(UInt32(0)), sig_tree, sig_int
+    )
+    var sh_q = compute_signature_help(
+        sig_src,
+        sig_li,
+        LspPosition(UInt32(3), UInt32(12)),
+        sig_tree,
+        sig_it,
+        sig_int,
+    )
+    assert_true(
+        Bool(sh_q), "signatureHelp must succeed right before opening quote"
+    )
+    assert_equal(sh_q.value().active_parameter, 1)
+
+    var cmt_src = String("def f():\n    var loc = 1\n    # loc\n")
+    var cmt_li = FileLineIndex(cmt_src)
+    var cmt_tree = parse_source(cmt_src, PARSE_FULL)
+    var cmt_int = StringInterner()
+    var cmt_it = extract_item_tree_from_tree(
+        FileId(UInt32(0)), cmt_tree, cmt_int
+    )
+    var cmt_cl = compute_completions(
+        String("/tmp/cmt.mojo"),
+        cmt_src,
+        cmt_li,
+        LspPosition(UInt32(2), UInt32(9)),
+        cmt_tree,
+        cmt_it,
+        cmt_int,
+        ccache,
+    )
+    assert_equal(
+        len(cmt_cl.items), 0, "completion at # loc| comment EOL must be empty"
+    )
+
+    # 7. Numeric/prefix literals: explicit assertions for 1..10, 1..e, f"...", and b"..."
+    var np_src = String(
+        "var rng = 1..10\n"
+        'var s1 = b"hello"\n'
+        'var s2 = f"world"\n'
+        "var b = 1\n"
+        "var f = 2\n"
+        "var e = 3\n"
+        "var r2 = 1..e\n"
+    )
+    var np_li = FileLineIndex(np_src)
+    var np_tree = parse_source(np_src, PARSE_FULL)
+    var np_int = StringInterner()
+    var np_it = extract_item_tree_from_tree(FileId(UInt32(0)), np_tree, np_int)
+    var b_hls = compute_document_highlight(
+        np_src, np_li, LspPosition(UInt32(3), UInt32(4)), np_tree, np_it, np_int
+    )
+    assert_equal(len(b_hls), 1, 'b prefix in b"hello" must not match var b')
+    var f_hls = compute_document_highlight(
+        np_src, np_li, LspPosition(UInt32(4), UInt32(4)), np_tree, np_it, np_int
+    )
+    assert_equal(len(f_hls), 1, 'f prefix in f"world" must not match var f')
+    var e_hls = compute_document_highlight(
+        np_src, np_li, LspPosition(UInt32(5), UInt32(4)), np_tree, np_it, np_int
+    )
+    assert_equal(
+        len(e_hls), 2, "1..e must stop before .. and highlight both var e and e"
+    )
+    assert_equal(e_hls[0].range.start.line, UInt32(5))
+    assert_equal(e_hls[1].range.start.line, UInt32(6))
+    var np_files = List[WorkspaceFileDoc]()
+    np_files.append(
+        WorkspaceFileDoc(
+            String("file:///tmp/np.mojo"), String("/tmp/np.mojo"), np_src, True
+        )
+    )
+    var np_idx = build_mention_index_snapshot(np_files)
+    assert_equal(len(np_idx.candidate_uris(String("rng"))), 1)
+    assert_equal(len(np_idx.candidate_uris(String("e"))), 1)
+    assert_equal(len(np_idx.candidate_uris(String("hello"))), 0)
+    assert_equal(len(np_idx.candidate_uris(String("world"))), 0)
+
+
+def _nb_pub_has_diag_state(
+    msgs: List[String], target_uri: String, expect_empty: Bool
+) raises -> Bool:
+    for i in range(len(msgs)):
+        var parsed = JsonDoc.parse(msgs[i])
+        if not parsed.ok:
+            continue
+        ref doc = parsed.doc
+        if (
+            doc.obj_get_string(doc.root, "method").or_else(String(""))
+            != "textDocument/publishDiagnostics"
+        ):
+            continue
+        var p_opt = doc.obj_get_object(doc.root, "params")
+        if not p_opt:
+            continue
+        var uri = doc.obj_get_string(p_opt.value(), "uri").or_else(String(""))
+        if uri != target_uri:
+            continue
+        var d_opt = doc.obj_get_array(p_opt.value(), "diagnostics")
+        if not d_opt:
+            continue
+        var n_diags = doc.arr_len(d_opt.value())
+        if expect_empty and n_diags == 0:
+            return True
+        if not expect_empty and n_diags > 0:
+            return True
+    return False
+
+
+def test_wave4_r3_regressions() raises:
+    # 1. _promote_nested_fn_block must skip col-0 LF/CRLF continued strings and
+    #    col-0 triple-quoted strings (for plain & backtick nested fns and struct methods).
+    var sibling_src = String(
+        "def outer():\n"
+        "    def myfn():\n"
+        "        pass\n"
+        "    def `copy`():\n"
+        "        pass\n"
+    )
+    var sibling_uri = String("file:///tmp/w4r3_other.mojo")
+    var case_names = List[String]()
+    var case_srcs = List[String]()
+    var case_lines = List[UInt32]()
+    var case_cols = List[UInt32]()
+    var case_calls = List[UInt32]()
+    var case_placeholders = List[String]()
+
+    # (a) col-0 LF continued string + plain myfn / backtick `copy`
+    case_names.append(String("lf_cont_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(9))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("lf_cont_copy"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    def `copy`():\n"
+            "        pass\n"
+            "    `copy`()\n"
+            "def other():\n"
+            "    var copy = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(10))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("copy"))
+
+    # (b) col-0 CRLF continued string + plain myfn / backtick `copy`
+    case_names.append(String("crlf_cont_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\r\n"
+            '    var s = "a\\\r\n'
+            'loc"\r\n'
+            "    def myfn():\r\n"
+            "        pass\r\n"
+            "    myfn()\r\n"
+            "def other():\r\n"
+            "    var myfn = 1\r\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(9))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("crlf_cont_copy"))
+    case_srcs.append(
+        String(
+            "def outer():\r\n"
+            '    var s = "a\\\r\n'
+            'loc"\r\n'
+            "    def `copy`():\r\n"
+            "        pass\r\n"
+            "    `copy`()\r\n"
+            "def other():\r\n"
+            "    var copy = 1\r\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(10))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("copy"))
+
+    # (c) col-0 triple-quoted string + plain myfn / backtick `copy`
+    case_names.append(String("triple_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            '    var s = """a\n'
+            'loc"""\n'
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(9))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("triple_copy"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            '    var s = """a\n'
+            'loc"""\n'
+            "    def `copy`():\n"
+            "        pass\n"
+            "    `copy`()\n"
+            "def other():\n"
+            "    var copy = 1\n"
+        )
+    )
+    case_lines.append(UInt32(3))
+    case_cols.append(UInt32(10))
+    case_calls.append(UInt32(5))
+    case_placeholders.append(String("copy"))
+
+    # (d) inside a struct method after a continued string
+    case_names.append(String("struct_cont_myfn"))
+    case_srcs.append(
+        String(
+            "struct S:\n"
+            "    def m(self):\n"
+            '        var s = "a\\\n'
+            'loc"\n'
+            "        def myfn():\n"
+            "            pass\n"
+            "        myfn()\n"
+            "    def other(self):\n"
+            "        var myfn = 1\n"
+        )
+    )
+    case_lines.append(UInt32(4))
+    case_cols.append(UInt32(13))
+    case_calls.append(UInt32(6))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("struct_cont_copy"))
+    case_srcs.append(
+        String(
+            "struct S:\n"
+            "    def m(self):\n"
+            '        var s = "a\\\n'
+            'loc"\n'
+            "        def `copy`():\n"
+            "            pass\n"
+            "        `copy`()\n"
+            "    def other(self):\n"
+            "        var copy = 1\n"
+        )
+    )
+    case_lines.append(UInt32(4))
+    case_cols.append(UInt32(14))
+    case_calls.append(UInt32(6))
+    case_placeholders.append(String("copy"))
+
+    for ci in range(len(case_names)):
+        var cname = case_names[ci]
+        var csrc = case_srcs[ci]
+        var decl_pos = LspPosition(case_lines[ci], case_cols[ci])
+        var call_ln = case_calls[ci]
+        var cur_uri = String("file:///tmp/w4r3_", cname, ".mojo")
+        var cur_path = String("/tmp/w4r3_", cname, ".mojo")
+        var li = FileLineIndex(csrc)
+        var tree = parse_source(csrc, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(
+            FileId(UInt32(0)), tree, interner
+        )
+
+        var pr = prepare_rename(csrc, li, decl_pos, tree, itree, interner)
+        assert_true(Bool(pr), String(cname, ": prepareRename must succeed"))
+        assert_equal(pr.value().placeholder, case_placeholders[ci], cname)
+
+        var hls = compute_document_highlight(
+            csrc, li, decl_pos, tree, itree, interner
+        )
+        assert_equal(
+            len(hls), 2, String(cname, ": highlight must isolate to decl+call")
+        )
+        assert_equal(hls[0].range.start.line, case_lines[ci], cname)
+        assert_equal(hls[1].range.start.line, call_ln, cname)
+
+        var files = List[WorkspaceFileDoc]()
+        files.append(WorkspaceFileDoc(cur_uri, cur_path, csrc, True))
+        files.append(
+            WorkspaceFileDoc(
+                sibling_uri, String("/tmp/w4r3_other.mojo"), sibling_src, True
+            )
+        )
+        var refs = compute_workspace_references(
+            cur_uri, csrc, li, decl_pos, files, True
+        )
+        assert_equal(len(refs), 2, String(cname, ": refs must stay isolated"))
+        assert_equal(refs[0].file_path, cur_uri, cname)
+        assert_equal(refs[1].file_path, cur_uri, cname)
+        assert_equal(refs[0].range.start.line, case_lines[ci], cname)
+        assert_equal(refs[1].range.start.line, call_ln, cname)
+
+        var ren = compute_rename(
+            cur_uri, csrc, li, decl_pos, String("zzz"), files
+        )
+        assert_true(Bool(ren[0]), String(cname, ": rename failed: ", ren[1]))
+        var wedit = ren[0].value().copy()
+        assert_equal(
+            len(wedit.uris),
+            1,
+            String(cname, ": rename must not leak cross-file"),
+        )
+        assert_equal(wedit.uris[0], cur_uri, cname)
+        assert_equal(
+            len(wedit.edits[0]),
+            2,
+            String(cname, ": rename must include decl+call only"),
+        )
+        assert_equal(wedit.edits[0][0].range.start.line, case_lines[ci], cname)
+        assert_equal(wedit.edits[0][1].range.start.line, call_ln, cname)
+
+    # 2. Notebook cell Mojo -> non-Mojo transition emits empty publishDiagnostics
+    #    while keeping cell URI in cell_to_notebook (both via didOpen and kind 2 -> 1).
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^)
+    _ = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var flip_nb = String("file:///tmp/w4r3_flip.ipynb")
+    var f0 = String("vscode-notebook-cell:/tmp/w4r3_flip.ipynb#f0")
+    var f1 = String("vscode-notebook-cell:/tmp/w4r3_flip.ipynb#f1")
+    var f2 = String("vscode-notebook-cell:/tmp/w4r3_flip.ipynb#f2")
+    var flip_open = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            flip_nb,
+            (
+                '","notebookType":"jupyter-notebook","version":1,'
+                '"cells":['
+                '{"kind":2,"document":"'
+            ),
+            f0,
+            '"},{"kind":2,"document":"',
+            f1,
+            '"},{"kind":2,"document":"',
+            f2,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            f0,
+            (
+                '","languageId":"mojo","version":1,"text":"var x0: Int ='
+                ' \\"err0\\""},{"uri":"'
+            ),
+            f1,
+            (
+                '","languageId":"mojo","version":1,"text":"var x1: Int ='
+                ' \\"err1\\""},{"uri":"'
+            ),
+            f2,
+            '","languageId":"mojo","version":1,"text":"var ok2 = 1"}]}}',
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_open, f0, False), "f0 initial error diag"
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_open, f1, False), "f1 initial error diag"
+    )
+
+    # (a) Mojo -> Python via cells.structure.array + didOpen
+    var flip_py_out = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            flip_nb,
+            (
+                '","version":2},'
+                '"change":{"cells":{"structure":{'
+                '"array":{"start":0,"deleteCount":1,"cells":[{"kind":2,"document":"'
+            ),
+            f0,
+            '"}]},"didOpen":[{"uri":"',
+            f0,
+            '","languageId":"python","version":2,"text":"x0 = 1"}]}}}}}',
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_py_out, f0, True),
+        "flipping Mojo cell to Python must emit empty publishDiagnostics",
+    )
+    assert_true(
+        f0 in srv.cell_to_notebook,
+        "flipped Python cell stays in cell_to_notebook",
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_py_out, f1, False),
+        "f1 keeps its error diag",
+    )
+
+    # (b) kind: 2 -> kind: 1 (markdown) without didOpen
+    var flip_md_out = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            flip_nb,
+            (
+                '","version":3},'
+                '"change":{"cells":{"structure":{'
+                '"array":{"start":1,"deleteCount":1,"cells":[{"kind":1,"document":"'
+            ),
+            f1,
+            '"}]}}}}}}',
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_md_out, f1, True),
+        "flipping Mojo cell kind 2 -> 1 must emit empty publishDiagnostics",
+    )
+    assert_true(
+        f1 in srv.cell_to_notebook, "markdown cell stays in cell_to_notebook"
+    )
+
+    # Flipping kind: 1 -> kind: 2 restores text & diagnostics
+    var flip_back_out = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            flip_nb,
+            (
+                '","version":4},'
+                '"change":{"cells":{"structure":{'
+                '"array":{"start":1,"deleteCount":1,"cells":[{"kind":2,"document":"'
+            ),
+            f1,
+            '"}]}}}}}}',
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(flip_back_out, f1, False),
+        "flipping cell back kind 1 -> 2 must restore diagnostics",
+    )
+    _ = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            flip_nb,
+            '"},"cellTextDocuments":[{"uri":"',
+            f0,
+            '"},{"uri":"',
+            f1,
+            '"},{"uri":"',
+            f2,
+            '"}]}}',
+        )
+    )
+
+    # 3. Unclosed notebook re-open [c0, c1] -> [c2] emits empty publishDiagnostics
+    #    for dropped c0 and c1.
+    var ro_nb = String("file:///tmp/w4r3_reopen.ipynb")
+    var rc0 = String("vscode-notebook-cell:/tmp/w4r3_reopen.ipynb#c0")
+    var rc1 = String("vscode-notebook-cell:/tmp/w4r3_reopen.ipynb#c1")
+    var rc2 = String("vscode-notebook-cell:/tmp/w4r3_reopen.ipynb#c2")
+    var ro_open1 = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            ro_nb,
+            (
+                '","notebookType":"jupyter-notebook","version":1,'
+                '"cells":[{"kind":2,"document":"'
+            ),
+            rc0,
+            '"},{"kind":2,"document":"',
+            rc1,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            rc0,
+            (
+                '","languageId":"mojo","version":1,"text":"var a: Int ='
+                ' \\"e0\\""},{"uri":"'
+            ),
+            rc1,
+            (
+                '","languageId":"mojo","version":1,"text":"var b: Int ='
+                ' \\"e1\\""}]}}'
+            ),
+        )
+    )
+    assert_true(_nb_pub_has_diag_state(ro_open1, rc0, False))
+    assert_true(_nb_pub_has_diag_state(ro_open1, rc1, False))
+    var ro_open2 = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            ro_nb,
+            (
+                '","notebookType":"jupyter-notebook","version":2,'
+                '"cells":[{"kind":2,"document":"'
+            ),
+            rc2,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            rc2,
+            '","languageId":"mojo","version":1,"text":"var ok = 2"}]}}',
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(ro_open2, rc0, True),
+        "unclosed re-open must clear dropped cell c0 diagnostics",
+    )
+    assert_true(
+        _nb_pub_has_diag_state(ro_open2, rc1, True),
+        "unclosed re-open must clear dropped cell c1 diagnostics",
+    )
+    assert_false(rc0 in srv.cell_to_notebook)
+    assert_false(rc1 in srv.cell_to_notebook)
+    assert_true(rc2 in srv.cell_to_notebook)
+    _ = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            ro_nb,
+            '"},"cellTextDocuments":[{"uri":"',
+            rc2,
+            '"}]}}',
+        )
+    )
+
+    # Overlapping unclosed re-open [oc0, oc1] -> [oc0] clears only dropped oc1
+    var ov_nb = String("file:///tmp/w4r3_ov.ipynb")
+    var oc0 = String("vscode-notebook-cell:/tmp/w4r3_ov.ipynb#oc0")
+    var oc1 = String("vscode-notebook-cell:/tmp/w4r3_ov.ipynb#oc1")
+    var ov_open1 = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            ov_nb,
+            (
+                '","notebookType":"jupyter-notebook","version":1,'
+                '"cells":[{"kind":2,"document":"'
+            ),
+            oc0,
+            '"},{"kind":2,"document":"',
+            oc1,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            oc0,
+            (
+                '","languageId":"mojo","version":1,"text":"var a: Int ='
+                ' \\"oe0\\""},{"uri":"'
+            ),
+            oc1,
+            (
+                '","languageId":"mojo","version":1,"text":"var b: Int ='
+                ' \\"oe1\\""}]}}'
+            ),
+        )
+    )
+    assert_true(_nb_pub_has_diag_state(ov_open1, oc0, False))
+    assert_true(_nb_pub_has_diag_state(ov_open1, oc1, False))
+    var ov_open2 = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            ov_nb,
+            (
+                '","notebookType":"jupyter-notebook","version":2,'
+                '"cells":[{"kind":2,"document":"'
+            ),
+            oc0,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            oc0,
+            '","languageId":"mojo","version":2,"text":"var ok0 = 0"}]}}',
+        )
+    )
+    assert_true(
+        _nb_pub_has_diag_state(ov_open2, oc1, True),
+        "overlapping unclosed re-open must clear dropped oc1 diagnostics",
+    )
+    assert_false(oc1 in srv.cell_to_notebook)
+    assert_true(oc0 in srv.cell_to_notebook)
+    _ = srv.handle_message(
+        String(
+            (
+                '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{'
+                '"notebookDocument":{"uri":"'
+            ),
+            ov_nb,
+            '"},"cellTextDocuments":[{"uri":"',
+            oc0,
+            '"}]}}',
+        )
+    )
+
+
+def test_wave4_r4_regressions() raises:
+    var sibling_src = String(
+        "def outer():\n"
+        "    def myfn():\n"
+        "        pass\n"
+        "    def `copy`():\n"
+        "        pass\n"
+        "    def mid():\n"
+        "        pass\n"
+        "    var myvar = 1\n"
+    )
+    var sibling_uri = String("file:///tmp/w4r4_other.mojo")
+    var case_names = List[String]()
+    var case_srcs = List[String]()
+    var case_dlines = List[UInt32]()
+    var case_dcols = List[UInt32]()
+    var case_clines = List[UInt32]()
+    var case_ccols = List[UInt32]()
+    var case_placeholders = List[String]()
+
+    # 1. Outer fn with col-0 multiline header closing line (`) -> None:`, `):`, `async def`, backtick)
+    case_names.append(String("ml_hdr_cont_myfn"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: Int,\n"
+            ") -> None:\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_no_ret_myfn"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: Int,\n"
+            "):\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(3))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_async_myfn"))
+    case_srcs.append(
+        String(
+            "async def outer(\n"
+            "    a: Int,\n"
+            ") -> None:\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(3))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_bt_copy"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            "    a: Int,\n"
+            ") -> None:\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    def `copy`():\n"
+            "        pass\n"
+            "    `copy`()\n"
+            "def other():\n"
+            "    var copy = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(10))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(6))
+    case_placeholders.append(String("copy"))
+
+    case_names.append(String("ml_hdr_cont_in_hdr_and_body"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            '    a: String = "x\\\n'
+            '    y",\n'
+            ") -> None:\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(6))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(8))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("ml_hdr_col0_param_cont"))
+    case_srcs.append(
+        String(
+            "def outer(\n"
+            '    a: String = "x\\\n'
+            'y",\n'
+            ") -> None:\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(6))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(8))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    # Control: outer header line starting with `def` and containing continued string must NOT be skipped
+    case_names.append(String("ml_hdr_col0_str_default_ctrl"))
+    case_srcs.append(
+        String(
+            'def outer(a: String = "x\\\n'
+            'y"):\n'
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(2))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(4))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    # 2. Col-0 continued / triple-quoted strings between nested-fn decl and call (1-level & 2-level)
+    case_names.append(String("cont_between_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def myfn():\n"
+            "        pass\n"
+            '    var s = "a\\\n'
+            'loc"\n'
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("trip_between_myfn"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def myfn():\n"
+            "        pass\n"
+            '    var s = """a\n'
+            'loc"""\n'
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(5))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("mid_2level_cont_between"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def mid():\n"
+            '        var s = "a\\\n'
+            'loc"\n'
+            "        def inner():\n"
+            "            pass\n"
+            "        inner()\n"
+            "    mid()\n"
+            "def other():\n"
+            "    var mid = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("mid"))
+
+    case_names.append(String("mid_2level_trip_between"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    def mid():\n"
+            '        var s = """a\n'
+            'loc"""\n'
+            "        def inner():\n"
+            "            pass\n"
+            "        inner()\n"
+            "    mid()\n"
+            "def other():\n"
+            "    var mid = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("mid"))
+
+    # 3. Unindented col-0 opening quote inside parens
+    case_names.append(String("paren_col0_cont"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = (\n"
+            '"a\\\n'
+            'loc"\n'
+            "    )\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    case_names.append(String("paren_col0_trip"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var s = (\n"
+            '"""a\n'
+            'loc"""\n'
+            "    )\n"
+            "    def myfn():\n"
+            "        pass\n"
+            "    myfn()\n"
+            "def other():\n"
+            "    var myfn = 1\n"
+        )
+    )
+    case_dlines.append(UInt32(5))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(7))
+    case_ccols.append(UInt32(5))
+    case_placeholders.append(String("myfn"))
+
+    # 4. Col-0 continued string between `var` decl and use (`p_var_between`)
+    case_names.append(String("var_between_cont"))
+    case_srcs.append(
+        String(
+            "def outer():\n"
+            "    var myvar = 1\n"
+            '    var t = "b\\\n'
+            'loc2"\n'
+            "    var y = myvar\n"
+            "def other():\n"
+            "    var myvar = 2\n"
+        )
+    )
+    case_dlines.append(UInt32(1))
+    case_dcols.append(UInt32(9))
+    case_clines.append(UInt32(4))
+    case_ccols.append(UInt32(13))
+    case_placeholders.append(String("myvar"))
+
+    for ci in range(len(case_names)):
+        var cname = case_names[ci]
+        var csrc = case_srcs[ci]
+        var cur_uri = String("file:///tmp/w4r4_", cname, ".mojo")
+        var cur_path = String("/tmp/w4r4_", cname, ".mojo")
+        var li = FileLineIndex(csrc)
+        var tree = parse_source(csrc, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(
+            FileId(UInt32(0)), tree, interner
+        )
+        var files = List[WorkspaceFileDoc]()
+        files.append(WorkspaceFileDoc(cur_uri, cur_path, csrc, True))
+        files.append(
+            WorkspaceFileDoc(
+                sibling_uri, String("/tmp/w4r4_other.mojo"), sibling_src, True
+            )
+        )
+
+        for side in range(2):
+            var pos = LspPosition(
+                case_dlines[ci] if side == 0 else case_clines[ci],
+                case_dcols[ci] if side == 0 else case_ccols[ci],
+            )
+            var label = String(cname, " (decl)" if side == 0 else " (call)")
+            var pr = prepare_rename(csrc, li, pos, tree, itree, interner)
+            assert_true(Bool(pr), String(label, ": prepareRename must succeed"))
+            assert_equal(pr.value().placeholder, case_placeholders[ci], label)
+
+            var hls = compute_document_highlight(
+                csrc, li, pos, tree, itree, interner
+            )
+            assert_equal(len(hls), 2, String(label, ": highlight must isolate"))
+            assert_equal(hls[0].range.start.line, case_dlines[ci], label)
+            assert_equal(hls[1].range.start.line, case_clines[ci], label)
+
+            var refs = compute_workspace_references(
+                cur_uri, csrc, li, pos, files, True
+            )
+            assert_equal(len(refs), 2, String(label, ": refs must isolate"))
+            assert_equal(refs[0].file_path, cur_uri, label)
+            assert_equal(refs[1].file_path, cur_uri, label)
+            assert_equal(refs[0].range.start.line, case_dlines[ci], label)
+            assert_equal(refs[1].range.start.line, case_clines[ci], label)
+
+            var ren = compute_rename(
+                cur_uri, csrc, li, pos, String("zzz"), files
+            )
+            assert_true(
+                Bool(ren[0]), String(label, ": rename failed: ", ren[1])
+            )
+            var wedit = ren[0].value().copy()
+            assert_equal(
+                len(wedit.uris), 1, String(label, ": rename must not leak")
+            )
+            assert_equal(wedit.uris[0], cur_uri, label)
+            assert_equal(
+                len(wedit.edits[0]),
+                2,
+                String(label, ": rename must include decl+call only"),
+            )
+            assert_equal(
+                wedit.edits[0][0].range.start.line, case_dlines[ci], label
+            )
+            assert_equal(
+                wedit.edits[0][1].range.start.line, case_clines[ci], label
+            )
+
+
+def test_wave4_r5_regressions() raises:
+    # Wave 4 R5: `scan_block_locals` nested-fn body skip must advance
+    # multiline/continued string state before checking indent so col-0 and
+    # same-indent strings inside a nested `def` cannot leak nested bindings or
+    # member types into the enclosing function/method scope.
+    var names = List[String]()
+    var srcs = List[String]()
+    var cursor_needles = List[String]()
+    var forbidden_labels = List[List[String]]()
+    var required_labels = List[List[String]]()
+    var dot_leak_cases = List[Bool]()
+
+    # 1. Col-0 triple-quoted string inside parens
+    names.append(String("col0_paren_trip"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '"""a\n'
+            'b"""\n'
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 2. Col-0 backslash-continued string inside parens
+    names.append(String("col0_paren_cont"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '"a\\\n'
+            'b"\n'
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 3. Same-indent col-4 triple-quoted string inside parens
+    names.append(String("col4_same_indent_trip"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '    """a\n'
+            '    b"""\n'
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 4. Same-indent col-4 backslash-continued string inside parens
+    names.append(String("col4_same_indent_cont"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '    "a\\\n'
+            '    b"\n'
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        var leaked_xyz = 1\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "        _ = leaked_xyz\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 5. Raw triple-quoted string with backslash and CRLF line endings
+    names.append(String("col0_raw_trip_crlf"))
+    srcs.append(
+        String(
+            "def outer():\r\n"
+            "    def helper():\r\n"
+            "        var s = (\r\n"
+            'r"""a\\\r\n'
+            'b"""\r\n'
+            "        )\r\n"
+            "        def leaked_fn():\r\n"
+            "            pass\r\n"
+            "        _ = s\r\n"
+            "        leaked_fn()\r\n"
+            "    helper()\r\n"
+            "    var outer_after = 1\r\n"
+            "    _ = lea\r\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 6. Single-quoted raw continued string with CRLF line endings
+    names.append(String("col0_raw_single_cont_crlf"))
+    srcs.append(
+        String(
+            "def outer():\r\n"
+            "    def helper():\r\n"
+            "        var s = (\r\n"
+            "r'a\\\r\n"
+            "b'\r\n"
+            "        )\r\n"
+            "        def leaked_fn():\r\n"
+            "            pass\r\n"
+            "        _ = s\r\n"
+            "        leaked_fn()\r\n"
+            "    helper()\r\n"
+            "    var outer_after = 1\r\n"
+            "    _ = lea\r\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 7. Closed string followed by open continued string on same line
+    names.append(String("col0_closed_plus_open_cont"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '"a" "b\\\n'
+            'c"\n'
+            "        )\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        _ = s\n"
+            "        leaked_fn()\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 8. Backtick-quoted nested function `def `copy`():`
+    names.append(String("col0_trip_backtick_copy"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '"""a\n'
+            'b"""\n'
+            "        )\n"
+            "        def `copy`():\n"
+            "            pass\n"
+            "        _ = s\n"
+            "        `copy`()\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    _ = cop\n"
+        )
+    )
+    cursor_needles.append(String("_ = cop"))
+    forbidden_labels.append([String("copy")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 9. Struct method with nested fn containing col-0 triple-quoted string
+    names.append(String("struct_method_col0_trip"))
+    srcs.append(
+        String(
+            "struct Outer:\n"
+            "    def method(self):\n"
+            "        def helper():\n"
+            "            var s = (\n"
+            '"""a\n'
+            'b"""\n'
+            "            )\n"
+            "            def leaked_fn():\n"
+            "                pass\n"
+            "            var leaked_xyz = 1\n"
+            "            _ = s\n"
+            "            leaked_fn()\n"
+            "            _ = leaked_xyz\n"
+            "        helper()\n"
+            "        var outer_after = 1\n"
+            "        _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn"), String("leaked_xyz")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(False)
+
+    # 10. Member-access leak (`leaked_box.` must not expose `secret_field`)
+    names.append(String("col0_trip_member_leak"))
+    srcs.append(
+        String(
+            "struct SecretBox:\n"
+            "    var secret_field: Int\n"
+            "    def __init__(out self):\n"
+            "        self.secret_field = 1\n"
+            "def outer():\n"
+            "    def helper():\n"
+            "        var s = (\n"
+            '"""a\n'
+            'b"""\n'
+            "        )\n"
+            "        var leaked_box = SecretBox()\n"
+            "        _ = s\n"
+            "        _ = leaked_box\n"
+            "    helper()\n"
+            "    var outer_after = 1\n"
+            "    leaked_box.\n"
+        )
+    )
+    cursor_needles.append(String("leaked_box."))
+    forbidden_labels.append([String("leaked_box")])
+    required_labels.append([String("helper"), String("outer_after")])
+    dot_leak_cases.append(True)
+
+    # 11. Control: outer-scope `var outer_s = """...` immediately after nested fn must NOT be swallowed
+    names.append(String("outer_var_opens_ml_after_nested"))
+    srcs.append(
+        String(
+            "def outer():\n"
+            "    def helper():\n"
+            "        def leaked_fn():\n"
+            "            pass\n"
+            "        leaked_fn()\n"
+            '    var outer_s = """hello\n'
+            'world"""\n'
+            "    var outer_after = 1\n"
+            "    _ = lea\n"
+        )
+    )
+    cursor_needles.append(String("_ = lea"))
+    forbidden_labels.append([String("leaked_fn")])
+    required_labels.append(
+        [String("helper"), String("outer_s"), String("outer_after")]
+    )
+    dot_leak_cases.append(False)
+
+    var bimg = _load_cached_base_image()
+    for ci in range(len(names)):
+        var cname = names[ci]
+        var csrc = srcs[ci]
+        var needle = cursor_needles[ci]
+        var n_pos = csrc.rfind(needle)
+        assert_true(Bool(n_pos), String(cname, ": needle not found"))
+        var cursor = n_pos.value() + needle.byte_length()
+        var binfo = extract_enclosing_block_slice(csrc, cursor)
+        var locals = scan_block_locals(csrc, binfo[0], cursor, binfo[3])
+        for fi in range(len(forbidden_labels[ci])):
+            var bad = forbidden_labels[ci][fi]
+            var found_bad = False
+            for li_idx in range(len(locals)):
+                if locals[li_idx].name == bad:
+                    found_bad = True
+                    break
+            assert_false(
+                found_bad,
+                String(cname, ": leaked local binding '", bad, "'"),
+            )
+        for ri in range(len(required_labels[ci])):
+            var req = required_labels[ci][ri]
+            var found_req = False
+            for li_idx in range(len(locals)):
+                if locals[li_idx].name == req:
+                    found_req = True
+                    break
+            assert_true(
+                found_req,
+                String(cname, ": missing expected outer binding '", req, "'"),
+            )
+
+        var li = FileLineIndex(csrc)
+        var pos = li.utf16_pos(csrc, UInt32(cursor))
+        var tree = parse_source(csrc, PARSE_FULL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(
+            FileId(UInt32(0)), tree, interner
+        )
+        var cache = CompletionCache()
+        var hooks = CompletionHooks()
+        var clist = compute_completions(
+            String("/tmp/w4r5_", cname, ".mojo"),
+            csrc,
+            li,
+            pos,
+            tree,
+            itree,
+            interner,
+            cache,
+            bimg,
+            hooks=hooks,
+        )
+        ref items = clist.items
+        if dot_leak_cases[ci]:
+            assert_false(
+                _has_label(items, String("secret_field")),
+                String(cname, ": leaked member 'secret_field'"),
+            )
+        else:
+            for fi in range(len(forbidden_labels[ci])):
+                var bad = forbidden_labels[ci][fi]
+                assert_false(
+                    _has_label(items, bad),
+                    String(cname, ": leaked completion item '", bad, "'"),
+                )
 
 
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
-    r.run("completion_mode2_contextual_dot", test_completion_mode2_contextual_dot)
+    r.run(
+        "completion_mode2_contextual_dot", test_completion_mode2_contextual_dot
+    )
     r.run("completion_mode3_imports", test_completion_mode3_imports)
     r.run("completion_mode4_kwargs", test_completion_mode4_kwargs)
-    r.run("completion_mode5_lexical_and_resolve", test_completion_mode5_lexical_and_resolve)
+    r.run(
+        "completion_mode5_lexical_and_resolve",
+        test_completion_mode5_lexical_and_resolve,
+    )
     r.run("completion_latency_p99", test_completion_latency_p99)
     r.run("signature_help", test_signature_help)
     r.run("inlay_hints", test_inlay_hints)
-    r.run("references_rename_and_highlight", test_references_rename_and_highlight)
-    r.run("type_definition_and_implementation", test_type_definition_and_implementation)
-    r.run("code_actions_and_match_quickfix", test_code_actions_and_match_quickfix)
-    r.run("upstream_initialize_and_diagnostics", test_upstream_initialize_and_diagnostics)
-    r.run("upstream_unused_value_quickfix_and_uri_match", test_upstream_unused_value_quickfix_and_uri_match)
-    r.run("upstream_match_exhaustiveness_and_styles", test_upstream_match_exhaustiveness_and_styles)
+    r.run(
+        "references_rename_and_highlight", test_references_rename_and_highlight
+    )
+    r.run(
+        "type_definition_and_implementation",
+        test_type_definition_and_implementation,
+    )
+    r.run(
+        "code_actions_and_match_quickfix", test_code_actions_and_match_quickfix
+    )
+    r.run(
+        "upstream_initialize_and_diagnostics",
+        test_upstream_initialize_and_diagnostics,
+    )
+    r.run(
+        "upstream_unused_value_quickfix_and_uri_match",
+        test_upstream_unused_value_quickfix_and_uri_match,
+    )
+    r.run(
+        "upstream_match_exhaustiveness_and_styles",
+        test_upstream_match_exhaustiveness_and_styles,
+    )
     r.run("server_l2_dispatch", test_server_l2_dispatch)
-    r.run("prebuilt_packages_enabled_by_default", test_prebuilt_packages_enabled_by_default)
-    r.run("isolated_per_file_diagnostics_and_edits", test_isolated_per_file_diagnostics_and_edits)
+    r.run(
+        "prebuilt_packages_enabled_by_default",
+        test_prebuilt_packages_enabled_by_default,
+    )
+    r.run(
+        "isolated_per_file_diagnostics_and_edits",
+        test_isolated_per_file_diagnostics_and_edits,
+    )
     r.run("incremental_sema_tables_parity", test_incremental_sema_tables_parity)
-    r.run("semantic_snapshot_and_isolated_refs_rename", test_semantic_snapshot_and_isolated_refs_rename)
-    r.run("b1_b2_b3_scoping_and_dedup_ranges", test_b1_b2_b3_scoping_and_dedup_ranges)
-    r.run("ws3a_lsp_protocol_lifecycle_and_resolve", test_ws3a_lsp_protocol_lifecycle_and_resolve)
-    r.run("ws3_b1_member_rename_and_uri_edge_cases", test_ws3_b1_member_rename_and_uri_edge_cases)
+    r.run(
+        "semantic_snapshot_and_isolated_refs_rename",
+        test_semantic_snapshot_and_isolated_refs_rename,
+    )
+    r.run(
+        "b1_b2_b3_scoping_and_dedup_ranges",
+        test_b1_b2_b3_scoping_and_dedup_ranges,
+    )
+    r.run(
+        "ws3a_lsp_protocol_lifecycle_and_resolve",
+        test_ws3a_lsp_protocol_lifecycle_and_resolve,
+    )
+    r.run(
+        "ws3_b1_member_rename_and_uri_edge_cases",
+        test_ws3_b1_member_rename_and_uri_edge_cases,
+    )
     r.run("ws3_b1_lexer_dot_regressions", test_ws3_b1_lexer_dot_regressions)
+    r.run(
+        "wave4_lsp_regressions_and_notebooks",
+        test_wave4_lsp_regressions_and_notebooks,
+    )
+    r.run("imported_member_dynamic_ver", test_imported_member_dynamic_ver)
+    r.run(
+        "cancel_midflight_normal_return_emits_32800",
+        test_cancel_midflight_normal_return_emits_32800,
+    )
+    r.run("wave4_r2_regressions", test_wave4_r2_regressions)
+    r.run("wave4_r3_regressions", test_wave4_r3_regressions)
+    r.run("wave4_r4_regressions", test_wave4_r4_regressions)
+    r.run("wave4_r5_regressions", test_wave4_r5_regressions)
     r.finish()

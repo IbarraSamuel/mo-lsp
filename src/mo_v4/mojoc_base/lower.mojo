@@ -10,7 +10,7 @@ Zero `MojocSchemaProfile` version heuristics live in this module.
 # upstream: Mojo/lib/MojoParser/SignatureModel.cpp
 """
 
-from std.collections import Dict, ImmSpan, List, Optional, Span
+from std.collections import Dict, ImmSpan, List, Optional, Set, Span
 from std.memory import bitcast
 
 from mo_v4.base import CancelToken, DeclId, INVALID_RAW_ID, ModuleId, SymId, TypeId
@@ -118,6 +118,7 @@ from mo_v4.mojoc_base.generated import (
     KgenCmpPredicate,
     KgenFnEffects,
     KgenOpTag,
+    KgenPOC,
     KgenPassingKind,
     KgenTypeTag,
     KgenVariadicKind,
@@ -133,7 +134,15 @@ from mo_v4.mojoc_base.generated import (
     PROP_REQ_ATTR,
     PROP_SEGMENT_SIZES,
     PROP_UNIT_ATTR,
+    PopAtomicBinOp,
+    PopAtomicOrdering,
     PopAttrTag,
+    PopFastmathFlags,
+    PopFloatLiteralBinKind,
+    PopFloatLiteralCmpPred,
+    PopGlobalAllocAddressSpace,
+    PopIntLiteralBinKind,
+    PopIntLiteralCmpPred,
     PopOpTag,
     PopTypeTag,
     co_op_tag_from_name,
@@ -556,6 +565,225 @@ def _is_closure_trait_name(name: StringSpan[_]) -> Bool:
     )
 
 
+def _is_ident_byte(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or b == UInt8(ord("_"))
+    )
+
+
+def prune_supertraits_with_ancestors(
+    fqs: List[String],
+    names: List[String],
+    decls: List[DeclId],
+    trait_ancestors: Dict[String, Set[String]],
+) -> Tuple[List[String], List[DeclId]]:
+    """Deduplicate traits, drop strict transitive ancestors and AnyType (cycle-safe)."""
+    var uniq_fqs = List[String]()
+    var uniq_names = List[String]()
+    var uniq_decls = List[DeclId]()
+    var seen = Set[String]()
+    for i in range(len(names)):
+        var key = fqs[i] if fqs[i].byte_length() > 0 else names[i]
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq_fqs.append(fqs[i])
+        uniq_names.append(names[i])
+        uniq_decls.append(decls[i])
+
+    var n = len(uniq_names)
+    if n <= 1:
+        return (uniq_names^, uniq_decls^)
+
+    var has_non_anytype = False
+    for i in range(n):
+        if uniq_names[i] != "AnyType":
+            has_non_anytype = True
+            break
+
+    var dropped = List[Bool](capacity=n)
+    for _ in range(n):
+        dropped.append(False)
+
+    if has_non_anytype:
+        for i in range(n):
+            if uniq_names[i] == "AnyType":
+                dropped[i] = True
+
+    for i in range(n):
+        if dropped[i] or uniq_fqs[i].byte_length() == 0:
+            continue
+        if case .some(ref anc_i) = trait_ancestors.find(uniq_fqs[i]):
+            for j in range(n):
+                if i == j or dropped[j] or uniq_fqs[j].byte_length() == 0:
+                    continue
+                if uniq_fqs[j] in anc_i:
+                    var mutual = False
+                    if case .some(ref anc_j) = trait_ancestors.find(uniq_fqs[j]):
+                        if uniq_fqs[i] in anc_j:
+                            mutual = True
+                    if not mutual:
+                        dropped[j] = True
+
+    var kept_names = List[String]()
+    var kept_decls = List[DeclId]()
+    for i in range(n):
+        if not dropped[i]:
+            kept_names.append(uniq_names[i])
+            kept_decls.append(uniq_decls[i])
+
+    if len(kept_names) == 0:
+        for i in range(n):
+            if has_non_anytype and uniq_names[i] == "AnyType":
+                continue
+            kept_names.append(uniq_names[i])
+            kept_decls.append(uniq_decls[i])
+    return (kept_names^, kept_decls^)
+
+
+def resolve_implicit_origin_name(
+    param_scopes: List[List[String]], scope_depth: Int, index: Int
+) -> String:
+    """Resolve `ImplicitOriginRefAttr(depth, index)` and strip trailing `._mlir_origin`.
+
+    Returns `""` cleanly on out-of-range coordinates so callers emit `debruijn(depth, index)`.
+    """
+    if scope_depth < 0 or index < 0:
+        return String("")
+    var n_scopes = len(param_scopes)
+    var target = n_scopes - 1 - scope_depth
+    if target < 0 or target >= n_scopes:
+        return String("")
+    ref sc = param_scopes[target]
+    if index >= len(sc):
+        return String("")
+    var raw = sc[index]
+    if raw.byte_length() == 0:
+        return String("")
+    var sfx = "._mlir_origin"
+    if raw.endswith(sfx):
+        return String(raw[byte = 0 : raw.byte_length() - sfx.byte_length()])
+    return raw^
+
+
+def resolve_debruijn_name(
+    param_scopes: List[List[String]], scope_depth: Int, index: Int
+) -> String:
+    """Resolve a KGEN De Bruijn `(scope_depth, index)` against active `param_scopes`.
+
+    Returns `""` cleanly on negative or out-of-range coordinates so callers
+    emit `debruijn(depth, index)` instead of fabricating a `param_ref`.
+    """
+    if scope_depth < 0 or index < 0:
+        return String("")
+    var n_scopes = len(param_scopes)
+    var target = n_scopes - 1 - scope_depth
+    if target < 0 or target >= n_scopes:
+        return String("")
+    ref sc = param_scopes[target]
+    if index >= len(sc):
+        return String("")
+    var nm = sc[index]
+    if nm.byte_length() == 0:
+        return String("")
+    var bytes = nm.as_bytes()
+    for bi in range(len(bytes)):
+        if bytes[bi] == UInt8(ord(".")):
+            return String(nm[byte = bi + 1 :])
+    return nm^
+
+
+def lower_param_index_ref_attr(
+    mut mod: CoreModule,
+    param_scopes: List[List[String]],
+    scope_depth: Int64,
+    index: Int64,
+) -> ParamExprId:
+    """Lower `PARAM_INDEX_REF_ATTR(scope_depth, index)` without wrapping negative varints."""
+    if (
+        scope_depth < 0
+        or index < 0
+        or scope_depth > 0xFFFF_FFFF
+        or index > 0xFFFF_FFFF
+    ):
+        return ParamExprId.INVALID
+    var rname = resolve_debruijn_name(
+        param_scopes, Int(scope_depth), Int(index)
+    )
+    if rname.byte_length() > 0:
+        return mod.param_exprs.param_ref(
+            DeclId.INVALID, mod.intern_str(rname)
+        )
+    return mod.param_exprs.debruijn(UInt32(scope_depth), UInt32(index))
+
+
+def _pow_lhs_needs_parens(op: ParamOpKind, is_neg: Bool) -> Bool:
+    """True when the LHS of right-associative `**` must be parenthesized."""
+    if is_neg:
+        return True
+    if (
+        op == ParamOpKind.POW
+        or op == ParamOpKind.NEG
+        or op == ParamOpKind.POS
+        or op == ParamOpKind.BIT_NOT
+        or op == ParamOpKind.NOT
+    ):
+        return True
+    return (
+        op == ParamOpKind.ADD
+        or op == ParamOpKind.SUB
+        or op == ParamOpKind.MUL
+        or op == ParamOpKind.DIV
+        or op == ParamOpKind.FLOOR_DIV
+        or op == ParamOpKind.MOD
+        or op == ParamOpKind.BIT_AND
+        or op == ParamOpKind.BIT_OR
+        or op == ParamOpKind.BIT_XOR
+        or op == ParamOpKind.SHL
+        or op == ParamOpKind.SHR
+        or op == ParamOpKind.LOG_AND
+        or op == ParamOpKind.LOG_OR
+        or op == ParamOpKind.EQ
+        or op == ParamOpKind.NE
+        or op == ParamOpKind.LT
+        or op == ParamOpKind.LE
+        or op == ParamOpKind.GT
+        or op == ParamOpKind.GE
+        or op == ParamOpKind.SELECT
+    )
+
+
+def _pow_rhs_needs_parens(op: ParamOpKind) -> Bool:
+    """True when the RHS of right-associative `**` must be parenthesized."""
+    if op == ParamOpKind.NOT:
+        return True
+    return (
+        op == ParamOpKind.ADD
+        or op == ParamOpKind.SUB
+        or op == ParamOpKind.MUL
+        or op == ParamOpKind.DIV
+        or op == ParamOpKind.FLOOR_DIV
+        or op == ParamOpKind.MOD
+        or op == ParamOpKind.BIT_AND
+        or op == ParamOpKind.BIT_OR
+        or op == ParamOpKind.BIT_XOR
+        or op == ParamOpKind.SHL
+        or op == ParamOpKind.SHR
+        or op == ParamOpKind.LOG_AND
+        or op == ParamOpKind.LOG_OR
+        or op == ParamOpKind.EQ
+        or op == ParamOpKind.NE
+        or op == ParamOpKind.LT
+        or op == ParamOpKind.LE
+        or op == ParamOpKind.GT
+        or op == ParamOpKind.GE
+        or op == ParamOpKind.SELECT
+    )
+
+
 def _read_u32_list(
     mut c: ByteSpanCursor[_], mut pool: List[UInt32]
 ) raises -> _SliceIdx:
@@ -975,6 +1203,7 @@ struct _MojocLowerer(Movable):
     var struct_field_counts: Dict[UInt32, UInt32]
     var param_scopes: List[List[String]]
     var param_scope_is_fn: List[Bool]
+    var trait_ancestors: Dict[String, Set[String]]
 
     def __init__(
         out self,
@@ -1017,6 +1246,7 @@ struct _MojocLowerer(Movable):
         self.struct_field_counts = Dict[UInt32, UInt32]()
         self.param_scopes = List[List[String]]()
         self.param_scope_is_fn = List[Bool]()
+        self.trait_ancestors = Dict[String, Set[String]]()
 
     # ------------------------------------------------------------------
     # Generic TableGen field & custom hook decoder
@@ -2441,24 +2671,7 @@ struct _MojocLowerer(Movable):
 
     def _resolve_debruijn_name(self, depth: Int, index: Int) -> String:
         """Resolve a KGEN De Bruijn `(depth, index)` against active `param_scopes`."""
-        var n_scopes = len(self.param_scopes)
-        var target = n_scopes - 1 - depth
-        if target >= 0 and target < n_scopes:
-            var sc = self.param_scopes[target].copy()
-            if index >= 0 and index < len(sc):
-                if sc[index].byte_length() > 0:
-                    var nm = sc[index]
-                    var bytes = nm.as_bytes()
-                    for bi in range(len(bytes)):
-                        if bytes[bi] == UInt8(ord(".")):
-                            return String(nm[byte=bi + 1:])
-                    return nm
-        # Fallback: check outer scope directly when depth == 0 in non-nested context
-        if n_scopes > 0 and index >= 0 and index < len(self.param_scopes[n_scopes - 1]):
-            var nm = self.param_scopes[n_scopes - 1][index]
-            if nm.byte_length() > 0:
-                return nm
-        return String("T", index)
+        return resolve_debruijn_name(self.param_scopes, depth, index)
 
     def _format_type_for_value(mut self, bc: MLIRBytecodeFile, type_idx: Int, depth: Int = 0) raises -> String:
         """Format a MLIR type attribute value cleanly (incl. `def[...](...) -> ...`)."""
@@ -2516,6 +2729,7 @@ struct _MojocLowerer(Movable):
             var mf = self._field_at(rec, 1)
             var raises = False
             var is_async = False
+            var is_ref_result = False
             var convs = List[Int]()
             if mf.ref_idx >= 0:
                 self.decode_attr(bc, Int(mf.ref_idx))
@@ -2528,6 +2742,7 @@ struct _MojocLowerer(Movable):
                     var eff = Int(self._field_at(mr, 1).int_val)
                     raises = (eff & KgenFnEffects.THROWS) != 0
                     is_async = (eff & KgenFnEffects.ASYNC) != 0
+                    is_ref_result = (eff & KgenFnEffects.REF_RESULT) != 0
             var vt_idx = Int(vf.ref_idx)
             var out = String("def(")
             if is_async:
@@ -2543,21 +2758,52 @@ struct _MojocLowerer(Movable):
                     var emitted = 0
                     for i in range(n_in):
                         var rc = convs[i] if i < len(convs) else KgenArgConvention.IMM_REG
-                        var raw_ty = self._unwrap_ref_type(bc, Int(self.u32_pool[ist + i]))
-                        var tid = self._lower_type_to_id(bc, raw_ty, depth + 1)
+                        var raw_in_idx = Int(self.u32_pool[ist + i])
                         if _is_by_ref_error_conv(rc):
                             raises = True
                             continue
                         if _is_by_ref_result_conv(rc):
-                            ret_s = self._format_core_type(tid)
+                            var rt_unwrapped = (
+                                self._unwrap_one_ref_type(bc, raw_in_idx)
+                                if is_ref_result
+                                else self._unwrap_ref_type(bc, raw_in_idx)
+                            )
+                            var rtid = self._lower_type_to_id(bc, rt_unwrapped, depth + 1)
+                            ret_s = self._format_core_type(rtid)
                             has_ret = True
                             continue
                         if emitted > 0:
                             out += ", "
-                        out += self._format_core_type(tid)
+                        if rc == KgenArgConvention.REF or rc == KgenArgConvention.MUT_REF:
+                            var ref_s = self._format_core_type(
+                                self._lower_type_to_id(bc, raw_in_idx, depth + 1)
+                            )
+                            if ref_s.startswith("ref ") or ref_s.startswith("ref["):
+                                out += ref_s
+                            else:
+                                out += String("ref ", ref_s)
+                        else:
+                            var raw_ty = self._unwrap_ref_type(bc, raw_in_idx)
+                            var tid = self._lower_type_to_id(bc, raw_ty, depth + 1)
+                            if rc == KgenArgConvention.MUT or rc == KgenArgConvention.PACK_MUT:
+                                out += "mut "
+                            elif (
+                                rc == KgenArgConvention.OWNED_REG
+                                or rc == KgenArgConvention.OWNED_MEM
+                                or rc == KgenArgConvention.PACK_OWNED_MEM
+                            ):
+                                out += "var "
+                            elif rc == KgenArgConvention.DEINIT_MEM:
+                                out += "deinit "
+                            out += self._format_core_type(tid)
                         emitted += 1
                     if bfr.aux_list1.count > 0 and not has_ret:
-                        var rt = self._unwrap_ref_type(bc, Int(self.u32_pool[Int(bfr.aux_list1.start)]))
+                        var raw_ret_idx = Int(self.u32_pool[Int(bfr.aux_list1.start)])
+                        var rt = (
+                            raw_ret_idx
+                            if is_ref_result
+                            else self._unwrap_ref_type(bc, raw_ret_idx)
+                        )
                         ret_s = self._format_core_type(self._lower_type_to_id(bc, rt, depth + 1))
             out += ")"
             if raises:
@@ -2566,8 +2812,10 @@ struct _MojocLowerer(Movable):
             return out^
         if rec.dialect_id == DIALECT_ID_LIT and rec.tag == LitTypeTag.TRAIT_TYPE:
             var syms_f = self._field_at(rec, 0)
-            if syms_f.list_span.count > 0:
-                var ts_idx = Int(self.u32_pool[Int(syms_f.list_span.start)])
+            var sym_st = Int(syms_f.list_span.start)
+            var sym_cnt = Int(syms_f.list_span.count)
+            for si_ in range(sym_cnt):
+                var ts_idx = Int(self.u32_pool[sym_st + si_])
                 self.decode_attr(bc, ts_idx)
                 var tsr = self.attrs[ts_idx].copy()
                 var s_parts = self._get_symbol_ref_parts(bc, Int(self._field_at(tsr, 0).ref_idx))
@@ -2599,6 +2847,7 @@ struct _MojocLowerer(Movable):
                         var arg_types = self._get_array_attr_elems(bc, args_idx)
                         var raises = False
                         var is_async = False
+                        var is_ref_result = False
                         var cl_convs = List[Int]()
                         self.decode_attr(bc, meta_idx)
                         var mr = self.attrs[meta_idx].copy()
@@ -2610,6 +2859,7 @@ struct _MojocLowerer(Movable):
                             var eff = Int(self._field_at(mr, 1).int_val)
                             raises = (eff & KgenFnEffects.THROWS) != 0
                             is_async = (eff & KgenFnEffects.ASYNC) != 0
+                            is_ref_result = (eff & KgenFnEffects.REF_RESULT) != 0
                         var out = String("async def") if is_async else String("def")
                         if len(param_types) > 0:
                             out += "["
@@ -2644,17 +2894,44 @@ struct _MojocLowerer(Movable):
                                 at_ai = Int(self._field_at(atr, 0).ref_idx)
                                 self.decode_attr(bc, at_ai)
                                 atr = self.attrs[at_ai].copy()
-                            var at_s = String("AnyType")
-                            if atr.dialect_id == DIALECT_ID_KGEN and atr.tag == KgenAttrTag.WRAPPED_TYPE_PARAM_ATTR:
-                                at_s = self._format_type_for_value(bc, self._unwrap_ref_type(bc, Int(self._field_at(atr, 0).ref_idx)), depth + 1)
                             if _is_by_ref_error_conv(rc):
                                 raises = True
                                 continue
-                            if _is_by_ref_result_conv(rc):
+                            var is_byref_res = _is_by_ref_result_conv(rc)
+                            var at_s = String("AnyType")
+                            if atr.dialect_id == DIALECT_ID_KGEN and atr.tag == KgenAttrTag.WRAPPED_TYPE_PARAM_ATTR:
+                                var raw_at_idx = Int(self._field_at(atr, 0).ref_idx)
+                                if is_byref_res:
+                                    var rt_u = (
+                                        self._unwrap_one_ref_type(bc, raw_at_idx)
+                                        if is_ref_result
+                                        else self._unwrap_ref_type(bc, raw_at_idx)
+                                    )
+                                    at_s = self._format_type_for_value(bc, rt_u, depth + 1)
+                                elif rc == KgenArgConvention.REF or rc == KgenArgConvention.MUT_REF:
+                                    var ref_s = self._format_type_for_value(bc, raw_at_idx, depth + 1)
+                                    at_s = (
+                                        ref_s
+                                        if (ref_s.startswith("ref ") or ref_s.startswith("ref["))
+                                        else String("ref ", ref_s)
+                                    )
+                                else:
+                                    at_s = self._format_type_for_value(bc, self._unwrap_ref_type(bc, raw_at_idx), depth + 1)
+                            if is_byref_res:
                                 byref_ret_s = at_s
                                 continue
                             if emitted_args > 0:
                                 out += ", "
+                            if rc == KgenArgConvention.MUT or rc == KgenArgConvention.PACK_MUT:
+                                out += "mut "
+                            elif (
+                                rc == KgenArgConvention.OWNED_REG
+                                or rc == KgenArgConvention.OWNED_MEM
+                                or rc == KgenArgConvention.PACK_OWNED_MEM
+                            ):
+                                out += "var "
+                            elif rc == KgenArgConvention.DEINIT_MEM:
+                                out += "deinit "
                             out += at_s
                             emitted_args += 1
                         out += ")"
@@ -2672,7 +2949,13 @@ struct _MojocLowerer(Movable):
                                 self.decode_attr(bc, rt_ai)
                                 rtr = self.attrs[rt_ai].copy()
                             if rtr.dialect_id == DIALECT_ID_KGEN and rtr.tag == KgenAttrTag.WRAPPED_TYPE_PARAM_ATTR:
-                                rt_s = self._format_type_for_value(bc, self._unwrap_ref_type(bc, Int(self._field_at(rtr, 0).ref_idx)), depth + 1)
+                                var raw_rt_idx = Int(self._field_at(rtr, 0).ref_idx)
+                                var rt_unwrapped = (
+                                    raw_rt_idx
+                                    if is_ref_result
+                                    else self._unwrap_ref_type(bc, raw_rt_idx)
+                                )
+                                rt_s = self._format_type_for_value(bc, rt_unwrapped, depth + 1)
                             if raises and rt_s == "Bool":
                                 rt_s = String("None")
                         out += String(" -> ", rt_s)
@@ -2793,12 +3076,17 @@ struct _MojocLowerer(Movable):
                 "]",
             )
         if k == CoreTypeKind.REF:
-            var kw = "mut " if (rec.flags & TYPE_FLAG_MUT) != 0 else ""
-            return String(
-                "ref ",
-                kw,
-                self._format_core_type(TypeId(rec.primary_type), depth + 1),
+            var inner = self._format_core_type(
+                TypeId(rec.primary_type), depth + 1
             )
+            if rec.param_expr != INVALID_RAW_ID:
+                var origin_s = self._format_param_expr_full(
+                    ParamExprId(rec.param_expr), depth + 1
+                )
+                if origin_s.byte_length() > 0:
+                    return String("ref[", origin_s, "] ", inner)
+            var kw = "mut " if (rec.flags & TYPE_FLAG_MUT) != 0 else ""
+            return String("ref ", kw, inner)
         if k == CoreTypeKind.FN:
             var out = String("fn(")
             var cstart = Int(rec.child_start)
@@ -2879,9 +3167,12 @@ struct _MojocLowerer(Movable):
                 return self.mod.resolve_str(SymId(n.sym_id))
             return String("")
         if op == ParamOpKind.DEBRUIJN:
-            return self._resolve_debruijn_name(
+            var rname = self._resolve_debruijn_name(
                 Int(n.debruijn_depth()), Int(n.debruijn_index())
             )
+            if rname.byte_length() > 0:
+                return rname^
+            return String("T", Int(n.debruijn_index()))
         var args = self.mod.param_exprs.get_args(pid)
         if op == ParamOpKind.TUPLE:
             var out = String("(")
@@ -2940,6 +3231,22 @@ struct _MojocLowerer(Movable):
                 return String(lhs, " // ", rhs)
             if op == ParamOpKind.MOD:
                 return String(lhs, " % ", rhs)
+            if op == ParamOpKind.POW:
+                var l_op = ParamOpKind.UNKNOWN_SYMBOLIC
+                var l_neg = lhs.startswith("-")
+                if args[0].is_valid():
+                    var l_node = self.mod.param_exprs.get(args[0])
+                    l_op = l_node.op
+                    if l_op == ParamOpKind.INT_CONST and l_node.as_int() < 0:
+                        l_neg = True
+                var r_op = ParamOpKind.UNKNOWN_SYMBOLIC
+                if args[1].is_valid():
+                    r_op = self.mod.param_exprs.get(args[1]).op
+                if _pow_lhs_needs_parens(l_op, l_neg):
+                    lhs = String("(", lhs, ")")
+                if _pow_rhs_needs_parens(r_op):
+                    rhs = String("(", rhs, ")")
+                return String(lhs, " ** ", rhs)
             if op == ParamOpKind.BIT_AND:
                 return String(lhs, " & ", rhs)
             if op == ParamOpKind.BIT_OR:
@@ -2982,7 +3289,12 @@ struct _MojocLowerer(Movable):
             if n.sym_id != INVALID_RAW_ID:
                 return self.mod.resolve_str(SymId(n.sym_id))
         if n.op == ParamOpKind.DEBRUIJN:
-            return self._resolve_debruijn_name(Int(n.debruijn_depth()), Int(n.debruijn_index()))
+            var rname = self._resolve_debruijn_name(
+                Int(n.debruijn_depth()), Int(n.debruijn_index())
+            )
+            if rname.byte_length() > 0:
+                return rname^
+            return String("T", Int(n.debruijn_index()))
         return String("?")
 
     def _unwrap_ref_type(mut self, bc: MLIRBytecodeFile, type_idx: Int) raises -> Int:
@@ -3000,6 +3312,24 @@ struct _MojocLowerer(Movable):
             break
         return cur
 
+    def _unwrap_one_ref_type(mut self, bc: MLIRBytecodeFile, type_idx: Int) raises -> Int:
+        """Peel at most one `LitTypeTag.REF_TYPE` wrapper (for ABI byref result of `ref` returns)."""
+        if type_idx < 0 or type_idx >= len(self.types):
+            return type_idx
+        self.decode_type(bc, type_idx)
+        var tr = self.types[type_idx].copy()
+        if tr.dialect_id == DIALECT_ID_LIT and tr.tag == LitTypeTag.REF_TYPE:
+            var inner = Int(self._field_at(tr, 0).ref_idx)
+            if inner >= 0:
+                return inner
+        return type_idx
+
+    def _resolve_implicit_origin_name(self, scope_depth: Int, index: Int) -> String:
+        """Resolve `ImplicitOriginRefAttr(depth, index)` and strip trailing `._mlir_origin`."""
+        return resolve_implicit_origin_name(
+            self.param_scopes, scope_depth, index
+        )
+
     def _extract_sugared_name(mut self, bc: MLIRBytecodeFile, attr_idx: Int) raises -> String:
         if attr_idx < 0 or attr_idx >= len(self.attrs):
             return String("")
@@ -3016,6 +3346,8 @@ struct _MojocLowerer(Movable):
             if sr.tag == KgenAttrTag.PARAM_INDEX_REF_ATTR:
                 var df = self._field_at(sr, 0)
                 var ix = self._field_at(sr, 1)
+                if df.int_val < 0 or ix.int_val < 0:
+                    return String("")
                 return self._resolve_debruijn_name(Int(df.int_val), Int(ix.int_val))
             if sr.tag == KgenAttrTag.SUGAR_ATTR:
                 var s_f = self._field_at(sr, 2)
@@ -3121,6 +3453,296 @@ struct _MojocLowerer(Movable):
                         return ParamExprId.INVALID
                     args.append(p)
                 return self.mod.param_exprs.tuple_expr(args)
+            if rec.tag == PopAttrTag.ATOMIC_ORDERING_ATTR:
+                var ev = Int(self._field_at(rec, 0).int_val)
+                var en = PopAtomicOrdering.name(ev)
+                return self.mod.param_exprs.unknown_symbolic(
+                    self.mod.intern_str(en if en != "" else StaticString("atomic_ordering"))
+                )
+            if rec.tag == PopAttrTag.ATOMIC_BIN_OP_ATTR:
+                var ev = Int(self._field_at(rec, 0).int_val)
+                var en = PopAtomicBinOp.name(ev)
+                return self.mod.param_exprs.unknown_symbolic(
+                    self.mod.intern_str(en if en != "" else StaticString("atomic_bin_op"))
+                )
+            if rec.tag == PopAttrTag.FASTMATH_FLAGS_ATTR:
+                var ev = Int(self._field_at(rec, 0).int_val)
+                var en = PopFastmathFlags.name(ev)
+                if en != "":
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(en)
+                    )
+                var fbuf = String("")
+                for shift in range(7):
+                    var bit = 1 << shift
+                    if (ev & bit) != 0:
+                        if fbuf.byte_length() > 0:
+                            fbuf.write("|")
+                        fbuf.write(PopFastmathFlags.name(bit))
+                return self.mod.param_exprs.unknown_symbolic(
+                    self.mod.intern_str(fbuf if fbuf.byte_length() > 0 else String(ev))
+                )
+            if rec.tag == PopAttrTag.GLOBAL_ALLOC_ADDRESS_SPACE_ATTR:
+                var ev = Int(self._field_at(rec, 0).int_val)
+                var en = PopGlobalAllocAddressSpace.name(ev)
+                return self.mod.param_exprs.unknown_symbolic(
+                    self.mod.intern_str(en if en != "" else StaticString("global_alloc_addr_space"))
+                )
+            if (
+                rec.tag == PopAttrTag.UNION_ATTR
+                or rec.tag == PopAttrTag.VARIADIC_TO_ARRAY_ATTR
+            ):
+                var f0 = self._field_at(rec, 0)
+                if f0.ref_idx >= 0:
+                    return self._lower_param_attr_to_expr(bc, Int(f0.ref_idx), depth + 1)
+                return ParamExprId.INVALID
+            if rec.tag == PopAttrTag.CAST_ATTR:
+                var f0 = self._field_at(rec, 0)
+                if f0.ref_idx >= 0:
+                    var inner = self._lower_param_attr_to_expr(bc, Int(f0.ref_idx), depth + 1)
+                    if inner.is_valid():
+                        return inner
+                var f1 = self._field_at(rec, 1)
+                if f1.kind == FIELD_TYPE and f1.ref_idx >= 0:
+                    var tid = self._lower_type_to_id(bc, Int(f1.ref_idx), depth + 1)
+                    var ts = self._format_core_type(tid)
+                    if ts.byte_length() > 0 and ts != "<error>":
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(ts)
+                        )
+                return ParamExprId.INVALID
+            if rec.tag == PopAttrTag.D_TYPE_TO_UI8_ATTR:
+                var f0 = self._field_at(rec, 0)
+                var v = self._lower_param_attr_to_expr(bc, Int(f0.ref_idx), depth + 1)
+                if v.is_valid():
+                    var vn = self.mod.param_exprs.get(v)
+                    if vn.op == ParamOpKind.DTYPE_CONST:
+                        return self.mod.param_exprs.int_const(Int64(vn.payload))
+                    var args = List[ParamExprId](capacity=1)
+                    args.append(v)
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("dtype_to_ui8"), args
+                    )
+            if rec.tag == PopAttrTag.D_TYPE_FROM_UI8_ATTR:
+                var f0 = self._field_at(rec, 0)
+                var v = self._lower_param_attr_to_expr(bc, Int(f0.ref_idx), depth + 1)
+                if v.is_valid():
+                    var vn = self.mod.param_exprs.get(v)
+                    if vn.op == ParamOpKind.INT_CONST:
+                        var dt_code = UInt8(vn.as_int() & 0xFF)
+                        var dt_sym = self.mod.intern_str(_dtype_name(dt_code))
+                        return self.mod.param_exprs.dtype_const(UInt64(dt_code), dt_sym)
+                    var args = List[ParamExprId](capacity=1)
+                    args.append(v)
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("dtype_from_ui8"), args
+                    )
+            if (
+                rec.tag == PopAttrTag.SIMD_SUB_ATTR
+                or rec.tag == PopAttrTag.SIMD_SHL_ATTR
+                or rec.tag == PopAttrTag.SIMD_SHR_ATTR
+            ):
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                if lhs.is_valid() and rhs.is_valid():
+                    var bop = ParamOpKind.SUB
+                    if rec.tag == PopAttrTag.SIMD_SHL_ATTR:
+                        bop = ParamOpKind.SHL
+                    elif rec.tag == PopAttrTag.SIMD_SHR_ATTR:
+                        bop = ParamOpKind.SHR
+                    return self.mod.param_exprs.binary(bop, lhs, rhs)
+            if rec.tag == PopAttrTag.SIMD_NEG_ATTR:
+                var opv = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                if opv.is_valid():
+                    return self.mod.param_exprs.unary(ParamOpKind.NEG, opv)
+            if (
+                rec.tag == PopAttrTag.SIMD_CEIL_ATTR
+                or rec.tag == PopAttrTag.SIMD_FLOOR_ATTR
+                or rec.tag == PopAttrTag.SIMD_TRUNC_ATTR
+                or rec.tag == PopAttrTag.SIMD_ABS_ATTR
+                or rec.tag == PopAttrTag.SIMD_ROUND_ATTR
+                or rec.tag == PopAttrTag.SIMD_REDUCE_OR_ATTR
+                or rec.tag == PopAttrTag.SIMD_REDUCE_AND_ATTR
+            ):
+                var opv = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                if opv.is_valid():
+                    var fn_nm: StaticString = "ceil"
+                    if rec.tag == PopAttrTag.SIMD_FLOOR_ATTR:
+                        fn_nm = "floor"
+                    elif rec.tag == PopAttrTag.SIMD_TRUNC_ATTR:
+                        fn_nm = "trunc"
+                    elif rec.tag == PopAttrTag.SIMD_ABS_ATTR:
+                        fn_nm = "abs"
+                    elif rec.tag == PopAttrTag.SIMD_ROUND_ATTR:
+                        fn_nm = "round"
+                    elif rec.tag == PopAttrTag.SIMD_REDUCE_OR_ATTR:
+                        fn_nm = "reduce_or"
+                    elif rec.tag == PopAttrTag.SIMD_REDUCE_AND_ATTR:
+                        fn_nm = "reduce_and"
+                    var args = List[ParamExprId](capacity=1)
+                    args.append(opv)
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str(fn_nm), args
+                    )
+            if rec.tag == PopAttrTag.INT_LITERAL_BIN_ATTR:
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                var ok_idx = Int(self._field_at(rec, 2).ref_idx)
+                if lhs.is_valid() and rhs.is_valid() and ok_idx >= 0:
+                    self.decode_attr(bc, ok_idx)
+                    var ok_ev = Int(self._field_at(self.attrs[ok_idx], 0).int_val)
+                    var bop = ParamOpKind.UNKNOWN_SYMBOLIC
+                    if ok_ev == PopIntLiteralBinKind.ADD:
+                        bop = ParamOpKind.ADD
+                    elif ok_ev == PopIntLiteralBinKind.SUB:
+                        bop = ParamOpKind.SUB
+                    elif ok_ev == PopIntLiteralBinKind.MUL:
+                        bop = ParamOpKind.MUL
+                    elif ok_ev == PopIntLiteralBinKind.FLOOR_DIV:
+                        bop = ParamOpKind.FLOOR_DIV
+                    elif ok_ev == PopIntLiteralBinKind.MOD:
+                        bop = ParamOpKind.MOD
+                    elif ok_ev == PopIntLiteralBinKind.LSHIFT:
+                        bop = ParamOpKind.SHL
+                    elif ok_ev == PopIntLiteralBinKind.RSHIFT:
+                        bop = ParamOpKind.SHR
+                    elif ok_ev == PopIntLiteralBinKind.AND:
+                        bop = ParamOpKind.BIT_AND
+                    elif ok_ev == PopIntLiteralBinKind.OR:
+                        bop = ParamOpKind.BIT_OR
+                    elif ok_ev == PopIntLiteralBinKind.XOR:
+                        bop = ParamOpKind.BIT_XOR
+                    elif ok_ev == PopIntLiteralBinKind.POW:
+                        bop = ParamOpKind.POW
+                    if bop != ParamOpKind.UNKNOWN_SYMBOLIC:
+                        return self.mod.param_exprs.binary(bop, lhs, rhs)
+            if rec.tag == PopAttrTag.INT_LITERAL_CMP_ATTR:
+                var pred_idx = Int(self._field_at(rec, 0).ref_idx)
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 2).ref_idx), depth + 1
+                )
+                if lhs.is_valid() and rhs.is_valid() and pred_idx >= 0:
+                    self.decode_attr(bc, pred_idx)
+                    var pv = Int(self._field_at(self.attrs[pred_idx], 0).int_val)
+                    var cop = ParamOpKind.UNKNOWN_SYMBOLIC
+                    if pv == PopIntLiteralCmpPred.EQ:
+                        cop = ParamOpKind.EQ
+                    elif pv == PopIntLiteralCmpPred.NE:
+                        cop = ParamOpKind.NE
+                    elif pv == PopIntLiteralCmpPred.LT:
+                        cop = ParamOpKind.LT
+                    elif pv == PopIntLiteralCmpPred.LE:
+                        cop = ParamOpKind.LE
+                    elif pv == PopIntLiteralCmpPred.GT:
+                        cop = ParamOpKind.GT
+                    elif pv == PopIntLiteralCmpPred.GE:
+                        cop = ParamOpKind.GE
+                    if cop != ParamOpKind.UNKNOWN_SYMBOLIC:
+                        return self.mod.param_exprs.binary(cop, lhs, rhs)
+            if rec.tag == PopAttrTag.FLOAT_LITERAL_BIN_ATTR:
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                var ok_idx = Int(self._field_at(rec, 2).ref_idx)
+                if lhs.is_valid() and rhs.is_valid() and ok_idx >= 0:
+                    self.decode_attr(bc, ok_idx)
+                    var ok_ev = Int(self._field_at(self.attrs[ok_idx], 0).int_val)
+                    var bop = ParamOpKind.UNKNOWN_SYMBOLIC
+                    if ok_ev == PopFloatLiteralBinKind.ADD:
+                        bop = ParamOpKind.ADD
+                    elif ok_ev == PopFloatLiteralBinKind.SUB:
+                        bop = ParamOpKind.SUB
+                    elif ok_ev == PopFloatLiteralBinKind.MUL:
+                        bop = ParamOpKind.MUL
+                    elif ok_ev == PopFloatLiteralBinKind.TRUE_DIV:
+                        bop = ParamOpKind.DIV
+                    elif ok_ev == PopFloatLiteralBinKind.FLOOR_DIV:
+                        bop = ParamOpKind.FLOOR_DIV
+                    if bop != ParamOpKind.UNKNOWN_SYMBOLIC:
+                        return self.mod.param_exprs.binary(bop, lhs, rhs)
+            if rec.tag == PopAttrTag.FLOAT_LITERAL_CMP_ATTR:
+                var pred_idx = Int(self._field_at(rec, 0).ref_idx)
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 2).ref_idx), depth + 1
+                )
+                if lhs.is_valid() and rhs.is_valid() and pred_idx >= 0:
+                    self.decode_attr(bc, pred_idx)
+                    var pv = Int(self._field_at(self.attrs[pred_idx], 0).int_val)
+                    var cop = ParamOpKind.UNKNOWN_SYMBOLIC
+                    if pv == PopFloatLiteralCmpPred.EQ:
+                        cop = ParamOpKind.EQ
+                    elif pv == PopFloatLiteralCmpPred.NE:
+                        cop = ParamOpKind.NE
+                    elif pv == PopFloatLiteralCmpPred.LT:
+                        cop = ParamOpKind.LT
+                    elif pv == PopFloatLiteralCmpPred.LE:
+                        cop = ParamOpKind.LE
+                    elif pv == PopFloatLiteralCmpPred.GT:
+                        cop = ParamOpKind.GT
+                    elif pv == PopFloatLiteralCmpPred.GE:
+                        cop = ParamOpKind.GE
+                    if cop != ParamOpKind.UNKNOWN_SYMBOLIC:
+                        return self.mod.param_exprs.binary(cop, lhs, rhs)
+            if rec.tag == PopAttrTag.STRING_SIZE_ATTR:
+                var sv = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                if sv.is_valid():
+                    var sn = self.mod.param_exprs.get(sv)
+                    if sn.op == ParamOpKind.STRING_CONST and sn.sym_id != INVALID_RAW_ID:
+                        return self.mod.param_exprs.int_const(
+                            Int64(self.mod.resolve_str(SymId(sn.sym_id)).byte_length())
+                        )
+                    var args = List[ParamExprId](capacity=1)
+                    args.append(sv)
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("len"), args
+                    )
+            if rec.tag == PopAttrTag.STRING_CONCAT_ATTR:
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                if lhs.is_valid() and rhs.is_valid():
+                    var ln = self.mod.param_exprs.get(lhs)
+                    var rn = self.mod.param_exprs.get(rhs)
+                    if (
+                        ln.op == ParamOpKind.STRING_CONST
+                        and rn.op == ParamOpKind.STRING_CONST
+                        and ln.sym_id != INVALID_RAW_ID
+                        and rn.sym_id != INVALID_RAW_ID
+                    ):
+                        var joined = String(
+                            self.mod.resolve_str(SymId(ln.sym_id)),
+                            self.mod.resolve_str(SymId(rn.sym_id)),
+                        )
+                        return self.mod.param_exprs.string_const(
+                            self.mod.intern_str(joined)
+                        )
+                    return self.mod.param_exprs.binary(ParamOpKind.ADD, lhs, rhs)
             return self.mod.param_exprs.unknown_symbolic(
                 self.mod.intern_str("pop.const")
             )
@@ -3144,13 +3766,8 @@ struct _MojocLowerer(Movable):
             if rec.tag == KgenAttrTag.PARAM_INDEX_REF_ATTR:
                 var fv0 = self._field_at(rec, 0)
                 var fv1 = self._field_at(rec, 1)
-                var rname = self._resolve_debruijn_name(Int(fv0.int_val), Int(fv1.int_val))
-                if rname.byte_length() > 0 and not rname.startswith("T0"):
-                    return self.mod.param_exprs.param_ref(
-                        DeclId.INVALID, self.mod.intern_str(rname)
-                    )
-                return self.mod.param_exprs.debruijn(
-                    UInt32(fv0.int_val), UInt32(fv1.int_val)
+                return lower_param_index_ref_attr(
+                    self.mod, self.param_scopes, fv0.int_val, fv1.int_val
                 )
             if rec.tag == KgenAttrTag.WRAPPED_TYPE_PARAM_ATTR:
                 var tf = self._field_at(rec, 0)
@@ -3162,6 +3779,143 @@ struct _MojocLowerer(Movable):
                 var vf = self._field_at(rec, 0)
                 if vf.list_span.count == 1:
                     return self._lower_param_attr_to_expr(bc, Int(self.u32_pool[Int(vf.list_span.start)]), depth + 1)
+                if vf.list_span.count == 0:
+                    var tf = self._field_at(rec, 1)
+                    if tf.kind == FIELD_TYPE and tf.ref_idx >= 0:
+                        var tid = self._lower_type_to_id(bc, Int(tf.ref_idx), depth + 1)
+                        var ts = self._format_core_type(tid)
+                        if ts.byte_length() > 0 and ts != "<error>":
+                            return self.mod.param_exprs.unknown_symbolic(
+                                self.mod.intern_str(String(ts, "()"))
+                            )
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.FUNC_SYMBOL_ATTR:
+                var sf = self._field_at(rec, 0)
+                var parts = self._get_symbol_ref_parts(bc, Int(sf.ref_idx))
+                var fq = self._join_parts(parts)
+                var leaf = parts[len(parts) - 1] if len(parts) > 0 else fq
+                if leaf.byte_length() > 0:
+                    var pvf = self._field_at(rec, 1)
+                    if pvf.list_span.count > 0:
+                        var pst = Int(pvf.list_span.start)
+                        var pcnt = Int(pvf.list_span.count)
+                        var out = String(leaf, "[")
+                        var emitted_p = 0
+                        for pi in range(pcnt):
+                            var pe = self._lower_param_attr_to_expr(
+                                bc, Int(self.u32_pool[pst + pi]), depth + 1
+                            )
+                            var ps = self._format_param_expr_full(pe, depth + 1)
+                            if ps.byte_length() > 0:
+                                if emitted_p > 0:
+                                    out.write(", ")
+                                out.write(ps)
+                                emitted_p += 1
+                        if emitted_p > 0:
+                            out.write("]")
+                            return self.mod.param_exprs.unknown_symbolic(
+                                self.mod.intern_str(out)
+                            )
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(leaf)
+                    )
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.BIND_PARAMS_ATTR:
+                var gf = self._field_at(rec, 0)
+                if gf.ref_idx >= 0:
+                    return self._lower_param_attr_to_expr(bc, Int(gf.ref_idx), depth + 1)
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.QUOTE_ATTR:
+                var qf = self._field_at(rec, 0)
+                if qf.ref_idx >= 0:
+                    return self._lower_param_attr_to_expr(bc, Int(qf.ref_idx), depth + 1)
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.WRAPPED_STRUCT_EXTRACT_ATTR:
+                # field 0 = structValue, field 1 = fieldNo, field 2 = type
+                var sf = self._field_at(rec, 0)
+                var ff = self._field_at(rec, 1)
+                var base_e = self._lower_param_attr_to_expr(bc, Int(sf.ref_idx), depth + 1)
+                var idx_e = self._lower_param_attr_to_expr(bc, Int(ff.ref_idx), depth + 1)
+                if base_e.is_valid():
+                    var base_s = self._format_param_expr_full(base_e, depth + 1)
+                    var idx_s = self._format_param_expr_full(idx_e, depth + 1)
+                    if base_s.byte_length() > 0 and idx_s.byte_length() > 0:
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(base_s, "[", idx_s, "]"))
+                        )
+                    return base_e
+                var tf = self._field_at(rec, 2)
+                if tf.kind == FIELD_TYPE and tf.ref_idx >= 0:
+                    var tid = self._lower_type_to_id(bc, Int(tf.ref_idx), depth + 1)
+                    var ts = self._format_core_type(tid)
+                    if ts.byte_length() > 0 and ts != "<error>":
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(ts)
+                        )
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.SIMD_SPLAT_ATTR:
+                # field 0 = arg, field 1 = type
+                var af = self._field_at(rec, 0)
+                if af.ref_idx >= 0:
+                    return self._lower_param_attr_to_expr(bc, Int(af.ref_idx), depth + 1)
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.PARAM_LIST_SIZE_ATTR:
+                # field 0 = type, field 1 = paramList
+                var lf = self._field_at(rec, 1)
+                var le = self._lower_param_attr_to_expr(bc, Int(lf.ref_idx), depth + 1)
+                if le.is_valid():
+                    var args = List[ParamExprId](capacity=1)
+                    args.append(le)
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("len"), args
+                    )
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.PARAM_LIST_GET_ATTR:
+                # field 0 = type, field 1 = paramList, field 2 = index
+                var lf = self._field_at(rec, 1)
+                var ix_f = self._field_at(rec, 2)
+                var le = self._lower_param_attr_to_expr(bc, Int(lf.ref_idx), depth + 1)
+                var ie = self._lower_param_attr_to_expr(bc, Int(ix_f.ref_idx), depth + 1)
+                var ls = self._format_param_expr_full(le, depth + 1)
+                var ix_s = self._format_param_expr_full(ie, depth + 1)
+                if ls.byte_length() > 0 and ix_s.byte_length() > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(String(ls, "[", ix_s, "]"))
+                    )
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.VARIANT_ATTR:
+                # field 0 = value, field 1 = index, field 2 = type
+                var vf = self._field_at(rec, 0)
+                if vf.ref_idx >= 0:
+                    var inner = self._lower_param_attr_to_expr(bc, Int(vf.ref_idx), depth + 1)
+                    if inner.is_valid():
+                        return inner
+                var tf = self._field_at(rec, 2)
+                if tf.kind == FIELD_TYPE and tf.ref_idx >= 0:
+                    var tid = self._lower_type_to_id(bc, Int(tf.ref_idx), depth + 1)
+                    var ts = self._format_core_type(tid)
+                    if ts.byte_length() > 0 and ts != "<error>":
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(ts)
+                        )
+                return ParamExprId.INVALID
+            if rec.tag == KgenAttrTag.UNTAGGED_UNION_ATTR:
+                # field 0 = fragments, field 1 = type
+                var ff = self._field_at(rec, 0)
+                if ff.list_span.count == 1:
+                    var inner = self._lower_param_attr_to_expr(
+                        bc, Int(self.u32_pool[Int(ff.list_span.start)]), depth + 1
+                    )
+                    if inner.is_valid():
+                        return inner
+                var tf = self._field_at(rec, 1)
+                if tf.kind == FIELD_TYPE and tf.ref_idx >= 0:
+                    var tid = self._lower_type_to_id(bc, Int(tf.ref_idx), depth + 1)
+                    var ts = self._format_core_type(tid)
+                    if ts.byte_length() > 0 and ts != "<error>":
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(ts)
+                        )
                 return ParamExprId.INVALID
             if rec.tag == KgenAttrTag.PARAM_LIST_ATTR:
                 var vf = self._field_at(rec, 0)
@@ -3199,6 +3953,84 @@ struct _MojocLowerer(Movable):
                 var poc = Int(op_fv.int_val)
                 var n_ops = Int(ops_fv.list_span.count)
                 var ops_st = Int(ops_fv.list_span.start)
+                if (poc == KgenPOC.APPLY or poc == KgenPOC.APPLY_RESULT_SLOT) and n_ops == 1:
+                    var cur_ai = Int(self.u32_pool[ops_st])
+                    var seen_ai = List[Int]()
+                    var call_nm = String("")
+                    for _ in range(8):
+                        if cur_ai < 0 or cur_ai >= len(self.attrs):
+                            break
+                        var dup_ai = False
+                        for si in range(len(seen_ai)):
+                            if seen_ai[si] == cur_ai:
+                                dup_ai = True
+                                break
+                        if dup_ai:
+                            break
+                        seen_ai.append(cur_ai)
+                        self.decode_attr(bc, cur_ai)
+                        var cr = self.attrs[cur_ai].copy()
+                        if cr.dialect_id == DIALECT_ID_KGEN and cr.tag == KgenAttrTag.SUGAR_ATTR:
+                            var sug_f = self._field_at(cr, 2)
+                            var exp_f = self._field_at(cr, 3)
+                            if sug_f.ref_idx >= 0:
+                                cur_ai = Int(sug_f.ref_idx)
+                                continue
+                            if exp_f.ref_idx >= 0:
+                                cur_ai = Int(exp_f.ref_idx)
+                                continue
+                            break
+                        if cr.dialect_id == DIALECT_ID_KGEN and cr.tag == KgenAttrTag.BIND_PARAMS_ATTR:
+                            var gf = self._field_at(cr, 0)
+                            if gf.ref_idx >= 0:
+                                cur_ai = Int(gf.ref_idx)
+                                continue
+                            break
+                        if cr.dialect_id == DIALECT_ID_KGEN and (
+                            cr.tag == KgenAttrTag.DEFERRED_ATTR
+                            or cr.tag == KgenAttrTag.QUOTE_ATTR
+                        ):
+                            var af = self._field_at(cr, 0)
+                            if af.ref_idx >= 0:
+                                cur_ai = Int(af.ref_idx)
+                                continue
+                            break
+                        if cr.dialect_id == DIALECT_ID_KGEN and cr.tag == KgenAttrTag.GENERATOR_ATTR:
+                            var bf = self._field_at(cr, 1)
+                            if bf.ref_idx >= 0:
+                                cur_ai = Int(bf.ref_idx)
+                                continue
+                            break
+                        if cr.dialect_id == DIALECT_ID_KGEN and (
+                            cr.tag == KgenAttrTag.FUNC_SYMBOL_ATTR
+                            or cr.tag == KgenAttrTag.TYPE_GENERATOR_REF_ATTR
+                            or cr.tag == KgenAttrTag.TYPE_INSTANCE_REF_ATTR
+                        ):
+                            var parts = self._get_symbol_ref_parts(
+                                bc, Int(self._field_at(cr, 0).ref_idx)
+                            )
+                            if len(parts) > 0:
+                                var leaf = parts[len(parts) - 1]
+                                if leaf == "__init__" and len(parts) >= 2:
+                                    call_nm = parts[len(parts) - 2]
+                                else:
+                                    call_nm = leaf
+                            break
+                        break
+                    if call_nm.byte_length() > 0:
+                        var no_args = List[ParamExprId]()
+                        return self.mod.param_exprs.apply(
+                            DeclId.INVALID, self.mod.intern_str(call_nm), no_args
+                        )
+                    var ret_tf = self._field_at(rec, 2)
+                    if ret_tf.kind == FIELD_TYPE and ret_tf.ref_idx >= 0:
+                        var rtid = self._lower_type_to_id(bc, Int(ret_tf.ref_idx), depth + 1)
+                        var rts = self._format_core_type(rtid)
+                        if rts.byte_length() > 0 and rts != "<error>":
+                            var no_args = List[ParamExprId]()
+                            return self.mod.param_exprs.apply(
+                                DeclId.INVALID, self.mod.intern_str(rts), no_args
+                            )
                 if poc == 25 and n_ops >= 2:
                     var arg_ai = Int(self.u32_pool[ops_st + 1])
                     var inner_v = self._lower_param_attr_to_expr(bc, arg_ai, depth + 1)
@@ -3229,6 +4061,72 @@ struct _MojocLowerer(Movable):
                         op_args.append(oe)
                     else:
                         all_valid = False
+                if poc == KgenPOC.CURRENT_TARGET:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("current_target"),
+                        op_args,
+                    )
+                if poc == KgenPOC.MAX and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("max"), op_args
+                    )
+                if poc == KgenPOC.MIN and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("min"), op_args
+                    )
+                if poc == KgenPOC.TARGET_HAS_FEATURE and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("target_has_feature"),
+                        op_args,
+                    )
+                if poc == KgenPOC.TARGET_GET_FIELD and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("target_get_field"),
+                        op_args,
+                    )
+                if poc == KgenPOC.ACCELERATOR_ARCH:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("accelerator_arch"),
+                        op_args,
+                    )
+                if poc == KgenPOC.CROSS_COMPILATION:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("cross_compilation"),
+                        op_args,
+                    )
+                if poc == KgenPOC.GET_ENV and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID, self.mod.intern_str("get_env"), op_args
+                    )
+                if poc == KgenPOC.ATTR_TO_STR and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("attr_to_str"),
+                        op_args,
+                    )
+                if poc == KgenPOC.STR_CONCAT and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("str_concat"),
+                        op_args,
+                    )
+                if poc == KgenPOC.CEIL_DIV_S and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("ceil_div_s"),
+                        op_args,
+                    )
+                if poc == KgenPOC.CEIL_DIV_U and len(op_args) >= 1:
+                    return self.mod.param_exprs.apply(
+                        DeclId.INVALID,
+                        self.mod.intern_str("ceil_div_u"),
+                        op_args,
+                    )
                 if poc == 23 and len(op_args) >= 1:
                     return self.mod.param_exprs.apply(
                         DeclId.INVALID,
@@ -3357,8 +4255,8 @@ struct _MojocLowerer(Movable):
                 var tr_f = self._field_at(rec, 1)
                 var tv_e = self._lower_param_attr_to_expr(bc, Int(tv_f.ref_idx), depth + 1)
                 var tr_e = self._lower_param_attr_to_expr(bc, Int(tr_f.ref_idx), depth + 1)
-                var tv_s = self._format_param_expr_short(tv_e)
-                var tr_s = self._format_param_expr_short(tr_e)
+                var tv_s = self._format_param_expr_full(tv_e, depth + 1)
+                var tr_s = self._format_param_expr_full(tr_e, depth + 1)
                 if tv_s.byte_length() > 0 and tr_s.byte_length() > 0:
                     return self.mod.param_exprs.unknown_symbolic(
                         self.mod.intern_str(String("conforms_to(", tv_s, ", ", tr_s, ")"))
@@ -3379,7 +4277,7 @@ struct _MojocLowerer(Movable):
                         var oe = self._lower_param_attr_to_expr(
                             bc, Int(self.u32_pool[st + i]), depth + 1
                         )
-                        out.write(self._format_param_expr_short(oe))
+                        out.write(self._format_param_expr_full(oe, depth + 1))
                     out.write(")")
                     return self.mod.param_exprs.unknown_symbolic(
                         self.mod.intern_str(out)
@@ -3500,6 +4398,136 @@ struct _MojocLowerer(Movable):
                 return self.mod.param_exprs.unknown_symbolic(
                     self.mod.intern_str("...")
                 )
+            if rec.tag == LitAttrTag.ORIGIN_EQ_ATTR:
+                var lhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 0).ref_idx), depth + 1
+                )
+                var rhs = self._lower_param_attr_to_expr(
+                    bc, Int(self._field_at(rec, 1).ref_idx), depth + 1
+                )
+                var ls = self._format_param_expr_full(lhs, depth + 1)
+                var rs = self._format_param_expr_full(rhs, depth + 1)
+                if ls.byte_length() > 0 and rs.byte_length() > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(String("origin_eq(", ls, " == ", rs, ")"))
+                    )
+                return self.mod.param_exprs.unknown_symbolic(
+                    self.mod.intern_str("origin_eq")
+                )
+            if rec.tag == LitAttrTag.WRAPPED_ORIGIN_UNION_ATTR:
+                var ops_f = self._field_at(rec, 0)
+                var cnt = Int(ops_f.list_span.count)
+                var st = Int(ops_f.list_span.start)
+                if cnt == 0:
+                    var tf = self._field_at(rec, 1)
+                    if tf.kind == FIELD_TYPE and tf.ref_idx >= 0:
+                        self.decode_type(bc, Int(tf.ref_idx))
+                        var otr = self.types[Int(tf.ref_idx)].copy()
+                        if otr.dialect_id == DIALECT_ID_LIT and otr.tag == LitTypeTag.ORIGIN_TYPE:
+                            var mf = self._field_at(otr, 0)
+                            if mf.ref_idx >= 0:
+                                self.decode_attr(bc, Int(mf.ref_idx))
+                                var mr = self.attrs[Int(mf.ref_idx)].copy()
+                                if mr.dialect_id == DIALECT_ID_BUILTIN and mr.tag == _BUILTIN_ATTR_INTEGER:
+                                    return self.mod.param_exprs.unknown_symbolic(
+                                        self.mod.intern_str(
+                                            StaticString("MutUntrackedOrigin")
+                                            if mr.aux_i64 != 0
+                                            else StaticString("ImmUntrackedOrigin")
+                                        )
+                                    )
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str("UntrackedOrigin")
+                    )
+                if cnt == 1:
+                    return self._lower_param_attr_to_expr(
+                        bc, Int(self.u32_pool[st]), depth + 1
+                    )
+                var joined = String("")
+                var emitted_o = 0
+                for oi in range(cnt):
+                    var oe = self._lower_param_attr_to_expr(
+                        bc, Int(self.u32_pool[st + oi]), depth + 1
+                    )
+                    var os = self._format_param_expr_full(oe, depth + 1)
+                    if os.byte_length() > 0:
+                        if emitted_o > 0:
+                            joined.write(", ")
+                        joined.write(os)
+                        emitted_o += 1
+                if emitted_o > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(joined)
+                    )
+                return ParamExprId.INVALID
+            if rec.tag == LitAttrTag.WRAPPED_ORIGIN_MUT_CAST_ATTR:
+                var of0 = self._field_at(rec, 0)
+                if of0.ref_idx >= 0:
+                    return self._lower_param_attr_to_expr(bc, Int(of0.ref_idx), depth + 1)
+                return ParamExprId.INVALID
+            if rec.tag == LitAttrTag.IMPLICIT_ORIGIN_REF_ATTR:
+                var fv0 = self._field_at(rec, 0)
+                var fv1 = self._field_at(rec, 1)
+                if (
+                    fv0.int_val < 0
+                    or fv1.int_val < 0
+                    or fv0.int_val > 0xFFFF_FFFF
+                    or fv1.int_val > 0xFFFF_FFFF
+                ):
+                    return ParamExprId.INVALID
+                var oname = self._resolve_implicit_origin_name(
+                    Int(fv0.int_val), Int(fv1.int_val)
+                )
+                if oname.byte_length() > 0:
+                    return self.mod.param_exprs.param_ref(
+                        DeclId.INVALID, self.mod.intern_str(oname)
+                    )
+                return self.mod.param_exprs.debruijn(
+                    UInt32(fv0.int_val), UInt32(fv1.int_val)
+                )
+            if rec.tag == LitAttrTag.COMPTIME_ORIGIN_ATTR:
+                return self.mod.param_exprs.unknown_symbolic(
+                    self.mod.intern_str("ComptimeOrigin")
+                )
+            if rec.tag == LitAttrTag.WRAPPED_INTERIOR_ORIGIN_ATTR:
+                var bf = self._field_at(rec, 0)
+                var uf = self._field_at(rec, 1)
+                var be = self._lower_param_attr_to_expr(bc, Int(bf.ref_idx), depth + 1)
+                var bs = self._format_param_expr_full(be, depth + 1)
+                var ue = self._lower_param_attr_to_expr(bc, Int(uf.ref_idx), depth + 1)
+                var us = self._format_param_expr_full(ue, depth + 1)
+                if bs.byte_length() > 0:
+                    if us == ".mojo.subtree.interior.origin":
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(bs, ".subtree"))
+                        )
+                    if us.byte_length() > 0:
+                        return self.mod.param_exprs.unknown_symbolic(
+                            self.mod.intern_str(String(bs, "[", us, "]"))
+                        )
+                    return be
+                return ParamExprId.INVALID
+            if rec.tag == LitAttrTag.WRAPPED_ORIGIN_SUBTREE_ATTR:
+                var bf = self._field_at(rec, 0)
+                var be = self._lower_param_attr_to_expr(bc, Int(bf.ref_idx), depth + 1)
+                var bs = self._format_param_expr_full(be, depth + 1)
+                if bs.byte_length() > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(String(bs, ".subtree"))
+                    )
+                return ParamExprId.INVALID
+            if rec.tag == LitAttrTag.WRAPPED_ORIGIN_ELEMENT_ATTR:
+                var bf = self._field_at(rec, 0)
+                var ix_f = self._field_at(rec, 1)
+                var be = self._lower_param_attr_to_expr(bc, Int(bf.ref_idx), depth + 1)
+                var ie = self._lower_param_attr_to_expr(bc, Int(ix_f.ref_idx), depth + 1)
+                var bs = self._format_param_expr_full(be, depth + 1)
+                var ix_s = self._format_param_expr_full(ie, depth + 1)
+                if bs.byte_length() > 0 and ix_s.byte_length() > 0:
+                    return self.mod.param_exprs.unknown_symbolic(
+                        self.mod.intern_str(String(bs, "[", ix_s, "]"))
+                    )
+                return ParamExprId.INVALID
         if rec.str_sym.is_valid():
             return self.mod.param_exprs.unknown_symbolic(rec.str_sym)
         return ParamExprId.INVALID
@@ -3740,9 +4768,9 @@ struct _MojocLowerer(Movable):
                 var syms_f = self._field_at(rec, 0)
                 var st_s = Int(syms_f.list_span.start)
                 var cnt_s = Int(syms_f.list_span.count)
+                var trait_fqs = List[String]()
                 var trait_names = List[String]()
                 var trait_decls = List[DeclId]()
-                var has_non_anytype = False
                 for si_ in range(cnt_s):
                     var ts_idx = Int(self.u32_pool[st_s + si_])
                     self.decode_attr(bc, ts_idx)
@@ -3756,17 +4784,14 @@ struct _MojocLowerer(Movable):
                     var d_id = DeclId.INVALID
                     if case .some(d) = self.sym_to_decl.find(fq):
                         d_id = d
-                    if leaf != "AnyType":
-                        has_non_anytype = True
+                    trait_fqs.append(fq^)
                     trait_names.append(leaf^)
                     trait_decls.append(d_id)
-                var kept_names = List[String]()
-                var kept_decls = List[DeclId]()
-                for ti_ in range(len(trait_names)):
-                    if has_non_anytype and trait_names[ti_] == "AnyType":
-                        continue
-                    kept_names.append(trait_names[ti_])
-                    kept_decls.append(trait_decls[ti_])
+                var pruned = self._prune_supertraits(
+                    trait_fqs, trait_names, trait_decls
+                )
+                var kept_names = pruned[0].copy()
+                var kept_decls = pruned[1].copy()
                 if len(kept_names) == 1:
                     res = self.mod.types.trait_type(
                         kept_decls[0], self.mod.intern_str(kept_names[0])
@@ -3793,10 +4818,13 @@ struct _MojocLowerer(Movable):
                 var of = self._field_at(rec, 1)
                 var inner = self._lower_type_to_id(bc, Int(tf.ref_idx), depth + 1)
                 var orig = self._lower_origin_attr(bc, Int(of.ref_idx))
+                var orig_expr = self._lower_param_attr_to_expr(bc, Int(of.ref_idx), depth + 1)
                 var is_mut = False
                 if orig.is_valid():
                     is_mut = self.mod.origins.is_mutable(orig)
-                res = self.mod.types.ref_type(inner, orig, is_mut)
+                res = self.mod.types.ref_type(
+                    inner, orig, is_mut, origin_expr=orig_expr
+                )
             elif rec.tag == LitTypeTag.REF_PACK_TYPE:
                 res = self.mod.types.ref_pack_type(List[TypeId](), OriginRef.INVALID)
             elif rec.tag == LitTypeTag.ORIGIN_TYPE:
@@ -3885,21 +4913,37 @@ struct _MojocLowerer(Movable):
                     elif pr.dialect_id == DIALECT_ID_KGEN and pr.tag == KgenAttrTag.PARAM_INDEX_REF_ATTR:
                         var df = self._field_at(pr, 0)
                         var ix = self._field_at(pr, 1)
-                        var rname = self._resolve_debruijn_name(Int(df.int_val), Int(ix.int_val))
-                        res = self.mod.types.type_param(
-                            DeclId.INVALID,
-                            self.mod.intern_str(rname),
-                            UInt16(df.int_val),
-                            UInt16(ix.int_val),
-                        )
+                        if (
+                            df.int_val < 0
+                            or ix.int_val < 0
+                            or df.int_val > 0xFFFF
+                            or ix.int_val > 0xFFFF
+                        ):
+                            res = ERROR_TYPE_ID
+                        else:
+                            var rname = self._resolve_debruijn_name(
+                                Int(df.int_val), Int(ix.int_val)
+                            )
+                            var disp_name = (
+                                rname
+                                if rname.byte_length() > 0
+                                else String("T", Int(ix.int_val))
+                            )
+                            res = self.mod.types.type_param(
+                                DeclId.INVALID,
+                                self.mod.intern_str(disp_name),
+                                UInt16(df.int_val),
+                                UInt16(ix.int_val),
+                            )
                     elif pr.dialect_id == DIALECT_ID_KGEN and pr.tag == KgenAttrTag.PARAM_LIST_GET_ATTR:
-                        var lf = self._field_at(pr, 0)
-                        var ix_f = self._field_at(pr, 1)
+                        # field 0 = type, field 1 = paramList, field 2 = index
+                        var lf = self._field_at(pr, 1)
+                        var ix_f = self._field_at(pr, 2)
                         var lname = self._extract_sugared_name(bc, Int(lf.ref_idx))
                         if lname.byte_length() == 0:
                             lname = String("Ts")
                         var idx_e = self._lower_param_attr_to_expr(bc, Int(ix_f.ref_idx), depth + 1)
-                        var idx_s = self._format_param_expr_short(idx_e)
+                        var idx_s = self._format_param_expr_full(idx_e, depth + 1)
                         res = self.mod.types.type_param(
                             DeclId.INVALID, self.mod.intern_str(String(lname, "[", idx_s, "]"))
                         )
@@ -4135,7 +5179,9 @@ struct _MojocLowerer(Movable):
                         var syms_f = self._field_at(trr, 0)
                         var st_s = Int(syms_f.list_span.start)
                         var cnt_s = Int(syms_f.list_span.count)
+                        var trait_fqs = List[String]()
                         var trait_names = List[String]()
+                        var trait_decls = List[DeclId]()
                         var saw_closure_trait = False
                         for si_ in range(cnt_s):
                             var ts_idx = Int(self.u32_pool[st_s + si_])
@@ -4149,14 +5195,24 @@ struct _MojocLowerer(Movable):
                                 continue
                             if tleaf.byte_length() == 0:
                                 continue
-                            trait_names.append(tleaf)
                             var t_did = DeclId.INVALID
                             if case .some(td) = self.sym_to_decl.find(tfq):
                                 t_did = td
-                            var tty = self.mod.types.trait_type(t_did, self.mod.intern_str(tleaf))
+                            trait_fqs.append(tfq^)
+                            trait_names.append(tleaf^)
+                            trait_decls.append(t_did)
+                        var pruned = self._prune_supertraits(
+                            trait_fqs, trait_names, trait_decls
+                        )
+                        var kept_names = pruned[0].copy()
+                        var kept_decls = pruned[1].copy()
+                        for ti_ in range(len(kept_names)):
+                            var tty = self.mod.types.trait_type(
+                                kept_decls[ti_], self.mod.intern_str(kept_names[ti_])
+                            )
                             var cs = ConstraintSpec()
                             cs.kind = CONSTRAINT_CONFORMS
-                            cs.trait_decl = t_did
+                            cs.trait_decl = kept_decls[ti_]
                             cs.rhs_type = tty
                             _ = self.mod.add_constraint(cs)
                             p_c_count += 1
@@ -4165,23 +5221,18 @@ struct _MojocLowerer(Movable):
                             var cl_fmt = self._format_type_for_value(bc, tr_tidx)
                             if cl_fmt.byte_length() > 0 and cl_fmt.find("__mojo_closure") is None:
                                 ptid = self.mod.types.type_param(DeclId.INVALID, self.mod.intern_str(cl_fmt))
-                        elif len(trait_names) > 1:
+                        elif len(kept_names) > 1:
                             var joined = String("")
-                            var emitted_t = 0
-                            for ti_ in range(len(trait_names)):
-                                if trait_names[ti_] == "AnyType":
-                                    continue
-                                if emitted_t > 0:
+                            for ti_ in range(len(kept_names)):
+                                if ti_ > 0:
                                     joined += " & "
-                                joined += trait_names[ti_]
-                                emitted_t += 1
-                            if joined.byte_length() > 0:
-                                ptid = self.mod.types.trait_type(
-                                    DeclId.INVALID, self.mod.intern_str(joined)
-                                )
-                        elif len(trait_names) == 1:
+                                joined += kept_names[ti_]
                             ptid = self.mod.types.trait_type(
-                                DeclId.INVALID, self.mod.intern_str(trait_names[0])
+                                DeclId.INVALID, self.mod.intern_str(joined)
+                            )
+                        elif len(kept_names) == 1:
+                            ptid = self.mod.types.trait_type(
+                                kept_decls[0], self.mod.intern_str(kept_names[0])
                             )
             var pt_kind = self.mod.types.get(ptid).kind
             if pt_kind == CoreTypeKind.META_TYPE or pt_kind == CoreTypeKind.TRAIT:
@@ -4227,14 +5278,7 @@ struct _MojocLowerer(Movable):
             if crec.dialect_id != DIALECT_ID_KGEN or crec.tag != KgenAttrTag.CONSTRAINT_ATTR:
                 continue
             var prop_f = self._field_at(crec, 0)
-            var msg_f = self._field_at(crec, 2)
             var prop_expr = self._lower_param_attr_to_expr(bc, Int(prop_f.ref_idx))
-            if msg_f.present and msg_f.ref_idx >= 0:
-                var msg = self._get_string_attr(bc, Int(msg_f.ref_idx))
-                if msg.byte_length() > 0:
-                    prop_expr = self.mod.param_exprs.string_const(
-                        self.mod.intern_str(msg)
-                    )
             var cs = ConstraintSpec()
             cs.kind = CONSTRAINT_PROP
             cs.prop_expr = prop_expr
@@ -4473,6 +5517,130 @@ struct _MojocLowerer(Movable):
             return True
         return False
 
+    def _rewrite_self_token(
+        self, text: String, target: String, require_no_bracket: Bool
+    ) -> String:
+        if target.byte_length() == 0 or text.byte_length() < target.byte_length():
+            return text
+        var tb = text.as_bytes()
+        var pb = target.as_bytes()
+        var tn = len(tb)
+        var pn = len(pb)
+        var out = String("")
+        var run_start = 0
+        var i = 0
+        var changed = False
+        while i < tn:
+            var matched = False
+            if i + pn <= tn:
+                var prev_ok = i == 0 or not _is_ident_byte(tb[i - 1])
+                var next_ok = True
+                if i + pn < tn:
+                    var nb = tb[i + pn]
+                    if _is_ident_byte(nb):
+                        next_ok = False
+                    elif require_no_bracket and nb == UInt8(ord("[")):
+                        next_ok = False
+                if prev_ok and next_ok:
+                    matched = True
+                    for k in range(pn):
+                        if tb[i + k] != pb[k]:
+                            matched = False
+                            break
+            if matched:
+                if i > run_start:
+                    out.write(String(text[byte = run_start : i]))
+                out.write("Self")
+                i += pn
+                run_start = i
+                changed = True
+            else:
+                i += 1
+        if not changed:
+            return text
+        if tn > run_start:
+            out.write(String(text[byte = run_start : tn]))
+        return out^
+
+    def _substitute_self_param_expr(
+        mut self,
+        pid: ParamExprId,
+        parent_d: DeclId,
+        parent_kind: CoreDeclKind,
+        parent_pnames: List[String],
+        is_arg: Bool,
+        lvl: Int = 0,
+    ) -> ParamExprId:
+        if not pid.is_valid() or lvl > 32:
+            return pid
+        var pnode = self.mod.param_exprs.get(pid)
+        if pnode.op == ParamOpKind.STRING_CONST and pnode.sym_id != INVALID_RAW_ID:
+            var ps = self.mod.resolve_str(SymId(pnode.sym_id))
+            var ns = ps
+            if parent_kind == CoreDeclKind.TRAIT:
+                if is_arg:
+                    ns = self._rewrite_self_token(ns, String("_Self"), False)
+            else:
+                var pname = self.mod.resolve_str(self.mod.decls[Int(parent_d.raw)].name)
+                if len(parent_pnames) == 0:
+                    ns = self._rewrite_self_token(ns, pname, True)
+                else:
+                    var sig = String(pname, "[")
+                    var alt_sig = String(pname, "[")
+                    var has_alt = False
+                    for k in range(len(parent_pnames)):
+                        if k > 0:
+                            sig.write(", ")
+                            alt_sig.write(", ")
+                        var pk = parent_pnames[k]
+                        sig.write(pk)
+                        if pk == "_mlir_origin":
+                            alt_sig.write("origin._mlir_origin")
+                            has_alt = True
+                        elif pk == "origin._mlir_origin":
+                            alt_sig.write("_mlir_origin")
+                            has_alt = True
+                        else:
+                            alt_sig.write(pk)
+                    sig.write("]")
+                    alt_sig.write("]")
+                    ns = self._rewrite_self_token(ns, sig, False)
+                    if has_alt and ns == ps:
+                        ns = self._rewrite_self_token(ns, alt_sig, False)
+                    if len(parent_pnames) == 1 and ns == ps:
+                        var vsig = String(pname, "[values, ", parent_pnames[0], "]")
+                        ns = self._rewrite_self_token(ns, vsig, False)
+            if ns != ps:
+                return self.mod.param_exprs.string_const(self.mod.intern_str(ns))
+            return pid
+        if (
+            (pnode.op == ParamOpKind.PARAM_REF or pnode.op == ParamOpKind.UNKNOWN_SYMBOLIC)
+            and pnode.sym_id != INVALID_RAW_ID
+        ):
+            if parent_kind == CoreDeclKind.TRAIT and is_arg:
+                var ps = self.mod.resolve_str(SymId(pnode.sym_id))
+                if ps == "_Self":
+                    return self.mod.param_exprs.param_ref(
+                        DeclId.INVALID, self.mod.intern_str("Self")
+                    )
+            return pid
+        if pnode.op == ParamOpKind.TUPLE or pnode.op == ParamOpKind.LIST:
+            var args = self.mod.param_exprs.get_args(pid)
+            var changed = False
+            var new_args = List[ParamExprId](capacity=len(args))
+            for ai in range(len(args)):
+                var sa = self._substitute_self_param_expr(
+                    args[ai], parent_d, parent_kind, parent_pnames, is_arg, lvl + 1
+                )
+                if sa != args[ai]:
+                    changed = True
+                new_args.append(sa)
+            if changed:
+                if pnode.op == ParamOpKind.TUPLE:
+                    return self.mod.param_exprs.tuple_expr(new_args)
+                return self.mod.param_exprs.list_expr(new_args)
+        return pid
+
     def _substitute_self_type(
         mut self,
         tid: TypeId,
@@ -4489,10 +5657,29 @@ struct _MojocLowerer(Movable):
             raise Error("cyclic type encountered during Self substitution")
         var rec = self.mod.types.get(tid)
         var rkind = rec.kind
+        var rflags = rec.flags
         var rdecl = rec.decl_id
         var rname_sym = rec.name_sym
         var rprim = rec.primary_type
+        var rorigin = rec.origin
         var rparam = rec.param_expr
+        if rkind == CoreTypeKind.REF:
+            var inner_sub = self._substitute_self_type(
+                TypeId(rprim),
+                parent_d,
+                parent_kind,
+                parent_pnames,
+                is_arg=is_arg,
+                depth=depth + 1,
+            )
+            if inner_sub != TypeId(rprim):
+                return self.mod.types.ref_type(
+                    inner_sub,
+                    rorigin,
+                    is_mut=(rflags & TYPE_FLAG_MUT) != 0,
+                    origin_expr=ParamExprId(rparam),
+                )
+            return tid
         if parent_kind == CoreDeclKind.TRAIT:
             if is_arg and rkind == CoreTypeKind.TYPE_PARAM:
                 var tn = self.mod.resolve_str(SymId(rname_sym))
@@ -4500,7 +5687,13 @@ struct _MojocLowerer(Movable):
                     return self.mod.types.type_param(
                         DeclId.INVALID, self.mod.intern_str("Self")
                     )
-            return tid
+            if not (
+                rkind == CoreTypeKind.STRUCT
+                or rkind == CoreTypeKind.ALIAS_REF
+                or rkind == CoreTypeKind.ENUM
+                or rkind == CoreTypeKind.UNION
+            ):
+                return tid
         if (
             rkind == CoreTypeKind.STRUCT
             or rkind == CoreTypeKind.ENUM
@@ -4547,7 +5740,8 @@ struct _MojocLowerer(Movable):
             or rkind == CoreTypeKind.UNION
         ):
             var children = self.mod.types.get_children(tid)
-            if len(children) > 0:
+            var p_args = self.mod.types.get_param_args(tid)
+            if len(children) > 0 or len(p_args) > 0:
                 var changed = False
                 var new_children = List[TypeId](capacity=len(children))
                 for ci in range(len(children)):
@@ -4562,18 +5756,29 @@ struct _MojocLowerer(Movable):
                     if sub != children[ci]:
                         changed = True
                     new_children.append(sub)
+                var new_params = List[ParamExprId](capacity=len(p_args))
+                for pi in range(len(p_args)):
+                    var sub_p = self._substitute_self_param_expr(
+                        p_args[pi],
+                        parent_d,
+                        parent_kind,
+                        parent_pnames,
+                        is_arg,
+                    )
+                    if sub_p != p_args[pi]:
+                        changed = True
+                    new_params.append(sub_p)
                 if changed:
-                    var p_args = self.mod.types.get_param_args(tid)
                     if rkind == CoreTypeKind.ALIAS_REF:
                         return self.mod.types.alias_ref(
                             DeclId(rdecl),
                             SymId(rname_sym),
                             TypeId(rprim),
                             new_children,
-                            p_args,
+                            new_params,
                         )
                     return self.mod.types.struct_type(
-                        DeclId(rdecl), SymId(rname_sym), new_children, p_args
+                        DeclId(rdecl), SymId(rname_sym), new_children, new_params
                     )
         return tid
 
@@ -4614,6 +5819,7 @@ struct _MojocLowerer(Movable):
         var arg_pogs = List[Int]()
         var raises = False
         var is_async = False
+        var is_ref_result = False
         var raises_type = TypeId.INVALID
         var ret_type = self.mod.types.void_type()
         var in_type_idxs = List[Int]()
@@ -4638,6 +5844,7 @@ struct _MojocLowerer(Movable):
                     var eff = Int(ef.int_val)
                     raises = (eff & KgenFnEffects.THROWS) != 0
                     is_async = (eff & KgenFnEffects.ASYNC) != 0
+                    is_ref_result = (eff & KgenFnEffects.REF_RESULT) != 0
             if af.ref_idx >= 0:
                 arg_pogs = self._get_array_attr_elems(bc, Int(af.ref_idx))
 
@@ -4683,17 +5890,27 @@ struct _MojocLowerer(Movable):
             pushed_fn_scope = True
 
         if has_explicit_result:
-            ret_type = self._lower_type_to_id(bc, self._unwrap_ref_type(bc, res_type_idxs[0]))
+            var ret_tidx = (
+                res_type_idxs[0]
+                if is_ref_result
+                else self._unwrap_ref_type(bc, res_type_idxs[0])
+            )
+            ret_type = self._lower_type_to_id(bc, ret_tidx)
         var saw_byref_result = False
 
         for i in range(len(in_type_idxs)):
             var raw_conv = arg_convs[i] if i < len(arg_convs) else KgenArgConvention.IMM_REG
-            var atid = self._lower_type_to_id(bc, self._unwrap_ref_type(bc, in_type_idxs[i]))
+            var is_byref_res = _is_by_ref_result_conv(raw_conv)
+            var arg_tidx = (
+                self._unwrap_one_ref_type(bc, in_type_idxs[i])
+                if (is_byref_res and is_ref_result)
+                else self._unwrap_ref_type(bc, in_type_idxs[i])
+            )
+            var atid = self._lower_type_to_id(bc, arg_tidx)
             if _is_by_ref_error_conv(raw_conv):
                 raises = True
                 raises_type = atid
                 continue
-            var is_byref_res = _is_by_ref_result_conv(raw_conv)
             if is_byref_res:
                 ret_type = atid
                 saw_byref_result = True
@@ -5365,7 +6582,251 @@ struct _MojocLowerer(Movable):
         while len(ssa_stack) > saved_ssa_len:
             _ = ssa_stack.pop()
 
+    def _compute_trait_ancestors(mut self, bc: MLIRBytecodeFile) raises:
+        """Pre-pass computing cycle-safe transitive ancestor sets for every trait."""
+        self.trait_ancestors.clear()
+        var direct_parents = Dict[String, List[String]]()
+        var trait_fqs = List[String]()
+        for i in range(len(self.nodes)):
+            var d_id = self.nodes[i].decl_id
+            if not d_id.is_valid():
+                continue
+            var d = self.mod.decls[Int(d_id.raw)]
+            if d.kind != CoreDeclKind.TRAIT:
+                continue
+            var tfq = self.mod.resolve_str(d.qualified_name)
+            if tfq.byte_length() == 0:
+                continue
+            var parents = List[String]()
+            var seen_p = Set[String]()
+            var ip_attr = self.nodes[i].props.get_attr("lit.trait.decl", "immediateParents")
+            if ip_attr >= 0:
+                var elems = self._get_array_attr_elems(bc, ip_attr)
+                for ei in range(len(elems)):
+                    var ts_idx = elems[ei]
+                    self.decode_attr(bc, ts_idx)
+                    var tsr = self.attrs[ts_idx].copy()
+                    var parts = self._get_symbol_ref_parts(bc, Int(self._field_at(tsr, 0).ref_idx))
+                    var pfq = self._join_parts(parts)
+                    if pfq.byte_length() > 0 and pfq != tfq and pfq not in seen_p:
+                        seen_p.add(pfq.copy())
+                        parents.append(pfq^)
+            var ct_attr = self.nodes[i].props.get_attr("lit.trait.decl", "canonicalTrait")
+            if ct_attr >= 0:
+                var ct_tidx = self._get_type_attr_target(bc, ct_attr)
+                if ct_tidx >= 0 and ct_tidx < len(self.types):
+                    self.decode_type(bc, ct_tidx)
+                    var ct_rec = self.types[ct_tidx].copy()
+                    if ct_rec.dialect_id == DIALECT_ID_LIT and ct_rec.tag == LitTypeTag.TRAIT_TYPE:
+                        var syms_f = self._field_at(ct_rec, 0)
+                        var st = Int(syms_f.list_span.start)
+                        var cnt = Int(syms_f.list_span.count)
+                        for si in range(cnt):
+                            var ts_idx = Int(self.u32_pool[st + si])
+                            self.decode_attr(bc, ts_idx)
+                            var tsr = self.attrs[ts_idx].copy()
+                            var parts = self._get_symbol_ref_parts(bc, Int(self._field_at(tsr, 0).ref_idx))
+                            var pfq = self._join_parts(parts)
+                            if pfq.byte_length() > 0 and pfq != tfq and pfq not in seen_p:
+                                seen_p.add(pfq.copy())
+                                parents.append(pfq^)
+            if tfq not in direct_parents:
+                trait_fqs.append(tfq)
+            direct_parents[tfq] = parents^
+
+        for ti in range(len(trait_fqs)):
+            var tfq = trait_fqs[ti]
+            var anc = Set[String]()
+            var work = List[String]()
+            if case .some(ref dps) = direct_parents.find(tfq):
+                for pi in range(len(dps)):
+                    work.append(dps[pi])
+            while len(work) > 0:
+                var cur = work.pop()
+                if cur == tfq or cur in anc:
+                    continue
+                anc.add(cur.copy())
+                if case .some(ref nexts) = direct_parents.find(cur):
+                    for ni in range(len(nexts)):
+                        var nx = nexts[ni]
+                        if nx != tfq and nx not in anc:
+                            work.append(nx)
+            self.trait_ancestors[tfq] = anc^
+
+    def _prune_supertraits(
+        self,
+        fqs: List[String],
+        names: List[String],
+        decls: List[DeclId],
+    ) -> Tuple[List[String], List[DeclId]]:
+        return prune_supertraits_with_ancestors(
+            fqs, names, decls, self.trait_ancestors
+        )
+
+    def _append_generator_param_specs(
+        mut self, bc: MLIRBytecodeFile, gen_tidx: Int
+    ) raises -> Tuple[UInt32, UInt32]:
+        """Extract `ParamSpec` records from a `KgenTypeTag.GENERATOR_TYPE` (e.g. parametric alias)."""
+        var start = UInt32(len(self.mod.params))
+        var count = UInt32(0)
+        if gen_tidx < 0 or gen_tidx >= len(self.types):
+            return (start, count)
+        self.decode_type(bc, gen_tidx)
+        var gr = self.types[gen_tidx].copy()
+        if gr.dialect_id != DIALECT_ID_KGEN or gr.tag != KgenTypeTag.GENERATOR_TYPE:
+            return (start, count)
+        var in_f = self._field_at(gr, 0)
+        var pf = self._field_at(gr, 2)
+        var in_st = Int(in_f.list_span.start)
+        var in_cnt = Int(in_f.list_span.count)
+        if in_cnt == 0:
+            return (start, count)
+        var in_tidxs = List[Int](capacity=in_cnt)
+        for i in range(in_cnt):
+            in_tidxs.append(Int(self.u32_pool[in_st + i]))
+        var pog_attrs = List[Int]()
+        if pf.present and pf.ref_idx >= 0:
+            pog_attrs = self._get_array_attr_elems(bc, Int(pf.ref_idx))
+        var scope_names = List[String](capacity=in_cnt)
+        for i in range(in_cnt):
+            var pn = String("T", i)
+            if i < len(pog_attrs):
+                var pa_idx = pog_attrs[i]
+                self.decode_attr(bc, pa_idx)
+                var par = self.attrs[pa_idx].copy()
+                if par.dialect_id == DIALECT_ID_KGEN and par.tag == KgenAttrTag.POG_METADATA_ATTR:
+                    var raw_nm = self._get_string_attr(bc, Int(self._field_at(par, 0).ref_idx))
+                    if raw_nm.byte_length() > 0:
+                        pn = _demangle_param_name(raw_nm)
+            scope_names.append(pn^)
+        self.param_scopes.append(scope_names.copy())
+        self.param_scope_is_fn.append(False)
+        for i in range(in_cnt):
+            var pname = scope_names[i]
+            var raw_pt_idx = in_tidxs[i]
+            var ptid = self._lower_type_to_id(bc, raw_pt_idx)
+            var flags = PARAM_SPEC_NONE
+            var def_expr = ParamExprId.INVALID
+            if i < len(pog_attrs):
+                var pa_idx = pog_attrs[i]
+                self.decode_attr(bc, pa_idx)
+                var par = self.attrs[pa_idx].copy()
+                if par.dialect_id == DIALECT_ID_KGEN and par.tag == KgenAttrTag.POG_METADATA_ATTR:
+                    var pk = Int(self._field_at(par, 1).int_val)
+                    var vk = Int(self._field_at(par, 2).int_val)
+                    var dvf = self._field_at(par, 3)
+                    if pk == KgenPassingKind.INFERRED:
+                        flags |= PARAM_SPEC_INFERRED
+                    elif pk == KgenPassingKind.KW_ONLY:
+                        flags |= PARAM_SPEC_KWONLY
+                    elif pk == KgenPassingKind.POS_ONLY:
+                        flags |= _PARAM_SPEC_POSONLY
+                    elif pk == KgenPassingKind.IMPLICIT:
+                        flags |= PARAM_SPEC_IMPLICIT
+                    if vk != KgenVariadicKind.NONE:
+                        flags |= PARAM_SPEC_VARIADIC
+                    if dvf.present and dvf.ref_idx >= 0:
+                        flags |= PARAM_SPEC_HAS_DEFAULT
+                        def_expr = self._lower_param_attr_to_expr(bc, Int(dvf.ref_idx))
+            var p_c_start = UInt32(len(self.mod.constraints))
+            var p_c_count = UInt32(0)
+            var tr_tidx = raw_pt_idx
+            if tr_tidx >= 0 and tr_tidx < len(self.types):
+                self.decode_type(bc, tr_tidx)
+                var trr = self.types[tr_tidx].copy()
+                if trr.dialect_id == DIALECT_ID_LIT and trr.tag == LitTypeTag.META_TYPE:
+                    tr_tidx = Int(self._field_at(trr, 0).ref_idx)
+                    if tr_tidx >= 0 and tr_tidx < len(self.types):
+                        self.decode_type(bc, tr_tidx)
+                        trr = self.types[tr_tidx].copy()
+                if trr.dialect_id == DIALECT_ID_LIT and trr.tag == LitTypeTag.TRAIT_TYPE:
+                    var syms_f = self._field_at(trr, 0)
+                    var st_s = Int(syms_f.list_span.start)
+                    var cnt_s = Int(syms_f.list_span.count)
+                    var trait_fqs = List[String]()
+                    var trait_names = List[String]()
+                    var trait_decls = List[DeclId]()
+                    var saw_closure_trait = False
+                    for si_ in range(cnt_s):
+                        var ts_idx = Int(self.u32_pool[st_s + si_])
+                        self.decode_attr(bc, ts_idx)
+                        var tsr = self.attrs[ts_idx].copy()
+                        var sparts = self._get_symbol_ref_parts(bc, Int(self._field_at(tsr, 0).ref_idx))
+                        var tfq = self._join_parts(sparts)
+                        var tleaf = sparts[len(sparts) - 1] if len(sparts) > 0 else tfq
+                        if _is_closure_trait_name(tleaf):
+                            saw_closure_trait = True
+                            continue
+                        if tleaf.byte_length() == 0:
+                            continue
+                        var t_did = DeclId.INVALID
+                        if case .some(td) = self.sym_to_decl.find(tfq):
+                            t_did = td
+                        trait_fqs.append(tfq^)
+                        trait_names.append(tleaf^)
+                        trait_decls.append(t_did)
+                    var pruned = self._prune_supertraits(trait_fqs, trait_names, trait_decls)
+                    var kept_names = pruned[0].copy()
+                    var kept_decls = pruned[1].copy()
+                    for ti_ in range(len(kept_names)):
+                        var tty = self.mod.types.trait_type(
+                            kept_decls[ti_], self.mod.intern_str(kept_names[ti_])
+                        )
+                        var cs = ConstraintSpec()
+                        cs.kind = CONSTRAINT_CONFORMS
+                        cs.trait_decl = kept_decls[ti_]
+                        cs.rhs_type = tty
+                        _ = self.mod.add_constraint(cs)
+                        p_c_count += 1
+                        self.stats.constraints += 1
+                    if saw_closure_trait:
+                        var cl_fmt = self._format_type_for_value(bc, tr_tidx)
+                        if cl_fmt.byte_length() > 0 and cl_fmt.find("__mojo_closure") is None:
+                            ptid = self.mod.types.type_param(DeclId.INVALID, self.mod.intern_str(cl_fmt))
+                    elif len(kept_names) > 1:
+                        var joined = String("")
+                        for ti_ in range(len(kept_names)):
+                            if ti_ > 0:
+                                joined += " & "
+                            joined += kept_names[ti_]
+                        ptid = self.mod.types.trait_type(
+                            DeclId.INVALID, self.mod.intern_str(joined)
+                        )
+                    elif len(kept_names) == 1:
+                        ptid = self.mod.types.trait_type(
+                            kept_decls[0], self.mod.intern_str(kept_names[0])
+                        )
+            var pt_kind = self.mod.types.get(ptid).kind
+            if pt_kind == CoreTypeKind.META_TYPE or pt_kind == CoreTypeKind.TRAIT:
+                flags |= PARAM_SPEC_TYPE_PARAM
+            elif pt_kind == CoreTypeKind.ORIGIN or pt_kind == CoreTypeKind.ORIGIN_SET:
+                flags |= PARAM_SPEC_ORIGIN_PARAM
+            if (
+                pname == "__error__"
+                or pname == "__result__"
+                or pname.startswith("##")
+                or pname.find(".") is not None
+            ):
+                flags |= _PARAM_SPEC_SYNTHETIC
+            var spec = ParamSpec(
+                self.mod.intern_str(pname),
+                ptid,
+                def_expr,
+                OriginRef.INVALID,
+                flags,
+                count,
+                p_c_start,
+                p_c_count,
+            )
+            _ = self.mod.add_param(spec)
+            count += 1
+            self.stats.params += 1
+        _ = self.param_scopes.pop()
+        _ = self.param_scope_is_fn.pop()
+        return (start, count)
+
     def _populate_all_decls(mut self, bc: MLIRBytecodeFile,lower_bodies: Bool) raises:
+        self._compute_trait_ancestors(bc)
         for i in range(len(self.nodes)):
             if (i & 255) == 0 and self.cancel.is_cancelled():
                 raise Error("mojoc lowering cancelled")
@@ -5494,12 +6955,39 @@ struct _MojocLowerer(Movable):
             elif d_kind == CoreDeclKind.ALIAS:
                 var pd_idx = self.nodes[i].props.get_attr("lit.alias.decl", "paramDecl")
                 var val_idx = self.nodes[i].props.get_attr("lit.alias.decl", "value")
+                var pushed_alias_scope = False
                 if pd_idx >= 0:
                     self.decode_attr(bc, pd_idx)
                     var pdr = self.attrs[pd_idx].copy()
                     var tf = self._field_at(pdr, 1)
-                    var atid = self._lower_type_to_id(bc, Int(tf.ref_idx))
+                    var alias_tidx = Int(tf.ref_idx)
+                    var atid = self._lower_type_to_id(bc, alias_tidx)
                     self.mod.decls[Int(d_id.raw)].type_id = atid
+                    if alias_tidx >= 0 and alias_tidx < len(self.types):
+                        self.decode_type(bc, alias_tidx)
+                        var atr = self.types[alias_tidx].copy()
+                        if atr.dialect_id == DIALECT_ID_KGEN and atr.tag == KgenTypeTag.GENERATOR_TYPE:
+                            var ap_range = self._append_generator_param_specs(bc, alias_tidx)
+                            self.mod.decls[Int(d_id.raw)].param_start = ap_range[0]
+                            self.mod.decls[Int(d_id.raw)].param_count = ap_range[1]
+                            var pf_a = self._field_at(atr, 2)
+                            if pf_a.present and pf_a.ref_idx >= 0:
+                                var ac_range = self._append_pog_list_constraints(
+                                    bc, Int(pf_a.ref_idx), d_id
+                                )
+                                self.mod.decls[Int(d_id.raw)].constraint_start = ac_range[0]
+                                self.mod.decls[Int(d_id.raw)].constraint_count = ac_range[1]
+                            if ap_range[1] > 0:
+                                var a_pnames = List[String](capacity=Int(ap_range[1]))
+                                for api in range(Int(ap_range[1])):
+                                    a_pnames.append(
+                                        self.mod.resolve_str(
+                                            self.mod.params[Int(ap_range[0]) + api].name
+                                        )
+                                    )
+                                self.param_scopes.append(a_pnames^)
+                                self.param_scope_is_fn.append(False)
+                                pushed_alias_scope = True
                 if val_idx >= 0:
                     self.decode_attr(bc, val_idx)
                     var vr = self.attrs[val_idx].copy()
@@ -5515,6 +7003,9 @@ struct _MojocLowerer(Movable):
                     else:
                         vexpr = self._lower_param_attr_to_expr(bc, val_idx)
                     self.mod.decls[Int(d_id.raw)].value_expr = vexpr
+                if pushed_alias_scope:
+                    _ = self.param_scopes.pop()
+                    _ = self.param_scope_is_fn.pop()
 
             elif d_kind == CoreDeclKind.GLOBAL:
                 var pd_idx = self.nodes[i].props.get_attr("lit.var.decl", "paramDecl")

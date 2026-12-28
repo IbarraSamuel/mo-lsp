@@ -14,6 +14,7 @@ from mo_v4.lsp.json import (
     JsonWriter,
     bytes_to_lossy_utf8,
 )
+from mo_v4.lsp.notebook import OpenNotebook, partition_diagnostics_by_cell
 from mo_v4.lsp.protocol import (
     CONTENT_MODIFIED,
     DocumentSymbolTree,
@@ -73,6 +74,10 @@ from mo_v4.lsp.protocol import (
     decode_initialize_client_caps,
     decode_initialize_roots,
     decode_jsonrpc_message,
+    decode_notebook_did_change,
+    decode_notebook_did_close,
+    decode_notebook_did_open,
+    decode_notebook_did_save,
     decode_reference_params,
     decode_rename_params,
     decode_selection_range_params,
@@ -186,7 +191,7 @@ def test_json_round_trip_and_unicode() raises:
     )
     assert_equal(
         doc.obj_get_string(r, "s").value(),
-        String("hi\n\t\"\\/\x08\x0c\rA😀"),
+        String('hi\n\t"\\/\x08\x0c\rA😀'),
     )
     var fffd_bytes = List[UInt8]()
     fffd_bytes.append(UInt8(0xEF))
@@ -199,7 +204,9 @@ def test_json_round_trip_and_unicode() raises:
     var out = doc.to_json()
     var reparsed = JsonDoc.parse(out)
     assert_true(reparsed.ok, reparsed.error_message)
-    assert_equal(reparsed.doc.obj_get_int(reparsed.doc.root, "imin").value(), imin)
+    assert_equal(
+        reparsed.doc.obj_get_int(reparsed.doc.root, "imin").value(), imin
+    )
     assert_equal(
         reparsed.doc.obj_get_string(reparsed.doc.root, "s").value(),
         doc.obj_get_string(r, "s").value(),
@@ -285,10 +292,17 @@ def test_json_large_payload_and_writer() raises:
     assert_true(parsed.ok, parsed.error_message)
     var tok_arr = parsed.doc.obj_get_array(parsed.doc.root, "tokens").value()
     assert_equal(parsed.doc.arr_len(tok_arr), 5000)
-    assert_equal(parsed.doc.as_int(parsed.doc.arr_get(tok_arr, 4999)).value(), Int64(4999))
-    assert_equal(parsed.doc.obj_get_int(parsed.doc.root, "min_i64").value(), min_i64)
     assert_equal(
-        parsed.doc.obj_get_string(parsed.doc.root, "text").value().byte_length(),
+        parsed.doc.as_int(parsed.doc.arr_get(tok_arr, 4999)).value(),
+        Int64(4999),
+    )
+    assert_equal(
+        parsed.doc.obj_get_int(parsed.doc.root, "min_i64").value(), min_i64
+    )
+    assert_equal(
+        parsed.doc.obj_get_string(parsed.doc.root, "text")
+        .value()
+        .byte_length(),
         big_str.byte_length(),
     )
 
@@ -331,8 +345,10 @@ def test_simd_framing_splits_bursts_errors_and_eof() raises:
     # Extra Content-Type header + case-insensitive Content-Length + LF-only separator.
     var body = String('{"ok":true}')
     var hdr_msg = String(
-        "Content-Type: application/vscode-jsonrpc; charset=utf-8\n"
-        "content-length: \t",
+        (
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\n"
+            "content-length: \t"
+        ),
         body.byte_length(),
         " \n\n",
         body,
@@ -346,8 +362,12 @@ def test_simd_framing_splits_bursts_errors_and_eof() raises:
     # Malformed header checks.
     assert_true(parse_header_block(String("NoColonLine").as_bytes())[0] < 0)
     assert_true(parse_header_block(String("Content-Type: x").as_bytes())[0] < 0)
-    assert_true(parse_header_block(String("Content-Length: abc").as_bytes())[0] < 0)
-    assert_true(parse_header_block(String("Content-Length: -5").as_bytes())[0] < 0)
+    assert_true(
+        parse_header_block(String("Content-Length: abc").as_bytes())[0] < 0
+    )
+    assert_true(
+        parse_header_block(String("Content-Length: -5").as_bytes())[0] < 0
+    )
     assert_true(
         parse_header_block(
             String("Content-Length: 5\r\nContent-Length: 6").as_bytes()
@@ -383,8 +403,12 @@ def _sim_framing_and_channel_entry(mut io: FiberIo[SimProactor]) raises -> Int:
 
     var ch = LspMessageChannel(capacity=2)
     var ch_ptr = Pointer(to=ch).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var r_ptr = Pointer(to=reader).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var w_ptr = Pointer(to=writer).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var r_ptr = Pointer(to=reader).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var w_ptr = Pointer(to=writer).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _producer(
         mut fio: FiberIo[SimProactor],
@@ -409,15 +433,15 @@ def _sim_framing_and_channel_entry(mut io: FiberIo[SimProactor]) raises -> Int:
     grp.spawn(io, (w_ptr, ch_ptr), _consumer)
     grp^.wait_all(io)
 
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        ch_ptr
-    )
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        r_ptr
-    )
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        w_ptr
-    )
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](ch_ptr)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](r_ptr)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](w_ptr)
 
     var out_s = writer^.into_inner()
     var got_bytes = out_s.output_span()
@@ -462,8 +486,12 @@ def _real_pipe_iouring_entry(mut io: FiberIo[DefaultProactor]) raises -> Int:
     big_body.extend(StaticString('"}').as_bytes())
     var big = bytes_to_lossy_utf8(ImmSpan(big_body))
 
-    var w_ptr = Pointer(to=writer).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
-    var r_ptr = Pointer(to=reader).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var w_ptr = Pointer(to=writer).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var r_ptr = Pointer(to=reader).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var s_ptr = (
         Pointer(to=small)
         .unsafe_mut_cast[False]()
@@ -476,7 +504,9 @@ def _real_pipe_iouring_entry(mut io: FiberIo[DefaultProactor]) raises -> Int:
     )
 
     var got_count = 0
-    var gc_ptr = Pointer(to=got_count).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var gc_ptr = Pointer(to=got_count).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     def _pipe_writer(
         mut fio: FiberIo[DefaultProactor],
@@ -517,21 +547,21 @@ def _real_pipe_iouring_entry(mut io: FiberIo[DefaultProactor]) raises -> Int:
     grp.spawn(io, (r_ptr, s_ptr, b_ptr, gc_ptr), _pipe_reader)
     grp^.wait_all(io)
 
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        w_ptr
-    )
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        r_ptr
-    )
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        s_ptr
-    )
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        b_ptr
-    )
-    inlined_assembly["", NoneType, constraints="r,~{memory}", has_side_effect=True](
-        gc_ptr
-    )
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](w_ptr)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](r_ptr)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](s_ptr)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](b_ptr)
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](gc_ptr)
     _ = reader^
     _ = writer^
     _ = small
@@ -560,7 +590,9 @@ def test_utf16_incremental_edits() raises:
     # Full-doc replacement overrides prior text.
     var full = List[TextDocumentContentChange]()
     full.append(TextDocumentContentChange(None, String("fn main(): pass\n")))
-    assert_equal(apply_content_changes(updated, full), String("fn main(): pass\n"))
+    assert_equal(
+        apply_content_changes(updated, full), String("fn main(): pass\n")
+    )
 
 
 def test_rfc3986_uris() raises:
@@ -610,13 +642,17 @@ def test_lsp317_protocol_codecs() raises:
     )
     var init_doc = JsonDoc.parse(init_json)
     assert_true(init_doc.ok, init_doc.error_message)
-    var caps = init_doc.doc.obj_get_object(init_doc.doc.root, "capabilities").value()
+    var caps = init_doc.doc.obj_get_object(
+        init_doc.doc.root, "capabilities"
+    ).value()
     assert_equal(
         init_doc.doc.obj_get_string(caps, "positionEncoding").value(),
         String("utf-16"),
     )
     assert_true(Bool(init_doc.doc.obj_get_object(caps, "diagnosticProvider")))
-    var stp = init_doc.doc.obj_get_object(caps, "semanticTokensProvider").value()
+    var stp = init_doc.doc.obj_get_object(
+        caps, "semanticTokensProvider"
+    ).value()
     assert_true(init_doc.doc.obj_get_bool(stp, "range").value())
     var full_cap = init_doc.doc.obj_get_object(stp, "full").value()
     assert_true(init_doc.doc.obj_get_bool(full_cap, "delta").value())
@@ -644,7 +680,9 @@ def test_lsp317_protocol_codecs() raises:
     # Pull diagnostics: full + unchanged + workspace/diagnostic + server cancel.
     var notes = List[LspDiagnosticNote]()
     notes.append(
-        LspDiagnosticNote(String("/tmp/a.mojo"), _rng(0, 0, 0, 3), String("here"))
+        LspDiagnosticNote(
+            String("/tmp/a.mojo"), _rng(0, 0, 0, 3), String("here")
+        )
     )
     var diags = List[LspDiagnostic]()
     diags.append(
@@ -682,7 +720,11 @@ def test_lsp317_protocol_codecs() raises:
     var ws_reports = List[WorkspaceDocumentDiagnosticReport]()
     ws_reports.append(
         WorkspaceDocumentDiagnosticReport(
-            String("file:///a.mojo"), Optional(Int64(1)), String("42"), False, diags.copy()
+            String("file:///a.mojo"),
+            Optional(Int64(1)),
+            String("42"),
+            False,
+            diags.copy(),
         )
     )
     ws_reports.append(
@@ -714,14 +756,20 @@ def test_lsp317_protocol_codecs() raises:
     assert_equal(em_doc.doc.obj_get_int(em_obj, "code").value(), Int64(-32801))
 
     assert_true(
-        JsonDoc.parse(encode_diagnostic_server_cancellation(JsonRpcId.from_int(9))).ok
-    )
-    assert_true(
-        JsonDoc.parse(encode_diagnostic_refresh_request(JsonRpcId.from_int(10))).ok
+        JsonDoc.parse(
+            encode_diagnostic_server_cancellation(JsonRpcId.from_int(9))
+        ).ok
     )
     assert_true(
         JsonDoc.parse(
-            encode_publish_diagnostics(String("file:///a.mojo"), diags, Optional(Int64(2)))
+            encode_diagnostic_refresh_request(JsonRpcId.from_int(10))
+        ).ok
+    )
+    assert_true(
+        JsonDoc.parse(
+            encode_publish_diagnostics(
+                String("file:///a.mojo"), diags, Optional(Int64(2))
+            )
         ).ok
     )
 
@@ -750,7 +798,9 @@ def test_lsp317_protocol_codecs() raises:
     var djson = encode_semantic_tokens_delta(delta)
     var dp = JsonDoc.parse(djson)
     assert_true(dp.ok, dp.error_message)
-    assert_equal(dp.doc.obj_get_string(dp.doc.root, "resultId").value(), String("v2"))
+    assert_equal(
+        dp.doc.obj_get_string(dp.doc.root, "resultId").value(), String("v2")
+    )
     var edits_arr = dp.doc.obj_get_array(dp.doc.root, "edits").value()
     assert_equal(dp.doc.arr_len(edits_arr), 1)
     assert_equal(delta.edits[0].start, UInt32(7))
@@ -758,7 +808,9 @@ def test_lsp317_protocol_codecs() raises:
     assert_equal(len(delta.edits[0].data), 8)
     assert_true(
         JsonDoc.parse(
-            encode_semantic_tokens(SemanticTokens(Optional(String("v1")), prev_tok.copy()))
+            encode_semantic_tokens(
+                SemanticTokens(Optional(String("v1")), prev_tok.copy())
+            )
         ).ok
     )
 
@@ -780,7 +832,10 @@ def test_lsp317_protocol_codecs() raises:
     var sym_doc = JsonDoc.parse(sym_json)
     assert_true(sym_doc.ok)
     var s0 = sym_doc.doc.arr_get(sym_doc.doc.root, 0)
-    assert_equal(sym_doc.doc.arr_len(sym_doc.doc.obj_get_array(s0, "children").value()), 1)
+    assert_equal(
+        sym_doc.doc.arr_len(sym_doc.doc.obj_get_array(s0, "children").value()),
+        1,
+    )
 
     var wsyms = List[LspWorkspaceSymbol]()
     wsyms.append(
@@ -823,7 +878,9 @@ def test_lsp317_protocol_codecs() raises:
     assert_true(JsonDoc.parse(encode_document_highlights(hls)).ok)
 
     var folds = List[LspFoldingRange]()
-    folds.append(LspFoldingRange(UInt32(0), UInt32(3), None, None, String("imports")))
+    folds.append(
+        LspFoldingRange(UInt32(0), UInt32(3), None, None, String("imports"))
+    )
     assert_true(JsonDoc.parse(encode_folding_ranges(folds)).ok)
 
     var sel_chains = List[List[LspRange]]()
@@ -836,14 +893,22 @@ def test_lsp317_protocol_codecs() raises:
     assert_true(JsonDoc.parse(sel_json).ok)
 
     var wedit = LspWorkspaceEdit()
-    wedit.add_edit(String("file:///a.mojo"), LspTextEdit(_rng(0, 0, 0, 3), String("baz")))
+    wedit.add_edit(
+        String("file:///a.mojo"), LspTextEdit(_rng(0, 0, 0, 3), String("baz"))
+    )
     assert_true(JsonDoc.parse(encode_workspace_edit(wedit)).ok)
     assert_true(
-        JsonDoc.parse(encode_prepare_rename(LspPrepareRenameResult(_rng(0, 0, 0, 3), String("foo")))).ok
+        JsonDoc.parse(
+            encode_prepare_rename(
+                LspPrepareRenameResult(_rng(0, 0, 0, 3), String("foo"))
+            )
+        ).ok
     )
     var actions = List[LspCodeAction]()
     actions.append(
-        LspCodeAction(String("Rename"), String("quickfix"), True, Optional(wedit^))
+        LspCodeAction(
+            String("Rename"), String("quickfix"), True, Optional(wedit^)
+        )
     )
     assert_true(JsonDoc.parse(encode_code_actions(actions)).ok)
 
@@ -862,14 +927,20 @@ def test_lsp317_protocol_codecs() raises:
     assert_true(JsonDoc.parse(encode_completion_item(citem)).ok)
     assert_true(JsonDoc.parse(encode_completion_items(citems)).ok)
     assert_true(
-        JsonDoc.parse(encode_completion_list(LspCompletionList(False, citems^))).ok
+        JsonDoc.parse(
+            encode_completion_list(LspCompletionList(False, citems^))
+        ).ok
     )
 
     var sigs = List[LspSignatureInfo]()
     var params = List[LspParamInfo]()
     params.append(LspParamInfo(String("x: Int"), String("Int"), False))
-    sigs.append(LspSignatureInfo(String("fn f(x: Int)"), None, params^, DeclId.INVALID))
-    assert_true(JsonDoc.parse(encode_signature_help(LspSignatureHelp(sigs^, 0, 0))).ok)
+    sigs.append(
+        LspSignatureInfo(String("fn f(x: Int)"), None, params^, DeclId.INVALID)
+    )
+    assert_true(
+        JsonDoc.parse(encode_signature_help(LspSignatureHelp(sigs^, 0, 0))).ok
+    )
 
     var hov = LspHover(
         String("fn f()"),
@@ -899,7 +970,9 @@ def test_lsp317_protocol_codecs() raises:
 
     # Lifecycle / dynamic registration / progress / response helpers.
     assert_true(
-        JsonDoc.parse(encode_register_watched_files_request(JsonRpcId.from_int(11))).ok
+        JsonDoc.parse(
+            encode_register_watched_files_request(JsonRpcId.from_int(11))
+        ).ok
     )
     assert_true(
         JsonDoc.parse(
@@ -912,139 +985,538 @@ def test_lsp317_protocol_codecs() raises:
     )
     assert_true(
         JsonDoc.parse(
-            encode_work_done_progress_create(JsonRpcId.from_int(13), String("tok-1"))
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
-            encode_progress_begin(
-                String("tok-1"), String("Indexing"), True, String("start"), Optional(UInt32(0))
+            encode_work_done_progress_create(
+                JsonRpcId.from_int(13), String("tok-1")
             )
         ).ok
     )
     assert_true(
         JsonDoc.parse(
-            encode_progress_report(String("tok-1"), String("half"), Optional(True), Optional(UInt32(50)))
+            encode_progress_begin(
+                String("tok-1"),
+                String("Indexing"),
+                True,
+                String("start"),
+                Optional(UInt32(0)),
+            )
         ).ok
     )
-    assert_true(JsonDoc.parse(encode_progress_end(String("tok-1"), String("done"))).ok)
     assert_true(
         JsonDoc.parse(
-            encode_virtual_document(String("mojoc://stdlib/Int.mojo"), String("struct Int:"))
+            encode_progress_report(
+                String("tok-1"),
+                String("half"),
+                Optional(True),
+                Optional(UInt32(50)),
+            )
         ).ok
     )
     assert_true(
-        JsonDoc.parse(encode_response_result(JsonRpcId.from_int(14), String("null"))).ok
+        JsonDoc.parse(encode_progress_end(String("tok-1"), String("done"))).ok
+    )
+    assert_true(
+        JsonDoc.parse(
+            encode_virtual_document(
+                String("mojoc://stdlib/Int.mojo"), String("struct Int:")
+            )
+        ).ok
+    )
+    assert_true(
+        JsonDoc.parse(
+            encode_response_result(JsonRpcId.from_int(14), String("null"))
+        ).ok
     )
 
     # Decoder checks for all new LSP 3.17 methods.
     var m_open = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.mojo","languageId":"mojo","version":1,"text":"x"}}}')
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.mojo","languageId":"mojo","version":1,"text":"x"}}}'
+        )
     )
-    assert_equal(decode_did_open_params(m_open.doc, m_open.params_node).value().uri, String("file:///a.mojo"))
+    assert_equal(
+        decode_did_open_params(m_open.doc, m_open.params_node).value().uri,
+        String("file:///a.mojo"),
+    )
 
     var m_chg = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a.mojo","version":2},"contentChanges":[{"text":"y"}]}}')
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a.mojo","version":2},"contentChanges":[{"text":"y"}]}}'
+        )
     )
-    assert_equal(len(decode_did_change_params(m_chg.doc, m_chg.params_node).value().changes), 1)
+    assert_equal(
+        len(
+            decode_did_change_params(m_chg.doc, m_chg.params_node)
+            .value()
+            .changes
+        ),
+        1,
+    )
 
     var m_save = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"file:///a.mojo"},"text":"z"}}')
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"file:///a.mojo"},"text":"z"}}'
+        )
     )
-    assert_equal(decode_did_save_params(m_save.doc, m_save.params_node).value().text.value(), String("z"))
+    assert_equal(
+        decode_did_save_params(m_save.doc, m_save.params_node)
+        .value()
+        .text.value(),
+        String("z"),
+    )
 
     var m_close = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a.mojo"}}}')
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a.mojo"}}}'
+        )
     )
-    assert_equal(decode_did_close_uri(m_close.doc, m_close.params_node).value(), String("file:///a.mojo"))
+    assert_equal(
+        decode_did_close_uri(m_close.doc, m_close.params_node).value(),
+        String("file:///a.mojo"),
+    )
 
     var m_cfg = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"maxErrors":10}}}')
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"maxErrors":10}}}'
+        )
     )
-    assert_true(decode_did_change_configuration(m_cfg.doc, m_cfg.params_node) >= 0)
+    assert_true(
+        decode_did_change_configuration(m_cfg.doc, m_cfg.params_node) >= 0
+    )
 
     var m_watch = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file:///a.mojo","type":2}]}}')
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file:///a.mojo","type":2}]}}'
+        )
     )
     var wevs = decode_watched_file_events(m_watch.doc, m_watch.params_node)
     assert_equal(len(wevs), 1)
     assert_equal(wevs[0].change_type, LSP_WATCH_CHANGED)
 
     var m_cancel = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":42}}')
-    )
-    assert_equal(decode_cancel_id(m_cancel.doc, m_cancel.params_node).int_val, Int64(42))
-
-    var m_dd = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":1,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":"file:///a.mojo"},"identifier":"mo-lsp","previousResultId":"42"}}')
+        String(
+            '{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":42}}'
+        )
     )
     assert_equal(
-        decode_document_diagnostic_params(m_dd.doc, m_dd.params_node).value().previous_result_id.value(),
+        decode_cancel_id(m_cancel.doc, m_cancel.params_node).int_val, Int64(42)
+    )
+
+    var m_dd = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":"file:///a.mojo"},"identifier":"mo-lsp","previousResultId":"42"}}'
+        )
+    )
+    assert_equal(
+        decode_document_diagnostic_params(m_dd.doc, m_dd.params_node)
+        .value()
+        .previous_result_id.value(),
         String("42"),
     )
 
     var m_wd = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":2,"method":"workspace/diagnostic","params":{"previousResultIds":[{"uri":"file:///a.mojo","value":"42"}],"workDoneToken":"w1"}}')
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"workspace/diagnostic","params":{"previousResultIds":[{"uri":"file:///a.mojo","value":"42"}],"workDoneToken":"w1"}}'
+        )
     )
     var wdp = decode_workspace_diagnostic_params(m_wd.doc, m_wd.params_node)
     assert_equal(len(wdp.previous_result_ids), 1)
     assert_equal(wdp.work_done_token.value(), String("w1"))
 
     var m_std = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":3,"method":"textDocument/semanticTokens/full/delta","params":{"textDocument":{"uri":"file:///a.mojo"},"previousResultId":"v1"}}')
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/semanticTokens/full/delta","params":{"textDocument":{"uri":"file:///a.mojo"},"previousResultId":"v1"}}'
+        )
     )
     assert_equal(
-        decode_semantic_tokens_delta_params(m_std.doc, m_std.params_node).value().previous_result_id,
+        decode_semantic_tokens_delta_params(m_std.doc, m_std.params_node)
+        .value()
+        .previous_result_id,
         String("v1"),
     )
 
     var m_str = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":4,"method":"textDocument/semanticTokens/range","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}}}')
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/semanticTokens/range","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}}}'
+        )
     )
-    assert_true(Bool(decode_semantic_tokens_range_params(m_str.doc, m_str.params_node)))
+    assert_true(
+        Bool(decode_semantic_tokens_range_params(m_str.doc, m_str.params_node))
+    )
 
     var m_ih = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":5,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}}}')
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}}}'
+        )
     )
     assert_true(Bool(decode_inlay_hint_params(m_ih.doc, m_ih.params_node)))
 
     var m_ren = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":6,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":0,"character":1},"newName":"bar"}}')
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":0,"character":1},"newName":"bar"}}'
+        )
     )
-    assert_equal(decode_rename_params(m_ren.doc, m_ren.params_node).value().new_name, String("bar"))
+    assert_equal(
+        decode_rename_params(m_ren.doc, m_ren.params_node).value().new_name,
+        String("bar"),
+    )
 
     var m_ws = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":7,"method":"workspace/symbol","params":{"query":"Foo"}}')
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"workspace/symbol","params":{"query":"Foo"}}'
+        )
     )
-    assert_equal(decode_workspace_symbol_query(m_ws.doc, m_ws.params_node), String("Foo"))
+    assert_equal(
+        decode_workspace_symbol_query(m_ws.doc, m_ws.params_node), String("Foo")
+    )
 
     var m_ca = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":8,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"context":{"only":["quickfix"],"triggerKind":1}}}')
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"context":{"only":["quickfix"],"triggerKind":1}}}'
+        )
     )
-    assert_equal(len(decode_code_action_params(m_ca.doc, m_ca.params_node).value().only_kinds), 1)
+    assert_equal(
+        len(
+            decode_code_action_params(m_ca.doc, m_ca.params_node)
+            .value()
+            .only_kinds
+        ),
+        1,
+    )
 
     var m_sr = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":9,"method":"textDocument/selectionRange","params":{"textDocument":{"uri":"file:///a.mojo"},"positions":[{"line":0,"character":1}]}}')
+        String(
+            '{"jsonrpc":"2.0","id":9,"method":"textDocument/selectionRange","params":{"textDocument":{"uri":"file:///a.mojo"},"positions":[{"line":0,"character":1}]}}'
+        )
     )
-    assert_equal(len(decode_selection_range_params(m_sr.doc, m_sr.params_node).value()[1]), 1)
+    assert_equal(
+        len(
+            decode_selection_range_params(m_sr.doc, m_sr.params_node).value()[1]
+        ),
+        1,
+    )
 
     var m_ref = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":10,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":0,"character":1},"context":{"includeDeclaration":false}}}')
+        String(
+            '{"jsonrpc":"2.0","id":10,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":0,"character":1},"context":{"includeDeclaration":false}}}'
+        )
     )
-    assert_false(decode_reference_params(m_ref.doc, m_ref.params_node).value().include_declaration)
+    assert_false(
+        decode_reference_params(m_ref.doc, m_ref.params_node)
+        .value()
+        .include_declaration
+    )
 
     var m_cmp = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":11,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":0,"character":1},"context":{"triggerKind":2,"triggerCharacter":"."}}}')
+        String(
+            '{"jsonrpc":"2.0","id":11,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":0,"character":1},"context":{"triggerKind":2,"triggerCharacter":"."}}}'
+        )
     )
-    assert_equal(decode_completion_params(m_cmp.doc, m_cmp.params_node).value().trigger_character, String("."))
+    assert_equal(
+        decode_completion_params(m_cmp.doc, m_cmp.params_node)
+        .value()
+        .trigger_character,
+        String("."),
+    )
 
     var m_res = decode_jsonrpc_message(
-        String('{"jsonrpc":"2.0","id":12,"method":"completionItem/resolve","params":{"label":"Int","kind":22,"data":{"id":42}}}')
+        String(
+            '{"jsonrpc":"2.0","id":12,"method":"completionItem/resolve","params":{"label":"Int","kind":22,"data":{"id":42}}}'
+        )
     )
     var ritem_opt = decode_completion_item_resolve(m_res.doc, m_res.params_node)
     var ritem = ritem_opt.take()
     assert_equal(ritem.label, String("Int"))
     assert_equal(ritem.data_json, String('{"id":42}'))
+
+
+def test_initialize_default_byte_order_unchanged() raises:
+    var init_json = encode_initialize_result()
+    var expected = String(
+        '{"capabilities":{'
+        '"codeActionProvider":true,'
+        '"completionProvider":{"resolveProvider":true,"triggerCharacters":[".","("]},'
+        '"definitionProvider":true,'
+        '"diagnosticProvider":{"identifier":"mo-lsp","interFileDependencies":true,"workspaceDiagnostics":true},'
+        '"documentHighlightProvider":true,'
+        '"documentSymbolProvider":true,'
+        '"foldingRangeProvider":true,'
+        '"hoverProvider":true,'
+        '"implementationProvider":true,'
+        '"inlayHintProvider":true,'
+        '"notebookDocumentSync":{"notebookSelector":[{"cells":[{"language":"mojo"}],"notebook":{"notebookType":"jupyter-notebook","scheme":"file"}}]},'
+        '"positionEncoding":"utf-16",'
+        '"referencesProvider":true,'
+        '"renameProvider":{"prepareProvider":true},'
+        '"selectionRangeProvider":true,'
+        '"semanticTokensProvider":{"full":{"delta":true},"legend":{"tokenModifiers":["declaration","definition","readonly","static","deprecated","abstract","async","modification","documentation","defaultLibrary"],"tokenTypes":["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable","property","enumMember","event","function","method","macro","keyword","modifier","comment","string","number","regexp","operator","decorator"]},"range":true},'
+        '"signatureHelpProvider":{"triggerCharacters":["(",","]},'
+        '"textDocumentSync":{"change":2,"openClose":true,"save":true}'
+        '},"serverInfo":{"name":"mojo-lsp-server","version":"0.4.0"}}'
+    )
+    assert_equal(init_json, expected)
+    # Exact key order between notebookDocumentSync and textDocumentSync (initialize-params.test)
+    var nb_pos = init_json.find('"notebookDocumentSync":').value()
+    var td_pos = init_json.find(
+        '"textDocumentSync":{"change":2,"openClose":true,"save":true}'
+    ).value()
+    assert_true(nb_pos < td_pos)
+    assert_false('"typeDefinitionProvider"' in init_json)
+    assert_false('"workspaceSymbolProvider"' in init_json)
+
+
+def test_notebook_codecs_and_translation() raises:
+    # URI passthrough for notebook & virtual schemes
+    var cell_uri = String(
+        "vscode-notebook-cell:/tmp/demo.ipynb#W0sZmlsZQ%3D%3D"
+    )
+    assert_equal(fs_path_to_uri(cell_uri), cell_uri)
+    assert_equal(
+        fs_path_to_uri(String("test:///a.mojo")), String("test:///a.mojo")
+    )
+    assert_equal(fs_path_to_uri(String("untitled:nb1")), String("untitled:nb1"))
+    assert_equal(
+        fs_path_to_uri(String("mo-notebook://abc/demo.mojo")),
+        String("mo-notebook://abc/demo.mojo"),
+    )
+
+    # Total decoders return None on empty {}
+    var empty_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{}}'
+        )
+    )
+    assert_false(
+        Bool(decode_notebook_did_open(empty_msg.doc, empty_msg.params_node))
+    )
+    assert_false(
+        Bool(decode_notebook_did_change(empty_msg.doc, empty_msg.params_node))
+    )
+    assert_false(
+        Bool(decode_notebook_did_save(empty_msg.doc, empty_msg.params_node))
+    )
+    assert_false(
+        Bool(decode_notebook_did_close(empty_msg.doc, empty_msg.params_node))
+    )
+
+    # Full didOpen + markdown cell + 2 Mojo cells + bijective translation
+    var open_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":1,"document":"vscode-notebook-cell:/tmp/demo.ipynb#md"},{"kind":2,"document":"vscode-notebook-cell:/tmp/demo.ipynb#c0"},{"kind":2,"document":"vscode-notebook-cell:/tmp/demo.ipynb#c1"}]},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#md","languageId":"markdown","version":1,"text":"#'
+            ' title"},{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c0","languageId":"mojo","version":1,"text":"def'
+            " foo() -> Int:\\n    return"
+            ' 1"},{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1","languageId":"mojo","version":2,"text":"var'
+            ' x = foo()"}]}}'
+        )
+    )
+    var open_p = decode_notebook_did_open(open_msg.doc, open_msg.params_node)
+    assert_true(Bool(open_p))
+    var nb = OpenNotebook(open_p.value())
+    assert_true(nb.virtual_uri.startswith("mo-notebook://"))
+    assert_true("/.mo_nb_" in nb.virtual_fs_path)
+    var vp_c0 = nb.cell_to_virtual_pos(
+        String("vscode-notebook-cell:/tmp/demo.ipynb#c0"),
+        LspPosition(UInt32(1), UInt32(4)),
+    )
+    assert_true(Bool(vp_c0))
+    assert_equal(vp_c0.value().line, UInt32(1))
+    assert_equal(vp_c0.value().col, UInt32(4))
+    var vp_c1 = nb.cell_to_virtual_pos(
+        String("vscode-notebook-cell:/tmp/demo.ipynb#c1"),
+        LspPosition(UInt32(0), UInt32(8)),
+    )
+    assert_true(Bool(vp_c1))
+    assert_equal(vp_c1.value().line, UInt32(2))
+    assert_equal(vp_c1.value().col, UInt32(8))
+    assert_false(
+        Bool(
+            nb.cell_to_virtual_pos(
+                String("vscode-notebook-cell:/tmp/demo.ipynb#md"),
+                LspPosition(UInt32(0), UInt32(0)),
+            )
+        )
+    )
+    var back_c1 = nb.virtual_pos_to_cell(vp_c1.value())
+    assert_true(Bool(back_c1))
+    assert_equal(
+        back_c1.value()[0], String("vscode-notebook-cell:/tmp/demo.ipynb#c1")
+    )
+    assert_equal(back_c1.value()[1].line, UInt32(0))
+    assert_equal(back_c1.value()[1].col, UInt32(8))
+
+    var d_c1 = LspDiagnostic(
+        nb.virtual_fs_path,
+        LspRange(
+            LspPosition(UInt32(2), UInt32(8)),
+            LspPosition(UInt32(2), UInt32(11)),
+        ),
+        Severity.ERROR,
+        String("E_TEST"),
+        String("boom"),
+    )
+    var dlist = List[LspDiagnostic]()
+    dlist.append(d_c1^)
+    var parts = partition_diagnostics_by_cell(nb.cell_diag_slices(), dlist)
+    assert_equal(len(parts), 2)
+    assert_equal(len(parts[0][2]), 0)
+    assert_equal(len(parts[1][2]), 1)
+    assert_equal(parts[1][2][0].range.start.line, UInt32(0))
+    assert_equal(parts[1][2][0].range.start.col, UInt32(8))
+
+    # didChange (textContent + structure delete cell 0)
+    var ch_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb","version":2},"change":{"cells":{"structure":{"array":{"start":1,"deleteCount":1,"cells":[]},"didClose":[{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c0"}]},"textContent":[{"document":{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1","version":3},"changes":[{"text":"var'
+            ' x = 42"}]}]}}}}'
+        )
+    )
+    var ch_p = decode_notebook_did_change(ch_msg.doc, ch_msg.params_node)
+    assert_true(Bool(ch_p))
+    var removed = nb.apply_change(ch_p.value())
+    assert_equal(len(removed), 1)
+    assert_equal(removed[0], String("vscode-notebook-cell:/tmp/demo.ipynb#c0"))
+    var vp_c1_after = nb.cell_to_virtual_pos(
+        String("vscode-notebook-cell:/tmp/demo.ipynb#c1"),
+        LspPosition(UInt32(0), UInt32(0)),
+    )
+    assert_equal(vp_c1_after.value().line, UInt32(0))
+
+    var save_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didSave","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb"}}}'
+        )
+    )
+    assert_equal(
+        decode_notebook_did_save(save_msg.doc, save_msg.params_node)
+        .value()
+        .notebook_uri,
+        String("file:///tmp/demo.ipynb"),
+    )
+    var close_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb"},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1"}]}}'
+        )
+    )
+    var cl_p = decode_notebook_did_close(close_msg.doc, close_msg.params_node)
+    assert_true(Bool(cl_p))
+    assert_equal(len(cl_p.value().cell_uris), 1)
+
+    # Mixed Python + Mojo notebookDocument/didOpen preserves languageId and excludes Python cell
+    var mix_open_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"file:///tmp/mix.ipynb","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#py"},{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#c0"},{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#c1"}]},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/mix.ipynb#py","languageId":"python","version":5,"text":"import'
+            ' os\\nprint(1)"},{"uri":"vscode-notebook-cell:/tmp/mix.ipynb#c0","languageId":"mojo","version":3,"text":"var'
+            ' s = \\"\\"\\"abc"},{"uri":"vscode-notebook-cell:/tmp/mix.ipynb#c1","languageId":"mojo","version":4,"text":"var'
+            ' y = 1"}]}}'
+        )
+    )
+    var mix_p = decode_notebook_did_open(
+        mix_open_msg.doc, mix_open_msg.params_node
+    )
+    assert_true(Bool(mix_p))
+    assert_equal(mix_p.value().cells[0].language_id, String("python"))
+    assert_equal(mix_p.value().cells[1].language_id, String("mojo"))
+    var mix_nb = OpenNotebook(mix_p.value())
+    assert_false(mix_nb.cells[0].is_mojo_code)
+    assert_equal(mix_nb.cells[0].language_id, String("python"))
+    assert_true(mix_nb.cells[1].is_mojo_code)
+    assert_true(mix_nb.cells[2].is_mojo_code)
+    assert_false("import os" in mix_nb.virtual_source)
+    assert_true("var y = 1" in mix_nb.virtual_source)
+
+    # Cross-cell span starting on cell #c0's last line with start.col > 0 must NOT invert (end >= start)
+    var xcell_rng = LspRange(
+        LspPosition(UInt32(0), UInt32(8)),
+        LspPosition(UInt32(1), UInt32(5)),
+    )
+    var vr_mapped = mix_nb.virtual_range_to_cell(xcell_rng)
+    assert_true(Bool(vr_mapped))
+    assert_equal(
+        vr_mapped.value()[0], String("vscode-notebook-cell:/tmp/mix.ipynb#c0")
+    )
+    var mr = vr_mapped.value()[1]
+    assert_true(
+        mr.end.line > mr.start.line
+        or (mr.end.line == mr.start.line and mr.end.col >= mr.start.col)
+    )
+    assert_equal(mr.end.col, UInt32(14))
+
+    var xd_list = List[LspDiagnostic]()
+    xd_list.append(
+        LspDiagnostic(
+            mix_nb.virtual_fs_path,
+            xcell_rng,
+            Severity.ERROR,
+            String("E_TEST"),
+            String("unterminated string literal"),
+        )
+    )
+    var xparts = partition_diagnostics_by_cell(
+        mix_nb.cell_diag_slices(), xd_list
+    )
+    assert_equal(len(xparts), 2)
+    assert_equal(len(xparts[0][2]), 1)
+    var pr = xparts[0][2][0].range
+    assert_true(
+        pr.end.line > pr.start.line
+        or (pr.end.line == pr.start.line and pr.end.col >= pr.start.col)
+    )
+    assert_equal(pr.start.col, UInt32(8))
+    assert_equal(pr.end.col, UInt32(14))
+
+    # Cell reorder via cells.structure.array (no didOpen/didClose) preserves text, version, languageId & removed == []
+    var reorder_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/mix.ipynb","version":2},'
+            '"change":{"cells":{"structure":{"array":{"start":0,"deleteCount":3,"cells":['
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#c1"},'
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#py"},'
+            '{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#c0"}'
+            "]}}}}}}"
+        )
+    )
+    var reorder_p = decode_notebook_did_change(
+        reorder_msg.doc, reorder_msg.params_node
+    )
+    assert_true(Bool(reorder_p))
+    var reorder_removed = mix_nb.apply_change(reorder_p.value())
+    assert_equal(len(reorder_removed), 0)
+    assert_equal(
+        mix_nb.cells[0].uri, String("vscode-notebook-cell:/tmp/mix.ipynb#c1")
+    )
+    assert_equal(mix_nb.cells[0].text, String("var y = 1"))
+    assert_equal(mix_nb.cells[0].version, Int64(4))
+    assert_true(mix_nb.cells[0].is_mojo_code)
+    assert_equal(
+        mix_nb.cells[1].uri, String("vscode-notebook-cell:/tmp/mix.ipynb#py")
+    )
+    assert_equal(mix_nb.cells[1].language_id, String("python"))
+    assert_equal(mix_nb.cells[1].text, String("import os\nprint(1)"))
+    assert_equal(mix_nb.cells[1].version, Int64(5))
+    assert_false(mix_nb.cells[1].is_mojo_code)
+    assert_equal(
+        mix_nb.cells[2].uri, String("vscode-notebook-cell:/tmp/mix.ipynb#c0")
+    )
+    assert_equal(mix_nb.cells[2].text, String('var s = """abc'))
+    assert_equal(mix_nb.cells[2].version, Int64(3))
+
+    # Explicit didOpen in cells.structure overrides retained cell text even when empty ""
+    var ov_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{'
+            '"notebookDocument":{"uri":"file:///tmp/mix.ipynb","version":3},'
+            '"change":{"cells":{"structure":{'
+            '"array":{"start":0,"deleteCount":1,"cells":[{"kind":2,"document":"vscode-notebook-cell:/tmp/mix.ipynb#c1"}]},'
+            '"didOpen":[{"uri":"vscode-notebook-cell:/tmp/mix.ipynb#c1","languageId":"mojo","version":9,"text":""}]'
+            "}}}}}"
+        )
+    )
+    var ov_p = decode_notebook_did_change(ov_msg.doc, ov_msg.params_node)
+    assert_true(Bool(ov_p))
+    var ov_removed = mix_nb.apply_change(ov_p.value())
+    assert_equal(len(ov_removed), 0)
+    assert_equal(mix_nb.cells[0].text, String(""))
+    assert_equal(mix_nb.cells[0].version, Int64(9))
 
 
 def main() raises:
@@ -1055,11 +1527,26 @@ def main() raises:
     var runner = TestRunner("lsp_proto", filt)
     runner.run("json_round_trip_and_unicode", test_json_round_trip_and_unicode)
     runner.run("json_malformed_inputs", test_json_malformed_inputs)
-    runner.run("json_large_payload_and_writer", test_json_large_payload_and_writer)
-    runner.run("simd_framing_splits_bursts_errors_and_eof", test_simd_framing_splits_bursts_errors_and_eof)
-    runner.run("sim_proactor_framing_and_channel", test_sim_proactor_framing_and_channel)
+    runner.run(
+        "json_large_payload_and_writer", test_json_large_payload_and_writer
+    )
+    runner.run(
+        "simd_framing_splits_bursts_errors_and_eof",
+        test_simd_framing_splits_bursts_errors_and_eof,
+    )
+    runner.run(
+        "sim_proactor_framing_and_channel",
+        test_sim_proactor_framing_and_channel,
+    )
     runner.run("linux_iouring_async_pipe", test_linux_iouring_async_pipe)
     runner.run("utf16_incremental_edits", test_utf16_incremental_edits)
     runner.run("rfc3986_uris", test_rfc3986_uris)
     runner.run("lsp317_protocol_codecs", test_lsp317_protocol_codecs)
+    runner.run(
+        "initialize_default_byte_order_unchanged",
+        test_initialize_default_byte_order_unchanged,
+    )
+    runner.run(
+        "notebook_codecs_and_translation", test_notebook_codecs_and_translation
+    )
     runner.finish()

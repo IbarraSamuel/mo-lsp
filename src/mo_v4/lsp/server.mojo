@@ -14,7 +14,7 @@ Guarantees:
 """
 
 from std.atomic import Atomic, Ordering
-from std.collections import Array, Dict, ImmSpan, List, Optional
+from std.collections import Array, Dict, ImmSpan, List, Optional, Set
 from std.ffi import c_int, external_call
 from std.memory import (
     Allocation,
@@ -26,7 +26,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from std.os.path import dirname, isdir, isfile, join, realpath
+from std.os.path import basename, dirname, isdir, isfile, join, realpath
 from std.sys import CompilationTarget, argv, inlined_assembly, stderr
 
 from mo_v4.base import (
@@ -35,6 +35,7 @@ from mo_v4.base import (
     FNV1A_64_OFFSET_BASIS,
     FileId,
     FileLineIndex,
+    FrozenArc,
     LspPosition,
     LspRange,
     Severity,
@@ -53,6 +54,11 @@ from mo_v4.lsp.completion import (
     resolve_completion_item_base_only,
 )
 from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter, bytes_to_lossy_utf8
+from mo_v4.lsp.notebook import (
+    NotebookCellDiagSlice,
+    OpenNotebook,
+    partition_diagnostics_by_cell,
+)
 from mo_v4.lsp.protocol import (
     DecodedRpcMessage,
     ERR_INTERNAL_ERROR,
@@ -68,9 +74,11 @@ from mo_v4.lsp.protocol import (
     LspDiagnostic,
     LspDiagnosticsResult,
     LspFnSigSummary,
+    LspLocation,
     LspMemberSummary,
     LspSemanticSnapshot,
     LspSymbolSummary,
+    LspWorkspaceEdit,
     LspWorkspaceSymbol,
     RpcMessageKind,
     TextDocumentContentChange,
@@ -89,6 +97,10 @@ from mo_v4.lsp.protocol import (
     decode_initialize_roots,
     decode_inlay_hint_params,
     decode_jsonrpc_message,
+    decode_notebook_did_change,
+    decode_notebook_did_close,
+    decode_notebook_did_open,
+    decode_notebook_did_save,
     decode_range,
     decode_reference_params,
     decode_rename_params,
@@ -100,6 +112,15 @@ from mo_v4.lsp.protocol import (
     decode_watched_file_events,
     decode_workspace_diagnostic_params,
     decode_workspace_symbol_query,
+    DocumentSymbolTree,
+    LspDocumentHighlight,
+    LspDocumentSymbolNode,
+    LspFoldingRange,
+    LspHover,
+    LspInlayHint,
+    LspPrepareRenameResult,
+    LspTextEdit,
+    SemanticTokens,
     encode_code_actions,
     encode_completion_item,
     encode_completion_list,
@@ -151,7 +172,9 @@ from mo_v4.lsp.semantic_features import (
     prepare_rename_with_ctx,
 )
 from mo_v4.lsp.syntax_features import (
+    MlSpansIndex,
     SemanticTokensCache,
+    build_ml_spans_index,
     build_diagnostics_result,
     build_workspace_diag_entry,
     collect_file_workspace_symbols,
@@ -180,7 +203,9 @@ from mo_v4.mojoc_base.mmap import (
     O_RDONLY,
     O_TRUNC,
     O_WRONLY,
+    SEEK_END,
     posix_close,
+    posix_lseek,
     posix_open,
     posix_read,
     posix_write,
@@ -197,6 +222,7 @@ from mo_v4.syntax import (
     GreenTree,
     ItemTree,
     PARSE_FULL,
+    PARSE_LAZY_DECL,
     SyntaxDiagnostic,
     SyntaxKind,
     compute_header_hash,
@@ -221,7 +247,9 @@ comptime MO_LSP_V4_VERSION: StaticString = "0.4.0"
 # ---------------------------------------------------------------------------
 
 
-def _log_stderr(level: StaticString, method: String, req_id: String, detail: String):
+def _log_stderr(
+    level: StaticString, method: String, req_id: String, detail: String
+):
     print(
         "[mo-lsp] level=",
         level,
@@ -238,7 +266,8 @@ def _log_stderr(level: StaticString, method: String, req_id: String, detail: Str
 
 
 struct _TranscriptRecorder(Deinitable, not Movable):
-    """Records inbound LSP framed messages verbatim for deterministic `--replay`."""
+    """Records inbound LSP framed messages verbatim for deterministic `--replay`.
+    """
 
     var fd: c_int
     var path: String
@@ -252,9 +281,13 @@ struct _TranscriptRecorder(Deinitable, not Movable):
         self.path = path
         if path.byte_length() == 0:
             return
-        var fd = posix_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, c_int(0o644))
+        var fd = posix_open(
+            path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, c_int(0o644)
+        )
         if fd < 0:
-            raise Error(String("failed to open transcript file for write: ", path))
+            raise Error(
+                String("failed to open transcript file for write: ", path)
+            )
         self.fd = fd
 
     def close(mut self):
@@ -302,7 +335,9 @@ def _read_file_bytes(path: String) raises -> List[UInt8]:
         var addr = Int(chunk.unsafe_ptr())
         var n = posix_read(
             fd,
-            MutOpaquePointer[MutUnsafeUntrackedOrigin](unsafe_from_address=addr),
+            MutOpaquePointer[MutUnsafeUntrackedOrigin](
+                unsafe_from_address=addr
+            ),
             len(chunk),
         )
         if n < 0:
@@ -331,7 +366,9 @@ struct _PollFd(Copyable, Movable, TrivialRegisterPassable):
 
 comptime _POLLOUT: Int16 = Int16(4)
 comptime _EINTR: Int32 = Int32(4)
-comptime _EAGAIN: Int32 = Int32(35) if CompilationTarget.is_macos() else Int32(11)
+comptime _EAGAIN: Int32 = Int32(35) if CompilationTarget.is_macos() else Int32(
+    11
+)
 comptime _MAX_FILE_ENGINES: Int = 8
 comptime MAX_VIRTUAL_DOCS: Int = 256
 
@@ -485,7 +522,8 @@ struct _PtCond(Defaultable, Deinitable, not Movable):
 
 
 def _write_all_fd1(payload: String) -> Bool:
-    """Write one framed LSP payload to stdout (FD 1), handling `EAGAIN`/`EINTR`."""
+    """Write one framed LSP payload to stdout (FD 1), handling `EAGAIN`/`EINTR`.
+    """
     var frame = encode_lsp_frame_bytes(payload.as_bytes())
     var total = len(frame)
     var off = 0
@@ -540,7 +578,8 @@ def _write_all_fd1(payload: String) -> Bool:
 
 
 def _resolve_file_working_dir_lsp(vfs: VfsStore, file_path: String) -> String:
-    """Return canonical parent directory of `file_path`, matching `driver.mojo`."""
+    """Return canonical parent directory of `file_path`, matching `driver.mojo`.
+    """
     if file_path.byte_length() == 0 or file_path.startswith("<"):
         return String("")
     var fdir = dirname(file_path)
@@ -556,13 +595,16 @@ def _apply_content_changes_tracked(
     line_index: FileLineIndex,
     changes: List[TextDocumentContentChange],
 ) -> Tuple[String, Bool, Int, Int, String]:
-    """Apply LSP edits, preserving byte range when there is a single ranged edit."""
+    """Apply LSP edits, preserving byte range when there is a single ranged edit.
+    """
     if len(changes) == 1:
         ref ch = changes[0]
         if case .some(rng) = ch.range:
             var cur_bs = source.as_bytes()
             var cur_len = len(cur_bs)
-            var start_b = Int(line_index.byte_offset_from_utf16(source, rng.start))
+            var start_b = Int(
+                line_index.byte_offset_from_utf16(source, rng.start)
+            )
             var end_b = Int(line_index.byte_offset_from_utf16(source, rng.end))
             if start_b < 0:
                 start_b = 0
@@ -582,17 +624,15 @@ def _apply_content_changes_tracked(
                 out.extend(ins_bs)
             if end_b < cur_len:
                 out.extend(cur_bs[end_b:cur_len])
-            var start_on_boundary = (
-                start_b == cur_len or (cur_bs[start_b] & UInt8(0xC0)) != UInt8(0x80)
-            )
-            var end_on_boundary = (
-                end_b == cur_len or (cur_bs[end_b] & UInt8(0xC0)) != UInt8(0x80)
-            )
-            var updated = (
-                String(unsafe_from_utf8=out)
-                if (start_on_boundary and end_on_boundary)
-                else bytes_to_lossy_utf8(ImmSpan(out))
-            )
+            var start_on_boundary = start_b == cur_len or (
+                cur_bs[start_b] & UInt8(0xC0)
+            ) != UInt8(0x80)
+            var end_on_boundary = end_b == cur_len or (
+                cur_bs[end_b] & UInt8(0xC0)
+            ) != UInt8(0x80)
+            var updated = String(unsafe_from_utf8=out) if (
+                start_on_boundary and end_on_boundary
+            ) else bytes_to_lossy_utf8(ImmSpan(out))
             return (
                 updated^,
                 True,
@@ -612,6 +652,7 @@ def _apply_content_changes_tracked(
 struct _StubSlot(Copyable, Movable):
     var root_child_idx: Int
     var container_idx: Int
+    var direct_method_idx: Int
     var item_start_byte: UInt32
     var item_end_byte: UInt32
     var blk_start_byte: UInt32
@@ -697,7 +738,11 @@ def _header_name_is_dunder(arena: GreenArena, hdr: GreenHandle) -> Bool:
             continue
         if k.is_ident_like():
             var txt = arena.token_text(ch)
-            return txt.byte_length() >= 4 and txt.startswith("__") and txt.endswith("__")
+            return (
+                txt.byte_length() >= 4
+                and txt.startswith("__")
+                and txt.endswith("__")
+            )
         return False
     return False
 
@@ -714,6 +759,7 @@ def _inspect_fn_node(
     mut slots: List[_StubSlot],
     mut skel_hash: UInt64,
     hash_skel: Bool = True,
+    direct_method_idx: Int = -1,
 ):
     var hdr = GreenHandle.INVALID
     var blk = GreenHandle.INVALID
@@ -741,7 +787,9 @@ def _inspect_fn_node(
             body_indent = Int(arena.node_indent_cols(ch))
             blk_count += 1
         elif hash_skel:
-            skel_hash = fnv1a_64_extend(skel_hash, bs[Int(cur) : Int(cur + tlen)])
+            skel_hash = fnv1a_64_extend(
+                skel_hash, bs[Int(cur) : Int(cur + tlen)]
+            )
         cur += tlen
 
     var hdr_ok = (
@@ -752,21 +800,21 @@ def _inspect_fn_node(
         and (arena.child_flags(hdr) & FLAG_HAS_ERROR) == 0
         and _node_ends_with_newline(arena, bs, Int(hdr_start), Int(hdr_end))
     )
-    var hhash = (
-        compute_header_hash(arena, hdr) if hdr.is_valid() else UInt64(0)
-    )
+    var hhash = compute_header_hash(arena, hdr) if hdr.is_valid() else UInt64(0)
     var is_dunder = (
-        container_idx >= 0 and hdr.is_valid() and _header_name_is_dunder(arena, hdr)
+        container_idx >= 0
+        and hdr.is_valid()
+        and _header_name_is_dunder(arena, hdr)
     )
     var can_stub = hdr_ok and not is_dunder and blk_end > blk_start
     var b_flags = arena.child_flags(blk) if blk.is_valid() else UInt16(0)
     var b_err = (b_flags & (FLAG_HAS_LEX_ERROR | FLAG_UNCLOSED_STR)) != 0
-    var bhash = (
-        fnv1a_64(bs[Int(blk_start) : Int(blk_end)])
-        if blk.is_valid()
-        else UInt64(0)
+    var bhash = fnv1a_64(
+        bs[Int(blk_start) : Int(blk_end)]
+    ) if blk.is_valid() else UInt64(0)
+    var blk_nl = _node_ends_with_newline(
+        arena, bs, Int(blk_start), Int(blk_end)
     )
-    var blk_nl = _node_ends_with_newline(arena, bs, Int(blk_start), Int(blk_end))
     if hash_skel:
         if hdr.is_valid():
             skel_hash = fnv1a_64_extend(
@@ -783,13 +831,15 @@ def _inspect_fn_node(
         _StubSlot(
             root_child_idx=root_child_idx,
             container_idx=container_idx,
+            direct_method_idx=direct_method_idx,
             item_start_byte=node_start,
             item_end_byte=node_end,
             blk_start_byte=blk_start,
             blk_end_byte=blk_end,
             start_line=s_line,
             end_line=e_line,
-            body_indent=body_indent if body_indent > 0 else (4 if container_idx < 0 else 8),
+            body_indent=body_indent if body_indent
+            > 0 else (4 if container_idx < 0 else 8),
             header_hash=hhash,
             body_hash=bhash,
             hdr_handle=hdr,
@@ -877,7 +927,16 @@ def _collect_stub_snapshot(
             _hash_u32_mix(skel, UInt32(ck.value))
             if ck == SyntaxKind.DECL_FUNC:
                 _inspect_fn_node(
-                    arena, ch, off, end_off, i, -1, bs, line_index, snap.slots, skel
+                    arena,
+                    ch,
+                    off,
+                    end_off,
+                    i,
+                    -1,
+                    bs,
+                    line_index,
+                    snap.slots,
+                    skel,
                 )
             elif (
                 ck == SyntaxKind.DECL_STRUCT
@@ -894,8 +953,12 @@ def _collect_stub_snapshot(
                 for j in range(cn):
                     var cch = arena.node_child_at(ch, j)
                     var ctlen = arena.child_text_len(cch)
-                    if cch.is_node() and arena.child_kind(cch) == SyntaxKind.BLOCK:
+                    if (
+                        cch.is_node()
+                        and arena.child_kind(cch) == SyntaxKind.BLOCK
+                    ):
                         var boff = coff
+                        var direct_m_idx = 0
                         var bn = arena.node_child_count(cch)
                         for k in range(bn):
                             var mch = arena.node_child_at(cch, k)
@@ -903,8 +966,10 @@ def _collect_stub_snapshot(
                             if (
                                 mch.is_node()
                                 and (
-                                    arena.child_kind(mch) == SyntaxKind.TRIVIA_GROUP
-                                    or arena.child_kind(mch) == SyntaxKind.STMT_LINE
+                                    arena.child_kind(mch)
+                                    == SyntaxKind.TRIVIA_GROUP
+                                    or arena.child_kind(mch)
+                                    == SyntaxKind.STMT_LINE
                                 )
                                 and _is_blank_span(
                                     bs, Int(boff), Int(boff + mtlen)
@@ -914,7 +979,8 @@ def _collect_stub_snapshot(
                                 continue
                             if (
                                 mch.is_node()
-                                and arena.child_kind(mch) == SyntaxKind.DECL_FUNC
+                                and arena.child_kind(mch)
+                                == SyntaxKind.DECL_FUNC
                             ):
                                 _inspect_fn_node(
                                     arena,
@@ -927,7 +993,9 @@ def _collect_stub_snapshot(
                                     line_index,
                                     snap.slots,
                                     skel,
+                                    direct_method_idx=direct_m_idx,
                                 )
+                                direct_m_idx += 1
                             else:
                                 skel = fnv1a_64_extend(
                                     skel, bs[Int(boff) : Int(boff + mtlen)]
@@ -981,7 +1049,9 @@ def _collect_stub_snapshot_same_lineage(
     for si in range(len(prev.slots)):
         var li_key = prev.slots[si].container_idx
         if li_key >= 0:
-            prev_cnt_by_root[li_key] = prev_cnt_by_root.get(li_key).or_else(0) + 1
+            prev_cnt_by_root[li_key] = (
+                prev_cnt_by_root.get(li_key).or_else(0) + 1
+            )
 
     var prev_slot_cursor = 0
     var off = UInt32(0)
@@ -1019,7 +1089,9 @@ def _collect_stub_snapshot_same_lineage(
                     sl.root_child_idx = i
                     sl.item_start_byte = off
                     sl.item_end_byte = end_off
-                    sl.blk_start_byte = UInt32(Int64(sl.blk_start_byte) + bdelta)
+                    sl.blk_start_byte = UInt32(
+                        Int64(sl.blk_start_byte) + bdelta
+                    )
                     sl.blk_end_byte = UInt32(Int64(sl.blk_end_byte) + bdelta)
                     sl.start_line = line_index.line_col_0based(off)[0]
                     var e_b = end_off - UInt32(1) if end_off > off else off
@@ -1034,7 +1106,9 @@ def _collect_stub_snapshot_same_lineage(
                     var c_sline = line_index.line_col_0based(off)[0]
                     var c_eb = end_off - UInt32(1) if end_off > off else off
                     var c_eline = line_index.line_col_0based(c_eb)[0]
-                    var old_coff = prev.container_offsets.get(logical_idx).or_else(off)
+                    var old_coff = prev.container_offsets.get(
+                        logical_idx
+                    ).or_else(off)
                     var bdelta = Int64(off) - Int64(old_coff)
                     snap.container_offsets[logical_idx] = off
                     snap.container_ranges[logical_idx] = (c_sline, c_eline)
@@ -1044,15 +1118,24 @@ def _collect_stub_snapshot_same_lineage(
                             return (False, snap^, changed^)
                         var sl = prev.slots[prev_slot_cursor].copy()
                         sl.root_child_idx = i
-                        sl.item_start_byte = UInt32(Int64(sl.item_start_byte) + bdelta)
-                        sl.item_end_byte = UInt32(Int64(sl.item_end_byte) + bdelta)
-                        sl.blk_start_byte = UInt32(Int64(sl.blk_start_byte) + bdelta)
-                        sl.blk_end_byte = UInt32(Int64(sl.blk_end_byte) + bdelta)
-                        sl.start_line = line_index.line_col_0based(sl.item_start_byte)[0]
+                        sl.item_start_byte = UInt32(
+                            Int64(sl.item_start_byte) + bdelta
+                        )
+                        sl.item_end_byte = UInt32(
+                            Int64(sl.item_end_byte) + bdelta
+                        )
+                        sl.blk_start_byte = UInt32(
+                            Int64(sl.blk_start_byte) + bdelta
+                        )
+                        sl.blk_end_byte = UInt32(
+                            Int64(sl.blk_end_byte) + bdelta
+                        )
+                        sl.start_line = line_index.line_col_0based(
+                            sl.item_start_byte
+                        )[0]
                         var me_b = (
-                            sl.item_end_byte - UInt32(1)
-                            if sl.item_end_byte > sl.item_start_byte
-                            else sl.item_start_byte
+                            sl.item_end_byte - UInt32(1) if sl.item_end_byte
+                            > sl.item_start_byte else sl.item_start_byte
                         )
                         sl.end_line = line_index.line_col_0based(me_b)[0]
                         snap.slots.append(sl^)
@@ -1113,7 +1196,10 @@ def _collect_stub_snapshot_same_lineage(
                         var och = arena.node_child_at(old_ch, j)
                         var cch = arena.node_child_at(ch, j)
                         var ctlen = arena.child_text_len(cch)
-                        if cch.is_node() and arena.child_kind(cch) == SyntaxKind.BLOCK:
+                        if (
+                            cch.is_node()
+                            and arena.child_kind(cch) == SyntaxKind.BLOCK
+                        ):
                             old_blk = och
                             new_blk = cch
                             new_blk_off = coff
@@ -1125,49 +1211,81 @@ def _collect_stub_snapshot_same_lineage(
                     var old_m_handles = List[GreenHandle]()
                     for oi in range(obn):
                         var om = arena.node_child_at(old_blk, oi)
-                        if om.is_node() and arena.child_kind(om) == SyntaxKind.TRIVIA_GROUP:
+                        if (
+                            om.is_node()
+                            and arena.child_kind(om) == SyntaxKind.TRIVIA_GROUP
+                        ):
                             continue
-                        if om.is_node() and arena.child_kind(om) == SyntaxKind.STMT_LINE:
+                        if (
+                            om.is_node()
+                            and arena.child_kind(om) == SyntaxKind.STMT_LINE
+                        ):
                             # Conservative: fall back if STMT_LINE layout could differ.
                             return (False, snap^, changed^)
                         old_m_handles.append(om)
                     var m_idx = 0
+                    var direct_m_idx = 0
                     var boff = new_blk_off
                     for ki in range(nbn):
                         var mch = arena.node_child_at(new_blk, ki)
                         var mtlen = arena.child_text_len(mch)
-                        if mch.is_node() and arena.child_kind(mch) == SyntaxKind.TRIVIA_GROUP:
+                        if (
+                            mch.is_node()
+                            and arena.child_kind(mch) == SyntaxKind.TRIVIA_GROUP
+                        ):
                             boff += mtlen
                             continue
-                        if mch.is_node() and arena.child_kind(mch) == SyntaxKind.STMT_LINE:
+                        if (
+                            mch.is_node()
+                            and arena.child_kind(mch) == SyntaxKind.STMT_LINE
+                        ):
                             return (False, snap^, changed^)
                         if m_idx >= len(old_m_handles):
                             return (False, snap^, changed^)
                         var omch = old_m_handles[m_idx]
                         m_idx += 1
-                        if mch.is_node() and arena.child_kind(mch) == SyntaxKind.DECL_FUNC:
+                        if (
+                            mch.is_node()
+                            and arena.child_kind(mch) == SyntaxKind.DECL_FUNC
+                        ):
                             if prev_slot_cursor >= len(prev.slots):
                                 return (False, snap^, changed^)
                             if mch == omch:
                                 var sl = prev.slots[prev_slot_cursor].copy()
-                                var bdelta = Int64(boff) - Int64(sl.item_start_byte)
+                                var bdelta = Int64(boff) - Int64(
+                                    sl.item_start_byte
+                                )
                                 sl.root_child_idx = i
+                                sl.direct_method_idx = direct_m_idx
                                 sl.item_start_byte = boff
                                 sl.item_end_byte = boff + mtlen
-                                sl.blk_start_byte = UInt32(Int64(sl.blk_start_byte) + bdelta)
-                                sl.blk_end_byte = UInt32(Int64(sl.blk_end_byte) + bdelta)
-                                sl.start_line = line_index.line_col_0based(boff)[0]
-                                var me_b = (
-                                    boff + mtlen - UInt32(1)
-                                    if mtlen > UInt32(0)
-                                    else boff
+                                sl.blk_start_byte = UInt32(
+                                    Int64(sl.blk_start_byte) + bdelta
                                 )
-                                sl.end_line = line_index.line_col_0based(me_b)[0]
+                                sl.blk_end_byte = UInt32(
+                                    Int64(sl.blk_end_byte) + bdelta
+                                )
+                                sl.start_line = line_index.line_col_0based(
+                                    boff
+                                )[0]
+                                var me_b = (
+                                    boff + mtlen - UInt32(1) if mtlen
+                                    > UInt32(0) else boff
+                                )
+                                sl.end_line = line_index.line_col_0based(me_b)[
+                                    0
+                                ]
                                 snap.slots.append(sl^)
                             else:
-                                if not omch.is_node() or arena.child_kind(omch) != SyntaxKind.DECL_FUNC:
+                                if (
+                                    not omch.is_node()
+                                    or arena.child_kind(omch)
+                                    != SyntaxKind.DECL_FUNC
+                                ):
                                     return (False, snap^, changed^)
-                                if not _non_block_children_match(arena, omch, mch):
+                                if not _non_block_children_match(
+                                    arena, omch, mch
+                                ):
                                     return (False, snap^, changed^)
                                 var dummy_skel = UInt64(0)
                                 var new_si = len(snap.slots)
@@ -1183,6 +1301,7 @@ def _collect_stub_snapshot_same_lineage(
                                     snap.slots,
                                     dummy_skel,
                                     hash_skel=False,
+                                    direct_method_idx=direct_m_idx,
                                 )
                                 ref old_s = prev.slots[prev_slot_cursor]
                                 ref new_s = snap.slots[new_si]
@@ -1194,6 +1313,7 @@ def _collect_stub_snapshot_same_lineage(
                                     return (False, snap^, changed^)
                                 if old_s.blk_handle != new_s.blk_handle:
                                     changed.append(new_si)
+                            direct_m_idx += 1
                             prev_slot_cursor += 1
                         elif mch != omch:
                             return (False, snap^, changed^)
@@ -1216,7 +1336,9 @@ def _collect_stub_snapshot_same_lineage(
             logical_idx += 1
         off = end_off
 
-    if logical_idx != len(prev.root_handles) or prev_slot_cursor != len(prev.slots):
+    if logical_idx != len(prev.root_handles) or prev_slot_cursor != len(
+        prev.slots
+    ):
         return (False, snap^, changed^)
     snap.skeleton_hash = prev.skeleton_hash
     snap.valid = True
@@ -1246,7 +1368,8 @@ def _advance_line_col(text: String, mut cur_line: Int, mut cur_col: Int):
 def _lex_nontrivia_sig(
     bs: ImmSpan[UInt8, _], start: Int, end: Int
 ) -> Tuple[Bool, List[UInt16], List[String], List[Int], List[Int], List[Int]]:
-    """Return `(ok, token_kinds, token_texts, line_indents, token_lines, token_cols)` for a function BLOCK."""
+    """Return `(ok, token_kinds, token_texts, line_indents, token_lines, token_cols)` for a function BLOCK.
+    """
     var arena = GreenArena()
     var out = List[GreenHandle]()
     var diags = List[SyntaxDiagnostic]()
@@ -1309,6 +1432,38 @@ def _lex_nontrivia_sig(
     return (True, kinds^, texts^, indents^, lines^, cols^)
 
 
+def _slice_has_triple_or_odd_quote(
+    bs: ImmSpan[UInt8, _], start: Int, end: Int
+) -> Bool:
+    var dq = 0
+    var sq = 0
+    var i = start
+    while i < end:
+        var b = bs[i]
+        if b == UInt8(ord("#")):
+            while i < end and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord('"')):
+            if (
+                i + 2 < end
+                and bs[i + 1] == UInt8(ord('"'))
+                and bs[i + 2] == UInt8(ord('"'))
+            ):
+                return True
+            dq += 1
+        elif b == UInt8(ord("'")):
+            if (
+                i + 2 < end
+                and bs[i + 1] == UInt8(ord("'"))
+                and bs[i + 2] == UInt8(ord("'"))
+            ):
+                return True
+            sq += 1
+        i += 1
+    return (dq & 1) != 0 or (sq & 1) != 0
+
+
 def _is_trivia_only_slot_change(
     old_text: String,
     old_slot: _StubSlot,
@@ -1323,22 +1478,62 @@ def _is_trivia_only_slot_change(
         return False
     var old_bs = old_text.as_bytes()
     var new_bs = new_text.as_bytes()
-    var o_nl = count_newlines(
-        old_bs[Int(old_slot.blk_start_byte) : Int(old_slot.blk_end_byte)]
-    )
-    var n_nl = count_newlines(
-        new_bs[Int(new_slot.blk_start_byte) : Int(new_slot.blk_end_byte)]
-    )
-    if o_nl != n_nl:
+    var o_start = Int(old_slot.blk_start_byte)
+    var o_end = Int(old_slot.blk_end_byte)
+    var n_start = Int(new_slot.blk_start_byte)
+    var n_end = Int(new_slot.blk_end_byte)
+    var o_len = o_end - o_start
+    var n_len = n_end - n_start
+    if count_newlines(old_bs[o_start:o_end]) != count_newlines(
+        new_bs[n_start:n_end]
+    ):
         return False
-    var o_sig = _lex_nontrivia_sig(
-        old_bs, Int(old_slot.blk_start_byte), Int(old_slot.blk_end_byte)
-    )
+
+    # Narrow to the edited line range when possible (avoid lexing huge bodies).
+    var pref = 0
+    var min_len = min(o_len, n_len)
+    while pref < min_len and old_bs[o_start + pref] == new_bs[n_start + pref]:
+        pref += 1
+    if pref == o_len and pref == n_len:
+        return True
+    var suf = 0
+    var max_suf = min_len - pref
+    while suf < max_suf and old_bs[o_end - 1 - suf] == new_bs[n_end - 1 - suf]:
+        suf += 1
+    var lo_o = o_start + pref
+    var lo_n = n_start + pref
+    while lo_o > o_start and old_bs[lo_o - 1] != UInt8(ord("\n")):
+        lo_o -= 1
+    while lo_n > n_start and new_bs[lo_n - 1] != UInt8(ord("\n")):
+        lo_n -= 1
+    var hi_o = o_end - suf
+    var hi_n = n_end - suf
+    while hi_o < o_end and old_bs[hi_o] != UInt8(ord("\n")):
+        hi_o += 1
+    if hi_o < o_end:
+        hi_o += 1
+    while hi_n < n_end and new_bs[hi_n] != UInt8(ord("\n")):
+        hi_n += 1
+    if hi_n < n_end:
+        hi_n += 1
+
+    # Fall back to full slot lex if quotes/triple-quotes could span lines.
+    var lex_o_s = lo_o
+    var lex_o_e = hi_o
+    var lex_n_s = lo_n
+    var lex_n_e = hi_n
+    if _slice_has_triple_or_odd_quote(
+        old_bs, lo_o, hi_o
+    ) or _slice_has_triple_or_odd_quote(new_bs, lo_n, hi_n):
+        lex_o_s = o_start
+        lex_o_e = o_end
+        lex_n_s = n_start
+        lex_n_e = n_end
+
+    var o_sig = _lex_nontrivia_sig(old_bs, lex_o_s, lex_o_e)
     if not o_sig[0]:
         return False
-    var n_sig = _lex_nontrivia_sig(
-        new_bs, Int(new_slot.blk_start_byte), Int(new_slot.blk_end_byte)
-    )
+    var n_sig = _lex_nontrivia_sig(new_bs, lex_n_s, lex_n_e)
     if not n_sig[0]:
         return False
     if len(o_sig[1]) != len(n_sig[1]) or len(o_sig[3]) != len(n_sig[3]):
@@ -1429,7 +1624,9 @@ def _free_checker_engine(
     p: MutPointer[CheckerEngine, MutUnsafeUntrackedOrigin]
 ):
     p.unsafe_deinit_pointee()
-    dealloc(Allocation(unsafe_owned_ptr=p, layout=Layout[CheckerEngine](length=1)))
+    dealloc(
+        Allocation(unsafe_owned_ptr=p, layout=Layout[CheckerEngine](length=1))
+    )
 
 
 def _alloc_prepared_sema_tables(
@@ -1457,11 +1654,11 @@ def _alloc_prepared_sema_tables(
     return p
 
 
-def _free_sema_tables(
-    p: MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin]
-):
+def _free_sema_tables(p: MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin]):
     p.unsafe_deinit_pointee()
-    dealloc(Allocation(unsafe_owned_ptr=p, layout=Layout[FileSemaTables](length=1)))
+    dealloc(
+        Allocation(unsafe_owned_ptr=p, layout=Layout[FileSemaTables](length=1))
+    )
 
 
 def _collect_syntax_lsp_diags(
@@ -1528,10 +1725,9 @@ def _try_shift_other_diag_delta(
     dline: UInt32,
 ) -> Tuple[Bool, Int64]:
     """Return `(ok, line_delta)` for a cached `other` diagnostic on `dline`."""
-    if (
-        len(old_snap.root_line_ranges) != len(new_snap.root_line_ranges)
-        or len(old_snap.root_line_ranges) != len(old_snap.root_handles)
-    ):
+    if len(old_snap.root_line_ranges) != len(new_snap.root_line_ranges) or len(
+        old_snap.root_line_ranges
+    ) != len(old_snap.root_handles):
         return (False, Int64(0))
     for li in range(len(old_snap.root_line_ranges)):
         var orng = old_snap.root_line_ranges[li]
@@ -1589,13 +1785,13 @@ def _compute_visible_phase_a_boundary(
     line_index: FileLineIndex,
     visible_lines: Int = 120,
 ) -> Tuple[UInt32, UInt32, UInt32]:
-    """Return `(visible_end_byte, phase_a_end_byte, phase_a_end_line)` snapped to a top-level item boundary."""
+    """Return `(visible_end_byte, phase_a_end_byte, phase_a_end_line)` snapped to a top-level item boundary.
+    """
     var n_lines = len(line_index.line_starts)
     var tlen = UInt32(text.byte_length())
     var vis_end = (
-        line_index.line_starts[visible_lines]
-        if visible_lines < n_lines
-        else tlen
+        line_index.line_starts[visible_lines] if visible_lines
+        < n_lines else tlen
     )
     if not tree.root.is_node():
         return (vis_end, vis_end, UInt32(visible_lines))
@@ -1613,12 +1809,14 @@ def _compute_visible_phase_a_boundary(
     # Ensure boundary sits at column 0 (snapping forward to next '\n' + 1 if needed).
     if off < tlen:
         var bs = text.as_bytes()
-        while off < tlen and off > UInt32(0) and bs[Int(off) - 1] != UInt8(ord("\n")):
+        while (
+            off < tlen
+            and off > UInt32(0)
+            and bs[Int(off) - 1] != UInt8(ord("\n"))
+        ):
             off += UInt32(1)
-    var end_line = (
-        line_index.line_col_0based(off)[0]
-        if off < tlen
-        else UInt32(n_lines)
+    var end_line = line_index.line_col_0based(off)[0] if off < tlen else UInt32(
+        n_lines
     )
     return (vis_end, off, end_line)
 
@@ -1654,7 +1852,8 @@ def _summarize_decl_sig(sig: DeclSignature) -> LspFnSigSummary:
 def _extract_lsp_semantic_snapshot(
     tables: FileSemaTables, rev: UInt64
 ) -> LspSemanticSnapshot:
-    """Copy a compact, pointer-free semantic snapshot while owning `tables` exclusively."""
+    """Copy a compact, pointer-free semantic snapshot while owning `tables` exclusively.
+    """
     var snap = LspSemanticSnapshot()
     snap.valid = True
     snap.mod_name = tables.mod_name.copy()
@@ -1723,7 +1922,8 @@ def _snapshot_extra_locals(
 
 
 struct _FileDiagSession(Deinitable, not Movable):
-    """Per-URI isolated `CheckerEngine` and cached `FileSemaTables` diagnostic state."""
+    """Per-URI isolated `CheckerEngine` and cached `FileSemaTables` diagnostic state.
+    """
 
     var uri: String
     var file_path: String
@@ -1750,6 +1950,26 @@ struct _FileDiagSession(Deinitable, not Movable):
     var last_sem_snapshot: LspSemanticSnapshot
     var sem_snapshot_gen: UInt64
     var edit_count: Int
+    # Retained last clean engine & `FileSemaTables` across transient syntax-error edits.
+    var _has_retained_clean: Bool
+    var _retained_engine_ptr: Optional[
+        MutPointer[CheckerEngine, MutUnsafeUntrackedOrigin]
+    ]
+    var _retained_tables_ptr: Optional[
+        MutPointer[FileSemaTables, MutUnsafeUntrackedOrigin]
+    ]
+    var _retained_efid: FileId
+    var _retained_slot_offsets: List[UInt32]
+    var _retained_container_offsets: Dict[Int, UInt32]
+    var _retained_lineage_id: UInt64
+    var _retained_text: String
+    var _retained_snapshot: _StubSnapshot
+    var _retained_slot_diags: List[List[LspDiagnostic]]
+    var _retained_slot_match_diags: List[List[LspDiagnostic]]
+    var _retained_other_diags: List[LspDiagnostic]
+    var _retained_has_cross_file_diags: Bool
+    var _retained_sem_snapshot: LspSemanticSnapshot
+    var _retained_sem_snapshot_gen: UInt64
 
     def __init__(
         out self,
@@ -1791,6 +2011,21 @@ struct _FileDiagSession(Deinitable, not Movable):
         self.last_sem_snapshot = LspSemanticSnapshot()
         self.sem_snapshot_gen = UInt64(0)
         self.edit_count = 0
+        self._has_retained_clean = False
+        self._retained_engine_ptr = None
+        self._retained_tables_ptr = None
+        self._retained_efid = FileId.INVALID
+        self._retained_slot_offsets = List[UInt32]()
+        self._retained_container_offsets = Dict[Int, UInt32]()
+        self._retained_lineage_id = UInt64(0)
+        self._retained_text = String("")
+        self._retained_snapshot = _StubSnapshot()
+        self._retained_slot_diags = List[List[LspDiagnostic]]()
+        self._retained_slot_match_diags = List[List[LspDiagnostic]]()
+        self._retained_other_diags = List[LspDiagnostic]()
+        self._retained_has_cross_file_diags = False
+        self._retained_sem_snapshot = LspSemanticSnapshot()
+        self._retained_sem_snapshot_gen = UInt64(0)
 
     def _clear_sema_tables(mut self):
         if case .some(tp) = self._tables_ptr:
@@ -1800,12 +2035,39 @@ struct _FileDiagSession(Deinitable, not Movable):
         self.tables_container_offsets.clear()
         self.last_arena_lineage_id = UInt64(0)
 
+    def _clear_retained_clean(mut self):
+        if case .some(rtp) = self._retained_tables_ptr:
+            _free_sema_tables(rtp)
+        self._retained_tables_ptr = None
+        if case .some(rep) = self._retained_engine_ptr:
+            _free_checker_engine(rep)
+        self._retained_engine_ptr = None
+        self._has_retained_clean = False
+        self._retained_efid = FileId.INVALID
+        self._retained_slot_offsets.clear()
+        self._retained_container_offsets.clear()
+        self._retained_lineage_id = UInt64(0)
+        self._retained_text = String("")
+        self._retained_snapshot = _StubSnapshot()
+        self._retained_slot_diags.clear()
+        self._retained_slot_match_diags.clear()
+        self._retained_other_diags.clear()
+        self._retained_has_cross_file_diags = False
+        self._retained_sem_snapshot = LspSemanticSnapshot()
+        self._retained_sem_snapshot_gen = UInt64(0)
+
     def __deinit__(deinit self):
+        if case .some(rtp) = self._retained_tables_ptr:
+            _free_sema_tables(rtp)
+        if case .some(rep) = self._retained_engine_ptr:
+            _free_checker_engine(rep)
         if case .some(tp) = self._tables_ptr:
             _free_sema_tables(tp)
         _free_checker_engine(self.engine_ptr)
 
-    def _reset_engine(mut self):
+    def _reset_engine(mut self, clear_retained: Bool = True):
+        if clear_retained:
+            self._clear_retained_clean()
         # Free `FileSemaTables` BEFORE destroying the `ResolverContext` owning its `DeclId`s.
         self._clear_sema_tables()
         _free_checker_engine(self.engine_ptr)
@@ -1859,22 +2121,16 @@ struct _FileDiagSession(Deinitable, not Movable):
                 var pos = line_index.utf16_pos(text, rec.span.start_byte)
                 rng = LspRange(pos, pos)
             else:
-                var ln = (
-                    rec.span.line - UInt32(1)
-                    if rec.span.line > UInt32(0)
-                    else UInt32(0)
-                )
-                var cl = (
-                    rec.span.col - UInt32(1)
-                    if rec.span.col > UInt32(0)
-                    else UInt32(0)
-                )
+                var ln = rec.span.line - UInt32(1) if rec.span.line > UInt32(
+                    0
+                ) else UInt32(0)
+                var cl = rec.span.col - UInt32(1) if rec.span.col > UInt32(
+                    0
+                ) else UInt32(0)
                 rng = LspRange(LspPosition(ln, cl), LspPosition(ln, cl))
-            var cat = (
-                String("Parse Error")
-                if rec.severity == Severity.ERROR
-                else String("Warning")
-            )
+            var cat = String(
+                "Parse Error"
+            ) if rec.severity == Severity.ERROR else String("Warning")
             out.append(
                 LspDiagnostic(
                     self.file_path,
@@ -2020,7 +2276,9 @@ struct _FileDiagSession(Deinitable, not Movable):
             self.file_path, tree, text, line_index
         )
         for oi in range(len(self.last_other_diags)):
-            _append_diag_if_not_dup_line_msg(combined, self.last_other_diags[oi])
+            _append_diag_if_not_dup_line_msg(
+                combined, self.last_other_diags[oi]
+            )
         for si in range(len(self.last_slot_diags)):
             for di in range(len(self.last_slot_diags[si])):
                 _append_diag_if_not_dup_line_msg(
@@ -2044,7 +2302,9 @@ struct _FileDiagSession(Deinitable, not Movable):
         rev: UInt64,
         cancel: CancelToken,
     ) -> Tuple[Bool, LspDiagnosticsResult, UInt32, UInt32, List[LspDiagnostic]]:
-        """Phase A for large `didOpen`: Pass 1 (`FileSemaTables`) + visible lines `0..120`."""
+        """Phase A for large `didOpen`: fast visible-range publish decoupled from Pass 1 & cold imports.
+        """
+        _ = rev
         if cancel.is_cancelled():
             return (
                 False,
@@ -2055,78 +2315,15 @@ struct _FileDiagSession(Deinitable, not Movable):
                 UInt32(0),
                 List[LspDiagnostic](),
             )
-        if self.imports_warm or self.edit_count > 0:
-            self._reset_engine()
-        else:
-            self._clear_sema_tables()
-        self._clear_engine_diags()
-        if self.working_dir.byte_length() > 0:
-            self.engine_ptr[].resolver.set_working_dir(self.working_dir)
-
         var bounds = _compute_visible_phase_a_boundary(
             tree, text, line_index, visible_lines=120
         )
-        var vis_end = bounds[0]
         var phase_a_end_byte = bounds[1]
         var phase_a_end_line = bounds[2]
-
-        var tp = _alloc_prepared_sema_tables(
-            self.engine_ptr,
-            self.efid,
-            self.file_path,
-            text,
-            tree,
-            line_index,
-            cancel,
-        )
-        self._tables_ptr = Optional(tp)
-        if cancel.is_cancelled():
-            self._clear_sema_tables()
-            return (
-                False,
-                build_diagnostics_result(
-                    self.file_path, text, List[LspDiagnostic]()
-                ),
-                UInt32(0),
-                UInt32(0),
-                List[LspDiagnostic](),
-            )
-
-        var fres = self.engine_ptr[].check_file_with_tables(
-            self.efid,
-            self.file_path,
-            text,
-            tree,
-            line_index,
-            item_tree,
-            interner,
-            tp[],
-            rev,
-            cancel,
-            min_byte=UInt32(0),
-            max_byte=vis_end,
-        )
-        if fres.cancelled or cancel.is_cancelled():
-            self._clear_sema_tables()
-            return (
-                False,
-                build_diagnostics_result(
-                    self.file_path, text, List[LspDiagnostic]()
-                ),
-                UInt32(0),
-                UInt32(0),
-                List[LspDiagnostic](),
-            )
 
         var combined = _collect_syntax_lsp_diags(
             self.file_path, tree, text, line_index
         )
-        var order = fres.diags.ordered_deduplicated_indices()
-        var sem_diags = self._convert_records(
-            fres.diags.records, order, text, line_index
-        )
-        for i in range(len(sem_diags)):
-            _append_diag_if_not_dup_line_msg(combined, sem_diags[i])
         var vis_mdiags = _collect_match_diags_slice(
             self.file_path,
             text,
@@ -2163,8 +2360,35 @@ struct _FileDiagSession(Deinitable, not Movable):
         phase_a_match_diags: List[LspDiagnostic],
         cancel: CancelToken,
     ) -> Tuple[Bool, LspDiagnosticsResult]:
-        """Phase B for large `didOpen`: complete full check reusing Phase-A `FileSemaTables`."""
-        if cancel.is_cancelled() or not self._tables_ptr:
+        """Phase B for large `didOpen`: Pass 1 + full check after fast Phase-A publish.
+        """
+        if cancel.is_cancelled():
+            return (
+                False,
+                build_diagnostics_result(
+                    self.file_path, text, List[LspDiagnostic]()
+                ),
+            )
+        if self.imports_warm or self.edit_count > 0:
+            self._reset_engine()
+        else:
+            self._clear_retained_clean()
+            self._clear_sema_tables()
+        self._clear_engine_diags()
+        if self.working_dir.byte_length() > 0:
+            self.engine_ptr[].resolver.set_working_dir(self.working_dir)
+        var new_tp = _alloc_prepared_sema_tables(
+            self.engine_ptr,
+            self.efid,
+            self.file_path,
+            text,
+            tree,
+            line_index,
+            cancel,
+        )
+        self._tables_ptr = Optional(new_tp)
+        if cancel.is_cancelled():
+            self._clear_sema_tables()
             return (
                 False,
                 build_diagnostics_result(
@@ -2248,7 +2472,8 @@ struct _FileDiagSession(Deinitable, not Movable):
         cancel: CancelToken,
         arena_lineage_id: UInt64 = UInt64(0),
     ) -> Tuple[Bool, LspDiagnosticsResult]:
-        """Compute exact diagnostics using cached `FileSemaTables` + filtered item checking."""
+        """Compute exact diagnostics using cached `FileSemaTables` + filtered item checking.
+        """
         if cancel.is_cancelled():
             return (
                 False,
@@ -2260,23 +2485,84 @@ struct _FileDiagSession(Deinitable, not Movable):
         var new_snap = _StubSnapshot()
         var changed = List[Int]()
         var used_lineage_fast = False
+        var has_syn_err = (
+            tree.arena[].child_flags(tree.root) & FLAG_HAS_ERROR
+        ) != 0 or len(tree.diagnostics[]) > 0
+        # If a previous edit introduced a transient syntax error and parked clean
+        # tables/snapshot, restore them when the syntax error is fixed so we avoid
+        # `_reset_engine()` and full Pass-1 rebuild.
+        var restored_from_retained = False
         if (
             not force_full
-            and self.imports_warm
-            and self.last_snapshot.valid
-            and arena_lineage_id != UInt64(0)
-            and arena_lineage_id == self.last_arena_lineage_id
+            and not has_syn_err
+            and self._has_retained_clean
+            and Bool(self._retained_tables_ptr)
+            and Bool(self._retained_engine_ptr)
+            and self._retained_snapshot.valid
         ):
-            var lres = _collect_stub_snapshot_same_lineage(
-                tree, text, line_index, self.last_snapshot
-            )
-            if lres[0]:
-                new_snap = lres[1].copy()
-                changed = lres[2].copy()
-                used_lineage_fast = True
+            var ret_snap_try = _collect_stub_snapshot(tree, text, line_index)
+            if (
+                ret_snap_try.valid
+                and len(ret_snap_try.slots)
+                == len(self._retained_snapshot.slots)
+                and ret_snap_try.skeleton_hash
+                == self._retained_snapshot.skeleton_hash
+            ):
+                self._clear_sema_tables()
+                _free_checker_engine(self.engine_ptr)
+                self.engine_ptr = self._retained_engine_ptr.value()
+                self._tables_ptr = self._retained_tables_ptr
+                self._retained_engine_ptr = None
+                self._retained_tables_ptr = None
+                self.efid = self._retained_efid
+                self.tables_slot_offsets = self._retained_slot_offsets.copy()
+                self.tables_container_offsets = (
+                    self._retained_container_offsets.copy()
+                )
+                self.last_arena_lineage_id = self._retained_lineage_id
+                self.last_text = self._retained_text.copy()
+                self.last_snapshot = self._retained_snapshot.copy()
+                self.last_slot_diags = self._retained_slot_diags.copy()
+                self.last_slot_match_diags = (
+                    self._retained_slot_match_diags.copy()
+                )
+                self.last_other_diags = self._retained_other_diags.copy()
+                self.has_cross_file_diags = self._retained_has_cross_file_diags
+                self.last_sem_snapshot = self._retained_sem_snapshot.copy()
+                self.sem_snapshot_gen = self._retained_sem_snapshot_gen
+                self.imports_warm = True
+                self._has_retained_clean = False
+                self._retained_slot_offsets.clear()
+                self._retained_container_offsets.clear()
+                self._retained_text = String("")
+                self._retained_snapshot = _StubSnapshot()
+                self._retained_slot_diags.clear()
+                self._retained_slot_match_diags.clear()
+                self._retained_other_diags.clear()
+                self._retained_has_cross_file_diags = False
+                self._retained_sem_snapshot = LspSemanticSnapshot()
+                self._retained_sem_snapshot_gen = UInt64(0)
+                new_snap = ret_snap_try^
+                restored_from_retained = True
 
-        if not used_lineage_fast:
-            new_snap = _collect_stub_snapshot(tree, text, line_index)
+        if not restored_from_retained:
+            if (
+                not force_full
+                and self.imports_warm
+                and self.last_snapshot.valid
+                and arena_lineage_id != UInt64(0)
+                and arena_lineage_id == self.last_arena_lineage_id
+            ):
+                var lres = _collect_stub_snapshot_same_lineage(
+                    tree, text, line_index, self.last_snapshot
+                )
+                if lres[0]:
+                    new_snap = lres[1].copy()
+                    changed = lres[2].copy()
+                    used_lineage_fast = True
+
+            if not used_lineage_fast:
+                new_snap = _collect_stub_snapshot(tree, text, line_index)
 
         var can_incremental = (
             not force_full
@@ -2372,45 +2658,53 @@ struct _FileDiagSession(Deinitable, not Movable):
                     if not seen_cid:
                         refreshed_containers.append(cid)
 
+            # Wave 3 keyed `top_level_fn_sigs` / `top_level_type_infos` /
+            # `deferred_d4b_diags` by stable `_cur_root_child_idx`, so shifted
+            # sibling offsets no longer invalidate `FileSemaTables`.
+            var method_filtered_rcis = Set[Int]()
+            var only_method_map = Dict[Int, Set[Int]]()
+            for ci in range(len(refreshed_containers)):
+                var cid = refreshed_containers[ci]
+                var c_rci = -1
+                var all_direct = True
+                var mset = Set[Int]()
+                for i in range(len(changed)):
+                    var si = changed[i]
+                    ref sl = new_snap.slots[si]
+                    if sl.container_idx == cid:
+                        c_rci = sl.root_child_idx
+                        if sl.direct_method_idx < 0:
+                            all_direct = False
+                            break
+                        mset.add(sl.direct_method_idx)
+                if all_direct and c_rci >= 0 and len(mset) > 0:
+                    method_filtered_rcis.add(c_rci)
+                    only_method_map[c_rci] = mset^
+
             var is_refresh_slot = List[Bool](
                 length=len(new_snap.slots), fill=False
             )
             var refresh_slots = List[Int]()
             for si in range(len(new_snap.slots)):
                 var rci = new_snap.slots[si].root_child_idx
-                for j in range(len(changed_root_indices)):
-                    if changed_root_indices[j] == rci:
-                        is_refresh_slot[si] = True
-                        refresh_slots.append(si)
-                        break
+                if is_ch_slot[si]:
+                    is_refresh_slot[si] = True
+                    refresh_slots.append(si)
+                elif rci not in method_filtered_rcis:
+                    for j in range(len(changed_root_indices)):
+                        if changed_root_indices[j] == rci:
+                            is_refresh_slot[si] = True
+                            refresh_slots.append(si)
+                            break
 
-            # Guard `top_level_fn_sigs` / `top_level_type_infos` keying by `abs_off`:
-            # if an earlier edit shifted any refreshed item's own byte offset,
-            # rebuild `FileSemaTables` cleanly via the full path below.
-            var offsets_match = True
-            for ri in range(len(refresh_slots)):
-                var si = refresh_slots[ri]
-                if (
-                    si >= len(self.tables_slot_offsets)
-                    or new_snap.slots[si].item_start_byte
-                    != self.tables_slot_offsets[si]
-                ):
-                    offsets_match = False
-                    break
-            if offsets_match:
-                for ci in range(len(refreshed_containers)):
-                    var cid = refreshed_containers[ci]
-                    var old_off = self.tables_container_offsets.get(cid)
-                    var new_off = new_snap.container_offsets.get(cid)
-                    if not old_off or not new_off or old_off.value() != new_off.value():
-                        offsets_match = False
-                        break
-
-            if offsets_match and not self.has_cross_file_diags:
+            if not self.has_cross_file_diags:
                 var tp = self._tables_ptr.value()
                 self._clear_engine_diags()
                 if self.working_dir.byte_length() > 0:
                     self.engine_ptr[].resolver.set_working_dir(self.working_dir)
+                var opt_methods: Optional[Dict[Int, Set[Int]]] = None
+                if len(only_method_map) > 0:
+                    opt_methods = Optional(only_method_map^)
                 var fres = self.engine_ptr[].check_file_with_tables(
                     self.efid,
                     self.file_path,
@@ -2423,6 +2717,7 @@ struct _FileDiagSession(Deinitable, not Movable):
                     rev,
                     cancel,
                     only_child_indices=Optional(changed_root_indices^),
+                    only_method_indices=opt_methods,
                 )
                 if fres.cancelled or cancel.is_cancelled():
                     return (
@@ -2474,9 +2769,20 @@ struct _FileDiagSession(Deinitable, not Movable):
                     var in_refreshed_container = False
                     for ci in range(len(refreshed_containers)):
                         var cid = refreshed_containers[ci]
-                        if case .some(old_rng) = self.last_snapshot.container_ranges.find(
-                            cid
-                        ):
+                        var c_is_method_filtered = False
+                        for si in range(len(new_snap.slots)):
+                            if (
+                                new_snap.slots[si].container_idx == cid
+                                and new_snap.slots[si].root_child_idx
+                                in method_filtered_rcis
+                            ):
+                                c_is_method_filtered = True
+                                break
+                        if c_is_method_filtered:
+                            continue
+                        if case .some(
+                            old_rng
+                        ) = self.last_snapshot.container_ranges.find(cid):
                             if dline >= old_rng[0] and dline <= old_rng[1]:
                                 in_refreshed_container = True
                                 break
@@ -2501,9 +2807,12 @@ struct _FileDiagSession(Deinitable, not Movable):
                         var si = changed[i]
                         ref sl = new_snap.slots[si]
                         var sl_start_b = (
-                            line_index.line_starts[Int(sl.start_line)]
-                            if Int(sl.start_line) < len(line_index.line_starts)
-                            else sl.item_start_byte
+                            line_index.line_starts[Int(sl.start_line)] if Int(
+                                sl.start_line
+                            )
+                            < len(
+                                line_index.line_starts
+                            ) else sl.item_start_byte
                         )
                         if sl_start_b > sl.item_start_byte:
                             sl_start_b = sl.item_start_byte
@@ -2523,7 +2832,9 @@ struct _FileDiagSession(Deinitable, not Movable):
                     # Replace refreshed semantic slots and shift unaffected cached diags.
                     for si in range(len(new_snap.slots)):
                         if is_refresh_slot[si]:
-                            self.last_slot_diags[si] = fresh_slot_diags[si].copy()
+                            self.last_slot_diags[si] = fresh_slot_diags[
+                                si
+                            ].copy()
                         else:
                             var delta = Int64(
                                 new_snap.slots[si].start_line
@@ -2537,7 +2848,8 @@ struct _FileDiagSession(Deinitable, not Movable):
                                     len(self.last_slot_match_diags[si])
                                 ):
                                     _shift_diag_lines(
-                                        self.last_slot_match_diags[si][mi], delta
+                                        self.last_slot_match_diags[si][mi],
+                                        delta,
                                     )
                         if not is_ch_slot[si] and is_refresh_slot[si]:
                             # Unchanged sibling method inside a refreshed container:
@@ -2550,7 +2862,8 @@ struct _FileDiagSession(Deinitable, not Movable):
                                     len(self.last_slot_match_diags[si])
                                 ):
                                     _shift_diag_lines(
-                                        self.last_slot_match_diags[si][mi], delta
+                                        self.last_slot_match_diags[si][mi],
+                                        delta,
                                     )
 
                     self.last_other_diags = kept_other^
@@ -2567,11 +2880,58 @@ struct _FileDiagSession(Deinitable, not Movable):
                         build_diagnostics_result(self.file_path, text, merged),
                     )
 
-        # Full isolated check (fresh CheckerEngine prevents cross-edit/header drift).
-        if self.imports_warm or self.edit_count > 0:
-            self._reset_engine()
+        # Full isolated check: if this is a transient syntax-error edit while warm,
+        # park the last clean engine & `FileSemaTables` so fixing the error avoids
+        # rebuilding them from scratch.
+        var parked_clean = False
+        if (
+            has_syn_err
+            and not force_full
+            and self.imports_warm
+            and Bool(self._tables_ptr)
+            and self.last_snapshot.valid
+            and not self._has_retained_clean
+        ):
+            self._has_retained_clean = True
+            self._retained_engine_ptr = Optional(self.engine_ptr)
+            self._retained_tables_ptr = self._tables_ptr
+            self._retained_efid = self.efid
+            self._retained_slot_offsets = self.tables_slot_offsets.copy()
+            self._retained_container_offsets = (
+                self.tables_container_offsets.copy()
+            )
+            self._retained_lineage_id = self.last_arena_lineage_id
+            self._retained_text = self.last_text.copy()
+            self._retained_snapshot = self.last_snapshot.copy()
+            self._retained_slot_diags = self.last_slot_diags.copy()
+            self._retained_slot_match_diags = self.last_slot_match_diags.copy()
+            self._retained_other_diags = self.last_other_diags.copy()
+            self._retained_has_cross_file_diags = self.has_cross_file_diags
+            self._retained_sem_snapshot = self.last_sem_snapshot.copy()
+            self._retained_sem_snapshot_gen = self.sem_snapshot_gen
+            var scratch_ep = _alloc_checker_engine(
+                self.include_roots,
+                self.disable_prebuilt_packages,
+                self.base_image,
+            )
+            if self.working_dir.byte_length() > 0:
+                scratch_ep[].resolver.set_working_dir(self.working_dir)
+            self.efid = scratch_ep[].file_id_for_path(self.file_path)
+            self.engine_ptr = scratch_ep
+            self._tables_ptr = None
+            self.tables_slot_offsets.clear()
+            self.tables_container_offsets.clear()
+            self.last_arena_lineage_id = UInt64(0)
+            self.imports_warm = False
+            self.edit_count = 0
+            parked_clean = True
+        elif self.imports_warm or self.edit_count > 0:
+            self._reset_engine(clear_retained=not has_syn_err)
         else:
+            if not has_syn_err:
+                self._clear_retained_clean()
             self._clear_sema_tables()
+        _ = parked_clean
         var full_tree = tree.copy()
         var full_items = item_tree.copy()
         var full_int = interner.copy()
@@ -2755,7 +3115,9 @@ struct _FileDiagSessionCache(Deinitable, not Movable):
         var dis = self.disable_prebuilt_packages
         var img = self.base_image
 
-        def _mk() {imm u, imm fp, imm roots, imm dis, imm img} -> _FileDiagSession:
+        def _mk() {
+            imm u, imm fp, imm roots, imm dis, imm img
+        } -> _FileDiagSession:
             return _FileDiagSession(u, fp, roots, dis, img)
 
         p.unsafe_write(init_with=_mk)
@@ -2772,7 +3134,7 @@ struct _FileDiagSessionCache(Deinitable, not Movable):
 struct _DiagJob(Copyable, Movable):
     var uri: String
     var file_path: String
-    var text: String
+    var text_arc: FrozenArc[String]
     var version: Optional[Int64]
     var generation: UInt64
     var tree: GreenTree
@@ -2782,12 +3144,13 @@ struct _DiagJob(Copyable, Movable):
     var tree_has_full_diags: Bool
     var force_full: Bool
     var arena_lineage_id: UInt64
+    var notebook_cells: List[NotebookCellDiagSlice]
 
     def __init__(
         out self,
         uri: String,
         file_path: String,
-        text: String,
+        text_arc: FrozenArc[String],
         version: Optional[Int64],
         generation: UInt64,
         tree: GreenTree,
@@ -2797,10 +3160,13 @@ struct _DiagJob(Copyable, Movable):
         tree_has_full_diags: Bool,
         force_full: Bool,
         arena_lineage_id: UInt64 = UInt64(0),
+        notebook_cells: List[NotebookCellDiagSlice] = List[
+            NotebookCellDiagSlice
+        ](),
     ):
         self.uri = uri
         self.file_path = file_path
-        self.text = text
+        self.text_arc = text_arc
         self.version = version
         self.generation = generation
         self.tree = tree.copy()
@@ -2810,11 +3176,12 @@ struct _DiagJob(Copyable, Movable):
         self.tree_has_full_diags = tree_has_full_diags
         self.force_full = force_full
         self.arena_lineage_id = arena_lineage_id
+        self.notebook_cells = notebook_cells.copy()
 
     def __init__(out self, *, copy: Self):
         self.uri = copy.uri
         self.file_path = copy.file_path
-        self.text = copy.text
+        self.text_arc = copy.text_arc
         self.version = copy.version
         self.generation = copy.generation
         self.tree = copy.tree.copy()
@@ -2824,6 +3191,7 @@ struct _DiagJob(Copyable, Movable):
         self.tree_has_full_diags = copy.tree_has_full_diags
         self.force_full = copy.force_full
         self.arena_lineage_id = copy.arena_lineage_id
+        self.notebook_cells = copy.notebook_cells.copy()
 
 
 struct _DiagReadyResult(Copyable, Movable):
@@ -2962,9 +3330,19 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
         self._cv_work.signal()
         self._mu.unlock()
 
-    def enqueue(mut self, var job: _DiagJob):
+    def enqueue(mut self, var job: _DiagJob, reset_push_digest: Bool = False):
         self._mu.lock()
         self._uri_gens[job.uri] = job.generation
+        if reset_push_digest and job.uri in self._last_push_digest:
+            try:
+                _ = self._last_push_digest.pop(job.uri)
+            except err:
+                _log_stderr(
+                    "warn",
+                    String("diag_worker.enqueue.reset_digest"),
+                    job.uri,
+                    String(err),
+                )
         if self._busy and self._active_uri == job.uri:
             self._active_cancel.cancel()
         var match_idx = -1
@@ -3032,11 +3410,25 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
         self._mu.unlock()
         return out^
 
-    def wait_uri_gen(mut self, uri: String, target_gen: UInt64):
+    def wake_waiters(mut self):
+        """Wake blocked `wait_uri_gen` / `wait_all_idle` callers after cancel atomic mutation.
+        """
+        self._mu.lock()
+        self._cv_done.broadcast()
+        self._mu.unlock()
+
+    def wait_uri_gen(
+        mut self,
+        uri: String,
+        target_gen: UInt64,
+        cancel: CancelToken = CancelToken.none(),
+    ):
         if target_gen == UInt64(0):
             return
         self._mu.lock()
         while not self._stopping:
+            if cancel.is_cancelled():
+                break
             var done = UInt64(0)
             if case .some(dg) = self._uri_done_gen.find(uri):
                 done = dg
@@ -3050,9 +3442,11 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
             self._cv_done.wait(self._mu)
         self._mu.unlock()
 
-    def wait_all_idle(mut self):
+    def wait_all_idle(mut self, cancel: CancelToken = CancelToken.none()):
         self._mu.lock()
         while not self._stopping:
+            if cancel.is_cancelled():
+                break
             if len(self._queue) == 0 and not self._busy:
                 break
             self._cv_done.wait(self._mu)
@@ -3120,7 +3514,7 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                 )
                 var ran_ok = False
                 var diag_res = build_diagnostics_result(
-                    job.file_path, job.text, List[LspDiagnostic]()
+                    job.file_path, job.text_arc.get(), List[LspDiagnostic]()
                 )
 
                 if use_two_phase:
@@ -3128,14 +3522,14 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                         job.tree,
                         job.item_tree,
                         job.interner,
-                        job.text,
+                        job.text_arc.get(),
                         job.line_index,
                         rev,
                         cancel,
                     )
                     if pa[0]:
                         var vis_res = pa[1].copy()
-                        var vis_payload = String("")
+                        var vis_payloads = List[String]()
                         self._stdout_mu.lock()
                         self._mu.lock()
                         var cur_gen_a = UInt64(0)
@@ -3147,13 +3541,32 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                         if still_live:
                             # Publish Phase-A visible-range diagnostics immediately,
                             # keeping `_uri_done_gen < job.generation` until Phase B completes.
-                            self._last_push_digest[job.uri] = vis_res.diag_digest
-                            vis_payload = encode_publish_diagnostics(
-                                job.uri, vis_res.diagnostics, job.version
-                            )
+                            self._last_push_digest[
+                                job.uri
+                            ] = vis_res.diag_digest
+                            if len(job.notebook_cells) > 0:
+                                var parts = partition_diagnostics_by_cell(
+                                    job.notebook_cells, vis_res.diagnostics
+                                )
+                                for pi in range(len(parts)):
+                                    vis_payloads.append(
+                                        encode_publish_diagnostics(
+                                            parts[pi][0],
+                                            parts[pi][2],
+                                            Optional(parts[pi][1]),
+                                        )
+                                    )
+                            else:
+                                vis_payloads.append(
+                                    encode_publish_diagnostics(
+                                        job.uri,
+                                        vis_res.diagnostics,
+                                        job.version,
+                                    )
+                                )
                         self._mu.unlock()
-                        if vis_payload.byte_length() > 0:
-                            _ = _write_all_fd1(vis_payload)
+                        for pi in range(len(vis_payloads)):
+                            _ = _write_all_fd1(vis_payloads[pi])
                         self._stdout_mu.unlock()
 
                         if still_live and not cancel.is_cancelled():
@@ -3161,7 +3574,7 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                                 job.tree,
                                 job.item_tree,
                                 job.interner,
-                                job.text,
+                                job.text_arc.get(),
                                 job.line_index,
                                 rev,
                                 job.arena_lineage_id,
@@ -3177,7 +3590,7 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                         job.tree,
                         job.item_tree,
                         job.interner,
-                        job.text,
+                        job.text_arc.get(),
                         job.line_index,
                         rev,
                         job.tree_has_full_diags,
@@ -3189,7 +3602,7 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                     diag_res = computed[1].copy()
 
                 if ran_ok:
-                    var pub_payload = String("")
+                    var pub_payloads = List[String]()
                     self._stdout_mu.lock()
                     self._mu.lock()
                     var cur_gen = UInt64(0)
@@ -3209,20 +3622,41 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                         )
                         var prev_d = UInt64(0)
                         var had_prev = False
-                        if case .some(pd) = self._last_push_digest.find(job.uri):
+                        if case .some(pd) = self._last_push_digest.find(
+                            job.uri
+                        ):
                             prev_d = pd
                             had_prev = True
                         if not had_prev or prev_d != diag_res.diag_digest:
-                            self._last_push_digest[job.uri] = diag_res.diag_digest
-                            pub_payload = encode_publish_diagnostics(
-                                job.uri, diag_res.diagnostics, job.version
-                            )
+                            self._last_push_digest[
+                                job.uri
+                            ] = diag_res.diag_digest
+                            if len(job.notebook_cells) > 0:
+                                var parts = partition_diagnostics_by_cell(
+                                    job.notebook_cells, diag_res.diagnostics
+                                )
+                                for pi in range(len(parts)):
+                                    pub_payloads.append(
+                                        encode_publish_diagnostics(
+                                            parts[pi][0],
+                                            parts[pi][2],
+                                            Optional(parts[pi][1]),
+                                        )
+                                    )
+                            else:
+                                pub_payloads.append(
+                                    encode_publish_diagnostics(
+                                        job.uri,
+                                        diag_res.diagnostics,
+                                        job.version,
+                                    )
+                                )
                         self._uri_done_gen[job.uri] = job.generation
                     self._busy = False
                     self._active_uri = String("")
                     self._mu.unlock()
-                    if pub_payload.byte_length() > 0:
-                        _ = _write_all_fd1(pub_payload)
+                    for pi in range(len(pub_payloads)):
+                        _ = _write_all_fd1(pub_payloads[pi])
                     self._stdout_mu.unlock()
                     self._mu.lock()
                     self._cv_done.broadcast()
@@ -3234,6 +3668,140 @@ struct _AsyncDiagWorker(Deinitable, not Movable):
                     self._cv_done.broadcast()
                     self._mu.unlock()
 
+
+def _dispatch_worker_entry(
+    arg: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
+    var dp = arg.unsafe_bitcast[_LspDispatchWorker]()
+    dp[].run_loop()
+    return None
+
+
+struct _LspDispatchWorker(Deinitable, not Movable):
+    """Persistent OS dispatch thread keeping `run_stdio` reader free for `$/cancelRequest`.
+
+    Lock order: `_LspDispatchWorker._mu` is a strict leaf lock (never held during
+    `handle_message` or stdout writes). Uses `perno.sys.thread.Thread.spawn_opt`
+    (which passes `attr = NULL`, relying on the OS default thread stack).
+    """
+
+    var _mu: _PtMutex
+    var _cv_work: _PtCond
+    var _cv_done: _PtCond
+    var _queue: List[String]
+    var _eof_stop: Bool
+    var _stopping: Bool
+    var _busy: Bool
+    var _started: Bool
+    var _thread: Thread
+    var _srv_ptr: MutPointer[LspServerV4, MutUnsafeUntrackedOrigin]
+    var _diag_ptr: MutPointer[_AsyncDiagWorker, MutUnsafeUntrackedOrigin]
+
+    def __init__(
+        out self,
+        srv_ptr: MutPointer[LspServerV4, MutUnsafeUntrackedOrigin],
+        diag_ptr: MutPointer[_AsyncDiagWorker, MutUnsafeUntrackedOrigin],
+    ):
+        self._mu = _PtMutex()
+        self._cv_work = _PtCond()
+        self._cv_done = _PtCond()
+        self._mu.init()
+        self._cv_work.init()
+        self._cv_done.init()
+        self._queue = List[String]()
+        self._eof_stop = False
+        self._stopping = False
+        self._busy = False
+        self._started = False
+        self._thread = Thread()
+        self._srv_ptr = srv_ptr
+        self._diag_ptr = diag_ptr
+
+    def start(mut self) raises:
+        if self._started:
+            return
+        var self_ptr = (
+            Pointer(to=self)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+        )
+        self._thread = Thread.spawn_opt(_dispatch_worker_entry, self_ptr)
+        self._started = True
+
+    def enqueue(mut self, var payload: String):
+        self._mu.lock()
+        self._queue.append(payload^)
+        self._cv_work.signal()
+        self._mu.unlock()
+
+    def drain_and_join(mut self):
+        if not self._started:
+            return
+        self._mu.lock()
+        self._eof_stop = True
+        self._cv_work.broadcast()
+        self._mu.unlock()
+        _ = self._thread.join()
+        self._started = False
+
+    def stop_and_join(mut self):
+        if not self._started:
+            return
+        self._mu.lock()
+        self._stopping = True
+        self._cv_work.broadcast()
+        self._cv_done.broadcast()
+        self._mu.unlock()
+        _ = self._thread.join()
+        self._started = False
+
+    def __deinit__(deinit self):
+        if self._started:
+            var sp = Pointer(to=self).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
+            sp[].stop_and_join()
+
+    def run_loop(mut self):
+        while True:
+            var payload = String("")
+            var has_item = False
+            self._mu.lock()
+            while (
+                not self._stopping
+                and not self._eof_stop
+                and len(self._queue) == 0
+            ):
+                self._cv_work.wait(self._mu)
+            if self._stopping:
+                self._mu.unlock()
+                break
+            if len(self._queue) > 0:
+                payload = self._queue[0].copy()
+                var qn = len(self._queue)
+                for i in range(1, qn):
+                    self._queue[i - 1] = self._queue[i].copy()
+                _ = self._queue.pop()
+                self._busy = True
+                has_item = True
+            elif self._eof_stop:
+                self._mu.unlock()
+                break
+            self._mu.unlock()
+
+            if has_item:
+                var outgoing = self._srv_ptr[].handle_message(payload)
+                for i in range(len(outgoing)):
+                    self._diag_ptr[].write_frame_stdout(outgoing[i])
+                var should_exit = self._srv_ptr[].exit_requested
+                self._mu.lock()
+                self._busy = False
+                if should_exit:
+                    self._stopping = True
+                self._cv_done.broadcast()
+                self._mu.unlock()
+                if should_exit:
+                    break
 
 
 # ---------------------------------------------------------------------------
@@ -3248,6 +3816,7 @@ struct LspV4CliConfig(Copyable, Movable):
     var replay_path: String
     var disable_prebuilt_packages: Bool
     var extended_capabilities: Bool
+    var max_workspace_files: Int
     var show_help: Bool
     var show_version: Bool
 
@@ -3258,6 +3827,7 @@ struct LspV4CliConfig(Copyable, Movable):
         self.replay_path = String("")
         self.disable_prebuilt_packages = False
         self.extended_capabilities = False
+        self.max_workspace_files = 2048
         self.show_help = False
         self.show_version = False
 
@@ -3268,6 +3838,7 @@ struct LspV4CliConfig(Copyable, Movable):
         self.replay_path = copy.replay_path
         self.disable_prebuilt_packages = copy.disable_prebuilt_packages
         self.extended_capabilities = copy.extended_capabilities
+        self.max_workspace_files = copy.max_workspace_files
         self.show_help = copy.show_help
         self.show_version = copy.show_version
 
@@ -3293,16 +3864,18 @@ struct LspV4CliParseResult(Copyable, Movable):
 
 def lsp_v4_usage_text() -> String:
     return (
-        "Usage: mo-lsp [options]\n\n"
-        "Options:\n"
-        "  -I <dir>                      Add module search root (repeatable)\n"
-        "  --cache-dir <dir>             Override BaseImage mmap cache directory\n"
-        "  --record-transcript <path>    Record framed stdio requests for replay\n"
-        "  --replay <path>               Replay recorded transcript deterministically\n"
-        "  --disable-prebuilt-packages   Disable precompiled .mojoc/.moimg loading\n"
-        "  --extended-capabilities       Advertise typeDefinitionProvider and workspaceSymbolProvider\n"
-        "  -V, --version                 Print version and exit\n"
-        "  -h, --help                    Show this help message and exit\n"
+        "Usage: mo-lsp [options]\n\nOptions:\n  -I <dir>                     "
+        " Add module search root (repeatable)\n  --cache-dir <dir>            "
+        " Override BaseImage mmap cache directory\n  --record-transcript <path>"
+        "    Record framed stdio requests for replay\n  --replay <path>        "
+        "       Replay recorded transcript deterministically\n "
+        " --max-workspace-files <N>     Maximum closed workspace files scanned"
+        " (default: 2048)\n"
+        " --disable-prebuilt-packages   Disable precompiled .mojoc/.moimg"
+        " loading\n  --extended-capabilities       Advertise"
+        " typeDefinitionProvider and workspaceSymbolProvider\n  -V, --version  "
+        "               Print version and exit\n  -h, --help                   "
+        " Show this help message and exit\n"
     )
 
 
@@ -3324,10 +3897,45 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "--extended-capabilities":
             cfg.extended_capabilities = True
             i += 1
+        elif arg == "--max-workspace-files" or arg.startswith(
+            "--max-workspace-files="
+        ):
+            var val: String
+            if arg.startswith("--max-workspace-files="):
+                val = String(arg[byte=22:])
+                i += 1
+            elif i + 1 < n:
+                val = args[i + 1]
+                i += 2
+            else:
+                return LspV4CliParseResult(
+                    False,
+                    2,
+                    String("mo-lsp: missing value for --max-workspace-files"),
+                    LspV4CliConfig(),
+                )
+            try:
+                var parsed_n = Int(val)
+                if parsed_n <= 0:
+                    raise Error("must be positive")
+                cfg.max_workspace_files = parsed_n
+            except err:
+                return LspV4CliParseResult(
+                    False,
+                    2,
+                    String(
+                        "mo-lsp: invalid value for --max-workspace-files: ",
+                        val,
+                        " (",
+                        err,
+                        ")",
+                    ),
+                    LspV4CliConfig(),
+                )
         elif arg == "-I" or arg.startswith("-I"):
             var val: String
             if arg.byte_length() > 2:
-                val = String(arg[byte = 2 :])
+                val = String(arg[byte=2:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3343,7 +3951,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "--cache-dir" or arg.startswith("--cache-dir="):
             var val: String
             if arg.startswith("--cache-dir="):
-                val = String(arg[byte = 12 :])
+                val = String(arg[byte=12:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3356,10 +3964,12 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
                     LspV4CliConfig(),
                 )
             cfg.cache_dir = val^
-        elif arg == "--record-transcript" or arg.startswith("--record-transcript="):
+        elif arg == "--record-transcript" or arg.startswith(
+            "--record-transcript="
+        ):
             var val: String
             if arg.startswith("--record-transcript="):
-                val = String(arg[byte = 20 :])
+                val = String(arg[byte=20:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3375,7 +3985,7 @@ def parse_lsp_v4_cli_args(args: List[String]) -> LspV4CliParseResult:
         elif arg == "--replay" or arg.startswith("--replay="):
             var val: String
             if arg.startswith("--replay="):
-                val = String(arg[byte = 9 :])
+                val = String(arg[byte=9:])
                 i += 1
             elif i + 1 < n:
                 val = args[i + 1]
@@ -3472,7 +4082,8 @@ def _try_patch_item_tree_for_body_edit(
     old_tree: GreenTree,
     new_tree: GreenTree,
 ) -> Bool:
-    """Patch `ItemEntry.node_handle` in place for pure body-only `reparse_edit` updates."""
+    """Patch `ItemEntry.node_handle` in place for pure body-only `reparse_edit` updates.
+    """
     if not old_tree.root.is_node() or not new_tree.root.is_node():
         return False
     ref arena = new_tree.arena[]
@@ -3529,7 +4140,10 @@ def _try_patch_item_tree_for_body_edit(
             var om = List[GreenHandle]()
             for j in range(arena.node_child_count(old_blk)):
                 var m = arena.node_child_at(old_blk, j)
-                if m.is_node() and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP:
+                if (
+                    m.is_node()
+                    and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP
+                ):
                     continue
                 if m.is_node() and arena.child_kind(m) == SyntaxKind.STMT_LINE:
                     return False
@@ -3537,7 +4151,10 @@ def _try_patch_item_tree_for_body_edit(
             var nm = List[GreenHandle]()
             for j in range(arena.node_child_count(new_blk)):
                 var m = arena.node_child_at(new_blk, j)
-                if m.is_node() and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP:
+                if (
+                    m.is_node()
+                    and arena.child_kind(m) == SyntaxKind.TRIVIA_GROUP
+                ):
                     continue
                 if m.is_node() and arena.child_kind(m) == SyntaxKind.STMT_LINE:
                     return False
@@ -3583,12 +4200,188 @@ def _try_patch_item_tree_for_body_edit(
     return True
 
 
+comptime DEFAULT_MAX_WORKSPACE_BYTES: Int = 64 * 1024 * 1024
+comptime DEFAULT_MAX_WS_SYM_FILE_BYTES: Int = 2 * 1024 * 1024
+comptime DEFAULT_MAX_WS_SYM_FILES: Int = 2048
+
+
+def _posix_file_size(path: String) -> Int64:
+    var fd = posix_open(path, O_RDONLY | O_CLOEXEC)
+    if fd < 0:
+        return Int64(-1)
+    var sz = posix_lseek(fd, Int64(0), SEEK_END)
+    _ = posix_close(fd)
+    return sz
+
+
+def _is_virtual_notebook_filename(path: String) -> Bool:
+    return String(basename(path)).startswith(".mo_nb_")
+
+
+struct _CompactWsSymbol(Copyable, Movable):
+    var name: String
+    var kind: Int
+    var container_name: String
+    var uri: String
+    var range: LspRange
+
+    def __init__(
+        out self,
+        name: String,
+        kind: Int,
+        container_name: String,
+        uri: String,
+        range: LspRange,
+    ):
+        self.name = name.copy()
+        self.kind = kind
+        self.container_name = container_name.copy()
+        self.uri = uri.copy()
+        self.range = range
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.kind = copy.kind
+        self.container_name = copy.container_name.copy()
+        self.uri = copy.uri.copy()
+        self.range = copy.range
+
+
+struct _CachedFileSymbols(Copyable, Movable):
+    var file_size: Int64
+    var symbols: List[_CompactWsSymbol]
+
+    def __init__(
+        out self, file_size: Int64, var symbols: List[_CompactWsSymbol]
+    ):
+        self.file_size = file_size
+        self.symbols = symbols^
+
+    def __init__(out self, *, copy: Self):
+        self.file_size = copy.file_size
+        self.symbols = copy.symbols.copy()
+
+
+struct _WorkspaceSymbolCache(Copyable, Movable):
+    """Lazy compact cache of closed-file symbols parsed with `PARSE_LAZY_DECL`.
+    """
+
+    var max_files: Int
+    var max_file_bytes: Int
+    var entries: Dict[String, _CachedFileSymbols]
+    var order: List[String]
+
+    def __init__(
+        out self,
+        max_files: Int = DEFAULT_MAX_WS_SYM_FILES,
+        max_file_bytes: Int = DEFAULT_MAX_WS_SYM_FILE_BYTES,
+    ):
+        self.max_files = max_files
+        self.max_file_bytes = max_file_bytes
+        self.entries = Dict[String, _CachedFileSymbols]()
+        self.order = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.max_files = copy.max_files
+        self.max_file_bytes = copy.max_file_bytes
+        self.entries = copy.entries.copy()
+        self.order = copy.order.copy()
+
+    def clear(mut self):
+        self.entries.clear()
+        self.order.clear()
+
+    def evict_path(mut self, path: String):
+        if path in self.entries:
+            try:
+                _ = self.entries.pop(path)
+            except err:
+                _log_stderr(
+                    "warn",
+                    String("ws_sym_cache.evict_path"),
+                    path,
+                    String(err),
+                )
+        var kept = List[String](capacity=len(self.order))
+        for i in range(len(self.order)):
+            if self.order[i] != path:
+                kept.append(self.order[i])
+        self.order = kept^
+
+    def get_or_load(
+        mut self, path: String, uri: String, mut total_bytes_read: Int
+    ) -> List[LspWorkspaceSymbol]:
+        var out = List[LspWorkspaceSymbol]()
+        if case .some(ref cached) = self.entries.find(path):
+            for i in range(len(cached.symbols)):
+                ref cs = cached.symbols[i]
+                out.append(
+                    LspWorkspaceSymbol(
+                        cs.name,
+                        cs.kind,
+                        LspLocation(cs.uri, cs.range),
+                        cs.container_name,
+                    )
+                )
+            return out^
+
+        var fsz = _posix_file_size(path)
+        if fsz < Int64(0) or Int(fsz) > self.max_file_bytes:
+            return out^
+        if total_bytes_read + Int(fsz) > DEFAULT_MAX_WORKSPACE_BYTES:
+            return out^
+        var fs = OsFileSystem()
+        var src: String
+        try:
+            src = fs.read_file(path)
+        except err:
+            _log_stderr(
+                "warn",
+                String("ws_sym_cache.read_file"),
+                path,
+                String(err),
+            )
+            return out^
+        total_bytes_read += src.byte_length()
+        if src.byte_length() > self.max_file_bytes:
+            return out^
+
+        var tree = parse_source(src, PARSE_LAZY_DECL)
+        var interner = StringInterner()
+        var itree = extract_item_tree_from_tree(
+            FileId(UInt32(0)), tree, interner
+        )
+        var li = FileLineIndex(src)
+        var syms = collect_file_workspace_symbols(
+            uri, tree, itree, interner, src, li
+        )
+        var compact = List[_CompactWsSymbol](capacity=len(syms))
+        for i in range(len(syms)):
+            ref s = syms[i]
+            compact.append(
+                _CompactWsSymbol(
+                    s.name,
+                    s.kind,
+                    s.container_name,
+                    s.location.file_path,
+                    s.location.range,
+                )
+            )
+            out.append(s.copy())
+        if len(self.entries) >= self.max_files and len(self.order) > 0:
+            var oldest = self.order[0]
+            self.evict_path(oldest)
+        self.entries[path] = _CachedFileSymbols(fsz, compact^)
+        self.order.append(path.copy())
+        return out^
+
+
 struct OpenDocV4(Copyable, Movable):
     var uri: String
     var file_path: String
     var module_name: String
     var file_id: FileId
-    var text: String
+    var text_arc: FrozenArc[String]
     var version: Optional[Int64]
     var tree: GreenTree
     var item_tree: ItemTree
@@ -3603,6 +4396,8 @@ struct OpenDocV4(Copyable, Movable):
     var arena_lineage_id: UInt64
     var sem_snapshot: LspSemanticSnapshot
     var cached_extra_locals: List[CompletionLocalBinding]
+    var is_notebook_virtual: Bool
+    var ml_spans_cache: Optional[FrozenArc[MlSpansIndex]]
 
     def __init__(
         out self,
@@ -3613,44 +4408,60 @@ struct OpenDocV4(Copyable, Movable):
         version: Optional[Int64],
         skip_init_match_diags: Bool = False,
         module_name: String = "",
+        is_notebook_virtual: Bool = False,
+        text_arc_override: Optional[FrozenArc[String]] = None,
     ):
         self.uri = uri
         self.file_path = file_path
         self.module_name = module_name.copy()
         self.file_id = file_id
-        self.text = text
+        if case .some(t_arc) = text_arc_override:
+            self.text_arc = t_arc
+        else:
+            self.text_arc = FrozenArc[String](text.copy())
         self.version = version
-        self.tree = parse_source(text, PARSE_FULL)
+        self.tree = parse_source(self.text_arc.get(), PARSE_FULL)
         var interner = StringInterner()
-        self.item_tree = extract_item_tree_from_tree(file_id, self.tree, interner)
+        self.item_tree = extract_item_tree_from_tree(
+            file_id, self.tree, interner
+        )
         self.interner = interner^
-        self.line_index = FileLineIndex(text)
+        self.line_index = FileLineIndex(self.text_arc.get())
         var init_diags = _collect_syntax_lsp_diags(
-            file_path, self.tree, text, self.line_index
+            file_path, self.tree, self.text_arc.get(), self.line_index
         )
         if not skip_init_match_diags:
             var mdiags = collect_match_diagnostics(
-                file_path, text, self.line_index, self.tree, self.item_tree, self.interner
+                file_path,
+                self.text_arc.get(),
+                self.line_index,
+                self.tree,
+                self.item_tree,
+                self.interner,
             )
             for mi in range(len(mdiags)):
                 init_diags.append(mdiags[mi].copy())
         _sort_and_dedup_diags(init_diags)
-        self.last_diag_result = build_diagnostics_result(file_path, text, init_diags)
+        self.last_diag_result = build_diagnostics_result(
+            file_path, self.text_arc.get(), init_diags
+        )
         self.last_push_digest = UInt64(0)
         self.has_published = False
-        self.base_arena_nodes = len(self.tree.arena[].nodes)
+        self.base_arena_nodes = self.tree.arena[].node_count()
         self.diag_gen = UInt64(0)
         self.tree_has_full_diags = True
         self.arena_lineage_id = UInt64(1)
         self.sem_snapshot = LspSemanticSnapshot()
         self.cached_extra_locals = List[CompletionLocalBinding]()
+        self.is_notebook_virtual = is_notebook_virtual
+        self.ml_spans_cache = None
 
     def __init__(out self, *, copy: Self):
         self.uri = copy.uri
         self.file_path = copy.file_path
         self.module_name = copy.module_name.copy()
         self.file_id = copy.file_id
-        self.text = copy.text
+        self.text_arc = copy.text_arc
         self.version = copy.version
         self.tree = copy.tree.copy()
         self.item_tree = copy.item_tree.copy()
@@ -3665,62 +4476,75 @@ struct OpenDocV4(Copyable, Movable):
         self.arena_lineage_id = copy.arena_lineage_id
         self.sem_snapshot = copy.sem_snapshot.copy()
         self.cached_extra_locals = copy.cached_extra_locals.copy()
+        self.is_notebook_virtual = copy.is_notebook_virtual
+        self.ml_spans_cache = copy.ml_spans_cache
+
+    def get_or_build_ml_spans(mut self) -> FrozenArc[MlSpansIndex]:
+        if case .some(cached) = self.ml_spans_cache:
+            return cached
+        ref txt = self.text_arc.get()
+        var bs = txt.as_bytes()
+        var built = FrozenArc[MlSpansIndex](build_ml_spans_index(bs, len(bs)))
+        self.ml_spans_cache = Optional(built)
+        return built
 
     def refresh_text(mut self, new_text: String, version: Optional[Int64]):
-        self.text = new_text
+        self.text_arc = FrozenArc[String](new_text.copy())
+        self.ml_spans_cache = None
         self.version = version
-        self.tree = parse_source(new_text, PARSE_FULL)
+        self.tree = parse_source(self.text_arc.get(), PARSE_FULL)
         var interner = StringInterner()
         self.item_tree = extract_item_tree_from_tree(
             self.file_id, self.tree, interner
         )
         self.interner = interner^
-        self.line_index = FileLineIndex(new_text)
-        self.base_arena_nodes = len(self.tree.arena[].nodes)
+        self.line_index = FileLineIndex(self.text_arc.get())
+        self.base_arena_nodes = self.tree.arena[].node_count()
         self.tree_has_full_diags = True
         self.arena_lineage_id += UInt64(1)
         var sdiags = collect_syntax_diagnostics(
-            self.file_path, self.tree, new_text, self.line_index
+            self.file_path, self.tree, self.text_arc.get(), self.line_index
         )
         self.last_diag_result = build_diagnostics_result(
-            self.file_path, new_text, sdiags
+            self.file_path, self.text_arc.get(), sdiags
         )
 
-    def refresh_text_tracked(
+    def refresh_text_tracked_arc(
         mut self,
-        new_text: String,
+        new_text_arc: FrozenArc[String],
         version: Optional[Int64],
         single_ranged: Bool,
         edit_start: Int,
         edit_end: Int,
         replacement: String,
     ) -> Bool:
-        var old_text = self.text
+        var old_arc = self.text_arc
         var old_tree = self.tree.copy()
         var arena_cap = self.base_arena_nodes * 2 + 4096
         var used_incremental = False
         var did_fb = True
-        if single_ranged and len(self.tree.arena[].nodes) <= arena_cap:
+        if single_ranged and self.tree.arena[].node_count() <= arena_cap:
             # Keep `reparse_edit` rather than `reparse_edit_in_place` because:
             # 1. `GreenTree.copy()` shares `ArcPointer[GreenArena]` with `_AsyncDiagWorker`.
             # 2. `InPlaceIncrementalResult` discards spliced `SyntaxDiagnostic`s.
             var inc = reparse_edit(
-                self.tree, old_text, edit_start, edit_end, replacement
+                self.tree, old_arc.get(), edit_start, edit_end, replacement
             )
             did_fb = inc.did_fallback
             self.tree = inc.tree.copy()
             # `reparse_edit` splices all `SyntaxDiagnostic`s to match `parse_source`.
             self.tree_has_full_diags = True
             if did_fb:
-                self.base_arena_nodes = len(self.tree.arena[].nodes)
+                self.base_arena_nodes = self.tree.arena[].node_count()
                 self.arena_lineage_id += UInt64(1)
             used_incremental = True
         if not used_incremental:
-            self.tree = parse_source(new_text, PARSE_FULL)
-            self.base_arena_nodes = len(self.tree.arena[].nodes)
+            self.tree = parse_source(new_text_arc.get(), PARSE_FULL)
+            self.base_arena_nodes = self.tree.arena[].node_count()
             self.tree_has_full_diags = True
             self.arena_lineage_id += UInt64(1)
-        self.text = new_text
+        self.text_arc = new_text_arc
+        self.ml_spans_cache = None
         self.version = version
         var patched_items = False
         if used_incremental and not did_fb:
@@ -3736,11 +4560,34 @@ struct OpenDocV4(Copyable, Movable):
         if not (
             single_ranged
             and _try_update_line_index_single_line(
-                self.line_index, old_text, new_text, edit_start, edit_end, replacement
+                self.line_index,
+                old_arc.get(),
+                new_text_arc.get(),
+                edit_start,
+                edit_end,
+                replacement,
             )
         ):
-            self.line_index = FileLineIndex(new_text)
+            self.line_index = FileLineIndex(new_text_arc.get())
         return patched_items
+
+    def refresh_text_tracked(
+        mut self,
+        new_text: String,
+        version: Optional[Int64],
+        single_ranged: Bool,
+        edit_start: Int,
+        edit_end: Int,
+        replacement: String,
+    ) -> Bool:
+        return self.refresh_text_tracked_arc(
+            FrozenArc[String](new_text.copy()),
+            version,
+            single_ranged,
+            edit_start,
+            edit_end,
+            replacement,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3848,6 +4695,7 @@ struct LspServerV4(Deinitable, not Movable):
     var rctx: ResolverContext
     var disable_prebuilt_packages: Bool
     var extended_capabilities: Bool
+    var max_workspace_files: Int
     var base_image: Optional[FrozenBaseImage]
     var _sync_sessions: _FileDiagSessionCache
     var _diag_worker_ptr: Optional[
@@ -3857,9 +4705,15 @@ struct LspServerV4(Deinitable, not Movable):
     var sem_cache: SemanticTokensCache
     var comp_cache: CompletionCache
     var include_roots: List[String]
+    var explicit_include_roots: List[String]
     var last_completion_uri: String
     var docs: Dict[String, OpenDocV4]
     var doc_order: List[String]
+    var _open_doc_versions: Dict[FileId, Int64]
+    var notebooks: Dict[String, OpenNotebook]
+    var cell_to_notebook: Dict[String, String]
+    var virtual_to_notebook: Dict[String, String]
+    var _ws_sym_cache: _WorkspaceSymbolCache
     var virtual_docs: Dict[String, String]
     var virtual_doc_order: List[String]
     var initialized: Bool
@@ -3912,18 +4766,30 @@ struct LspServerV4(Deinitable, not Movable):
                 )
         self.disable_prebuilt_packages = config.disable_prebuilt_packages
         self.extended_capabilities = config.extended_capabilities
+        self.max_workspace_files = (
+            config.max_workspace_files if config.max_workspace_files
+            > 0 else 2048
+        )
         self.base_image = bimg
         var vfs = VfsStore(OsFileSystem())
-        self.include_roots = config.include_roots.copy()
+        var dedup_roots = List[String]()
+        var seen_roots = Set[String]()
+        for ri in range(len(config.include_roots)):
+            var nr = vfs.normalize_path(config.include_roots[ri])
+            if nr.byte_length() > 0 and nr not in seen_roots:
+                seen_roots.add(nr.copy())
+                dedup_roots.append(nr^)
+        self.include_roots = dedup_roots.copy()
+        self.explicit_include_roots = dedup_roots.copy()
         self.rctx = ResolverContext(
             vfs^,
             bimg,
-            config.include_roots.copy(),
+            dedup_roots.copy(),
             String(""),
             config.disable_prebuilt_packages,
         )
         self._sync_sessions = _FileDiagSessionCache(
-            config.include_roots.copy(),
+            dedup_roots.copy(),
             config.disable_prebuilt_packages,
             bimg,
         )
@@ -3934,6 +4800,13 @@ struct LspServerV4(Deinitable, not Movable):
         self.last_completion_uri = String("")
         self.docs = Dict[String, OpenDocV4]()
         self.doc_order = List[String]()
+        self._open_doc_versions = Dict[FileId, Int64]()
+        self.notebooks = Dict[String, OpenNotebook]()
+        self.cell_to_notebook = Dict[String, String]()
+        self.virtual_to_notebook = Dict[String, String]()
+        self._ws_sym_cache = _WorkspaceSymbolCache(
+            max_files=self.max_workspace_files
+        )
         self.virtual_docs = Dict[String, String]()
         self.virtual_doc_order = List[String]()
         self.initialized = False
@@ -3947,9 +4820,9 @@ struct LspServerV4(Deinitable, not Movable):
             return p
         # upstream: Mojo/tools/mojo-lsp-server/MojoServer.cpp:2569 (accept `test://` URIs)
         if uri.startswith("test:///"):
-            return String(uri[byte = 7 :])
+            return String(uri[byte=7:])
         if uri.startswith("test://"):
-            return String(uri[byte = 7 :])
+            return String(uri[byte=7:])
         return uri
 
     def _resolve_doc_uri(self, req_uri: String) -> Optional[String]:
@@ -4001,8 +4874,12 @@ struct LspServerV4(Deinitable, not Movable):
                 if rr.uri in self.docs:
                     try:
                         if rr.generation >= self.docs[rr.uri].diag_gen:
-                            self.docs[rr.uri].last_diag_result = rr.diag_result.copy()
-                            self.docs[rr.uri].last_push_digest = rr.diag_result.diag_digest
+                            self.docs[
+                                rr.uri
+                            ].last_diag_result = rr.diag_result.copy()
+                            self.docs[
+                                rr.uri
+                            ].last_push_digest = rr.diag_result.diag_digest
                             self.docs[rr.uri].has_published = True
                         if case .some(ref snap) = rr.sem_snapshot:
                             if snap.valid:
@@ -4021,8 +4898,229 @@ struct LspServerV4(Deinitable, not Movable):
         self._next_diag_gen += UInt64(1)
         return self._next_diag_gen
 
+    def _translate_req_doc_uri(self, req_uri: String) -> Tuple[String, String]:
+        """Return `(effective_uri, cell_uri_if_notebook_else_empty)`."""
+        if case .some(nb_uri) = self.cell_to_notebook.find(req_uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                return (nb.virtual_uri.copy(), req_uri.copy())
+        return (req_uri.copy(), String(""))
+
+    def _translate_req_pos(
+        self, req_uri: String, pos: LspPosition
+    ) -> Optional[Tuple[String, LspPosition, String]]:
+        if case .some(nb_uri) = self.cell_to_notebook.find(req_uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                if case .some(vpos) = nb.cell_to_virtual_pos(req_uri, pos):
+                    return Optional(
+                        (nb.virtual_uri.copy(), vpos, req_uri.copy())
+                    )
+            return None
+        return Optional((req_uri.copy(), pos, String("")))
+
+    def _translate_req_range(
+        self, req_uri: String, rng: LspRange
+    ) -> Optional[Tuple[String, LspRange, String]]:
+        if case .some(nb_uri) = self.cell_to_notebook.find(req_uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                if case .some(vrng) = nb.cell_to_virtual_range(req_uri, rng):
+                    return Optional(
+                        (nb.virtual_uri.copy(), vrng, req_uri.copy())
+                    )
+            return None
+        return Optional((req_uri.copy(), rng, String("")))
+
+    def _translate_out_range(
+        self, cell_uri: String, rng: LspRange
+    ) -> Optional[LspRange]:
+        if cell_uri.byte_length() == 0:
+            return Optional(rng)
+        if case .some(nb_uri) = self.cell_to_notebook.find(cell_uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                if case .some(mapped) = nb.virtual_range_to_cell(rng):
+                    if mapped[0] == cell_uri:
+                        return Optional(mapped[1])
+        return None
+
+    def _translate_out_location(self, loc: LspLocation) -> LspLocation:
+        if case .some(nb_uri) = self.virtual_to_notebook.find(loc.file_path):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                return nb.translate_location(loc)
+        return loc.copy()
+
+    def _translate_workspace_edit(
+        self, edit: LspWorkspaceEdit
+    ) -> LspWorkspaceEdit:
+        var out = LspWorkspaceEdit()
+        for ui in range(len(edit.uris)):
+            var u = edit.uris[ui]
+            if case .some(nb_uri) = self.virtual_to_notebook.find(u):
+                if case .some(ref nb) = self.notebooks.find(nb_uri):
+                    for ei in range(len(edit.edits[ui])):
+                        ref te = edit.edits[ui][ei]
+                        if case .some(mapped) = nb.virtual_range_to_cell(
+                            te.range
+                        ):
+                            out.add_edit(
+                                mapped[0], LspTextEdit(mapped[1], te.new_text)
+                            )
+                    continue
+            for ei in range(len(edit.edits[ui])):
+                out.add_edit(u, edit.edits[ui][ei].copy())
+        return out^
+
+    def _notebook_cells_for_uri(
+        self, uri: String
+    ) -> List[NotebookCellDiagSlice]:
+        if case .some(nb_uri) = self.virtual_to_notebook.find(uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                return nb.cell_diag_slices()
+        return List[NotebookCellDiagSlice]()
+
+    def _filter_shift_doc_symbols(
+        self, cell_uri: String, syms: DocumentSymbolTree
+    ) -> DocumentSymbolTree:
+        if cell_uri.byte_length() == 0:
+            return syms.copy()
+        var out = DocumentSymbolTree()
+        for ri in range(len(syms.roots)):
+            var root_idx = syms.roots[ri]
+            ref rn = syms.nodes[root_idx]
+            if case .some(_) = self._translate_out_range(
+                cell_uri, rn.selection_range
+            ):
+                var stack = List[Tuple[Int, Int]]()
+                stack.append((root_idx, -1))
+                while len(stack) > 0:
+                    var top = stack.pop()
+                    var src_i = top[0]
+                    var dst_parent = top[1]
+                    ref sn = syms.nodes[src_i]
+                    var r_mapped = self._translate_out_range(cell_uri, sn.range)
+                    var sr_mapped = self._translate_out_range(
+                        cell_uri, sn.selection_range
+                    )
+                    if not sr_mapped:
+                        continue
+                    var use_r = (
+                        r_mapped.value() if r_mapped else sr_mapped.value()
+                    )
+                    var new_i = out.add_symbol(
+                        sn.name,
+                        sn.kind,
+                        use_r,
+                        sr_mapped.value(),
+                        sn.detail,
+                        sn.deprecated,
+                        dst_parent,
+                    )
+                    var ci = len(sn.children) - 1
+                    while ci >= 0:
+                        stack.append((sn.children[ci], new_i))
+                        ci -= 1
+        return out^
+
+    def _filter_shift_folding_ranges(
+        self, cell_uri: String, folds: List[LspFoldingRange]
+    ) -> List[LspFoldingRange]:
+        if cell_uri.byte_length() == 0:
+            return folds.copy()
+        if case .some(nb_uri) = self.cell_to_notebook.find(cell_uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                var cidx = nb.find_cell_index(cell_uri)
+                if cidx < 0:
+                    return List[LspFoldingRange]()
+                ref c = nb.cells[cidx]
+                var out = List[LspFoldingRange]()
+                for fi in range(len(folds)):
+                    ref f = folds[fi]
+                    if (
+                        f.start_line >= c.v_start_line
+                        and f.end_line < c.v_end_line
+                    ):
+                        out.append(
+                            LspFoldingRange(
+                                f.start_line - c.v_start_line,
+                                f.end_line - c.v_start_line,
+                                f.start_character,
+                                f.end_character,
+                                f.kind,
+                            )
+                        )
+                return out^
+        return List[LspFoldingRange]()
+
+    def _slice_shift_sem_tokens(
+        mut self,
+        uri: String,
+        cell_uri: String,
+        opt_range: Optional[LspRange],
+    ) raises -> SemanticTokens:
+        ref doc = self.docs[uri]
+        if cell_uri.byte_length() == 0:
+            if case .some(rng) = opt_range:
+                return self.sem_cache.compute_range(
+                    doc.tree, doc.text_arc.get(), doc.line_index, rng
+                )
+            return self.sem_cache.compute_full(
+                uri, doc.tree, doc.text_arc.get(), doc.line_index
+            )
+        if case .some(nb_uri) = self.cell_to_notebook.find(cell_uri):
+            if case .some(ref nb) = self.notebooks.find(nb_uri):
+                var cidx = nb.find_cell_index(cell_uri)
+                if cidx < 0 or nb.cells[cidx].line_count == UInt32(0):
+                    return SemanticTokens(None, List[UInt32]())
+                ref c = nb.cells[cidx]
+                var q_rng = opt_range.value() if opt_range else LspRange(
+                    LspPosition(c.v_start_line, UInt32(0)),
+                    LspPosition(c.v_end_line - UInt32(1), UInt32(0x7FFFFFFF)),
+                )
+                var raw = self.sem_cache.compute_range(
+                    doc.tree, doc.text_arc.get(), doc.line_index, q_rng
+                )
+                var shifted = List[UInt32](capacity=len(raw.data))
+                var abs_line: UInt32 = 0
+                var abs_col: UInt32 = 0
+                var prev_out_line: UInt32 = 0
+                var prev_out_col: UInt32 = 0
+                var first = True
+                var ti = 0
+                while ti + 4 < len(raw.data):
+                    var dl = raw.data[ti]
+                    var dc = raw.data[ti + 1]
+                    var ln = raw.data[ti + 2]
+                    var tt = raw.data[ti + 3]
+                    var tm = raw.data[ti + 4]
+                    abs_line += dl
+                    abs_col = dc if dl > UInt32(0) else abs_col + dc
+                    if abs_line >= c.v_start_line and abs_line < c.v_end_line:
+                        var out_line = abs_line - c.v_start_line
+                        var od_line = (
+                            out_line if first else out_line - prev_out_line
+                        )
+                        var od_col = (
+                            abs_col if (
+                                first or od_line > UInt32(0)
+                            ) else abs_col
+                            - prev_out_col
+                        )
+                        shifted.append(od_line)
+                        shifted.append(od_col)
+                        shifted.append(ln)
+                        shifted.append(tt)
+                        shifted.append(tm)
+                        prev_out_line = out_line
+                        prev_out_col = abs_col
+                        first = False
+                    ti += 5
+                return SemanticTokens(None, shifted^)
+        return SemanticTokens(None, List[UInt32]())
+
     def _enqueue_or_run_diagnostics(
-        mut self, uri: String, force_full: Bool, mut outgoing: List[String]
+        mut self,
+        uri: String,
+        force_full: Bool,
+        mut outgoing: List[String],
+        reset_push_digest: Bool = False,
     ) raises:
         if uri not in self.docs:
             return
@@ -4030,11 +5128,12 @@ struct LspServerV4(Deinitable, not Movable):
             var wp_val = wp
             var gen = self._alloc_diag_gen()
             self.docs[uri].diag_gen = gen
+            var nb_cells = self._notebook_cells_for_uri(uri)
             ref doc = self.docs[uri]
             var job = _DiagJob(
                 uri=uri,
                 file_path=doc.file_path,
-                text=doc.text,
+                text_arc=doc.text_arc,
                 version=doc.version,
                 generation=gen,
                 tree=doc.tree,
@@ -4044,9 +5143,12 @@ struct LspServerV4(Deinitable, not Movable):
                 tree_has_full_diags=doc.tree_has_full_diags,
                 force_full=force_full,
                 arena_lineage_id=doc.arena_lineage_id,
+                notebook_cells=nb_cells,
             )
-            wp_val[].enqueue(job^)
+            wp_val[].enqueue(job^, reset_push_digest=reset_push_digest)
             return
+        if reset_push_digest:
+            self.docs[uri].has_published = False
         self._refresh_doc_diagnostics(uri, force_full=force_full)
         self._maybe_push_diagnostics(uri, outgoing)
 
@@ -4063,7 +5165,7 @@ struct LspServerV4(Deinitable, not Movable):
             doc.tree,
             doc.item_tree,
             doc.interner,
-            doc.text,
+            doc.text_arc.get(),
             doc.line_index,
             rev,
             doc.tree_has_full_diags,
@@ -4078,31 +5180,57 @@ struct LspServerV4(Deinitable, not Movable):
                 var ex = _snapshot_extra_locals(sess_p[].last_sem_snapshot)
                 self.docs[uri].cached_extra_locals = ex^
 
-    def _collect_workspace_file_docs(mut self) -> List[WorkspaceFileDoc]:
+    def _collect_workspace_file_docs(
+        mut self, cancel: CancelToken = CancelToken.none()
+    ) -> List[WorkspaceFileDoc]:
         var out = List[WorkspaceFileDoc]()
         var seen_paths = Dict[String, Bool]()
+        var total_bytes = 0
         for i in range(len(self.doc_order)):
             var u = self.doc_order[i]
             if case .some(doc) = self.docs.find(u):
-                out.append(WorkspaceFileDoc(u, doc.file_path, doc.text, True))
+                out.append(
+                    WorkspaceFileDoc(u, doc.file_path, doc.text_arc.get(), True)
+                )
                 seen_paths[doc.file_path] = True
-        var limit = 256
+                total_bytes += doc.text_arc.get().byte_length()
+        var limit = self.max_workspace_files
+        var fs = OsFileSystem()
         for ri in range(len(self.include_roots)):
-            if len(out) >= limit:
+            if cancel.is_cancelled() or len(out) >= limit:
                 break
-            var discovered = list_module_files(self.rctx, self.include_roots[ri])
+            if total_bytes >= DEFAULT_MAX_WORKSPACE_BYTES:
+                break
+            var discovered = list_module_files(
+                self.rctx, self.include_roots[ri]
+            )
             for fi in range(len(discovered)):
-                if len(out) >= limit:
+                if cancel.is_cancelled() or len(out) >= limit:
+                    break
+                if total_bytes >= DEFAULT_MAX_WORKSPACE_BYTES:
                     break
                 var fp = discovered[fi]
-                if fp in seen_paths:
+                if fp in seen_paths or _is_virtual_notebook_filename(fp):
                     continue
                 seen_paths[fp] = True
-                var fid = self.rctx.state.vfs.file_id_for_path(fp)
-                if case .some(ft) = self.rctx.state.vfs.read(fid):
-                    var txt = ft.get().text()
+                var fsz = _posix_file_size(fp)
+                if (
+                    fsz < Int64(0)
+                    or total_bytes + Int(fsz) > DEFAULT_MAX_WORKSPACE_BYTES
+                ):
+                    continue
+                try:
+                    var txt = fs.read_file(fp)
+                    total_bytes += txt.byte_length()
                     out.append(
                         WorkspaceFileDoc(fs_path_to_uri(fp), fp, txt, False)
+                    )
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("collect_workspace_file_docs"),
+                        fp,
+                        String(err),
                     )
         return out^
 
@@ -4137,14 +5265,16 @@ struct LspServerV4(Deinitable, not Movable):
             if not rng_opt:
                 continue
             var sev_i = doc.obj_get_int(item, "severity").or_else(Int64(1))
-            var sev = (
-                Severity.ERROR
-                if sev_i == 1
-                else (Severity.WARNING if sev_i == 2 else Severity.NOTE)
+            var sev = Severity.ERROR if sev_i == 1 else (
+                Severity.WARNING if sev_i == 2 else Severity.NOTE
             )
             var code = doc.obj_get_string(item, "code").or_else(String(""))
-            var source = doc.obj_get_string(item, "source").or_else(String("mojo"))
-            var category = doc.obj_get_string(item, "category").or_else(String(""))
+            var source = doc.obj_get_string(item, "source").or_else(
+                String("mojo")
+            )
+            var category = doc.obj_get_string(item, "category").or_else(
+                String("")
+            )
             out.append(
                 LspDiagnostic(
                     fallback_path,
@@ -4158,7 +5288,9 @@ struct LspServerV4(Deinitable, not Movable):
             )
         return out^
 
-    def _maybe_push_diagnostics(mut self, uri: String, mut outgoing: List[String]):
+    def _maybe_push_diagnostics(
+        mut self, uri: String, mut outgoing: List[String]
+    ):
         if uri not in self.docs:
             return
         try:
@@ -4170,6 +5302,18 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             self.docs[uri].has_published = True
             self.docs[uri].last_push_digest = dhash
+            var nb_cells = self._notebook_cells_for_uri(uri)
+            if len(nb_cells) > 0:
+                var parts = partition_diagnostics_by_cell(
+                    nb_cells, self.docs[uri].last_diag_result.diagnostics
+                )
+                for pi in range(len(parts)):
+                    outgoing.append(
+                        encode_publish_diagnostics(
+                            parts[pi][0], parts[pi][2], Optional(parts[pi][1])
+                        )
+                    )
+                return
             outgoing.append(
                 encode_publish_diagnostics(
                     uri,
@@ -4178,7 +5322,9 @@ struct LspServerV4(Deinitable, not Movable):
                 )
             )
         except err:
-            _log_stderr("error", String("publishDiagnostics"), String("-"), String(err))
+            _log_stderr(
+                "error", String("publishDiagnostics"), String("-"), String(err)
+            )
 
     def _handle_did_open(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4186,30 +5332,49 @@ struct LspServerV4(Deinitable, not Movable):
         var params_opt = decode_did_open_params(msg.doc, msg.params_node)
         if not params_opt:
             _log_stderr(
-                "warn", msg.method, String("-"), String("invalid didOpen params")
+                "warn",
+                msg.method,
+                String("-"),
+                String("invalid didOpen params"),
             )
             return
         var p = params_opt.value().copy()
+        if p.uri in self.cell_to_notebook:
+            return
         var path = self._uri_to_path(p.uri)
         var fid = self.rctx.open_overlay(path, p.text)
         var mod_name = compute_lsp_module_name(path, self.include_roots)
+        var text_arc = FrozenArc[String](p.text.copy())
         var doc = OpenDocV4(
             p.uri,
             path,
             fid,
-            p.text,
+            String(""),
             p.version,
             skip_init_match_diags=Bool(self._diag_worker_ptr),
             module_name=mod_name,
+            is_notebook_virtual=False,
+            text_arc_override=Optional(text_arc),
         )
         if p.uri not in self.docs:
             self.doc_order.append(p.uri)
         self.docs[p.uri] = doc^
+        if case .some(ver) = p.version:
+            self._open_doc_versions[fid] = ver
+        elif fid in self._open_doc_versions:
+            try:
+                _ = self._open_doc_versions.pop(fid)
+            except err:
+                _log_stderr(
+                    "warn", String("didOpen.ver_pop"), p.uri, String(err)
+                )
         self.comp_cache.clear_imported_members()
-        _ = self.scheduler.publish_snapshot(
-            p.uri, fid, p.version.or_else(Int64(0)), p.text
+        _ = self.scheduler.publish_snapshot_arc(
+            p.uri, fid, p.version.or_else(Int64(0)), text_arc
         )
-        self._enqueue_or_run_diagnostics(p.uri, force_full=True, outgoing=outgoing)
+        self._enqueue_or_run_diagnostics(
+            p.uri, force_full=True, outgoing=outgoing
+        )
 
     def _handle_did_change(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4217,30 +5382,48 @@ struct LspServerV4(Deinitable, not Movable):
         var params_opt = decode_did_change_params(msg.doc, msg.params_node)
         if not params_opt:
             _log_stderr(
-                "warn", msg.method, String("-"), String("invalid didChange params")
+                "warn",
+                msg.method,
+                String("-"),
+                String("invalid didChange params"),
             )
             return
         var p = params_opt.value().copy()
+        if p.uri in self.cell_to_notebook:
+            return
         var resolved_opt = self._resolve_doc_uri(p.uri)
         if not resolved_opt:
             return
         var doc_uri = resolved_opt.value()
         var tracked = _apply_content_changes_tracked(
-            self.docs[doc_uri].text, self.docs[doc_uri].line_index, p.changes
+            self.docs[doc_uri].text_arc.get(),
+            self.docs[doc_uri].line_index,
+            p.changes,
         )
-        var updated = tracked[0]
+        var new_arc = FrozenArc[String](tracked[0].copy())
         var ver_i64 = p.version.or_else(Int64(0))
-        var body_only = self.docs[doc_uri].refresh_text_tracked(
-            updated, p.version, tracked[1], tracked[2], tracked[3], tracked[4]
+        var body_only = self.docs[doc_uri].refresh_text_tracked_arc(
+            new_arc, p.version, tracked[1], tracked[2], tracked[3], tracked[4]
         )
         var fid = self.docs[doc_uri].file_id
-        _ = self.rctx.update_overlay(fid, updated)
+        _ = self.rctx.update_overlay(fid, new_arc.get())
+        if case .some(ver) = p.version:
+            self._open_doc_versions[fid] = ver
+        elif fid in self._open_doc_versions:
+            try:
+                _ = self._open_doc_versions.pop(fid)
+            except err:
+                _log_stderr(
+                    "warn", String("didChange.ver_pop"), doc_uri, String(err)
+                )
         if body_only:
             self.comp_cache.invalidate_imported_for_file(fid)
         else:
             self.comp_cache.clear_imported_members()
-        _ = self.scheduler.publish_snapshot(doc_uri, fid, ver_i64, updated)
-        self._enqueue_or_run_diagnostics(doc_uri, force_full=False, outgoing=outgoing)
+        _ = self.scheduler.publish_snapshot_arc(doc_uri, fid, ver_i64, new_arc)
+        self._enqueue_or_run_diagnostics(
+            doc_uri, force_full=False, outgoing=outgoing
+        )
         if self._diag_worker_ptr:
             _ = self.scheduler.schedule_diag_debounce(doc_uri, ver_i64)
 
@@ -4251,21 +5434,25 @@ struct LspServerV4(Deinitable, not Movable):
         if not params_opt:
             return
         var p = params_opt.value().copy()
+        if p.uri in self.cell_to_notebook:
+            return
         var resolved_opt = self._resolve_doc_uri(p.uri)
         if not resolved_opt:
             return
         var doc_uri = resolved_opt.value()
+        self._ws_sym_cache.evict_path(self.docs[doc_uri].file_path)
         var has_text = False
         if case .some(txt) = p.text:
             has_text = True
             var ver = self.docs[doc_uri].version
-            _ = self.docs[doc_uri].refresh_text_tracked(
-                txt, ver, False, 0, 0, String("")
+            var new_arc = FrozenArc[String](txt.copy())
+            _ = self.docs[doc_uri].refresh_text_tracked_arc(
+                new_arc, ver, False, 0, 0, String("")
             )
             var fid = self.docs[doc_uri].file_id
-            _ = self.rctx.update_overlay(fid, txt)
-            _ = self.scheduler.publish_snapshot(
-                doc_uri, fid, ver.or_else(Int64(0)), txt
+            _ = self.rctx.update_overlay(fid, new_arc.get())
+            _ = self.scheduler.publish_snapshot_arc(
+                doc_uri, fid, ver.or_else(Int64(0)), new_arc
             )
             self.comp_cache.clear_imported_members()
         self._enqueue_or_run_diagnostics(
@@ -4279,25 +5466,41 @@ struct LspServerV4(Deinitable, not Movable):
         if not uri_opt:
             return
         var raw_uri = uri_opt.value()
+        if raw_uri in self.cell_to_notebook:
+            return
         var uri = raw_uri
         if case .some(resolved) = self._resolve_doc_uri(raw_uri):
             uri = resolved
         var closed_fid = Optional[FileId](None)
         if uri in self.docs:
             var cfid = self.docs[uri].file_id
+            var cpath = self.docs[uri].file_path.copy()
             closed_fid = Optional(cfid)
+            self._ws_sym_cache.evict_path(cpath)
             _ = self.docs.pop(uri)
             self.rctx.state.vfs.close_overlay(cfid)
+            if cfid in self._open_doc_versions:
+                try:
+                    _ = self._open_doc_versions.pop(cfid)
+                except err:
+                    _log_stderr(
+                        "warn", String("didClose.ver_pop"), uri, String(err)
+                    )
         var kept = List[String](capacity=len(self.doc_order))
         for i in range(len(self.doc_order)):
             if self.doc_order[i] != uri:
                 kept.append(self.doc_order[i])
         self.doc_order = kept^
-        if self.last_completion_uri == uri or self.last_completion_uri == raw_uri:
+        if (
+            self.last_completion_uri == uri
+            or self.last_completion_uri == raw_uri
+        ):
             self.last_completion_uri = String("")
         self.sem_cache.remove_uri(uri)
         if case .some(cfid) = closed_fid:
-            self.comp_cache.invalidate_imported_for_file(cfid, include_owner=True)
+            self.comp_cache.invalidate_imported_for_file(
+                cfid, include_owner=True
+            )
         self.scheduler.remove_snapshot(uri)
         self.rctx.db.diagnostics.records.clear()
         var empty_pub = encode_publish_diagnostics(
@@ -4308,6 +5511,326 @@ struct LspServerV4(Deinitable, not Movable):
         else:
             self._sync_sessions.evict_uri(uri)
             outgoing.append(empty_pub)
+
+    def _handle_notebook_did_open(
+        mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
+    ) raises:
+        var params_opt = decode_notebook_did_open(msg.doc, msg.params_node)
+        if not params_opt:
+            _log_stderr(
+                "warn",
+                msg.method,
+                String("-"),
+                String("invalid notebookDocument/didOpen params"),
+            )
+            return
+        var p = params_opt.value().copy()
+        var nb = OpenNotebook(p)
+        var stale_clear_uris = List[String]()
+        var seen_stale_clear = Set[String]()
+        if p.notebook_uri in self.notebooks:
+            var prev_nb = self.notebooks[p.notebook_uri].copy()
+            var new_cell_uris = Set[String]()
+            var new_mojo_uris = Set[String]()
+            for nci in range(len(nb.cells)):
+                new_cell_uris.add(nb.cells[nci].uri.copy())
+                if nb.cells[nci].is_mojo_code:
+                    new_mojo_uris.add(nb.cells[nci].uri.copy())
+            for oci in range(len(prev_nb.cells)):
+                var old_cu = prev_nb.cells[oci].uri
+                if old_cu in self.cell_to_notebook:
+                    try:
+                        _ = self.cell_to_notebook.pop(old_cu)
+                    except err:
+                        _log_stderr(
+                            "warn",
+                            String("notebook.didOpen.stale_cell_pop"),
+                            old_cu,
+                            String(err),
+                        )
+                var was_dropped = old_cu not in new_cell_uris
+                var flipped_non_mojo = (
+                    prev_nb.cells[oci].is_mojo_code
+                    and old_cu not in new_mojo_uris
+                )
+                if (
+                    was_dropped or flipped_non_mojo
+                ) and old_cu not in seen_stale_clear:
+                    seen_stale_clear.add(old_cu.copy())
+                    stale_clear_uris.append(old_cu.copy())
+            if prev_nb.virtual_uri in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(prev_nb.virtual_uri)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didOpen.stale_vuri_pop"),
+                        prev_nb.virtual_uri,
+                        String(err),
+                    )
+            if prev_nb.virtual_fs_path in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(prev_nb.virtual_fs_path)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didOpen.stale_vpath_pop"),
+                        prev_nb.virtual_fs_path,
+                        String(err),
+                    )
+        var vuri = nb.virtual_uri.copy()
+        var vpath = nb.virtual_fs_path.copy()
+        var v_arc = FrozenArc[String](nb.virtual_source.copy())
+        var vver = Optional(nb.virtual_version)
+        for ci in range(len(nb.cells)):
+            self.cell_to_notebook[nb.cells[ci].uri] = p.notebook_uri.copy()
+        self.virtual_to_notebook[vuri] = p.notebook_uri.copy()
+        self.virtual_to_notebook[vpath] = p.notebook_uri.copy()
+        self.notebooks[p.notebook_uri] = nb^
+
+        var fid = self.rctx.open_overlay(vpath, v_arc.get())
+        var mod_name = compute_lsp_module_name(vpath, self.include_roots)
+        var doc = OpenDocV4(
+            vuri,
+            vpath,
+            fid,
+            String(""),
+            vver,
+            skip_init_match_diags=Bool(self._diag_worker_ptr),
+            module_name=mod_name,
+            is_notebook_virtual=True,
+            text_arc_override=Optional(v_arc),
+        )
+        if vuri not in self.docs:
+            self.doc_order.append(vuri)
+        self.docs[vuri] = doc^
+        self._open_doc_versions[fid] = vver.value()
+        self.comp_cache.clear_imported_members()
+        _ = self.scheduler.publish_snapshot_arc(vuri, fid, vver.value(), v_arc)
+        self._enqueue_or_run_diagnostics(
+            vuri,
+            force_full=True,
+            outgoing=outgoing,
+            reset_push_digest=(len(stale_clear_uris) > 0),
+        )
+        for sci in range(len(stale_clear_uris)):
+            var clr_msg = encode_publish_diagnostics(
+                stale_clear_uris[sci], List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(clr_msg)
+            else:
+                outgoing.append(clr_msg)
+
+    def _handle_notebook_did_change(
+        mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
+    ) raises:
+        var params_opt = decode_notebook_did_change(msg.doc, msg.params_node)
+        if not params_opt:
+            _log_stderr(
+                "warn",
+                msg.method,
+                String("-"),
+                String("invalid notebookDocument/didChange params"),
+            )
+            return
+        var p = params_opt.value().copy()
+        if p.notebook_uri not in self.notebooks:
+            return
+        var deactivated_cells = List[String]()
+        var removed_cells = self.notebooks[p.notebook_uri].apply_change_tracked(
+            p, deactivated_cells
+        )
+        var vuri = self.notebooks[p.notebook_uri].virtual_uri.copy()
+        var v_arc = FrozenArc[String](
+            self.notebooks[p.notebook_uri].virtual_source.copy()
+        )
+        var vver = self.notebooks[p.notebook_uri].virtual_version
+        for ri in range(len(removed_cells)):
+            var ru = removed_cells[ri]
+            if ru in self.cell_to_notebook:
+                try:
+                    _ = self.cell_to_notebook.pop(ru)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didChange.remove_cell"),
+                        ru,
+                        String(err),
+                    )
+        for ci in range(len(self.notebooks[p.notebook_uri].cells)):
+            self.cell_to_notebook[
+                self.notebooks[p.notebook_uri].cells[ci].uri
+            ] = p.notebook_uri.copy()
+        if vuri in self.docs:
+            _ = self.docs[vuri].refresh_text_tracked_arc(
+                v_arc, Optional(vver), False, 0, 0, String("")
+            )
+            var fid = self.docs[vuri].file_id
+            _ = self.rctx.update_overlay(fid, v_arc.get())
+            self._open_doc_versions[fid] = vver
+            self.comp_cache.clear_imported_members()
+            _ = self.scheduler.publish_snapshot_arc(vuri, fid, vver, v_arc)
+            self._enqueue_or_run_diagnostics(
+                vuri,
+                force_full=False,
+                outgoing=outgoing,
+                reset_push_digest=(
+                    len(removed_cells) > 0 or len(deactivated_cells) > 0
+                ),
+            )
+        for ri in range(len(removed_cells)):
+            var clr_msg = encode_publish_diagnostics(
+                removed_cells[ri], List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(clr_msg)
+            else:
+                outgoing.append(clr_msg)
+        for di in range(len(deactivated_cells)):
+            var clr_msg = encode_publish_diagnostics(
+                deactivated_cells[di], List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(clr_msg)
+            else:
+                outgoing.append(clr_msg)
+
+    def _handle_notebook_did_save(
+        mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
+    ) raises:
+        var params_opt = decode_notebook_did_save(msg.doc, msg.params_node)
+        if not params_opt:
+            return
+        var nb_uri = params_opt.value().notebook_uri
+        if nb_uri not in self.notebooks:
+            return
+        var vuri = self.notebooks[nb_uri].virtual_uri.copy()
+        self._enqueue_or_run_diagnostics(
+            vuri, force_full=True, outgoing=outgoing
+        )
+
+    def _handle_notebook_did_close(
+        mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
+    ) raises:
+        var params_opt = decode_notebook_did_close(msg.doc, msg.params_node)
+        if not params_opt:
+            return
+        var p = params_opt.value().copy()
+        var clear_uris = List[String]()
+        var seen_clr = Set[String]()
+        for ci in range(len(p.cell_uris)):
+            var cu = p.cell_uris[ci]
+            if cu not in seen_clr:
+                seen_clr.add(cu.copy())
+                clear_uris.append(cu.copy())
+        var vuri = String("")
+        var vpath = String("")
+        if p.notebook_uri in self.notebooks:
+            try:
+                var nb = self.notebooks.pop(p.notebook_uri)
+                vuri = nb.virtual_uri.copy()
+                vpath = nb.virtual_fs_path.copy()
+                for ci in range(len(nb.cells)):
+                    var cu = nb.cells[ci].uri
+                    if cu not in seen_clr:
+                        seen_clr.add(cu.copy())
+                        clear_uris.append(cu.copy())
+            except err:
+                _log_stderr(
+                    "warn",
+                    String("notebook.didClose.pop"),
+                    p.notebook_uri,
+                    String(err),
+                )
+        for ci in range(len(clear_uris)):
+            var cu = clear_uris[ci]
+            if cu in self.cell_to_notebook:
+                try:
+                    _ = self.cell_to_notebook.pop(cu)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didClose.cell_pop"),
+                        cu,
+                        String(err),
+                    )
+            var empty_cell = encode_publish_diagnostics(
+                cu, List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].write_frame_stdout(empty_cell)
+            else:
+                outgoing.append(empty_cell)
+
+        if vuri.byte_length() > 0:
+            if vuri in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(vuri)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didClose.vmap_pop"),
+                        vuri,
+                        String(err),
+                    )
+            if vpath.byte_length() > 0 and vpath in self.virtual_to_notebook:
+                try:
+                    _ = self.virtual_to_notebook.pop(vpath)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didClose.vpath_pop"),
+                        vpath,
+                        String(err),
+                    )
+            var closed_fid = Optional[FileId](None)
+            if vuri in self.docs:
+                var cfid = self.docs[vuri].file_id
+                var cpath = self.docs[vuri].file_path.copy()
+                closed_fid = Optional(cfid)
+                self._ws_sym_cache.evict_path(cpath)
+                try:
+                    _ = self.docs.pop(vuri)
+                except err:
+                    _log_stderr(
+                        "warn",
+                        String("notebook.didClose.doc_pop"),
+                        vuri,
+                        String(err),
+                    )
+                self.rctx.state.vfs.close_overlay(cfid)
+                if cfid in self._open_doc_versions:
+                    try:
+                        _ = self._open_doc_versions.pop(cfid)
+                    except err:
+                        _log_stderr(
+                            "warn",
+                            String("notebook.didClose.ver_pop"),
+                            vuri,
+                            String(err),
+                        )
+            var kept = List[String](capacity=len(self.doc_order))
+            for i in range(len(self.doc_order)):
+                if self.doc_order[i] != vuri:
+                    kept.append(self.doc_order[i])
+            self.doc_order = kept^
+            if self.last_completion_uri == vuri:
+                self.last_completion_uri = String("")
+            self.sem_cache.remove_uri(vuri)
+            if case .some(cfid) = closed_fid:
+                self.comp_cache.invalidate_imported_for_file(
+                    cfid, include_owner=True
+                )
+            self.scheduler.remove_snapshot(vuri)
+            self.rctx.db.diagnostics.records.clear()
+            var empty_virt = encode_publish_diagnostics(
+                vuri, List[LspDiagnostic](), None
+            )
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].close_uri(vuri, empty_virt)
+            else:
+                self._sync_sessions.evict_uri(vuri)
 
     def _handle_watched_files(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4325,11 +5848,15 @@ struct LspServerV4(Deinitable, not Movable):
                 break
         if any_structural:
             self.comp_cache.clear_imported_members()
+            self._ws_sym_cache.clear()
         self._sync_sessions.clear_all()
         if case .some(wp) = self._diag_worker_ptr:
             wp[].invalidate_all()
         for i in range(len(events)):
             var ev = events[i].copy()
+            var wpath_ev = self._uri_to_path(ev.uri)
+            if not any_structural:
+                self._ws_sym_cache.evict_path(wpath_ev)
             var resolved_opt = self._resolve_doc_uri(ev.uri)
             if ev.change_type == LSP_WATCH_DELETED:
                 if case .some(doc_uri) = resolved_opt:
@@ -4342,8 +5869,9 @@ struct LspServerV4(Deinitable, not Movable):
                         doc_uri, force_full=True, outgoing=outgoing
                     )
                 else:
-                    var wpath = self._uri_to_path(ev.uri)
-                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
+                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(
+                        wpath_ev
+                    ):
                         if not any_structural:
                             self.comp_cache.invalidate_imported_for_file(
                                 wfid, include_owner=True
@@ -4359,8 +5887,9 @@ struct LspServerV4(Deinitable, not Movable):
                         doc_uri, force_full=True, outgoing=outgoing
                     )
                 else:
-                    var wpath = self._uri_to_path(ev.uri)
-                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(wpath):
+                    if case .some(wfid) = self.rctx.state.vfs.lookup_file_id(
+                        wpath_ev
+                    ):
                         if not any_structural:
                             self.comp_cache.invalidate_imported_for_file(wfid)
                         _ = self.rctx.state.vfs.reload_from_disk(wfid)
@@ -4370,6 +5899,8 @@ struct LspServerV4(Deinitable, not Movable):
         var key = cid.to_key()
         if key.byte_length() > 0:
             _ = self.scheduler.submit_cancel(key, CANCEL_REQUESTED)
+            if case .some(wp) = self._diag_worker_ptr:
+                wp[].wake_waiters()
 
     def _dispatch_notification(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
@@ -4389,14 +5920,14 @@ struct LspServerV4(Deinitable, not Movable):
             self._handle_did_save(msg, outgoing)
         elif msg.method == "textDocument/didClose":
             self._handle_did_close(msg, outgoing)
-        elif (
-            msg.method == "notebookDocument/didOpen"
-            or msg.method == "notebookDocument/didChange"
-            or msg.method == "notebookDocument/didSave"
-            or msg.method == "notebookDocument/didClose"
-        ):
-            # Acknowledged cleanly without error spam; full notebook cell translation is deferred.
-            return
+        elif msg.method == "notebookDocument/didOpen":
+            self._handle_notebook_did_open(msg, outgoing)
+        elif msg.method == "notebookDocument/didChange":
+            self._handle_notebook_did_change(msg, outgoing)
+        elif msg.method == "notebookDocument/didSave":
+            self._handle_notebook_did_save(msg, outgoing)
+        elif msg.method == "notebookDocument/didClose":
+            self._handle_notebook_did_close(msg, outgoing)
         elif msg.method == "workspace/didChangeWatchedFiles":
             self._handle_watched_files(msg, outgoing)
         elif msg.method == "workspace/didChangeConfiguration":
@@ -4411,14 +5942,27 @@ struct LspServerV4(Deinitable, not Movable):
     ) raises:
         if msg.method == "initialize":
             var roots = decode_initialize_roots(msg.doc, msg.params_node)
+            var existing_roots = Set[String]()
+            for ei in range(len(self.include_roots)):
+                existing_roots.add(self.include_roots[ei].copy())
+            var any_root_added = False
             for i in range(len(roots)):
                 if isdir(roots[i]):
-                    self.rctx.add_include_root(roots[i])
-                    self._sync_sessions.add_include_root(roots[i])
-                    if case .some(wp) = self._diag_worker_ptr:
-                        wp[].add_include_root(roots[i])
-                    self.include_roots.append(roots[i].copy())
-                    self.comp_cache.clear_imported_members()
+                    var norm_r = self.rctx.state.vfs.normalize_path(roots[i])
+                    if (
+                        norm_r.byte_length() > 0
+                        and norm_r not in existing_roots
+                    ):
+                        existing_roots.add(norm_r.copy())
+                        self.rctx.add_include_root(norm_r)
+                        self._sync_sessions.add_include_root(norm_r)
+                        if case .some(wp) = self._diag_worker_ptr:
+                            wp[].add_include_root(norm_r)
+                        self.include_roots.append(norm_r^)
+                        self.comp_cache.clear_imported_members()
+                        any_root_added = True
+            if any_root_added:
+                self._ws_sym_cache.clear()
             for di in range(len(self.doc_order)):
                 var u = self.doc_order[di]
                 if u in self.docs:
@@ -4440,7 +5984,7 @@ struct LspServerV4(Deinitable, not Movable):
 
         if msg.method == "shutdown":
             if case .some(wp) = self._diag_worker_ptr:
-                wp[].wait_all_idle()
+                wp[].wait_all_idle(tok)
                 self._drain_async_diag_results()
             self.shutdown_requested = True
             outgoing.append(encode_response_result(msg.id, String("null")))
@@ -4473,17 +6017,26 @@ struct LspServerV4(Deinitable, not Movable):
             if not td:
                 outgoing.append(
                     encode_response_error(
-                        msg.id, ERR_INVALID_PARAMS, String("invalid hover params")
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid hover params"),
                     )
                 )
                 return
             var p = td.value().copy()
-            var huri_opt = self._resolve_doc_uri(p[0])
-            var hpos = p[1]
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var tp = tp_opt.value().copy()
+            var huri_opt = self._resolve_doc_uri(tp[0])
+            var hpos = tp[1]
+            var cell_uri = tp[2]
             if not huri_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var huri = huri_opt.value()
+            var ml_spans = self.docs[huri].get_or_build_ml_spans()
             ref doc = self.docs[huri]
             var hov = compute_hover_l1_snap(
                 huri,
@@ -4491,16 +6044,23 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
                 hpos,
                 self.base_image,
                 self.rctx,
                 doc.sem_snapshot,
                 doc.module_name,
+                ml_spans_opt=Optional(ml_spans),
             )
             if case .some(h) = hov:
-                outgoing.append(encode_response_result(msg.id, encode_hover(h)))
+                var hout = h.copy()
+                if cell_uri.byte_length() > 0:
+                    if case .some(hr) = hout.range:
+                        hout.range = self._translate_out_range(cell_uri, hr)
+                outgoing.append(
+                    encode_response_result(msg.id, encode_hover(hout))
+                )
             else:
                 outgoing.append(encode_response_result(msg.id, String("null")))
             return
@@ -4517,8 +6077,13 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var duri_opt = self._resolve_doc_uri(p[0])
-            var dpos = p[1]
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var tp = tp_opt.value().copy()
+            var duri_opt = self._resolve_doc_uri(tp[0])
+            var dpos = tp[1]
             if not duri_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
@@ -4529,7 +6094,7 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
                 dpos,
                 self.base_image,
@@ -4538,12 +6103,15 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.module_name,
             )
             if case .some(dt) = def_opt:
-                if dt.is_mojoc:
-                    if case .some(vuri) = dt.virtual_uri:
-                        if case .some(stub) = dt.synthesized_stub:
+                var dout = dt.copy()
+                if dout.is_mojoc:
+                    if case .some(vuri) = dout.virtual_uri:
+                        if case .some(stub) = dout.synthesized_stub:
                             self._store_virtual_doc(vuri, stub)
+                elif case .some(loc) = dout.location:
+                    dout.location = Optional(self._translate_out_location(loc))
                 outgoing.append(
-                    encode_response_result(msg.id, encode_definition(dt))
+                    encode_response_result(msg.id, encode_definition(dout))
                 )
             else:
                 outgoing.append(encode_response_result(msg.id, String("null")))
@@ -4561,22 +6129,34 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var duri_opt = self._resolve_doc_uri(p[0])
-            var dpos = p[1]
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var tp = tp_opt.value().copy()
+            var duri_opt = self._resolve_doc_uri(tp[0])
+            var dpos = tp[1]
             if not duri_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var duri = duri_opt.value()
-            var ws_files = self._collect_workspace_file_docs()
+            var ws_files = self._collect_workspace_file_docs(tok)
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
             ref doc = self.docs[duri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var extra_locals = doc.cached_extra_locals.copy()
             var def_opt = compute_type_definition_with_ctx(
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
                 dpos,
                 doc.tree,
@@ -4590,12 +6170,15 @@ struct LspServerV4(Deinitable, not Movable):
                 snap_opt,
             )
             if case .some(dt) = def_opt:
-                if dt.is_mojoc:
-                    if case .some(vuri) = dt.virtual_uri:
-                        if case .some(stub) = dt.synthesized_stub:
+                var dout = dt.copy()
+                if dout.is_mojoc:
+                    if case .some(vuri) = dout.virtual_uri:
+                        if case .some(stub) = dout.synthesized_stub:
                             self._store_virtual_doc(vuri, stub)
+                elif case .some(loc) = dout.location:
+                    dout.location = Optional(self._translate_out_location(loc))
                 outgoing.append(
-                    encode_response_result(msg.id, encode_definition(dt))
+                    encode_response_result(msg.id, encode_definition(dout))
                 )
             else:
                 outgoing.append(encode_response_result(msg.id, String("null")))
@@ -4613,21 +6196,33 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var duri_opt = self._resolve_doc_uri(p[0])
-            var dpos = p[1]
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var tp = tp_opt.value().copy()
+            var duri_opt = self._resolve_doc_uri(tp[0])
+            var dpos = tp[1]
             if not duri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var duri = duri_opt.value()
-            var ws_files = self._collect_workspace_file_docs()
+            var ws_files = self._collect_workspace_file_docs(tok)
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
             ref doc = self.docs[duri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var impls = compute_implementation_with_ctx(
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
                 dpos,
                 ws_files,
@@ -4636,17 +6231,30 @@ struct LspServerV4(Deinitable, not Movable):
                 doc.module_name,
                 self.base_image,
                 snap_opt,
+                cancel=tok,
             )
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
             var w = JsonWriter(capacity=len(impls) * 160 + 8)
             w.write_raw_lit("[")
             for ii in range(len(impls)):
                 if ii > 0:
                     w.write_raw_lit(",")
-                if impls[ii].is_mojoc:
-                    if case .some(vuri) = impls[ii].virtual_uri:
-                        if case .some(stub) = impls[ii].synthesized_stub:
+                var iout = impls[ii].copy()
+                if iout.is_mojoc:
+                    if case .some(vuri) = iout.virtual_uri:
+                        if case .some(stub) = iout.synthesized_stub:
                             self._store_virtual_doc(vuri, stub)
-                w.write_raw(encode_definition(impls[ii]))
+                elif case .some(loc) = iout.location:
+                    iout.location = Optional(self._translate_out_location(loc))
+                w.write_raw(encode_definition(iout))
             w.write_raw_lit("]")
             outgoing.append(encode_response_result(msg.id, w^.take()))
             return
@@ -4685,37 +6293,112 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 )
                 return
-            var resolved_opt = self._resolve_doc_uri(uri_opt.value())
+            var tu = self._translate_req_doc_uri(uri_opt.value())
+            var resolved_opt = self._resolve_doc_uri(tu[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var uri = resolved_opt.value()
+            var cell_uri = tu[1]
             ref doc = self.docs[uri]
             var syms = compute_document_symbols(
-                doc.tree, doc.item_tree, doc.interner, doc.text, doc.line_index
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                doc.text_arc.get(),
+                doc.line_index,
             )
+            var out_syms = self._filter_shift_doc_symbols(cell_uri, syms)
             outgoing.append(
-                encode_response_result(msg.id, encode_document_symbols(syms))
+                encode_response_result(
+                    msg.id, encode_document_symbols(out_syms)
+                )
             )
             return
 
         if msg.method == "workspace/symbol":
             var query = decode_workspace_symbol_query(msg.doc, msg.params_node)
             var entries = List[LspWorkspaceSymbol]()
+            var open_paths = Set[String]()
             for i in range(len(self.doc_order)):
+                if tok.is_cancelled():
+                    outgoing.append(
+                        encode_response_error(
+                            msg.id,
+                            ERR_REQUEST_CANCELLED,
+                            String("request cancelled"),
+                        )
+                    )
+                    return
                 var u = self.doc_order[i]
                 if u in self.docs:
                     ref d = self.docs[u]
+                    open_paths.add(d.file_path.copy())
                     var fs = collect_file_workspace_symbols(
-                        u, d.tree, d.item_tree, d.interner, d.text, d.line_index
+                        u,
+                        d.tree,
+                        d.item_tree,
+                        d.interner,
+                        d.text_arc.get(),
+                        d.line_index,
                     )
                     for j in range(len(fs)):
-                        entries.append(fs[j].copy())
+                        var sym_out = fs[j].copy()
+                        sym_out.location = self._translate_out_location(
+                            sym_out.location
+                        )
+                        entries.append(sym_out^)
+            # Lazy closed-file scan via compact `PARSE_LAZY_DECL` cache (cap 2048 / 64 MiB).
+            var seen_closed = Set[String]()
+            var scanned_files = len(open_paths)
+            var total_bytes_read = 0
+            for ri in range(len(self.include_roots)):
+                if (
+                    tok.is_cancelled()
+                    or scanned_files >= self.max_workspace_files
+                    or total_bytes_read >= DEFAULT_MAX_WORKSPACE_BYTES
+                ):
+                    break
+                var discovered = list_module_files(
+                    self.rctx, self.include_roots[ri]
+                )
+                for fi in range(len(discovered)):
+                    if (
+                        tok.is_cancelled()
+                        or scanned_files >= self.max_workspace_files
+                        or total_bytes_read >= DEFAULT_MAX_WORKSPACE_BYTES
+                    ):
+                        break
+                    var fp = discovered[fi]
+                    if (
+                        fp in open_paths
+                        or fp in seen_closed
+                        or _is_virtual_notebook_filename(fp)
+                    ):
+                        continue
+                    seen_closed.add(fp.copy())
+                    scanned_files += 1
+                    var csyms = self._ws_sym_cache.get_or_load(
+                        fp, fs_path_to_uri(fp), total_bytes_read
+                    )
+                    for j in range(len(csyms)):
+                        entries.append(csyms[j].copy())
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
             var matched = compute_workspace_symbols(
                 query, entries, self.base_image
             )
             outgoing.append(
-                encode_response_result(msg.id, encode_workspace_symbols(matched))
+                encode_response_result(
+                    msg.id, encode_workspace_symbols(matched)
+                )
             )
             return
 
@@ -4724,17 +6407,20 @@ struct LspServerV4(Deinitable, not Movable):
             if not uri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var resolved_opt = self._resolve_doc_uri(uri_opt.value())
+            var tu = self._translate_req_doc_uri(uri_opt.value())
+            var resolved_opt = self._resolve_doc_uri(tu[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var uri = resolved_opt.value()
+            var cell_uri = tu[1]
             ref doc = self.docs[uri]
             var folds = compute_folding_ranges(
-                doc.tree, doc.text, doc.line_index
+                doc.tree, doc.text_arc.get(), doc.line_index
             )
+            var out_folds = self._filter_shift_folding_ranges(cell_uri, folds)
             outgoing.append(
-                encode_response_result(msg.id, encode_folding_ranges(folds))
+                encode_response_result(msg.id, encode_folding_ranges(out_folds))
             )
             return
 
@@ -4744,18 +6430,52 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var sp = sp_opt.value().copy()
-            var suri_opt = self._resolve_doc_uri(sp[0])
+            var tu = self._translate_req_doc_uri(sp[0])
+            var suri_opt = self._resolve_doc_uri(tu[0])
             if not suri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var suri = suri_opt.value()
+            var cell_uri = tu[1]
+            var q_positions = List[LspPosition](capacity=len(sp[1]))
+            if cell_uri.byte_length() > 0:
+                for pi in range(len(sp[1])):
+                    if case .some(tp) = self._translate_req_pos(
+                        cell_uri, sp[1][pi]
+                    ):
+                        q_positions.append(tp[1])
+                    else:
+                        outgoing.append(
+                            encode_response_result(msg.id, String("[]"))
+                        )
+                        return
+            else:
+                q_positions = sp[1].copy()
             ref doc = self.docs[suri]
             var chains = compute_selection_ranges(
-                doc.tree, doc.text, doc.line_index, sp[1]
+                doc.tree, doc.text_arc.get(), doc.line_index, q_positions
             )
-            outgoing.append(
-                encode_response_result(msg.id, encode_selection_ranges(chains))
-            )
+            if cell_uri.byte_length() > 0:
+                var mapped_chains = List[List[LspRange]](capacity=len(chains))
+                for ci in range(len(chains)):
+                    var mc = List[LspRange]()
+                    for ri in range(len(chains[ci])):
+                        if case .some(mr) = self._translate_out_range(
+                            cell_uri, chains[ci][ri]
+                        ):
+                            mc.append(mr)
+                    mapped_chains.append(mc^)
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_selection_ranges(mapped_chains)
+                    )
+                )
+            else:
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_selection_ranges(chains)
+                    )
+                )
             return
 
         if msg.method == "textDocument/semanticTokens/full":
@@ -4765,17 +6485,15 @@ struct LspServerV4(Deinitable, not Movable):
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
-            var resolved_opt = self._resolve_doc_uri(uri_opt.value())
+            var tu = self._translate_req_doc_uri(uri_opt.value())
+            var resolved_opt = self._resolve_doc_uri(tu[0])
             if not resolved_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
             var uri = resolved_opt.value()
-            ref doc = self.docs[uri]
-            var st = self.sem_cache.compute_full(
-                uri, doc.tree, doc.text, doc.line_index
-            )
+            var st = self._slice_shift_sem_tokens(uri, tu[1], None)
             outgoing.append(
                 encode_response_result(msg.id, encode_semantic_tokens(st))
             )
@@ -4791,16 +6509,28 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var dp = dp_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(dp.uri)
+            var tu = self._translate_req_doc_uri(dp.uri)
+            var resolved_opt = self._resolve_doc_uri(tu[0])
             if not resolved_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
             var doc_uri = resolved_opt.value()
+            var cell_uri = tu[1]
+            if cell_uri.byte_length() > 0:
+                var st = self._slice_shift_sem_tokens(doc_uri, cell_uri, None)
+                outgoing.append(
+                    encode_response_result(msg.id, encode_semantic_tokens(st))
+                )
+                return
             ref doc = self.docs[doc_uri]
             var dres = self.sem_cache.compute_delta(
-                doc_uri, dp.previous_result_id, doc.tree, doc.text, doc.line_index
+                doc_uri,
+                dp.previous_result_id,
+                doc.tree,
+                doc.text_arc.get(),
+                doc.line_index,
             )
             if dres[0]:
                 outgoing.append(
@@ -4826,16 +6556,22 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var rp = rp_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(rp.uri)
+            var tr_opt = self._translate_req_range(rp.uri, rp.range)
+            if not tr_opt:
+                outgoing.append(
+                    encode_response_result(msg.id, String('{"data":[]}'))
+                )
+                return
+            var tr = tr_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tr[0])
             if not resolved_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
                 )
                 return
             var doc_uri = resolved_opt.value()
-            ref doc = self.docs[doc_uri]
-            var st = self.sem_cache.compute_range(
-                doc.tree, doc.text, doc.line_index, rp.range
+            var st = self._slice_shift_sem_tokens(
+                doc_uri, tr[2], Optional(tr[1])
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_semantic_tokens(st))
@@ -4856,7 +6592,9 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var dp = dp_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(dp.uri)
+            var tu = self._translate_req_doc_uri(dp.uri)
+            var resolved_opt = self._resolve_doc_uri(tu[0])
+            var cell_uri = tu[1]
             if not resolved_opt:
                 outgoing.append(
                     encode_response_result(
@@ -4870,7 +6608,16 @@ struct LspServerV4(Deinitable, not Movable):
             var doc_uri = resolved_opt.value()
             var wait_gen = self.docs[doc_uri].diag_gen
             if case .some(wp) = self._diag_worker_ptr:
-                wp[].wait_uri_gen(doc_uri, wait_gen)
+                wp[].wait_uri_gen(doc_uri, wait_gen, tok)
+                if tok.is_cancelled():
+                    outgoing.append(
+                        encode_response_error(
+                            msg.id,
+                            ERR_REQUEST_CANCELLED,
+                            String("request cancelled"),
+                        )
+                    )
+                    return
                 self._drain_async_diag_results()
             if doc_uri not in self.docs:
                 outgoing.append(
@@ -4882,12 +6629,53 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                 )
                 return
+            if cell_uri.byte_length() > 0:
+                var nb_cells = self._notebook_cells_for_uri(doc_uri)
+                ref doc = self.docs[doc_uri]
+                var parts = partition_diagnostics_by_cell(
+                    nb_cells, doc.last_diag_result.diagnostics
+                )
+                for pi in range(len(parts)):
+                    if parts[pi][0] == cell_uri:
+                        var cell_res = build_diagnostics_result(
+                            cell_uri, String(""), parts[pi][2]
+                        )
+                        if (
+                            dp.previous_result_id
+                            and dp.previous_result_id.value()
+                            == cell_res.result_id
+                        ):
+                            outgoing.append(
+                                encode_response_result(
+                                    msg.id,
+                                    encode_document_diagnostic_unchanged(
+                                        cell_res.result_id
+                                    ),
+                                )
+                            )
+                        else:
+                            outgoing.append(
+                                encode_response_result(
+                                    msg.id,
+                                    encode_document_diagnostic_full(
+                                        cell_res.result_id,
+                                        cell_res.diagnostics,
+                                    ),
+                                )
+                            )
+                        return
+                outgoing.append(
+                    encode_response_result(
+                        msg.id,
+                        encode_document_diagnostic_full(
+                            String("empty"), List[LspDiagnostic]()
+                        ),
+                    )
+                )
+                return
             ref doc = self.docs[doc_uri]
             var rid = doc.last_diag_result.result_id
-            if (
-                dp.previous_result_id
-                and dp.previous_result_id.value() == rid
-            ):
+            if dp.previous_result_id and dp.previous_result_id.value() == rid:
                 outgoing.append(
                     encode_response_result(
                         msg.id, encode_document_diagnostic_unchanged(rid)
@@ -4906,7 +6694,16 @@ struct LspServerV4(Deinitable, not Movable):
 
         if msg.method == "workspace/diagnostic":
             if case .some(wp) = self._diag_worker_ptr:
-                wp[].wait_all_idle()
+                wp[].wait_all_idle(tok)
+                if tok.is_cancelled():
+                    outgoing.append(
+                        encode_response_error(
+                            msg.id,
+                            ERR_REQUEST_CANCELLED,
+                            String("request cancelled"),
+                        )
+                    )
+                    return
                 self._drain_async_diag_results()
             var wp = decode_workspace_diagnostic_params(
                 msg.doc, msg.params_node
@@ -4922,6 +6719,28 @@ struct LspServerV4(Deinitable, not Movable):
                 var u = self.doc_order[i]
                 if u in self.docs:
                     ref doc = self.docs[u]
+                    var nb_cells = self._notebook_cells_for_uri(u)
+                    if len(nb_cells) > 0:
+                        var parts = partition_diagnostics_by_cell(
+                            nb_cells, doc.last_diag_result.diagnostics
+                        )
+                        for pi in range(len(parts)):
+                            var cu = parts[pi][0]
+                            var prev_id = String("")
+                            if case .some(pv) = prev_map.find(cu):
+                                prev_id = pv
+                            var cell_res = build_diagnostics_result(
+                                cu, String(""), parts[pi][2]
+                            )
+                            reports.append(
+                                build_workspace_diag_entry(
+                                    cu,
+                                    Optional(parts[pi][1]),
+                                    cell_res,
+                                    prev_id,
+                                )
+                            )
+                        continue
                     var prev_id = String("")
                     if case .some(pv) = prev_map.find(u):
                         prev_id = pv
@@ -4949,7 +6768,16 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var cp = cp_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(cp.uri)
+            var tp_opt = self._translate_req_pos(cp.uri, cp.position)
+            if not tp_opt:
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, String('{"isIncomplete":false,"items":[]}')
+                    )
+                )
+                return
+            var tp = tp_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tp[0])
             if not resolved_opt:
                 outgoing.append(
                     encode_response_result(
@@ -4959,15 +6787,16 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             var doc_uri = resolved_opt.value()
             self.last_completion_uri = doc_uri.copy()
+            var ml_spans = self.docs[doc_uri].get_or_build_ml_spans()
             ref doc = self.docs[doc_uri]
             var hooks = self._completion_hooks(doc)
             # Keep `vfs=None`: `VfsStore` is non-`Copyable` (`MutPointer[_VfsState]`);
             # `_complete_vfs_modules` uses `OsFileSystem` fallback when `vfs` is `None`.
             var clist = compute_completions_with_ctx_snap(
                 doc.file_path,
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                cp.position,
+                tp[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
@@ -4980,6 +6809,8 @@ struct LspServerV4(Deinitable, not Movable):
                 hooks,
                 doc_uri=doc_uri,
                 doc_version=doc.version,
+                open_doc_versions=self._open_doc_versions,
+                ml_spans_opt=Optional(ml_spans),
             )
             outgoing.append(
                 encode_response_result(msg.id, encode_completion_list(clist))
@@ -5040,7 +6871,7 @@ struct LspServerV4(Deinitable, not Movable):
                         return
                 var resolved = resolve_completion_item(
                     item,
-                    doc.text,
+                    doc.text_arc.get(),
                     doc.tree,
                     doc.item_tree,
                     doc.interner,
@@ -5051,9 +6882,7 @@ struct LspServerV4(Deinitable, not Movable):
                         msg.id, encode_completion_item(resolved)
                     )
                 )
-            elif (
-                data_src == "base" or data_src == "field" or data_src == "mod"
-            ):
+            elif data_src == "base" or data_src == "field" or data_src == "mod":
                 var resolved = resolve_completion_item_base_only(
                     item, self.base_image
                 )
@@ -5080,17 +6909,23 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var p = td.value().copy()
-            var resolved_opt = self._resolve_doc_uri(p[0])
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var tp = tp_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tp[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var doc_uri = resolved_opt.value()
+            var ml_spans = self.docs[doc_uri].get_or_build_ml_spans()
             ref doc = self.docs[doc_uri]
             var extra_locals = doc.cached_extra_locals.copy()
             var sh_opt = compute_signature_help_with_ctx_snap(
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                p[1],
+                tp[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
@@ -5100,6 +6935,7 @@ struct LspServerV4(Deinitable, not Movable):
                 self.base_image,
                 extra_locals,
                 String(""),
+                ml_spans_opt=Optional(ml_spans),
             )
             if case .some(sh) = sh_opt:
                 outgoing.append(
@@ -5115,22 +6951,26 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var p = ih_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(p[0])
+            var tr_opt = self._translate_req_range(p[0], p[1])
+            if not tr_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var tr = tr_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tr[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var doc_uri = resolved_opt.value()
+            var cell_uri = tr[2]
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var extra_locals = doc.cached_extra_locals.copy()
             var hints = compute_inlay_hints(
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                p[1],
+                tr[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
@@ -5138,9 +6978,25 @@ struct LspServerV4(Deinitable, not Movable):
                 extra_locals,
                 snap_opt,
             )
-            outgoing.append(
-                encode_response_result(msg.id, encode_inlay_hints(hints))
-            )
+            if cell_uri.byte_length() > 0:
+                var mapped_hints = List[LspInlayHint]()
+                for hi in range(len(hints)):
+                    ref h = hints[hi]
+                    if case .some(mr) = self._translate_out_range(
+                        cell_uri, LspRange(h.position, h.position)
+                    ):
+                        var hc = h.copy()
+                        hc.position = mr.start
+                        mapped_hints.append(hc^)
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_inlay_hints(mapped_hints)
+                    )
+                )
+            else:
+                outgoing.append(
+                    encode_response_result(msg.id, encode_inlay_hints(hints))
+                )
             return
 
         if msg.method == "textDocument/references":
@@ -5155,24 +7011,36 @@ struct LspServerV4(Deinitable, not Movable):
                 )
                 return
             var rp = rp_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(rp.uri)
+            var tp_opt = self._translate_req_pos(rp.uri, rp.position)
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var tp = tp_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tp[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var doc_uri = resolved_opt.value()
-            var ws_files = self._collect_workspace_file_docs()
+            var ws_files = self._collect_workspace_file_docs(tok)
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
             var mentions = build_mention_index_snapshot(ws_files)
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var locs = compute_workspace_references_with_ctx(
                 doc_uri,
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                rp.position,
+                tp[1],
                 ws_files,
                 self.rctx,
                 self.include_roots,
@@ -5180,9 +7048,22 @@ struct LspServerV4(Deinitable, not Movable):
                 rp.include_declaration,
                 Optional(mentions^),
                 snap_opt,
+                cancel=tok,
             )
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
+            var out_locs = List[LspLocation](capacity=len(locs))
+            for li in range(len(locs)):
+                out_locs.append(self._translate_out_location(locs[li]))
             outgoing.append(
-                encode_response_result(msg.id, encode_references(locs))
+                encode_response_result(msg.id, encode_references(out_locs))
             )
             return
 
@@ -5192,23 +7073,46 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var p = td.value().copy()
-            var resolved_opt = self._resolve_doc_uri(p[0])
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var tp = tp_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tp[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var doc_uri = resolved_opt.value()
+            var cell_uri = tp[2]
             ref doc = self.docs[doc_uri]
             var hls = compute_document_highlight(
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                p[1],
+                tp[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
             )
-            outgoing.append(
-                encode_response_result(msg.id, encode_document_highlights(hls))
-            )
+            if cell_uri.byte_length() > 0:
+                var mapped_hls = List[LspDocumentHighlight]()
+                for hi in range(len(hls)):
+                    if case .some(mr) = self._translate_out_range(
+                        cell_uri, hls[hi].range
+                    ):
+                        mapped_hls.append(
+                            LspDocumentHighlight(mr, hls[hi].kind)
+                        )
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_document_highlights(mapped_hls)
+                    )
+                )
+            else:
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_document_highlights(hls)
+                    )
+                )
             return
 
         if msg.method == "textDocument/prepareRename":
@@ -5217,21 +7121,25 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var p = td.value().copy()
-            var resolved_opt = self._resolve_doc_uri(p[0])
+            var tp_opt = self._translate_req_pos(p[0], p[1])
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var tp = tp_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tp[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var doc_uri = resolved_opt.value()
+            var cell_uri = tp[2]
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var pr_opt = prepare_rename_with_ctx(
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                p[1],
+                tp[1],
                 doc.tree,
                 doc.item_tree,
                 doc.interner,
@@ -5241,9 +7149,28 @@ struct LspServerV4(Deinitable, not Movable):
                 snap_opt,
             )
             if case .some(pr) = pr_opt:
-                outgoing.append(
-                    encode_response_result(msg.id, encode_prepare_rename(pr))
-                )
+                if cell_uri.byte_length() > 0:
+                    if case .some(mr) = self._translate_out_range(
+                        cell_uri, pr.range
+                    ):
+                        outgoing.append(
+                            encode_response_result(
+                                msg.id,
+                                encode_prepare_rename(
+                                    LspPrepareRenameResult(mr, pr.placeholder)
+                                ),
+                            )
+                        )
+                    else:
+                        outgoing.append(
+                            encode_response_result(msg.id, String("null"))
+                        )
+                else:
+                    outgoing.append(
+                        encode_response_result(
+                            msg.id, encode_prepare_rename(pr)
+                        )
+                    )
             else:
                 outgoing.append(encode_response_result(msg.id, String("null")))
             return
@@ -5253,29 +7180,43 @@ struct LspServerV4(Deinitable, not Movable):
             if not rn_opt:
                 outgoing.append(
                     encode_response_error(
-                        msg.id, ERR_INVALID_PARAMS, String("invalid rename params")
+                        msg.id,
+                        ERR_INVALID_PARAMS,
+                        String("invalid rename params"),
                     )
                 )
                 return
             var rn = rn_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(rn.uri)
+            var tp_opt = self._translate_req_pos(rn.uri, rn.position)
+            if not tp_opt:
+                outgoing.append(encode_response_result(msg.id, String("null")))
+                return
+            var tp = tp_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tp[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
             var doc_uri = resolved_opt.value()
-            var ws_files = self._collect_workspace_file_docs()
+            var ws_files = self._collect_workspace_file_docs(tok)
+            if tok.is_cancelled():
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
             var mentions = build_mention_index_snapshot(ws_files)
             ref doc = self.docs[doc_uri]
-            var snap_opt: Optional[LspSemanticSnapshot] = (
-                Optional(doc.sem_snapshot.copy())
-                if doc.sem_snapshot.valid
-                else None
-            )
+            var snap_opt: Optional[LspSemanticSnapshot] = Optional(
+                doc.sem_snapshot.copy()
+            ) if doc.sem_snapshot.valid else None
             var rres = compute_rename_with_ctx(
                 doc_uri,
-                doc.text,
+                doc.text_arc.get(),
                 doc.line_index,
-                rn.position,
+                tp[1],
                 rn.new_name,
                 ws_files,
                 self.rctx,
@@ -5284,10 +7225,23 @@ struct LspServerV4(Deinitable, not Movable):
                 self.base_image,
                 Optional(mentions^),
                 snap_opt,
+                cancel=tok,
             )
-            if case .some(ref edit) = rres[0]:
+            if tok.is_cancelled():
                 outgoing.append(
-                    encode_response_result(msg.id, encode_workspace_edit(edit))
+                    encode_response_error(
+                        msg.id,
+                        ERR_REQUEST_CANCELLED,
+                        String("request cancelled"),
+                    )
+                )
+                return
+            if case .some(ref edit) = rres[0]:
+                var mapped_edit = self._translate_workspace_edit(edit)
+                outgoing.append(
+                    encode_response_result(
+                        msg.id, encode_workspace_edit(mapped_edit)
+                    )
                 )
             else:
                 outgoing.append(
@@ -5301,42 +7255,56 @@ struct LspServerV4(Deinitable, not Movable):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var ca = ca_opt.value().copy()
-            var resolved_opt = self._resolve_doc_uri(ca.uri)
+            var tr_opt = self._translate_req_range(ca.uri, ca.range)
+            if not tr_opt:
+                outgoing.append(encode_response_result(msg.id, String("[]")))
+                return
+            var tr = tr_opt.value().copy()
+            var resolved_opt = self._resolve_doc_uri(tr[0])
             if not resolved_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
             var doc_uri = resolved_opt.value()
+            var cell_uri = tr[2]
             var client_diags = self._decode_client_diagnostics(
                 msg.doc, msg.params_node, self.docs[doc_uri].file_path
             )
+            if cell_uri.byte_length() > 0:
+                for cdi in range(len(client_diags)):
+                    if case .some(vr) = self._translate_req_range(
+                        cell_uri, client_diags[cdi].range
+                    ):
+                        client_diags[cdi].range = vr[1]
             ref doc = self.docs[doc_uri]
-            var actions = (
-                compute_code_actions(
-                    doc_uri,
-                    doc.text,
-                    doc.line_index,
-                    ca.range,
-                    client_diags,
-                    doc.tree,
-                    doc.item_tree,
-                    doc.interner,
-                    ca.only_kinds,
-                    match_client_diags_any_range=True,
-                )
-                if len(client_diags) > 0
-                else compute_code_actions(
-                    doc_uri,
-                    doc.text,
-                    doc.line_index,
-                    ca.range,
-                    doc.last_diag_result.diagnostics,
-                    doc.tree,
-                    doc.item_tree,
-                    doc.interner,
-                    ca.only_kinds,
-                    match_client_diags_any_range=False,
-                )
+            var actions = compute_code_actions(
+                doc_uri,
+                doc.text_arc.get(),
+                doc.line_index,
+                tr[1],
+                client_diags,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                ca.only_kinds,
+                match_client_diags_any_range=True,
+            ) if len(client_diags) > 0 else compute_code_actions(
+                doc_uri,
+                doc.text_arc.get(),
+                doc.line_index,
+                tr[1],
+                doc.last_diag_result.diagnostics,
+                doc.tree,
+                doc.item_tree,
+                doc.interner,
+                ca.only_kinds,
+                match_client_diags_any_range=False,
             )
+            if cell_uri.byte_length() > 0:
+                for ai in range(len(actions)):
+                    if case .some(ref edit) = actions[ai].edit:
+                        actions[ai].edit = Optional(
+                            self._translate_workspace_edit(edit)
+                        )
             outgoing.append(
                 encode_response_result(msg.id, encode_code_actions(actions))
             )
@@ -5344,7 +7312,16 @@ struct LspServerV4(Deinitable, not Movable):
 
         if msg.method == "$/sync":
             if case .some(wp) = self._diag_worker_ptr:
-                wp[].wait_all_idle()
+                wp[].wait_all_idle(tok)
+                if tok.is_cancelled():
+                    outgoing.append(
+                        encode_response_error(
+                            msg.id,
+                            ERR_REQUEST_CANCELLED,
+                            String("request cancelled"),
+                        )
+                    )
+                    return
                 self._drain_async_diag_results()
             outgoing.append(encode_response_result(msg.id, String("null")))
             return
@@ -5366,15 +7343,13 @@ struct LspServerV4(Deinitable, not Movable):
             or msg.kind == RpcMessageKind.invalid_request
         ):
             var emsg = (
-                msg.error_message
-                if msg.error_message.byte_length() > 0
-                else String("invalid JSON-RPC message")
+                msg.error_message if msg.error_message.byte_length()
+                > 0 else String("invalid JSON-RPC message")
             )
             _log_stderr("error", String("<decode>"), String("-"), emsg)
             var code = (
-                ERR_PARSE_ERROR
-                if msg.kind == RpcMessageKind.parse_error
-                else ERR_INVALID_REQUEST
+                ERR_PARSE_ERROR if msg.kind
+                == RpcMessageKind.parse_error else ERR_INVALID_REQUEST
             )
             outgoing.append(encode_response_error(msg.id, code, emsg))
             return outgoing^
@@ -5410,11 +7385,22 @@ struct LspServerV4(Deinitable, not Movable):
 
         try:
             self._dispatch_request_inner(msg, tok, outgoing)
+            var post_kind = self.scheduler.pending_cancel_kind(id_key)
+            if post_kind != CANCEL_NONE or tok.is_request_cancelled():
+                outgoing.clear()
+                outgoing.append(
+                    encode_response_error(
+                        msg.id,
+                        cancel_error_code(post_kind),
+                        String("request cancelled"),
+                    )
+                )
         except err:
             var emsg = String(err)
             _log_stderr("error", msg.method, id_key, emsg)
             var ckind = self.scheduler.pending_cancel_kind(id_key)
-            if ckind != CANCEL_NONE or tok.is_cancelled():
+            if ckind != CANCEL_NONE or tok.is_request_cancelled():
+                outgoing.clear()
                 outgoing.append(
                     encode_response_error(
                         msg.id,
@@ -5435,8 +7421,13 @@ struct LspServerV4(Deinitable, not Movable):
         return outgoing^
 
     def run_stdio(mut self, record_path: String = "") raises -> Int:
-        """Run the non-blocking `perno` `AsyncPipe` stdio JSON-RPC event loop."""
-        self.scheduler.start()
+        """Run the non-blocking `perno` `AsyncPipe` stdio JSON-RPC event loop.
+
+        Reads frames on the `perno` reader fiber, executes `$/cancelRequest`
+        out-of-band (immediately firing `StopSource` + waking blocked waits),
+        and runs all other handlers sequentially on a persistent OS dispatch
+        thread (`_LspDispatchWorker`) so long requests never block cancellation.
+        """
         var recorder = _TranscriptRecorder(record_path)
         var diag_worker = _AsyncDiagWorker(
             self.include_roots,
@@ -5448,35 +7439,38 @@ struct LspServerV4(Deinitable, not Movable):
             MutUnsafeUntrackedOrigin
         ]()
         self._diag_worker_ptr = Optional(worker_ptr)
+        var srv_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var disp_worker = _LspDispatchWorker(srv_ptr, worker_ptr)
+        try:
+            disp_worker.start()
+        except err:
+            self._diag_worker_ptr = None
+            diag_worker.stop_and_join()
+            recorder.close()
+            raise err
+        var disp_ptr = Pointer(to=disp_worker).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
         var cfg = RuntimeConfig(
             num_p_shards=1,
             num_e_workers=0,
             proactor_config=ProactorConfig(allow_epoll_fallback=True),
         )
-        var srv_ptr = Pointer(to=self).unsafe_origin_cast[
-            MutUnsafeUntrackedOrigin
-        ]()
         var rec_ptr = Pointer(to=recorder).unsafe_origin_cast[
             MutUnsafeUntrackedOrigin
         ]()
 
         def _stdio_loop(
             mut io: FiberIo[DefaultProactor],
-        ) raises {imm srv_ptr, imm rec_ptr, imm worker_ptr} -> Int:
+        ) raises {
+            imm srv_ptr, imm rec_ptr, imm worker_ptr, imm disp_ptr
+        } -> Int:
             var reader, _writer = open_async_stdio()
-            while not srv_ptr[].exit_requested:
+            while True:
                 var res = reader.read_message(io)
                 if res.status == TransportStatus.eof:
-                    if not srv_ptr[].shutdown_requested:
-                        _log_stderr(
-                            "error",
-                            String("transport"),
-                            String("-"),
-                            String("Transport error: unexpected EOF before shutdown"),
-                        )
-                    srv_ptr[].exit_code = (
-                        0 if srv_ptr[].shutdown_requested else 1
-                    )
                     break
                 if res.status == TransportStatus.error:
                     _log_stderr(
@@ -5491,21 +7485,25 @@ struct LspServerV4(Deinitable, not Movable):
                     worker_ptr[].write_frame_stdout(err_reply)
                     continue
                 rec_ptr[].record_payload(res.payload)
-                srv_ptr[]._pending_payload = res.payload.copy()
+                if '"$/cancelRequest"' in res.payload:
+                    var cmsg = decode_jsonrpc_message(res.payload)
+                    if (
+                        cmsg.kind == RpcMessageKind.notification
+                        and cmsg.method == "$/cancelRequest"
+                    ):
+                        srv_ptr[]._handle_cancel(cmsg)
+                        continue
+                if '"exit"' in res.payload:
+                    var emsg = decode_jsonrpc_message(res.payload)
+                    if (
+                        emsg.kind == RpcMessageKind.notification
+                        and emsg.method == "exit"
+                    ):
+                        disp_ptr[].enqueue(res.payload.copy())
+                        break
+                disp_ptr[].enqueue(res.payload.copy())
+            return 0
 
-                def _dispatch() {imm srv_ptr} -> List[String]:
-                    var p = srv_ptr[]._pending_payload.copy()
-                    return srv_ptr[].handle_message(p)
-
-                # Run request handlers on an OS thread stack while background
-                # diagnostics execute asynchronously on `_AsyncDiagWorker` so
-                # interactive requests never experience head-of-line blocking.
-                var outgoing = io.spawn_blocking(_dispatch)
-                for i in range(len(outgoing)):
-                    worker_ptr[].write_frame_stdout(outgoing[i])
-            return srv_ptr[].exit_code
-
-        var code: Int
         try:
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -5516,7 +7514,10 @@ struct LspServerV4(Deinitable, not Movable):
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](worker_ptr.unsafe_bitcast[NoneType]())
-            code = perno_run(_stdio_loop, config=cfg)
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](disp_ptr.unsafe_bitcast[NoneType]())
+            _ = perno_run(_stdio_loop, config=cfg)
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](srv_ptr.unsafe_bitcast[NoneType]())
@@ -5526,17 +7527,29 @@ struct LspServerV4(Deinitable, not Movable):
             inlined_assembly[
                 "", NoneType, constraints="r,~{memory}", has_side_effect=True
             ](worker_ptr.unsafe_bitcast[NoneType]())
+            inlined_assembly[
+                "", NoneType, constraints="r,~{memory}", has_side_effect=True
+            ](disp_ptr.unsafe_bitcast[NoneType]())
         except err:
+            disp_worker.stop_and_join()
             self._diag_worker_ptr = None
             diag_worker.stop_and_join()
             recorder.close()
-            self.scheduler.shutdown()
             raise err
+        disp_worker.drain_and_join()
+        if not self.exit_requested:
+            if not self.shutdown_requested:
+                _log_stderr(
+                    "error",
+                    String("transport"),
+                    String("-"),
+                    String("Transport error: unexpected EOF before shutdown"),
+                )
+            self.exit_code = 0 if self.shutdown_requested else 1
         self._diag_worker_ptr = None
         diag_worker.stop_and_join()
         recorder.close()
-        self.scheduler.shutdown()
-        return code
+        return self.exit_code
 
     def run_replay(mut self, replay_path: String) raises -> Int:
         """Deterministically replay a recorded LSP framed transcript file."""

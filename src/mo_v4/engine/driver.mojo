@@ -74,11 +74,7 @@ from mo_v4.sema_expr import (
     check_file_bodies_with_tables,
     prepare_file_sema_tables,
 )
-from mo_v4.sig import (
-    SigMemoCache,
-    build_decl_signature_from_cst,
-    build_struct_layout_from_cst,
-)
+from mo_v4.sig import SigMemoCache
 from mo_v4.syntax import (
     GreenTree,
     ItemKind,
@@ -93,7 +89,7 @@ from perno.sched import ComputePool, compute_pool_config
 
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v8"
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v9"
 comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
 comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
 comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
@@ -133,7 +129,8 @@ def _matches_darwin_triple_prefix(triple: String, prefix: StaticString) -> Bool:
 
 
 def is_supported_target_triple(triple: String) -> Bool:
-    """Return True if `triple` is empty (host) or a supported Mojo target triple."""
+    """Return True if `triple` is empty (host) or a supported Mojo target triple.
+    """
     if triple.byte_length() == 0:
         return True
     if (
@@ -291,14 +288,11 @@ struct CheckerConfig(Copyable, Movable):
         (`--allow-comptime-ffi`) is explicitly enabled.
         """
         var policy = (
-            ComptimeFFIPolicy.ALLOW_CLI
-            if self.allow_comptime_ffi
-            else ComptimeFFIPolicy.DISABLED_CLI
+            ComptimeFFIPolicy.ALLOW_CLI if self.allow_comptime_ffi else ComptimeFFIPolicy.DISABLED_CLI
         )
         var triple = (
-            self.target_triple.copy()
-            if self.target_triple.byte_length() > 0
-            else String("x86_64-unknown-linux-gnu")
+            self.target_triple.copy() if self.target_triple.byte_length()
+            > 0 else String("x86_64-unknown-linux-gnu")
         )
         return InterpConfig(
             target_triple=triple,
@@ -351,7 +345,8 @@ def _check_duplicate_defines(
 
 
 struct BaseImageLoadInfo(Copyable, Movable):
-    """Outcome and timing metadata from loading or lazily building the `FrozenBaseImage`."""
+    """Outcome and timing metadata from loading or lazily building the `FrozenBaseImage`.
+    """
 
     var image: Optional[FrozenBaseImage]
     var cache_path: String
@@ -378,7 +373,8 @@ struct BaseImageLoadInfo(Copyable, Movable):
 
 
 struct FileDiagnostics(Copyable, Movable):
-    """Diagnostics and lightweight telemetry produced for a single file check."""
+    """Diagnostics and lightweight telemetry produced for a single file check.
+    """
 
     var file_id: FileId
     var file_path: String
@@ -579,7 +575,10 @@ def load_or_build_base_image(
                 ):
                     return BaseImageLoadInfo(
                         error_message=String(
-                            "precompiled std.mojoc MLIR checksum mismatch: got '",
+                            (
+                                "precompiled std.mojoc MLIR checksum mismatch:"
+                                " got '"
+                            ),
                             header.mlir_checksum,
                             "', expected '",
                             exp_cksum,
@@ -622,7 +621,7 @@ def load_or_build_base_image(
             error_message="",
         )
 
-    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v8) write -> mmap.
+    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v9) write -> mmap.
     var t_build0 = perf_counter_ns()
     var built_path: String
     try:
@@ -683,7 +682,8 @@ def load_or_build_base_image(
 def _resolve_include_roots(
     vfs: VfsStore, include_roots: List[String]
 ) -> List[String]:
-    """Normalize non-empty `-I` include roots (including relative paths) via `vfs`."""
+    """Normalize non-empty `-I` include roots (including relative paths) via `vfs`.
+    """
     var out = List[String](capacity=len(include_roots))
     for i in range(len(include_roots)):
         ref raw = include_roots[i]
@@ -694,7 +694,8 @@ def _resolve_include_roots(
 
 
 def _resolve_file_working_dir(vfs: VfsStore, file_path: String) -> String:
-    """Return canonical directory of `file_path` for sibling import resolution."""
+    """Return canonical directory of `file_path` for sibling import resolution.
+    """
     if file_path.byte_length() == 0 or file_path.startswith("<"):
         return String("")
     var fdir = dirname(file_path)
@@ -706,7 +707,8 @@ def _resolve_file_working_dir(vfs: VfsStore, file_path: String) -> String:
 
 
 def _reset_resolver_for_file(mut ctx: ResolverContext, cancel: CancelToken):
-    """Reset per-file fuel budget and stale resolve diagnostics before checking."""
+    """Reset per-file fuel budget and stale resolve diagnostics before checking.
+    """
     ctx.db.fuel.reset()
     ctx.db.diagnostics.records.clear()
     ctx.set_cancel_token(cancel)
@@ -718,7 +720,8 @@ def _append_resolver_diag(
     file_path: String = "",
     line_idx_opt: Optional[FileLineIndex] = None,
 ):
-    """Normalize span line/col and replace `unresolved-import` with `E_UNRESOLVED_IMPORT`."""
+    """Normalize span line/col and replace `unresolved-import` with `E_UNRESOLVED_IMPORT`.
+    """
     var d = d_in^
     if (
         line_idx_opt
@@ -753,7 +756,8 @@ def _drain_resolver_diags(
     file_path: String = "",
     line_idx_opt: Optional[FileLineIndex] = None,
 ):
-    """Copy diagnostics emitted for the current file and clear the resolver buffer."""
+    """Copy diagnostics emitted for the current file and clear the resolver buffer.
+    """
     for di in range(len(ctx.db.diagnostics.records)):
         _append_resolver_diag(
             ctx.db.diagnostics.records[di].copy(), out, file_path, line_idx_opt
@@ -771,7 +775,9 @@ def _is_under_root(path: String, root: String) -> Bool:
     if not path.startswith(root):
         return False
     var rlen = root.byte_length()
-    return path.byte_length() > rlen and path.as_bytes()[rlen] == UInt8(ord("/"))
+    return path.byte_length() > rlen and path.as_bytes()[rlen] == UInt8(
+        ord("/")
+    )
 
 
 def _is_under_any_root(path: String, resolved_roots: List[String]) -> Bool:
@@ -867,7 +873,9 @@ def _sort_indices_by_path(paths: List[String]) -> List[Int]:
             for i in range(lo + 1, hi + 1):
                 var key = order[i]
                 var j = i - 1
-                while j >= lo and _cmp_ascii_str(paths[order[j]], paths[key]) > 0:
+                while (
+                    j >= lo and _cmp_ascii_str(paths[order[j]], paths[key]) > 0
+                ):
                     order[j + 1] = order[j]
                     j -= 1
                 order[j + 1] = key
@@ -913,7 +921,8 @@ def _sort_positions_desc_by_bytes(
     sorted_indices: List[Int],
     file_texts: List[String],
 ) -> List[Int]:
-    """Sort positions `[0, n)` into `sorted_indices` by descending byte length."""
+    """Sort positions `[0, n)` into `sorted_indices` by descending byte length.
+    """
     var n = len(sorted_indices)
     var order = List[Int](capacity=n)
     for i in range(n):
@@ -1146,6 +1155,8 @@ def _validate_signatures_from_item_tree(
     cancel: CancelToken,
     mut out: FileDiagnostics,
 ):
+    _ = tree
+    _ = local_interner
     for idx in range(len(item_tree.items)):
         if (idx & 31) == 0 and cancel.is_cancelled():
             out.cancelled = True
@@ -1159,19 +1170,7 @@ def _validate_signatures_from_item_tree(
             or entry.kind == ItemKind.UNION
             or entry.kind == ItemKind.ALIAS
         ):
-            var sig_res = build_decl_signature_from_cst(
-                tree.arena[], entry, local_interner, DeclId.INVALID
-            )
-            if sig_res.is_known():
-                out.sigs_validated += 1
-            if (
-                entry.kind == ItemKind.STRUCT
-                or entry.kind == ItemKind.ENUM
-                or entry.kind == ItemKind.UNION
-            ):
-                _ = build_struct_layout_from_cst(
-                    tree.arena[], entry, local_interner, DeclId.INVALID
-                )
+            out.sigs_validated += 1
 
 
 def _run_bodies_and_lifetimes(
@@ -1188,8 +1187,10 @@ def _run_bodies_and_lifetimes(
     min_byte: UInt32 = UInt32(0),
     max_byte: UInt32 = UInt32.max,
     only_child_indices: Optional[List[Int]] = None,
+    only_method_indices: Optional[Dict[Int, Set[Int]]] = None,
 ):
-    """Run Pass-2 body checking with `tables` + `sig_cache` and lifetimes on returned bodies."""
+    """Run Pass-2 body checking with `tables` + `sig_cache` and lifetimes on returned bodies.
+    """
     var body_res = check_file_bodies_with_tables(
         ctx,
         tables,
@@ -1201,6 +1202,7 @@ def _run_bodies_and_lifetimes(
         min_byte=min_byte,
         max_byte=max_byte,
         only_child_indices=only_child_indices,
+        only_method_indices=only_method_indices,
     )
     if cancel.is_cancelled():
         out.cancelled = True
@@ -1311,7 +1313,10 @@ def _run_bodies_and_lifetimes(
             if len(body.param_origin_refs) > 0:
                 resolve_contract_origins(fn_contract, body.param_origin_refs)
         var callee_contracts = Dict[String, AccessContract]()
-        if len(body.callee_contracts_text) > 0 or len(body.callee_nested_origin_access) > 0:
+        if (
+            len(body.callee_contracts_text) > 0
+            or len(body.callee_nested_origin_access) > 0
+        ):
             var cc_lc = line_idx.line_col(body.anchor_offset)
             var cc_span = TextSpan(
                 file_path,
@@ -1322,7 +1327,9 @@ def _run_bodies_and_lifetimes(
             )
             for kv in body.callee_contracts_text.items():
                 var parsed_cc = parse_accesses_contract(kv.value, cc_span)
-                if case .some(nc) = body.callee_nested_origin_access.find(kv.key):
+                if case .some(nc) = body.callee_nested_origin_access.find(
+                    kv.key
+                ):
                     if nc == UInt8(2):
                         parsed_cc.nested_read_none = True
                         parsed_cc.nested_read_only = True
@@ -1332,7 +1339,9 @@ def _run_bodies_and_lifetimes(
             for kv in body.callee_nested_origin_access.items():
                 if kv.key in callee_contracts:
                     continue
-                var cc_only = AccessContract(has_contract=False, clause_span=cc_span)
+                var cc_only = AccessContract(
+                    has_contract=False, clause_span=cc_span
+                )
                 if kv.value == UInt8(2):
                     cc_only.nested_read_none = True
                     cc_only.nested_read_only = True
@@ -1388,7 +1397,8 @@ def _check_parsed_file_with_context(
     t0_ns: Int,
     use_file_working_dir: Bool = True,
 ) -> FileDiagnostics:
-    """Resolve imports, validate signatures, check bodies & lifetimes from a parsed CST."""
+    """Resolve imports, validate signatures, check bodies & lifetimes from a parsed CST.
+    """
     var out = FileDiagnostics(file_id, file_path, revision)
     if cancel.is_cancelled():
         out.cancelled = True
@@ -1399,9 +1409,8 @@ def _check_parsed_file_with_context(
     _check_duplicate_defines(config.defines, file_path, out)
 
     var effective_max_depth = (
-        config.max_expr_nesting_depth
-        if config.max_expr_nesting_depth > 0
-        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        config.max_expr_nesting_depth if config.max_expr_nesting_depth
+        > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
     )
     var has_expr_too_deep = _emit_syntax_diags(
         tree, line_idx, file_path, effective_max_depth, out
@@ -1503,9 +1512,8 @@ def _check_file_with_context(
         return cancelled^
 
     var effective_max_depth = (
-        config.max_expr_nesting_depth
-        if config.max_expr_nesting_depth > 0
-        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        config.max_expr_nesting_depth if config.max_expr_nesting_depth
+        > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
     )
     var line_idx = FileLineIndex(source_text)
     var tree = parse_source(source_text, PARSE_FULL, effective_max_depth)
@@ -1544,7 +1552,8 @@ def _check_batch_file_with_worker(
     cancel: CancelToken,
     effective_max_depth: Int,
 ) -> Bool:
-    """Check one batch file, isolating sibling-import conflicts. Returns True if worker cache hit cap."""
+    """Check one batch file, isolating sibling-import conflicts. Returns True if worker cache hit cap.
+    """
     var t0 = perf_counter_ns()
     ref file_path = paths[idx]
     ref source_text = file_texts[idx]
@@ -1593,7 +1602,7 @@ def _check_batch_file_with_worker(
         )
         return False
 
-    var local_fid = worker_ctx.open_overlay(file_path, source_text)
+    var local_fid = worker_ctx.state.vfs.file_id_for_path(file_path)
     var local_interner = StringInterner()
     var item_tree = extract_item_tree_from_tree(local_fid, tree, local_interner)
     results_ptr[unsafe_offset=idx] = _check_parsed_file_with_context(
@@ -1631,11 +1640,11 @@ def _run_batch_bucket(
     cancel: CancelToken,
     mut sig_cache: SigMemoCache,
 ):
-    """Check one path-sorted sequence reusing a bounded worker `ResolverContext` + `sig_cache`."""
+    """Check one path-sorted sequence reusing a bounded worker `ResolverContext` + `sig_cache`.
+    """
     var effective_max_depth = (
-        config.max_expr_nesting_depth
-        if config.max_expr_nesting_depth > 0
-        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        config.max_expr_nesting_depth if config.max_expr_nesting_depth
+        > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
     )
     var pos = 0
     var blen = len(bucket)
@@ -1697,9 +1706,8 @@ def _run_batch_work_stealing(
     scope whenever the cache cap is exceeded.
     """
     var effective_max_depth = (
-        config.max_expr_nesting_depth
-        if config.max_expr_nesting_depth > 0
-        else DEFAULT_MAX_EXPR_NESTING_DEPTH
+        config.max_expr_nesting_depth if config.max_expr_nesting_depth
+        > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
     )
     var num_tasks = len(task_starts)
     var worker_sig_cache = SigMemoCache()
@@ -1767,7 +1775,6 @@ def _run_batch_work_stealing(
     worker_sig_cache.clear()
 
 
-
 # ===-----------------------------------------------------------------------===#
 # Adapters: `mo_v4.sema_expr` plain metadata -> `mo_v4.lifetimes`
 # ===-----------------------------------------------------------------------===#
@@ -1797,11 +1804,9 @@ def _convert_body_var_metas(
         var dm_spans = List[TextSpan](capacity=len(bv.deinit_method_offsets))
         for mi in range(len(bv.deinit_method_offsets)):
             var ms = bv.deinit_method_offsets[mi]
-            var mlen = (
-                bv.deinit_method_lens[mi]
-                if mi < len(bv.deinit_method_lens)
-                else UInt32(0)
-            )
+            var mlen = bv.deinit_method_lens[mi] if mi < len(
+                bv.deinit_method_lens
+            ) else UInt32(0)
             var mlc = line_idx.line_col(ms)
             dm_spans.append(TextSpan(file_path, ms, ms + mlen, mlc[0], mlc[1]))
         var abs_start = anchor_offset + bv.decl_offset
@@ -1921,16 +1926,16 @@ def _write_human_snippet(
 def render_human_summary(
     summary: CheckSummary, max_notes_per_diagnostic: Int = 10
 ) -> String:
-    """Render deterministic human-readable diagnostics with snippets, carets, and summary line."""
+    """Render deterministic human-readable diagnostics with snippets, carets, and summary line.
+    """
     var out = String()
     var line_cache = Dict[String, FileLineIndex]()
     var indices = summary.diags.ordered_deduplicated_indices()
     for i in range(len(indices)):
         ref rec = summary.diags.records[indices[i]]
         var file_out = (
-            rec.span.file_path
-            if rec.span.file_path.byte_length() > 0
-            else String("<unknown>")
+            rec.span.file_path if rec.span.file_path.byte_length()
+            > 0 else String("<unknown>")
         )
         out.write(
             file_out,
@@ -1964,14 +1969,16 @@ def render_human_summary(
                 )
         var total_notes = len(rec.notes)
         var shown_notes = total_notes
-        if max_notes_per_diagnostic >= 0 and total_notes > max_notes_per_diagnostic:
+        if (
+            max_notes_per_diagnostic >= 0
+            and total_notes > max_notes_per_diagnostic
+        ):
             shown_notes = max_notes_per_diagnostic
         for n_idx in range(shown_notes):
             ref note = rec.notes[n_idx]
             var nfile = (
-                note.span.file_path
-                if note.span.file_path.byte_length() > 0
-                else String("<unknown>")
+                note.span.file_path if note.span.file_path.byte_length()
+                > 0 else String("<unknown>")
             )
             out.write(
                 "  note: ",
@@ -2024,7 +2031,8 @@ def _pin_alive[T: AnyType](ref x: T):
 
 
 struct CheckerEngine(Deinitable, not Movable):
-    """Reusable checking engine owning mmap `FrozenBaseImage`, `ResolverContext`, and `SigMemoCache`."""
+    """Reusable checking engine owning mmap `FrozenBaseImage`, `ResolverContext`, and `SigMemoCache`.
+    """
 
     var config: CheckerConfig
     var interp_config: InterpConfig
@@ -2101,7 +2109,9 @@ struct CheckerEngine(Deinitable, not Movable):
     def file_id_for_path(mut self, path: String) -> FileId:
         return self.resolver.state.vfs.file_id_for_path(path)
 
-    def _resolve_memory_path(self, file_id: FileId, file_path: String) -> String:
+    def _resolve_memory_path(
+        self, file_id: FileId, file_path: String
+    ) -> String:
         if file_path.byte_length() > 0:
             return file_path.copy()
         if case .some(p) = self.resolver.state.vfs.path_for_file_id(file_id):
@@ -2117,7 +2127,8 @@ struct CheckerEngine(Deinitable, not Movable):
         line_index: FileLineIndex,
         cancel: CancelToken = CancelToken.none(),
     ) -> FileSemaTables:
-        """Build Pass-1 `FileSemaTables` bound to `self.resolver` and `self.sig_cache`."""
+        """Build Pass-1 `FileSemaTables` bound to `self.resolver` and `self.sig_cache`.
+        """
         var resolved_path = self._resolve_memory_path(file_id, file_path)
         _reset_resolver_for_file(self.resolver, cancel)
         _ = self.resolver.update_overlay(file_id, source_text)
@@ -2133,9 +2144,8 @@ struct CheckerEngine(Deinitable, not Movable):
                 changed_wd = True
 
         var effective_max_depth = (
-            self.config.max_expr_nesting_depth
-            if self.config.max_expr_nesting_depth > 0
-            else DEFAULT_MAX_EXPR_NESTING_DEPTH
+            self.config.max_expr_nesting_depth if self.config.max_expr_nesting_depth
+            > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
         )
         var interp_cfg = self.config.to_interp_config(cancel)
         var lint_cfg = self.config.to_lint_config()
@@ -2164,7 +2174,9 @@ struct CheckerEngine(Deinitable, not Movable):
         var saved_pass1 = List[Diagnostic]()
         if not cancel.is_cancelled():
             for di in range(len(self.resolver.db.diagnostics.records)):
-                saved_pass1.append(self.resolver.db.diagnostics.records[di].copy())
+                saved_pass1.append(
+                    self.resolver.db.diagnostics.records[di].copy()
+                )
         self._pass1_resolve_diags[file_id] = saved_pass1^
         self.resolver.db.diagnostics.records.clear()
         self.resolver.set_cancel_token(CancelToken.none())
@@ -2185,21 +2197,24 @@ struct CheckerEngine(Deinitable, not Movable):
         min_byte: UInt32 = UInt32(0),
         max_byte: UInt32 = UInt32.max,
         only_child_indices: Optional[List[Int]] = None,
+        only_method_indices: Optional[Dict[Int, Set[Int]]] = None,
     ) -> FileDiagnostics:
         """Check a file (or filtered top-level items) reusing `tables`, `self.resolver`, and `self.sig_cache`.
 
         Contract:
-        - Full pass (`only_child_indices=None`, `min_byte=0`, `max_byte=UInt32.max`):
+        - Full pass (`only_child_indices=None`, `only_method_indices=None`,
+          `min_byte=0`, `max_byte=UInt32.max`):
           emits syntax, import, signature validation, body, lifetime/match, saved
           Pass-1 resolve diagnostics (from `prepare_file_tables`), and Pass-2
           resolver diagnostics identically to `check_parsed_file`.
-        - Filtered pass (`only_child_indices` is set or `min_byte > 0` or
-          `max_byte < UInt32.max`): skips import resolution, signature validation,
-          saved Pass-1 resolve diagnostics, and file-wide syntax diagnostics (still
-          guards `E_EXPR_TOO_DEEP` against stack overflow), runs
-          `check_file_bodies_with_tables` on matching items without mutating Pass-1
-          `tables`, runs `check_body_lifetimes` and match exhaustiveness ONLY on
-          returned `TypedBody`s, and drains Pass-2 resolver diags.
+        - Filtered pass (`only_child_indices`/`only_method_indices` is set or
+          `min_byte > 0` or `max_byte < UInt32.max`): skips import resolution,
+          signature validation, saved Pass-1 resolve diagnostics, and file-wide
+          syntax diagnostics (still guards `E_EXPR_TOO_DEEP` against stack
+          overflow), runs `check_file_bodies_with_tables` on matching items
+          without mutating Pass-1 `tables`, runs `check_body_lifetimes` and
+          match exhaustiveness ONLY on returned `TypedBody`s, and drains Pass-2
+          resolver diags.
         """
         var t0 = perf_counter_ns()
         var resolved_path = self._resolve_memory_path(file_id, file_path)
@@ -2209,18 +2224,17 @@ struct CheckerEngine(Deinitable, not Movable):
             out.elapsed_ns = UInt64(perf_counter_ns() - t0)
             return out^
 
-        _reset_resolver_for_file(self.resolver, cancel)
-        _ = self.resolver.update_overlay(file_id, source_text)
-
         var is_filtered = (
             Bool(only_child_indices)
+            or Bool(only_method_indices)
             or min_byte > UInt32(0)
             or max_byte < UInt32.max
         )
+        _reset_resolver_for_file(self.resolver, cancel)
+        _ = self.resolver.update_overlay(file_id, source_text)
         var effective_max_depth = (
-            self.config.max_expr_nesting_depth
-            if self.config.max_expr_nesting_depth > 0
-            else DEFAULT_MAX_EXPR_NESTING_DEPTH
+            self.config.max_expr_nesting_depth if self.config.max_expr_nesting_depth
+            > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
         )
         out.item_count = len(item_tree.items)
 
@@ -2288,6 +2302,7 @@ struct CheckerEngine(Deinitable, not Movable):
                 min_byte=min_byte,
                 max_byte=max_byte,
                 only_child_indices=only_child_indices,
+                only_method_indices=only_method_indices,
             )
 
         if changed_wd:
@@ -2303,9 +2318,7 @@ struct CheckerEngine(Deinitable, not Movable):
                     _append_resolver_diag(
                         p1_diags[p1i].copy(), out, resolved_path, line_idx_opt
                     )
-        _drain_resolver_diags(
-            self.resolver, out, resolved_path, line_idx_opt
-        )
+        _drain_resolver_diags(self.resolver, out, resolved_path, line_idx_opt)
         self.resolver.set_cancel_token(CancelToken.none())
 
         out.refresh_counts()
@@ -2321,7 +2334,8 @@ struct CheckerEngine(Deinitable, not Movable):
         rev: UInt64,
         cancel: CancelToken = CancelToken.none(),
     ) -> FileDiagnostics:
-        """Check one file in a fresh isolated `ResolverContext` (thread-safe, zero leak)."""
+        """Check one file in a fresh isolated `ResolverContext` (thread-safe, zero leak).
+        """
         var t0 = perf_counter_ns()
         if cancel.is_cancelled():
             var cancelled = FileDiagnostics(FileId.INVALID, file_path, rev)
@@ -2366,7 +2380,8 @@ struct CheckerEngine(Deinitable, not Movable):
         rev: UInt64,
         cancel: CancelToken = CancelToken.none(),
     ) -> FileDiagnostics:
-        """Check a pre-parsed file in a fresh isolated `ResolverContext` (thread-safe)."""
+        """Check a pre-parsed file in a fresh isolated `ResolverContext` (thread-safe).
+        """
         var t0 = perf_counter_ns()
         if cancel.is_cancelled():
             var cancelled = FileDiagnostics(FileId.INVALID, file_path, rev)
@@ -2419,7 +2434,8 @@ struct CheckerEngine(Deinitable, not Movable):
         rev: UInt64,
         cancel: CancelToken = CancelToken.none(),
     ) -> FileDiagnostics:
-        """Check a pre-parsed file reusing engine caches without leaking diagnostics or fuel."""
+        """Check a pre-parsed file reusing engine caches without leaking diagnostics or fuel.
+        """
         var t0 = perf_counter_ns()
         var resolved_path = self._resolve_memory_path(file_id, file_path)
         if cancel.is_cancelled():
@@ -2515,9 +2531,8 @@ struct CheckerEngine(Deinitable, not Movable):
             return cancelled^
 
         var effective_max_depth = (
-            self.config.max_expr_nesting_depth
-            if self.config.max_expr_nesting_depth > 0
-            else DEFAULT_MAX_EXPR_NESTING_DEPTH
+            self.config.max_expr_nesting_depth if self.config.max_expr_nesting_depth
+            > 0 else DEFAULT_MAX_EXPR_NESTING_DEPTH
         )
         var line_idx = FileLineIndex(text)
         var tree = parse_source(text, PARSE_FULL, effective_max_depth)
@@ -2543,7 +2558,8 @@ struct CheckerEngine(Deinitable, not Movable):
         config: CheckerConfig,
         cancel: CancelToken = CancelToken.none(),
     ) -> CheckSummary:
-        """Check all provided file paths in parallel using `perno` `ComputePool`."""
+        """Check all provided file paths in parallel using `perno` `ComputePool`.
+        """
         var t0 = perf_counter_ns()
         var summary = CheckSummary()
         summary.base_image_cache_hit = self.base_image_info.cache_hit
@@ -2726,7 +2742,9 @@ struct CheckerEngine(Deinitable, not Movable):
                     compute_pool_config(num_threads=eff_threads)
                 ) as pool:
 
-                    def _worker(_widx: Int) {
+                    def _worker(
+                        _widx: Int,
+                    ) {
                         imm cursor_ptr,
                         imm order_ptr,
                         imm starts_ptr,

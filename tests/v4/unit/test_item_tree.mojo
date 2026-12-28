@@ -20,7 +20,11 @@ from mo_v4.syntax import (
 
 
 def _find_item(
-    tree: ItemTree, mut interner: StringInterner, name: String, parent_idx: Int = -1, disamb: UInt32 = 0
+    tree: ItemTree,
+    mut interner: StringInterner,
+    name: String,
+    parent_idx: Int = -1,
+    disamb: UInt32 = 0,
 ) raises -> Int:
     var sym = interner.intern(name)
     for i in range(len(tree.items)):
@@ -67,7 +71,9 @@ def test_extraction_lazy_equals_full_and_visibility() raises:
     var it_full = extract_item_tree_from_tree(
         fid, parse_source(src, PARSE_FULL), i_full
     )
-    assert_equal(len(it_lazy), len(it_full), "LAZY_DECL and FULL ItemTree counts")
+    assert_equal(
+        len(it_lazy), len(it_full), "LAZY_DECL and FULL ItemTree counts"
+    )
     assert_equal(
         it_lazy.tree_hash,
         it_full.tree_hash,
@@ -115,7 +121,9 @@ def test_overload_disambiguators_and_decl_keys() raises:
     )
     var a0 = _find_item(it, interner, "add", -1, 0)
     var a1 = _find_item(it, interner, "add", -1, 1)
-    assert_not_equal(it.items[a0].key, it.items[a1].key, "overload DeclKeys differ")
+    assert_not_equal(
+        it.items[a0].key, it.items[a1].key, "overload DeclKeys differ"
+    )
     assert_not_equal(
         it.items[a0].header_hash,
         it.items[a1].header_hash,
@@ -232,7 +240,9 @@ def test_header_hash_invariance_and_sensitivity() raises:
     # Invariance assertions
     assert_equal(it_body.items[e_body].header_hash, base_hash, "body edit hash")
     assert_equal(it_body.tree_hash, it_base.tree_hash, "body edit tree_hash")
-    assert_equal(it_cmt.items[e_cmt].header_hash, base_hash, "comment edit hash")
+    assert_equal(
+        it_cmt.items[e_cmt].header_hash, base_hash, "comment edit hash"
+    )
     assert_equal(it_err.items[e_err].header_hash, base_hash, "body error hash")
     assert_equal(it_shift.items[e_shift].header_hash, base_hash, "shifted hash")
     assert_equal(it_shift.items[e_shift].key, base_key, "shifted DeclKey")
@@ -244,12 +254,56 @@ def test_header_hash_invariance_and_sensitivity() raises:
 
     # Sensitivity assertions
     assert_not_equal(
-        it_sig.items[e_sig].header_hash, base_hash, "param type edit must change hash"
+        it_sig.items[e_sig].header_hash,
+        base_hash,
+        "param type edit must change hash",
     )
     assert_not_equal(
         it_raises.items[e_raises].header_hash,
         base_hash,
         "raises effect edit must change hash",
+    )
+
+
+def test_backtick_quoted_decl_names_and_anchors() raises:
+    var src = (
+        "def `copy`() -> Int:\n"
+        "    return 1\n"
+        "enum E:\n"
+        "    case `foo`(Int)\n"
+        "def `unclosed():\n"
+        "    pass\n"
+    )
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var it = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+
+    var copy_idx = _find_item(it, interner, "copy")
+    assert_equal(it.items[copy_idx].kind, ItemKind.FUNC)
+    # `def ` is 4 bytes and opening backtick is 1 byte, so anchor points to `c`.
+    assert_equal(it.items[copy_idx].anchor_rel_offset, UInt32(5))
+
+    var enum_idx = _find_item(it, interner, "E")
+    var foo_idx = _find_item(it, interner, "foo", parent_idx=enum_idx)
+    assert_equal(it.items[foo_idx].kind, ItemKind.VARIANT)
+    # `    case ` is 9 bytes and opening backtick is 1 byte, so anchor points to `f`.
+    assert_equal(it.items[foo_idx].anchor_rel_offset, UInt32(10))
+
+    # Unclosed backtick token stays verbatim (no stripping).
+    var unclosed_idx = _find_item(it, interner, "`unclosed():")
+    assert_equal(it.items[unclosed_idx].kind, ItemKind.FUNC)
+    assert_equal(it.items[unclosed_idx].anchor_rel_offset, UInt32(4))
+
+    # Header hash still distinguishes backtick-quoted from unquoted CST tokens.
+    var src_plain = "def copy_() -> Int:\n    return 1\n"
+    var t_plain = parse_source(src_plain, PARSE_FULL)
+    var i_plain = StringInterner()
+    var it_plain = extract_item_tree_from_tree(
+        FileId(UInt32(0)), t_plain, i_plain
+    )
+    assert_not_equal(
+        it.items[copy_idx].header_hash,
+        it_plain.items[_find_item(it_plain, i_plain, "copy_")].header_hash,
     )
 
 
@@ -266,5 +320,9 @@ def main() raises:
     runner.run(
         "header_hash_invariance_and_sensitivity",
         test_header_hash_invariance_and_sensitivity,
+    )
+    runner.run(
+        "backtick_quoted_decl_names_and_anchors",
+        test_backtick_quoted_decl_names_and_anchors,
     )
     runner.finish()

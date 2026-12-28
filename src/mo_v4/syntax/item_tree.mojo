@@ -49,9 +49,7 @@ def _fnv_u64(mut h: UInt64, v: UInt64):
     _fnv_u32(h, UInt32((v >> 32) & 0xFFFF_FFFF))
 
 
-def _hash_header_tokens(
-    arena: GreenArena, hnode: GreenHandle, mut h: UInt64
-):
+def _hash_header_tokens(arena: GreenArena, hnode: GreenHandle, mut h: UInt64):
     """Feed strictly non-trivia leaf tokens inside `hnode` into FNV-1a state."""
     if hnode.is_token():
         var td = arena.token_data(hnode)
@@ -60,17 +58,14 @@ def _hash_header_tokens(
             return
         _fnv_u16(h, td.kind)
         _fnv_u32(h, td.text_len)
-        var s = Int(td.text_off)
-        var n = Int(td.text_len)
-        for i in range(n):
-            _fnv_byte(h, arena.text_pool[s + i])
+        var tbs = arena.token_bytes_span(hnode)
+        for i in range(len(tbs)):
+            _fnv_byte(h, tbs[i])
         return
 
-    var nd = arena.node_data(hnode)
-    var cstart = Int(nd.children_start)
-    var clen = Int(nd.children_len)
+    var clen = arena.node_child_count(hnode)
     for i in range(clen):
-        _hash_header_tokens(arena, arena.children[cstart + i], h)
+        _hash_header_tokens(arena, arena.node_child_at(hnode, i), h)
 
 
 def compute_header_hash(arena: GreenArena, hdr: GreenHandle) -> UInt64:
@@ -271,9 +266,7 @@ struct ItemTree(Copyable, Movable, Sized):
                 out.append(i)
         return out^
 
-    def find_by_name(
-        self, name_sym: SymId, parent_idx: Int = -1
-    ) -> List[Int]:
+    def find_by_name(self, name_sym: SymId, parent_idx: Int = -1) -> List[Int]:
         var out = List[Int]()
         var target = Int32(parent_idx)
         for i in range(len(self.items)):
@@ -294,6 +287,20 @@ def _find_child_handle(
         if arena.child_kind(ch) == target:
             return ch
     return GreenHandle.INVALID
+
+
+def _normalize_header_name(
+    var raw: String, k: SyntaxKind, rel_off: UInt32
+) -> Tuple[String, UInt32]:
+    """Strip balanced outer backticks from `TOK_BACKTICK` names and advance `rel_off`.
+    """
+    if k == SyntaxKind.TOK_BACKTICK:
+        var n = raw.byte_length()
+        if n >= 2:
+            var bs = raw.as_bytes()
+            if bs[0] == UInt8(ord("`")) and bs[n - 1] == UInt8(ord("`")):
+                return (String(raw[byte = 1 : n - 1]), rel_off + UInt32(1))
+    return (raw^, rel_off)
 
 
 def _header_name_and_rel_offset(
@@ -322,7 +329,9 @@ def _header_name_and_rel_offset(
                             inner_rel += itlen
                             continue
                         if ik.is_ident_like():
-                            return (arena.token_text(ich), inner_rel)
+                            return _normalize_header_name(
+                                arena.token_text(ich), ik, inner_rel
+                            )
                         break
                     inner_rel += itlen
             rel_off += tlen
@@ -366,7 +375,7 @@ def _header_name_and_rel_offset(
             rel_off += tlen
             continue
         if k.is_ident_like():
-            return (arena.token_text(ch), rel_off)
+            return _normalize_header_name(arena.token_text(ch), k, rel_off)
         return ("", rel_off)
     return ("", 0)
 
@@ -423,7 +432,11 @@ def _extract_scope_children(
 
         var ik_opt = _node_kind_to_item_kind(ck)
         var is_variant = False
-        if not ik_opt and parent_is_enum_or_union and ck == SyntaxKind.COMPOUND_STMT:
+        if (
+            not ik_opt
+            and parent_is_enum_or_union
+            and ck == SyntaxKind.COMPOUND_STMT
+        ):
             var chdr = _find_child_handle(arena, ch, SyntaxKind.HEADER)
             if chdr.is_valid():
                 for j in range(arena.node_child_count(chdr)):
@@ -444,7 +457,9 @@ def _extract_scope_children(
             continue
         var blk = _find_child_handle(arena, ch, SyntaxKind.BLOCK)
         var is_import = ik == ItemKind.IMPORT
-        var info = _header_name_and_rel_offset(arena, hdr, is_import, is_variant)
+        var info = _header_name_and_rel_offset(
+            arena, hdr, is_import, is_variant
+        )
         var name_str = info[0]
         var rel_off = info[1]
         var name_sym = interner.intern(name_str)
@@ -499,7 +514,8 @@ def extract_item_tree(
     root: GreenHandle,
     mut interner: StringInterner,
 ) -> ItemTree:
-    """Extract an `ItemTree` from a `LAZY_DECL`, `TOP_SKIP`, or `FULL` CST root."""
+    """Extract an `ItemTree` from a `LAZY_DECL`, `TOP_SKIP`, or `FULL` CST root.
+    """
     var tree = ItemTree(file_id)
     if root.is_node():
         var root_path = List[SymId]()

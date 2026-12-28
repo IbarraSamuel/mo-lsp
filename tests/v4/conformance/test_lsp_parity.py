@@ -838,12 +838,1182 @@ def test_did_change_horizontal_ws_parity() -> None:
     print("[PASS] test_did_change_horizontal_ws_parity (F3-H push+pull start/end ranges vs batch)")
 
 
+def test_wave4_cancel_notebook_and_ws_symbols() -> None:
+    with tempfile.TemporaryDirectory(prefix="mo_lsp_w4_") as td:
+        td_path = Path(td)
+        # 1. Closed-file workspace/symbol (never opened via didOpen)
+        closed_file = td_path / "hidden_mod.mojo"
+        closed_file.write_text(
+            "struct Wave4ClosedWidget:\n    var val: Int\n", encoding="utf-8"
+        )
+        client = LspClient(
+            "mo-lsp",
+            [
+                str(DEFAULT_V4_BIN),
+                "--disable-prebuilt-packages",
+                "--max-workspace-files",
+                "64",
+                "-I",
+                str(td_path),
+            ],
+            os.environ.copy(),
+            td_path,
+        )
+        try:
+            init = client.initialize(td_path.as_uri(), timeout=15.0)
+            _assert("error" not in init, f"init failed: {init}")
+            ws_resp = client.request(
+                "workspace/symbol", {"query": "Wave4ClosedWidget"}, timeout=15.0
+            )
+            names = _symbol_names(ws_resp)
+            _assert(
+                "Wave4ClosedWidget" in names,
+                f"expected closed-file symbol Wave4ClosedWidget in {names}",
+            )
+            # Invalidate closed-file cache via didChangeWatchedFiles (type 2)
+            closed_file.write_text(
+                "struct Wave4RenamedWidget:\n    var val: Int\n", encoding="utf-8"
+            )
+            client.notify(
+                "workspace/didChangeWatchedFiles",
+                {"changes": [{"uri": closed_file.as_uri(), "type": 2}]},
+            )
+            ws_after_watch = client.request(
+                "workspace/symbol", {"query": "Wave4RenamedWidget"}, timeout=15.0
+            )
+            _assert(
+                "Wave4RenamedWidget" in _symbol_names(ws_after_watch),
+                f"expected Wave4RenamedWidget after watched change, got {ws_after_watch}",
+            )
+            ws_old = client.request(
+                "workspace/symbol", {"query": "Wave4ClosedWidget"}, timeout=15.0
+            )
+            _assert(
+                "Wave4ClosedWidget" not in _symbol_names(ws_old),
+                f"stale Wave4ClosedWidget should be evicted, got {ws_old}",
+            )
+            # Open + unsaved edit wins; didClose invalidates and reverts to disk
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": closed_file.as_uri(),
+                        "languageId": "mojo",
+                        "version": 1,
+                        "text": "struct Wave4UnsavedWidget:\n    var val: Int\n",
+                    }
+                },
+            )
+            ws_open = client.request(
+                "workspace/symbol", {"query": "Wave4UnsavedWidget"}, timeout=15.0
+            )
+            _assert(
+                "Wave4UnsavedWidget" in _symbol_names(ws_open),
+                f"expected open Wave4UnsavedWidget, got {ws_open}",
+            )
+            client.notify(
+                "textDocument/didClose",
+                {"textDocument": {"uri": closed_file.as_uri()}},
+            )
+            ws_closed = client.request(
+                "workspace/symbol", {"query": "Wave4UnsavedWidget"}, timeout=15.0
+            )
+            _assert(
+                "Wave4UnsavedWidget" not in _symbol_names(ws_closed),
+                f"expected Wave4UnsavedWidget cleared after didClose, got {ws_closed}",
+            )
+            ws_disk = client.request(
+                "workspace/symbol", {"query": "Wave4RenamedWidget"}, timeout=15.0
+            )
+            _assert(
+                "Wave4RenamedWidget" in _symbol_names(ws_disk),
+                f"expected disk Wave4RenamedWidget after didClose, got {ws_disk}",
+            )
+
+            # 2. Notebook round-trip over stdio
+            nb_uri = (td_path / "demo.ipynb").as_uri()
+            c0 = f"vscode-notebook-cell:{(td_path / 'demo.ipynb').as_posix()}#c0"
+            c1 = f"vscode-notebook-cell:{(td_path / 'demo.ipynb').as_posix()}#c1"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": nb_uri,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [
+                            {"kind": 2, "document": c0},
+                            {"kind": 2, "document": c1},
+                        ],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": c0,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": "def nb_helper() -> Int:\n    return 7",
+                        },
+                        {
+                            "uri": c1,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": "var bad_nb: Int = \"oops\"\nvar ok_nb = nb_helper()",
+                        },
+                    ],
+                },
+            )
+            sync = client.request("$/sync", {}, timeout=15.0)
+            _assert("error" not in sync, f"$/sync failed: {sync}")
+            _assert(
+                c1 in client.diagnostics and len(client.diagnostics[c1]) >= 1,
+                f"expected deleted cell c1 to have >=1 diagnostic before deletion, got {client.diagnostics.get(c1)!r}",
+            )
+            hov_nb = client.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": c1},
+                    "position": {"line": 1, "character": 14},
+                },
+                timeout=15.0,
+            )
+            _assert(
+                "nb_helper" in _hover_text(hov_nb),
+                f"notebook cross-cell hover failed: {hov_nb}",
+            )
+            def_nb = client.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": c1},
+                    "position": {"line": 1, "character": 14},
+                },
+                timeout=15.0,
+            )
+            _assert(
+                any(u == c0 for u, _ in _def_targets(def_nb)),
+                f"notebook cross-cell definition failed: {def_nb}",
+            )
+            # Reorder [c0, c1] -> [c1, c0] via cells.structure.array (no didOpen/didClose)
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": nb_uri, "version": 2},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {
+                                    "start": 0,
+                                    "deleteCount": 2,
+                                    "cells": [
+                                        {"kind": 2, "document": c1},
+                                        {"kind": 2, "document": c0},
+                                    ],
+                                }
+                            }
+                        }
+                    },
+                },
+            )
+            sync_ro = client.request("$/sync", {}, timeout=15.0)
+            _assert("error" not in sync_ro, f"$/sync after reorder failed: {sync_ro}")
+            hov_ro = client.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": c0},
+                    "position": {"line": 0, "character": 6},
+                },
+                timeout=15.0,
+            )
+            _assert(
+                "nb_helper" in _hover_text(hov_ro),
+                f"notebook hover after reorder failed (text wiped?): {hov_ro}",
+            )
+            _assert(
+                c1 in client.diagnostics and len(client.diagnostics[c1]) >= 1,
+                f"expected c1 diagnostic preserved after reorder, got {client.diagnostics.get(c1)!r}",
+            )
+            # Delete c1 (now at index 0 after reorder)
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": nb_uri, "version": 2},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {"start": 0, "deleteCount": 1, "cells": []},
+                                "didClose": [{"uri": c1}],
+                            }
+                        }
+                    },
+                },
+            )
+            # Deleted cell c1 must receive an empty publishDiagnostics notification
+            deadline_c1 = time.monotonic() + 10.0
+            while time.monotonic() < deadline_c1:
+                if c1 in client.diagnostics and len(client.diagnostics[c1]) == 0:
+                    break
+                msg_c1 = client.read_message(min(0.5, max(0.05, deadline_c1 - time.monotonic())))
+                if msg_c1 is None:
+                    break
+            _assert(
+                c1 in client.diagnostics and len(client.diagnostics[c1]) == 0,
+                f"expected deleted notebook cell c1 diagnostics cleared, got {client.diagnostics.get(c1)!r}",
+            )
+            client.notify(
+                "notebookDocument/didClose",
+                {
+                    "notebookDocument": {"uri": nb_uri},
+                    "cellTextDocuments": [{"uri": c0}],
+                },
+            )
+
+            # 2b. Mixed Python+Mojo notebookDocument/didOpen (0 Python diags, 0 Python ws symbols)
+            #     + cross-cell unterminated triple-quote produces non-inverted range (end >= start)
+            mix_nb_uri = (td_path / "mix.ipynb").as_uri()
+            m_py = f"vscode-notebook-cell:{(td_path / 'mix.ipynb').as_posix()}#py"
+            m_mo0 = f"vscode-notebook-cell:{(td_path / 'mix.ipynb').as_posix()}#mo0"
+            m_mo1 = f"vscode-notebook-cell:{(td_path / 'mix.ipynb').as_posix()}#mo1"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": mix_nb_uri,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [
+                            {"kind": 2, "document": m_py},
+                            {"kind": 2, "document": m_mo0},
+                            {"kind": 2, "document": m_mo1},
+                        ],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": m_py,
+                            "languageId": "python",
+                            "version": 1,
+                            "text": "import os\ndef py_only_leak_sym():\n    return 1\n",
+                        },
+                        {
+                            "uri": m_mo0,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": 'var s = """abc',
+                        },
+                        {
+                            "uri": m_mo1,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": "var mo_ok = 1",
+                        },
+                    ],
+                },
+            )
+            sync_mix = client.request("$/sync", {}, timeout=15.0)
+            _assert("error" not in sync_mix, f"$/sync mix failed: {sync_mix}")
+            _assert(
+                len(client.diagnostics.get(m_py, [])) == 0,
+                f"Python cell must emit 0 Mojo diagnostics, got {client.diagnostics.get(m_py)!r}",
+            )
+            ws_py = client.request(
+                "workspace/symbol", {"query": "py_only_leak_sym"}, timeout=15.0
+            )
+            _assert(
+                "py_only_leak_sym" not in _symbol_names(ws_py),
+                f"Python cell symbol leaked into workspace/symbol: {ws_py}",
+            )
+            mo0_diags = client.diagnostics.get(m_mo0, [])
+            _assert(
+                len(mo0_diags) >= 1,
+                f"expected unterminated triple-quote diag on m_mo0, got {mo0_diags!r}",
+            )
+            for md in mo0_diags:
+                rng = md["range"]
+                s_pos = (rng["start"]["line"], rng["start"]["character"])
+                e_pos = (rng["end"]["line"], rng["end"]["character"])
+                _assert(
+                    e_pos >= s_pos,
+                    f"inverted cross-cell diagnostic range on m_mo0: {rng!r}",
+                )
+            client.notify(
+                "notebookDocument/didClose",
+                {
+                    "notebookDocument": {"uri": mix_nb_uri},
+                    "cellTextDocuments": [{"uri": m_py}, {"uri": m_mo0}, {"uri": m_mo1}],
+                },
+            )
+
+            # 2c. Live stdio: (a) is_mojo_code True -> False clears stale diagnostics
+            #     (both via didOpen languageId="python" and kind 2 -> 1 without didOpen),
+            #     (b) unclosed re-open [r0, r1] -> [r2] clears dropped cell diagnostics.
+            flip_nb_uri = (td_path / "flip.ipynb").as_uri()
+            f0 = f"vscode-notebook-cell:{(td_path / 'flip.ipynb').as_posix()}#f0"
+            f1 = f"vscode-notebook-cell:{(td_path / 'flip.ipynb').as_posix()}#f1"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": flip_nb_uri,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [
+                            {"kind": 2, "document": f0},
+                            {"kind": 2, "document": f1},
+                        ],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": f0,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": 'var e0: Int = "bad0"',
+                        },
+                        {
+                            "uri": f1,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": 'var e1: Int = "bad1"',
+                        },
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync flip open failed")
+            _assert(len(client.diagnostics.get(f0, [])) >= 1, f"expected initial f0 diag, got {client.diagnostics.get(f0)!r}")
+            _assert(len(client.diagnostics.get(f1, [])) >= 1, f"expected initial f1 diag, got {client.diagnostics.get(f1)!r}")
+
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": flip_nb_uri, "version": 2},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {
+                                    "start": 0,
+                                    "deleteCount": 1,
+                                    "cells": [{"kind": 2, "document": f0}],
+                                },
+                                "didOpen": [
+                                    {
+                                        "uri": f0,
+                                        "languageId": "python",
+                                        "version": 2,
+                                        "text": "e0 = 1",
+                                    }
+                                ],
+                            }
+                        }
+                    },
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync flip python failed")
+            _assert(
+                f0 in client.diagnostics and len(client.diagnostics[f0]) == 0,
+                f"expected flipped Python cell f0 diagnostics cleared, got {client.diagnostics.get(f0)!r}",
+            )
+            _assert(
+                len(client.diagnostics.get(f1, [])) >= 1,
+                f"expected unflipped cell f1 to keep diag, got {client.diagnostics.get(f1)!r}",
+            )
+
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": flip_nb_uri, "version": 3},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {
+                                    "start": 1,
+                                    "deleteCount": 1,
+                                    "cells": [{"kind": 1, "document": f1}],
+                                }
+                            }
+                        }
+                    },
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync flip kind 1 failed")
+            _assert(
+                f1 in client.diagnostics and len(client.diagnostics[f1]) == 0,
+                f"expected kind 2->1 cell f1 diagnostics cleared, got {client.diagnostics.get(f1)!r}",
+            )
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": flip_nb_uri, "version": 4},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {
+                                    "start": 1,
+                                    "deleteCount": 1,
+                                    "cells": [{"kind": 2, "document": f1}],
+                                }
+                            }
+                        }
+                    },
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync flip kind 2 failed")
+            _assert(
+                len(client.diagnostics.get(f1, [])) >= 1,
+                f"expected kind 1->2 cell f1 diagnostics restored, got {client.diagnostics.get(f1)!r}",
+            )
+            client.notify(
+                "notebookDocument/didClose",
+                {
+                    "notebookDocument": {"uri": flip_nb_uri},
+                    "cellTextDocuments": [{"uri": f0}, {"uri": f1}],
+                },
+            )
+
+            ro_nb_uri = (td_path / "reopen.ipynb").as_uri()
+            r0 = f"vscode-notebook-cell:{(td_path / 'reopen.ipynb').as_posix()}#r0"
+            r1 = f"vscode-notebook-cell:{(td_path / 'reopen.ipynb').as_posix()}#r1"
+            r2 = f"vscode-notebook-cell:{(td_path / 'reopen.ipynb').as_posix()}#r2"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": ro_nb_uri,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [
+                            {"kind": 2, "document": r0},
+                            {"kind": 2, "document": r1},
+                        ],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": r0,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": 'var r0_e: Int = "re0"',
+                        },
+                        {
+                            "uri": r1,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": 'var r1_e: Int = "re1"',
+                        },
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync reopen 1 failed")
+            _assert(len(client.diagnostics.get(r0, [])) >= 1, f"expected initial r0 diag, got {client.diagnostics.get(r0)!r}")
+            _assert(len(client.diagnostics.get(r1, [])) >= 1, f"expected initial r1 diag, got {client.diagnostics.get(r1)!r}")
+
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": ro_nb_uri,
+                        "notebookType": "jupyter-notebook",
+                        "version": 2,
+                        "cells": [{"kind": 2, "document": r2}],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": r2,
+                            "languageId": "mojo",
+                            "version": 1,
+                            "text": "var r2_ok = 1",
+                        }
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync reopen 2 failed")
+            _assert(
+                r0 in client.diagnostics and len(client.diagnostics[r0]) == 0,
+                f"expected dropped cell r0 diagnostics cleared on unclosed re-open, got {client.diagnostics.get(r0)!r}",
+            )
+            _assert(
+                r1 in client.diagnostics and len(client.diagnostics[r1]) == 0,
+                f"expected dropped cell r1 diagnostics cleared on unclosed re-open, got {client.diagnostics.get(r1)!r}",
+            )
+            client.notify(
+                "notebookDocument/didClose",
+                {
+                    "notebookDocument": {"uri": ro_nb_uri},
+                    "cellTextDocuments": [{"uri": r2}],
+                },
+            )
+
+            # 3. Fast Phase-A visible-range publish + strict live in-flight $/cancelRequest on >2000-line file
+            big = td_path / "big_cancel.mojo"
+            big_lines = ["def bad_top() -> Int:\n    return (\n\n"]
+            big_lines.extend(
+                [f"def fn_{i}(x: Int) -> Int:\n    return x + {i}\n" for i in range(1100)]
+            )
+            big_txt = "".join(big_lines)
+            big.write_text(big_txt, encoding="utf-8")
+            big_uri = big.as_uri()
+            t_open = time.monotonic()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": big_uri,
+                        "languageId": "mojo",
+                        "version": 1,
+                        "text": big_txt,
+                    }
+                },
+            )
+            # Cancel textDocument/diagnostic immediately while didOpen diag job is queued/running
+            req_id = client._next_id
+            client._next_id += 1
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "textDocument/diagnostic",
+                    "params": {"textDocument": {"uri": big_uri}},
+                }
+            )
+            client.notify("$/cancelRequest", {"id": req_id})
+            t0 = time.monotonic()
+            deadline = t0 + 15.0
+            resp: dict[str, object] = {}
+            while time.monotonic() < deadline:
+                msg_r = client.read_message(min(0.5, max(0.05, deadline - time.monotonic())))
+                if msg_r is None:
+                    break
+                if msg_r.get("id") == req_id:
+                    resp = msg_r
+                    break
+            elapsed = time.monotonic() - t0
+            _assert(bool(resp), f"did not receive response for cancelled request {req_id}")
+            _assert(
+                elapsed < 10.0,
+                f"cancelled diagnostic took too long: {elapsed:.2f}s",
+            )
+            _assert(
+                "error" in resp and isinstance(resp["error"], dict),
+                f"expected -32800 error response for cancelled request, got {resp}",
+            )
+            err_obj = resp["error"]
+            assert isinstance(err_obj, dict)
+            _assert(
+                err_obj["code"] == -32800,
+                f"expected -32800 RequestCancelled, got {resp}",
+            )
+            # Also assert Phase-A visible-range publishDiagnostics arrived quickly for big_cancel.mojo
+            deadline_pa = t_open + 5.0
+            while time.monotonic() < deadline_pa:
+                if big_uri in client.diagnostics and len(client.diagnostics[big_uri]) >= 1:
+                    break
+                msg_pa = client.read_message(min(0.5, max(0.05, deadline_pa - time.monotonic())))
+                if msg_pa is None:
+                    break
+            pa_diags = client.diagnostics.get(big_uri, [])
+            _assert(
+                len(pa_diags) >= 1 and pa_diags[0]["range"]["start"]["line"] <= 5,
+                f"expected Phase-A visible-range diagnostic near line 0..5, got {pa_diags!r}",
+            )
+        finally:
+            rc = client.shutdown()
+            _assert(rc == 0, f"expected clean exit 0, got {rc}")
+
+        # 4. exit without shutdown must return 1
+        proc = subprocess.Popen(
+            [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        msg = json.dumps({"jsonrpc": "2.0", "method": "exit", "params": None}).encode("utf-8")
+        frame = f"Content-Length: {len(msg)}\r\n\r\n".encode("ascii") + msg
+        assert proc.stdin is not None
+        proc.stdin.write(frame)
+        proc.stdin.flush()
+        proc.stdin.close()
+        exit_rc = proc.wait(timeout=10.0)
+        _assert(exit_rc == 1, f"exit without shutdown expected 1, got {exit_rc}")
+    print("[PASS] test_wave4_cancel_notebook_and_ws_symbols")
+
+
+def test_wave4_r4_notebook_bursts() -> None:
+    def _pull_diag_count(client: LspClient, uri: str) -> int:
+        resp = client.request(
+            "textDocument/diagnostic",
+            {"textDocument": {"uri": uri}},
+            timeout=15.0,
+        )
+        _assert("error" not in resp, f"pull diagnostic failed for {uri}: {resp}")
+        result = resp.get("result", {})
+        assert isinstance(result, dict)
+        items = result.get("items", [])
+        assert isinstance(items, list)
+        return len(items)
+
+    with tempfile.TemporaryDirectory(prefix="mo_lsp_w4r4_") as td:
+        td_path = Path(td)
+        client = LspClient(
+            "mo-lsp",
+            [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages", "-I", str(td_path)],
+            os.environ.copy(),
+            td_path,
+        )
+        try:
+            init = client.initialize(td_path.as_uri(), timeout=15.0)
+            _assert("error" not in init, f"init failed: {init}")
+
+            # 1. Rapid Mojo(err) -> Python -> Mojo(err) burst (10 trials)
+            mp_nb = (td_path / "mpm.ipynb").as_uri()
+            mc0 = f"vscode-notebook-cell:{(td_path / 'mpm.ipynb').as_posix()}#c0"
+            ver = 1
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": mp_nb,
+                        "notebookType": "jupyter-notebook",
+                        "version": ver,
+                        "cells": [{"kind": 2, "document": mc0}],
+                    },
+                    "cellTextDocuments": [
+                        {
+                            "uri": mc0,
+                            "languageId": "mojo",
+                            "version": ver,
+                            "text": 'var x: Int = "mpmerr"',
+                        }
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync mpm init failed")
+            _assert(len(client.diagnostics.get(mc0, [])) == 1, f"expected initial mc0 diag, got {client.diagnostics.get(mc0)!r}")
+            for trial in range(10):
+                ver += 1
+                client.notify(
+                    "notebookDocument/didChange",
+                    {
+                        "notebookDocument": {"uri": mp_nb, "version": ver},
+                        "change": {
+                            "cells": {
+                                "structure": {
+                                    "array": {"start": 0, "deleteCount": 1, "cells": [{"kind": 2, "document": mc0}]},
+                                    "didOpen": [{"uri": mc0, "languageId": "python", "version": ver, "text": "x = 1"}],
+                                }
+                            }
+                        },
+                    },
+                )
+                ver += 1
+                client.notify(
+                    "notebookDocument/didChange",
+                    {
+                        "notebookDocument": {"uri": mp_nb, "version": ver},
+                        "change": {
+                            "cells": {
+                                "structure": {
+                                    "array": {"start": 0, "deleteCount": 1, "cells": [{"kind": 2, "document": mc0}]},
+                                    "didOpen": [
+                                        {
+                                            "uri": mc0,
+                                            "languageId": "mojo",
+                                            "version": ver,
+                                            "text": 'var x: Int = "mpmerr"',
+                                        }
+                                    ],
+                                }
+                            }
+                        },
+                    },
+                )
+                _assert("error" not in client.request("$/sync", {}, timeout=15.0), f"$/sync mpm trial {trial} failed")
+                pull_n = _pull_diag_count(client, mc0)
+                push_n = len(client.diagnostics.get(mc0, []))
+                _assert(
+                    pull_n == 1 and push_n == pull_n,
+                    f"mpm trial {trial}: pushed {push_n} != pull {pull_n}, diags={client.diagnostics.get(mc0)!r}",
+                )
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": mp_nb}, "cellTextDocuments": [{"uri": mc0}]},
+            )
+
+            # 2. Rapid kind: 2 -> 1 -> 2 burst (2-cell notebook)
+            kb_nb = (td_path / "kindburst.ipynb").as_uri()
+            kc0 = f"vscode-notebook-cell:{(td_path / 'kindburst.ipynb').as_posix()}#c0"
+            kc1 = f"vscode-notebook-cell:{(td_path / 'kindburst.ipynb').as_posix()}#c1"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": kb_nb,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [{"kind": 2, "document": kc0}, {"kind": 2, "document": kc1}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": kc0, "languageId": "mojo", "version": 1, "text": 'var k0: Int = "kberr"'},
+                        {"uri": kc1, "languageId": "mojo", "version": 1, "text": "var k1 = 1"},
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync kb init failed")
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": kb_nb, "version": 2},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {"start": 0, "deleteCount": 1, "cells": [{"kind": 1, "document": kc0}]}
+                            }
+                        }
+                    },
+                },
+            )
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": kb_nb, "version": 3},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {"start": 0, "deleteCount": 1, "cells": [{"kind": 2, "document": kc0}]}
+                            }
+                        }
+                    },
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync kb burst failed")
+            pull_n = _pull_diag_count(client, kc0)
+            push_n = len(client.diagnostics.get(kc0, []))
+            _assert(
+                pull_n == 1 and push_n == pull_n,
+                f"kind 2->1->2 burst: pushed {push_n} != pull {pull_n}, diags={client.diagnostics.get(kc0)!r}",
+            )
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": kb_nb}, "cellTextDocuments": [{"uri": kc0}, {"uri": kc1}]},
+            )
+
+            # 3. Rapid remove + re-add burst (2-cell notebook)
+            rm_nb = (td_path / "rmburst.ipynb").as_uri()
+            rc0 = f"vscode-notebook-cell:{(td_path / 'rmburst.ipynb').as_posix()}#c0"
+            rc1 = f"vscode-notebook-cell:{(td_path / 'rmburst.ipynb').as_posix()}#c1"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": rm_nb,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [{"kind": 2, "document": rc0}, {"kind": 2, "document": rc1}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": rc0, "languageId": "mojo", "version": 1, "text": 'var r0: Int = "rmerr"'},
+                        {"uri": rc1, "languageId": "mojo", "version": 1, "text": "var r1 = 1"},
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync rm init failed")
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": rm_nb, "version": 2},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {"start": 0, "deleteCount": 1, "cells": []},
+                                "didClose": [{"uri": rc0}],
+                            }
+                        }
+                    },
+                },
+            )
+            client.notify(
+                "notebookDocument/didChange",
+                {
+                    "notebookDocument": {"uri": rm_nb, "version": 3},
+                    "change": {
+                        "cells": {
+                            "structure": {
+                                "array": {"start": 0, "deleteCount": 0, "cells": [{"kind": 2, "document": rc0}]},
+                                "didOpen": [
+                                    {
+                                        "uri": rc0,
+                                        "languageId": "mojo",
+                                        "version": 2,
+                                        "text": 'var r0: Int = "rmerr"',
+                                    }
+                                ],
+                            }
+                        }
+                    },
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync rm burst failed")
+            pull_n = _pull_diag_count(client, rc0)
+            push_n = len(client.diagnostics.get(rc0, []))
+            _assert(
+                pull_n == 1 and push_n == pull_n,
+                f"remove+re-add burst: pushed {push_n} != pull {pull_n}, diags={client.diagnostics.get(rc0)!r}",
+            )
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": rm_nb}, "cellTextDocuments": [{"uri": rc0}, {"uri": rc1}]},
+            )
+
+            # 4. Unclosed notebook re-open [c0(err)] -> [c0(py)] -> [c0(err)] burst (5 trials)
+            rb_nb = (td_path / "reopenburst.ipynb").as_uri()
+            bc0 = f"vscode-notebook-cell:{(td_path / 'reopenburst.ipynb').as_posix()}#c0"
+            rver = 1
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": rb_nb,
+                        "notebookType": "jupyter-notebook",
+                        "version": rver,
+                        "cells": [{"kind": 2, "document": bc0}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": bc0, "languageId": "mojo", "version": rver, "text": 'var b0: Int = "rberr"'}
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=15.0), "$/sync rb init failed")
+            for trial in range(5):
+                rver += 1
+                client.notify(
+                    "notebookDocument/didOpen",
+                    {
+                        "notebookDocument": {
+                            "uri": rb_nb,
+                            "notebookType": "jupyter-notebook",
+                            "version": rver,
+                            "cells": [{"kind": 2, "document": bc0}],
+                        },
+                        "cellTextDocuments": [
+                            {"uri": bc0, "languageId": "python", "version": rver, "text": "b0 = 1"}
+                        ],
+                    },
+                )
+                rver += 1
+                client.notify(
+                    "notebookDocument/didOpen",
+                    {
+                        "notebookDocument": {
+                            "uri": rb_nb,
+                            "notebookType": "jupyter-notebook",
+                            "version": rver,
+                            "cells": [{"kind": 2, "document": bc0}],
+                        },
+                        "cellTextDocuments": [
+                            {
+                                "uri": bc0,
+                                "languageId": "mojo",
+                                "version": rver,
+                                "text": 'var b0: Int = "rberr"',
+                            }
+                        ],
+                    },
+                )
+                _assert("error" not in client.request("$/sync", {}, timeout=15.0), f"$/sync rb trial {trial} failed")
+                pull_n = _pull_diag_count(client, bc0)
+                push_n = len(client.diagnostics.get(bc0, []))
+                _assert(
+                    pull_n == 1 and push_n == pull_n,
+                    f"reopen burst trial {trial}: pushed {push_n} != pull {pull_n}, diags={client.diagnostics.get(bc0)!r}",
+                )
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": rb_nb}, "cellTextDocuments": [{"uri": bc0}]},
+            )
+        finally:
+            rc = client.shutdown()
+            _assert(rc == 0, f"expected clean exit 0, got {rc}")
+    print("[PASS] test_wave4_r4_notebook_bursts")
+
+
+def test_wave4_r5_phase_b_reopen_and_save() -> None:
+    def _pull_diags(client: LspClient, uri: str) -> list[dict[str, object]]:
+        resp = client.request(
+            "textDocument/diagnostic",
+            {"textDocument": {"uri": uri}},
+            timeout=20.0,
+        )
+        _assert("error" not in resp, f"pull diagnostic failed for {uri}: {resp}")
+        result = resp.get("result", {})
+        assert isinstance(result, dict)
+        items = result.get("items", [])
+        assert isinstance(items, list)
+        return items
+
+    def _make_sbox_source(total_lines: int = 2085, with_errors: bool = False) -> str:
+        lines = [
+            "struct SBox:",
+            "    var v: Int",
+            "    def __init__(out self, v: Int):",
+            "        self.v = v",
+            "",
+        ]
+        if with_errors:
+            lines.extend(["def err_top() -> Int:", '    return "AB_TOP"', ""])
+        for i in range(120):
+            lines.append(f"def use_sbox_{i}() -> Int:")
+            lines.append(f"    return SBox({i}).v")
+        pad_idx = 0
+        while len(lines) < total_lines - (3 if with_errors else 0):
+            lines.append(f"comptime _PAD_SB_{pad_idx}: Int = {pad_idx}")
+            pad_idx += 1
+        if with_errors:
+            lines.extend(["def err_bot() -> Int:", '    return "AB_BOT"', ""])
+        return "\n".join(lines) + "\n"
+
+    def _make_f_source(param_name: str, typ: str, call_lit: str, total_lines: int = 2055) -> str:
+        lines = [
+            f"def f({param_name}: {typ}) -> {typ}:",
+            f"    return {param_name}",
+            f"def call_f() -> {typ}:",
+            f"    return f({call_lit})",
+            "",
+        ]
+        pad_idx = 0
+        while len(lines) < total_lines:
+            lines.append(f"comptime _PAD_F_{pad_idx}: Int = {pad_idx}")
+            pad_idx += 1
+        return "\n".join(lines) + "\n"
+
+    f_int_short = "def f(x: Int) -> Int:\n    return x\n"
+    f_int_2055 = _make_f_source("x", "Int", "1", 2055)
+    f_str_2055 = _make_f_source("s", "String", '"hi"', 2055)
+    sbox_valid_2085 = _make_sbox_source(2085, with_errors=False)
+    sbox_err_2085 = _make_sbox_source(2085, with_errors=True)
+
+    with tempfile.TemporaryDirectory(prefix="mo_lsp_w4r5_") as td:
+        td_path = Path(td)
+        client = LspClient(
+            "mo-lsp",
+            [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages", "-I", str(td_path)],
+            os.environ.copy(),
+            td_path,
+        )
+        try:
+            init = client.initialize(td_path.as_uri(), timeout=15.0)
+            _assert("error" not in init, f"init failed: {init}")
+
+            # 1a. Unclosed notebookDocument/didOpen: py -> valid SBox (2085L)
+            nb1_path = td_path / "r5_sbox.ipynb"
+            nb1 = nb1_path.as_uri()
+            c1 = f"vscode-notebook-cell:{nb1_path.as_posix()}#c0"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": nb1,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [{"kind": 2, "document": c1}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": c1, "languageId": "python", "version": 1, "text": "x = 1"}
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync nb1 py failed")
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": nb1,
+                        "notebookType": "jupyter-notebook",
+                        "version": 2,
+                        "cells": [{"kind": 2, "document": c1}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": c1, "languageId": "mojo", "version": 2, "text": sbox_valid_2085}
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync nb1 sbox failed")
+            pull1 = _pull_diags(client, c1)
+            push1 = client.diagnostics.get(c1, [])
+            _assert(len(pull1) == 0 and len(push1) == 0, f"nb1 py->sbox 2085L expected 0 diags, pull={pull1!r} push={push1!r}")
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": nb1}, "cellTextDocuments": [{"uri": c1}]},
+            )
+
+            # 1b. Unclosed notebookDocument/didOpen: f(Int) -> valid f(String) (2055L)
+            nb2_path = td_path / "r5_f.ipynb"
+            nb2 = nb2_path.as_uri()
+            c2 = f"vscode-notebook-cell:{nb2_path.as_posix()}#c0"
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": nb2,
+                        "notebookType": "jupyter-notebook",
+                        "version": 1,
+                        "cells": [{"kind": 2, "document": c2}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": c2, "languageId": "mojo", "version": 1, "text": f_int_short}
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync nb2 f_int failed")
+            client.notify(
+                "notebookDocument/didOpen",
+                {
+                    "notebookDocument": {
+                        "uri": nb2,
+                        "notebookType": "jupyter-notebook",
+                        "version": 2,
+                        "cells": [{"kind": 2, "document": c2}],
+                    },
+                    "cellTextDocuments": [
+                        {"uri": c2, "languageId": "mojo", "version": 2, "text": f_str_2055}
+                    ],
+                },
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync nb2 f_str failed")
+            pull2 = _pull_diags(client, c2)
+            push2 = client.diagnostics.get(c2, [])
+            _assert(len(pull2) == 0 and len(push2) == 0, f"nb2 f(Int)->f(String) 2055L expected 0 diags, pull={pull2!r} push={push2!r}")
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": nb2}, "cellTextDocuments": [{"uri": c2}]},
+            )
+
+            # 2a. Unclosed regular .mojo textDocument/didOpen: f(Int) -> valid f(String) (2055L)
+            reopen_file = td_path / "r5_reopen.mojo"
+            reopen_uri = reopen_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": reopen_uri, "languageId": "mojo", "version": 1, "text": f_int_short}},
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync reopen v1 failed")
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": reopen_uri, "languageId": "mojo", "version": 2, "text": f_str_2055}},
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync reopen v2 failed")
+            pull3 = _pull_diags(client, reopen_uri)
+            push3 = client.diagnostics.get(reopen_uri, [])
+            _assert(len(pull3) == 0 and len(push3) == 0, f"reopen f(Int)->f(String) 2055L expected 0 diags, pull={pull3!r} push={push3!r}")
+            client.notify("textDocument/didClose", {"textDocument": {"uri": reopen_uri}})
+
+            # 2b. Unclosed regular .mojo big->big textDocument/didOpen: f(Int) 2055L -> f(String) 2055L
+            big_file = td_path / "r5_big_reopen.mojo"
+            big_uri = big_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": big_uri, "languageId": "mojo", "version": 1, "text": f_int_2055}},
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync big reopen v1 failed")
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": big_uri, "languageId": "mojo", "version": 2, "text": f_str_2055}},
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync big reopen v2 failed")
+            pull3b = _pull_diags(client, big_uri)
+            push3b = client.diagnostics.get(big_uri, [])
+            _assert(len(pull3b) == 0 and len(push3b) == 0, f"big reopen f(Int)->f(String) 2055L expected 0 diags, pull={pull3b!r} push={push3b!r}")
+            client.notify("textDocument/didClose", {"textDocument": {"uri": big_uri}})
+
+            # 3. Regular .mojo textDocument/didSave with text: f(Int) -> valid f(String) (2055L)
+            save_file = td_path / "r5_save.mojo"
+            save_file.write_text(f_int_short, encoding="utf-8")
+            save_uri = save_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": save_uri, "languageId": "mojo", "version": 1, "text": f_int_short}},
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync save v1 failed")
+            save_file.write_text(f_str_2055, encoding="utf-8")
+            client.notify(
+                "textDocument/didSave",
+                {"textDocument": {"uri": save_uri}, "text": f_str_2055},
+            )
+            _assert("error" not in client.request("$/sync", {}, timeout=20.0), "$/sync save v2 failed")
+            pull4 = _pull_diags(client, save_uri)
+            push4 = client.diagnostics.get(save_uri, [])
+            _assert(len(pull4) == 0 and len(push4) == 0, f"didSave f(Int)->f(String) 2055L expected 0 diags, pull={pull4!r} push={push4!r}")
+            client.notify("textDocument/didClose", {"textDocument": {"uri": save_uri}})
+
+            # 4. Rapid M(err 2085L) -> P -> M(valid 2085L) burst (10 trials)
+            burst_path = td_path / "r5_burst.ipynb"
+            burst_nb = burst_path.as_uri()
+            bc0 = f"vscode-notebook-cell:{burst_path.as_posix()}#c0"
+            bver = 1
+            for trial in range(10):
+                bver += 1
+                client.notify(
+                    "notebookDocument/didOpen",
+                    {
+                        "notebookDocument": {
+                            "uri": burst_nb,
+                            "notebookType": "jupyter-notebook",
+                            "version": bver,
+                            "cells": [{"kind": 2, "document": bc0}],
+                        },
+                        "cellTextDocuments": [
+                            {"uri": bc0, "languageId": "mojo", "version": bver, "text": sbox_err_2085}
+                        ],
+                    },
+                )
+                bver += 1
+                client.notify(
+                    "notebookDocument/didOpen",
+                    {
+                        "notebookDocument": {
+                            "uri": burst_nb,
+                            "notebookType": "jupyter-notebook",
+                            "version": bver,
+                            "cells": [{"kind": 2, "document": bc0}],
+                        },
+                        "cellTextDocuments": [
+                            {"uri": bc0, "languageId": "python", "version": bver, "text": "x = 1"}
+                        ],
+                    },
+                )
+                bver += 1
+                client.notify(
+                    "notebookDocument/didOpen",
+                    {
+                        "notebookDocument": {
+                            "uri": burst_nb,
+                            "notebookType": "jupyter-notebook",
+                            "version": bver,
+                            "cells": [{"kind": 2, "document": bc0}],
+                        },
+                        "cellTextDocuments": [
+                            {"uri": bc0, "languageId": "mojo", "version": bver, "text": sbox_valid_2085}
+                        ],
+                    },
+                )
+                _assert("error" not in client.request("$/sync", {}, timeout=20.0), f"$/sync burst trial {trial} failed")
+                pull_b = _pull_diags(client, bc0)
+                push_b = client.diagnostics.get(bc0, [])
+                _assert(
+                    len(pull_b) == 0 and len(push_b) == 0,
+                    f"burst trial {trial} M(err)->P->M(valid 2085L) expected 0 diags, pull={len(pull_b)} push={len(push_b)} pull_sample={pull_b[:2]!r}",
+                )
+            client.notify(
+                "notebookDocument/didClose",
+                {"notebookDocument": {"uri": burst_nb}, "cellTextDocuments": [{"uri": bc0}]},
+            )
+        finally:
+            rc = client.shutdown()
+            _assert(rc == 0, f"expected clean exit 0, got {rc}")
+    print("[PASS] test_wave4_r5_phase_b_reopen_and_save")
+
+
 def main() -> int:
     test_workspace_parity()
     test_did_change_trivia_shift_parity()
     test_did_change_horizontal_ws_parity()
     test_diff_harness()
     test_live_burst_latency()
+    test_wave4_cancel_notebook_and_ws_symbols()
+    test_wave4_r4_notebook_bursts()
+    test_wave4_r5_phase_b_reopen_and_save()
     return 0
 
 

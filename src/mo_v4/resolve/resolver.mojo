@@ -332,7 +332,8 @@ def _split_segments(raw: String) -> List[String]:
 
 
 struct _DeclBinding(Copyable, Movable):
-    """Unified internal descriptor mapping canonical `DeclId` to its backing store."""
+    """Unified internal descriptor mapping canonical `DeclId` to its backing store.
+    """
 
     var decl_id: DeclId
     var source_kind: UInt8
@@ -396,8 +397,9 @@ struct _DeclBinding(Copyable, Movable):
         )
 
 
-struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
-    """Mutable resolver storage implementing `QueryEvaluator` independently of `QueryDb`."""
+struct _ResolverState(Deinitable, not Movable, QueryEvaluator):
+    """Mutable resolver storage implementing `QueryEvaluator` independently of `QueryDb`.
+    """
 
     var vfs: VfsStore
     var base_image: Optional[FrozenBaseImage]
@@ -514,12 +516,15 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
 
     # upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:723-734
     def first_missing_module_segment(mut self, mod_name: String) -> String:
-        """Walk dotted prefixes of `mod_name` and return the first missing segment."""
-        var missing_seg = strip_outer_backticks(mod_name)
+        """Walk dotted prefixes of `mod_name` and return the first missing segment.
+        """
+        var missing_seg = String("")
         var m_bytes = mod_name.as_bytes()
         var seg_start = 0
-        var parent_ok = False
         var in_bt = False
+        var norm_prefix = String("")
+        var has_empty_seg = False
+        var any_quoted_dot = False
         for si in range(len(m_bytes) + 1):
             if si < len(m_bytes) and m_bytes[si] == UInt8(ord("`")):
                 in_bt = not in_bt
@@ -531,18 +536,51 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 var seg_nm = strip_outer_backticks(
                     String(mod_name[byte=seg_start:si])
                 )
+                if seg_nm.byte_length() == 0:
+                    has_empty_seg = True
+                else:
+                    var seg_bytes = seg_nm.as_bytes()
+                    for bi in range(len(seg_bytes)):
+                        if seg_bytes[bi] == UInt8(ord(".")):
+                            any_quoted_dot = True
+                            break
+                    if norm_prefix.byte_length() > 0:
+                        norm_prefix.write(".")
+                    norm_prefix.write(seg_nm)
                 var p_spec = self._resolve_module_spec_cached(prefix)
-                var p_base = (
-                    not self.disable_prebuilt
-                    and self._has_base_module(prefix)
+                var p_base = not self.disable_prebuilt and (
+                    self._has_base_module(prefix)
+                    or (
+                        not has_empty_seg
+                        and not any_quoted_dot
+                        and norm_prefix.byte_length() > 0
+                        and self._has_base_module(norm_prefix)
+                    )
                 )
                 if not p_spec and not p_base:
-                    if parent_ok:
-                        missing_seg = seg_nm
+                    missing_seg = seg_nm
                     break
-                parent_ok = True
                 seg_start = si + 1
-        return missing_seg
+        if missing_seg.byte_length() > 0:
+            return missing_seg^
+        var fallback = String("")
+        seg_start = 0
+        in_bt = False
+        for si in range(len(m_bytes) + 1):
+            if si < len(m_bytes) and m_bytes[si] == UInt8(ord("`")):
+                in_bt = not in_bt
+                continue
+            if si == len(m_bytes) or (
+                m_bytes[si] == UInt8(ord(".")) and not in_bt
+            ):
+                var seg_nm = strip_outer_backticks(
+                    String(mod_name[byte=seg_start:si])
+                )
+                if fallback.byte_length() > 0:
+                    fallback.write(".")
+                fallback.write(seg_nm)
+                seg_start = si + 1
+        return fallback^
 
     def _emit_diag(
         mut self,
@@ -667,14 +705,10 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             path.append(name_sym)
         var key = DeclKey(syn_fid, path, base_decl_idx)
         var decl_id = self.decl_interner.intern(key)
-        var src_kind = (
-            SYMBOL_ORIGIN_MODULE
-            if (
-                d.kind == CoreDeclKind.MODULE.code
-                or d.kind == CoreDeclKind.PACKAGE.code
-            )
-            else SYMBOL_ORIGIN_BASE
-        )
+        var src_kind = SYMBOL_ORIGIN_MODULE if (
+            d.kind == CoreDeclKind.MODULE.code
+            or d.kind == CoreDeclKind.PACKAGE.code
+        ) else SYMBOL_ORIGIN_BASE
         var binding = _DeclBinding(
             decl_id=decl_id,
             source_kind=src_kind,
@@ -773,9 +807,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         var raw_name = self.sym_interner.resolve(entry.name)
         var clean_name = strip_outer_backticks(raw_name)
         var reg_sym = (
-            entry.name
-            if clean_name == raw_name
-            else self.sym_interner.intern(clean_name)
+            entry.name if clean_name
+            == raw_name else self.sym_interner.intern(clean_name)
         )
         var binding = _DeclBinding(
             decl_id=decl_id,
@@ -873,9 +906,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         var best_mod = String("")
         for i in range(len(self.include_roots) + 1):
             var root = (
-                self.include_roots[i]
-                if i < len(self.include_roots)
-                else self.working_dir
+                self.include_roots[i] if i
+                < len(self.include_roots) else self.working_dir
             )
             if root.byte_length() == 0:
                 continue
@@ -898,7 +930,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                 if bs[k] == UInt8(ord("/")):
                     dotted.write(".")
                 else:
-                    dotted.write(StringSpan(unsafe_from_utf8=Span(bs[k : k + 1])))
+                    dotted.write(
+                        StringSpan(unsafe_from_utf8=Span(bs[k : k + 1]))
+                    )
             if dotted.byte_length() > 0:
                 best_mod = dotted^
                 break
@@ -970,10 +1004,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             var rec = imps[i]
             # Skip nested `lit.import` chain children (e.g. `import std.memory`
             # binds `std`, not top-level `memory`) and private imports.
-            if (
-                (rec.flags & IMPORT_FLAG_NESTED) != UInt16(0)
-                or (rec.flags & IMPORT_FLAG_PRIVATE) != UInt16(0)
-            ):
+            if (rec.flags & IMPORT_FLAG_NESTED) != UInt16(0) or (
+                rec.flags & IMPORT_FLAG_PRIVATE
+            ) != UInt16(0):
                 continue
             var src_mod = String(base.get_str(rec.source_module_sym))
             var src_name = String(base.get_str(rec.source_name_sym))
@@ -990,7 +1023,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                     continue
                 var items = List[ParsedImportItem]()
                 # has_alias=True makes `stub_target = target_mod` (`src_mod`).
-                items.append(ParsedImportItem(exp_name, exp_name, has_alias=True))
+                items.append(
+                    ParsedImportItem(exp_name, exp_name, has_alias=True)
+                )
                 out.append(
                     ParsedImport(
                         ImportPath(rel, comps^),
@@ -999,7 +1034,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         items=items^,
                     )
                 )
-            elif (rec.flags & IMPORT_FLAG_WILDCARD) != UInt16(0) or src_name == "*":
+            elif (rec.flags & IMPORT_FLAG_WILDCARD) != UInt16(
+                0
+            ) or src_name == "*":
                 out.append(
                     ParsedImport(
                         ImportPath(rel, comps^),
@@ -1013,7 +1050,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                     continue
                 if filter_internal and is_internal_name(exp_name):
                     continue
-                var eff_src = src_name if src_name.byte_length() > 0 else exp_name
+                var eff_src = (
+                    src_name if src_name.byte_length() > 0 else exp_name
+                )
                 var items = List[ParsedImportItem]()
                 items.append(
                     ParsedImportItem(
@@ -1087,17 +1126,17 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             if not imp.is_from:
                 if len(imp.items) > 0:
                     var item = imp.items[0].copy()
-                    var stub_target = (
-                        target_mod
-                        if item.has_alias
-                        else escape_segment_if_dotted(item.source_name)
+                    var stub_target = target_mod if item.has_alias else escape_segment_if_dotted(
+                        item.source_name
                     )
                     if self._module_exists_anywhere(stub_target):
                         var stub = self._register_module_stub(
                             stub_target, item.alias_name
                         )
-                        var is_child_sub = is_package and stub_target == join_child_mod(
-                            mod_name, item.alias_name
+                        var is_child_sub = (
+                            is_package
+                            and stub_target
+                            == join_child_mod(mod_name, item.alias_name)
                         )
                         if is_child_sub:
                             self._insert_base_resolved_sym(
@@ -1576,7 +1615,10 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
         if len(syms) == 0:
             return False
         for i in range(len(syms)):
-            if syms[i].source_kind != SYMBOL_ORIGIN_MODULE or syms[i].is_reexport:
+            if (
+                syms[i].source_kind != SYMBOL_ORIGIN_MODULE
+                or syms[i].is_reexport
+            ):
                 return False
         return True
 
@@ -1715,9 +1757,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             except:
                 continue
             var stub_target = (
-                target_mod
-                if item.has_alias
-                else escape_segment_if_dotted(item.source_name)
+                target_mod if item.has_alias else escape_segment_if_dotted(
+                    item.source_name
+                )
             )
             if self._module_exists_anywhere(stub_target):
                 out.append(
@@ -1914,9 +1956,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
             except:
                 continue
             var stub_target = (
-                sub_mod
-                if item.has_alias
-                else escape_segment_if_dotted(item.source_name)
+                sub_mod if item.has_alias else escape_segment_if_dotted(
+                    item.source_name
+                )
             )
             if self._module_exists_anywhere(stub_target):
                 var stub = self._register_module_stub(
@@ -2244,10 +2286,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                     continue
                 if len(imp.items) > 0:
                     var item = imp.items[0].copy()
-                    var stub_target = (
-                        target_mod
-                        if item.has_alias
-                        else escape_segment_if_dotted(item.source_name)
+                    var stub_target = target_mod if item.has_alias else escape_segment_if_dotted(
+                        item.source_name
                     )
                     var stub = self._register_module_stub(
                         stub_target, item.alias_name
@@ -2361,7 +2401,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                     if td_res.is_indeterminate():
                         if (
                             td_res.reason == IndeterminateReason.CANCELLED
-                            or td_res.reason == IndeterminateReason.FUEL_EXHAUSTED
+                            or td_res.reason
+                            == IndeterminateReason.FUEL_EXHAUSTED
                         ):
                             return AnalysisResult[QueryPayload].indeterminate(
                                 td_res.reason
@@ -2414,7 +2455,9 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                             Severity.ERROR,
                             String("E_IMPORT_CYCLE"),
                             String(
-                                t"cyclic import detected while importing '{target_mod}.{item.source_name}' from '{mod_name}'"
+                                t"cyclic import detected while importing"
+                                t" '{target_mod}.{item.source_name}' from"
+                                t" '{mod_name}'"
                             ),
                             file_path,
                             imp.byte_offset,
@@ -2457,7 +2500,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
                         Severity.ERROR,
                         String("E_UNKNOWN_IMPORT_MEMBER"),
                         String(
-                            t"module '{target_mod}' does not contain '{item.source_name}'"
+                            t"module '{target_mod}' does not contain"
+                            t" '{item.source_name}'"
                         ),
                         file_path,
                         imp.byte_offset,
@@ -2699,7 +2743,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
     def eval_query(
         mut self, mut db: QueryDb, key: QueryKey
     ) -> AnalysisResult[QueryPayload]:
-        """Dispatch demand-driven resolution queries executed by `QueryDb.fetch`."""
+        """Dispatch demand-driven resolution queries executed by `QueryDb.fetch`.
+        """
         if key.kind == QUERY_KIND_ITEM_TREE:
             return self._eval_item_tree(db, FileId(UInt32(key.raw_id)))
         if key.kind == QUERY_KIND_MODULE_DECLS:
@@ -2724,7 +2769,8 @@ struct _ResolverState(Deinitable, QueryEvaluator, not Movable):
 
 
 struct ResolverContext(Deinitable, not Movable):
-    """Owns resolution state (`VfsStore`, `FrozenBaseImage`, interners, `QueryDb`)."""
+    """Owns resolution state (`VfsStore`, `FrozenBaseImage`, interners, `QueryDb`).
+    """
 
     var state: _ResolverState
     var db: QueryDb
@@ -2798,23 +2844,28 @@ struct ResolverContext(Deinitable, not Movable):
             var canon = spec.canonical_path(self.state.vfs)
             if canon.byte_length() == 0:
                 continue
-            if case .some(ref origin) = self.state._origins_by_canonical_path.find(canon):
+            if case .some(
+                ref origin
+            ) = self.state._origins_by_canonical_path.find(canon):
                 if origin.canonical_mount != prefix:
-                    var site_key = String(file_path, ":", String(byte_offset), ":", prefix)
+                    var site_key = String(
+                        file_path, ":", String(byte_offset), ":", prefix
+                    )
                     if site_key not in self.state._warned_alias_sites:
                         self.state._warned_alias_sites.add(site_key^)
-                        var kind_word = (
-                            String("module")
-                            if spec.is_source_module()
-                            else String("package")
-                        )
+                        var kind_word = String(
+                            "module"
+                        ) if spec.is_source_module() else String("package")
                         var notes = List[DiagNote]()
                         notes.append(
                             DiagNote(
                                 String(
                                     "'",
                                     origin.canonical_mount,
-                                    "' is the name used in error messages and debug info",
+                                    (
+                                        "' is the name used in error messages"
+                                        " and debug info"
+                                    ),
                                 ),
                                 TextSpan(
                                     origin.first_file_path,
@@ -2836,7 +2887,10 @@ struct ResolverContext(Deinitable, not Movable):
                                 origin.canonical_mount,
                                 "' name the same ",
                                 kind_word,
-                                "; remove the duplicate import root or file that reaches it twice",
+                                (
+                                    "; remove the duplicate import root or file"
+                                    " that reaches it twice"
+                                ),
                             ),
                             file_path,
                             byte_offset,
@@ -2911,8 +2965,11 @@ struct ResolverContext(Deinitable, not Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-def list_module_files(ctx: ResolverContext, path_or_dir: String) -> List[String]:
-    """Deterministically discover and sort `.mojo`/`.🔥` files under `path_or_dir`."""
+def list_module_files(
+    ctx: ResolverContext, path_or_dir: String
+) -> List[String]:
+    """Deterministically discover and sort `.mojo`/`.🔥` files under `path_or_dir`.
+    """
     return list_module_files_impl(ctx.state.vfs, path_or_dir)
 
 
@@ -2920,14 +2977,13 @@ def list_module_files(ctx: ResolverContext, path_or_dir: String) -> List[String]
 def load_module_item_tree(
     mut ctx: ResolverContext, file_id: FileId
 ) -> AnalysisResult[ItemTree]:
-    """Load and memoize a source file's header-only `ItemTree` via `query_db`."""
+    """Load and memoize a source file's header-only `ItemTree` via `query_db`.
+    """
     ctx.state._sync_all_tracked_files(ctx.db)
     ctx.state._sync_single_file_input(ctx.db, file_id)
     var qres = ctx.db.fetch(_item_tree_key(file_id), ctx.state)
     if qres.is_indeterminate():
-        return AnalysisResult[ItemTree].indeterminate(
-            qres.reason, qres.diag_id
-        )
+        return AnalysisResult[ItemTree].indeterminate(qres.reason, qres.diag_id)
     if qres.is_failed():
         return AnalysisResult[ItemTree].failed(qres.diag_id)
     if case .some(tree) = ctx.state._item_trees.find(file_id):
@@ -2972,7 +3028,9 @@ def resolve_export_in_module(
             IndeterminateReason.CANCELLED
         )
     if module_name.byte_length() == 0 or name.byte_length() == 0:
-        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+        return AnalysisResult[List[ResolvedSymbol]].known(
+            List[ResolvedSymbol]()
+        )
     var mod_id = ctx.state._intern_mod_name(module_name)
     var name_sym = ctx.state.sym_interner.intern(name)
     var ek = _resolve_export_key(mod_id, name_sym)
@@ -3017,7 +3075,8 @@ def lookup_in_module_scope(
     include_local: Bool = False,
     is_wildcard: Bool = False,
 ) -> AnalysisResult[List[ResolvedSymbol]]:
-    """Look up `name` in `module_name`'s memoized `ModuleScope` without copying the scope."""
+    """Look up `name` in `module_name`'s memoized `ModuleScope` without copying the scope.
+    """
     ctx.state._sync_all_tracked_files(ctx.db)
     if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
         ctx.db.stats.cancel_count += UInt64(1)
@@ -3025,7 +3084,9 @@ def lookup_in_module_scope(
             IndeterminateReason.CANCELLED
         )
     if module_name.byte_length() == 0 or name.byte_length() == 0:
-        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+        return AnalysisResult[List[ResolvedSymbol]].known(
+            List[ResolvedSymbol]()
+        )
     var mod_id = ctx.state._intern_mod_name(module_name)
     var can_fast = (
         len(ctx.db.active_stack) == 0
@@ -3079,7 +3140,8 @@ def lookup_in_module_scope(
 def lookup_module_wildcard_exports(
     mut ctx: ResolverContext, module_name: String
 ) -> AnalysisResult[List[ResolvedSymbol]]:
-    """Return non-`_` public `bindings[0]` and `reexports[0]` without copying `ModuleScope`."""
+    """Return non-`_` public `bindings[0]` and `reexports[0]` without copying `ModuleScope`.
+    """
     ctx.state._sync_all_tracked_files(ctx.db)
     if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
         ctx.db.stats.cancel_count += UInt64(1)
@@ -3087,7 +3149,9 @@ def lookup_module_wildcard_exports(
             IndeterminateReason.CANCELLED
         )
     if module_name.byte_length() == 0:
-        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+        return AnalysisResult[List[ResolvedSymbol]].known(
+            List[ResolvedSymbol]()
+        )
     var mod_id = ctx.state._intern_mod_name(module_name)
     var can_fast = (
         len(ctx.db.active_stack) == 0
@@ -3148,7 +3212,8 @@ def lookup_module_wildcard_exports(
 def resolve_path(
     mut ctx: ResolverContext, scope: ModuleScope, name: String
 ) -> AnalysisResult[List[ResolvedSymbol]]:
-    """Resolve a simple or dotted `name` inside `scope` (with prelude fallback)."""
+    """Resolve a simple or dotted `name` inside `scope` (with prelude fallback).
+    """
     ctx.state._sync_all_tracked_files(ctx.db)
     if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
         ctx.db.stats.cancel_count += UInt64(1)
@@ -3157,7 +3222,9 @@ def resolve_path(
         )
 
     if name.byte_length() == 0:
-        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+        return AnalysisResult[List[ResolvedSymbol]].known(
+            List[ResolvedSymbol]()
+        )
 
     # Fast dot-free path avoiding `List[String]` allocation and slice copies.
     if not _has_dot(name):
@@ -3215,7 +3282,9 @@ def resolve_path(
 
     var segs = _split_segments(name)
     if len(segs) == 0:
-        return AnalysisResult[List[ResolvedSymbol]].known(List[ResolvedSymbol]())
+        return AnalysisResult[List[ResolvedSymbol]].known(
+            List[ResolvedSymbol]()
+        )
 
     var head = segs[0]
     var head_sym = ctx.state.sym_interner.intern(head)
@@ -3324,7 +3393,8 @@ def resolve_path(
 def lookup_member(
     mut ctx: ResolverContext, owner_decl_id: DeclId, member_name: String
 ) -> AnalysisResult[List[ResolvedSymbol]]:
-    """Look up `member_name` (methods, fields, nested decls, extensions) on `owner_decl_id`."""
+    """Look up `member_name` (methods, fields, nested decls, extensions) on `owner_decl_id`.
+    """
     ctx.state._sync_all_tracked_files(ctx.db)
     if ctx.db.fuel.check_cancel() != IndeterminateReason.NONE:
         ctx.db.stats.cancel_count += UInt64(1)

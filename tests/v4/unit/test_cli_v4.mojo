@@ -14,10 +14,14 @@ from _harness import (
 from mo_v4.base import (
     CancelToken,
     Diagnostic,
+    FNV1A_64_OFFSET_BASIS,
     FileLineIndex,
     INVALID_RAW_ID,
     StringInterner,
     TextSpan,
+    fnv1a_64_extend,
+    fnv1a_64_u32,
+    fnv1a_64_u64,
 )
 from mo_v4.cli import (
     CliConfig,
@@ -26,6 +30,7 @@ from mo_v4.cli import (
     usage_text,
 )
 from mo_v4.core_ir import (
+    FLAT_FORMAT_VERSION,
     IMPORT_FLAG_MODULE,
     IMPORT_FLAG_RESOLVED,
     IMPORT_FLAG_WILDCARD,
@@ -39,14 +44,23 @@ from mo_v4.engine import (
     load_or_build_base_image,
 )
 from mo_v4.engine.driver import (
+    _BASE_IMAGE_SCHEMA_SALT,
     _has_sibling_import_conflict,
     _resolve_file_working_dir,
     _resolve_include_roots,
 )
-from mo_v4.mojoc_base import posix_getenv, posix_getpid
+from mo_v4.mojoc_base import (
+    MODULAR_SOURCE_TAG,
+    base_image_cache_path,
+    detect_active_std_mojoc_header,
+    find_default_std_mojoc_path,
+    posix_getenv,
+    posix_getpid,
+)
 from mo_v4.resolve import parse_imports_from_cst
 from mo_v4.syntax import (
     PARSE_FULL,
+    SyntaxKind,
     extract_item_tree_from_tree,
     parse_source,
 )
@@ -255,7 +269,7 @@ def test_cli_json_schema_v1_and_exit_codes() raises:
         var clean_path = join(root, "clean.mojo")
         _write_text(
             clean_path,
-            "def main():\n    print(\"hello world\")\n",
+            'def main():\n    print("hello world")\n',
         )
         var clean_args = List[String]()
         clean_args.append("--disable-prebuilt-packages")
@@ -305,7 +319,9 @@ def test_cli_json_schema_v1_and_exit_codes() raises:
         _ = warn_sum.diags.emit_warning(
             String("test-warn"),
             String("sample warning"),
-            TextSpan(String("w.mojo"), UInt32(0), UInt32(1), UInt32(1), UInt32(1)),
+            TextSpan(
+                String("w.mojo"), UInt32(0), UInt32(1), UInt32(1), UInt32(1)
+            ),
         )
         warn_sum.refresh_counts(warnings_as_errors=False)
         assert_equal(warn_sum.warnings, 1)
@@ -332,7 +348,13 @@ def test_parallel_batch_checking_deterministic() raises:
             else:
                 _write_text(
                     p,
-                    String("def f_", i, "(x: Int) -> Int:\n    return x + ", i, "\n"),
+                    String(
+                        "def f_",
+                        i,
+                        "(x: Int) -> Int:\n    return x + ",
+                        i,
+                        "\n",
+                    ),
                 )
 
         var seq_args = List[String]()
@@ -408,25 +430,53 @@ def test_base_image_cache_and_hello_world_timing() raises:
         var hello_path = join(root, "hello.mojo")
         _write_text(
             hello_path,
-            "def main():\n    print(\"hello world\")\n",
+            'def main():\n    print("hello world")\n',
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v8).
+        # 1. Cold build into fresh cache directory (schema mov4-base-v9), ignoring stale v8.
+        assert_equal(String(_BASE_IMAGE_SCHEMA_SALT), "mov4-base-v9")
+        var std_p_opt = find_default_std_mojoc_path()
+        var hdr_opt = detect_active_std_mojoc_header()
+        assert_true(Bool(std_p_opt) and Bool(hdr_opt))
+        var hdr = hdr_opt.value().copy()
+        var ver_s = hdr.mojo_version.display()
+        if ver_s.byte_length() == 0 or ver_s == "0.0.0":
+            ver_s = String(MODULAR_SOURCE_TAG)
+        var v8_h = FNV1A_64_OFFSET_BASIS
+        v8_h = fnv1a_64_extend(v8_h, String("mov4-base-v8").as_bytes())
+        v8_h = fnv1a_64_u32(v8_h, FLAT_FORMAT_VERSION)
+        v8_h = fnv1a_64_extend(v8_h, MODULAR_SOURCE_TAG.as_bytes())
+        v8_h = fnv1a_64_u32(v8_h, UInt32(hdr.format_version))
+        v8_h = fnv1a_64_u64(v8_h, hdr.uncompressed_size)
+        v8_h = fnv1a_64_extend(v8_h, hdr.mlir_checksum.as_bytes())
+        v8_h = fnv1a_64_extend(v8_h, hdr.mojo_version.display().as_bytes())
+        v8_h = fnv1a_64_extend(v8_h, std_p_opt.value().as_bytes())
+        var stale_v8 = base_image_cache_path(ver_s, v8_h, cache_dir)
+        _mkdir_p(cache_dir)
+        _write_text(stale_v8, "STALE_V8")
         var cold = load_or_build_base_image(cache_dir=cache_dir)
         assert_equal(cold.error_message, "", cold.error_message)
         assert_true(Bool(cold.image), "expected std.mojoc BaseImage to load")
         assert_false(cold.cache_hit)
         assert_true(exists(cold.cache_path), "expected .moimg file written")
         assert_true(cold.cache_path.endswith(".moimg"), cold.cache_path)
+        assert_true(
+            cold.cache_path != stale_v8, "must not reuse stale v8 cache salt"
+        )
 
         # Verify v2 cache image carries populated body operands/callee_decl/param_expr/sub-regions.
         ref cold_img = cold.image.value()
-        assert_true(len(cold_img.operands()) > 0, "expected populated SEC_OPERANDS")
+        assert_true(
+            len(cold_img.operands()) > 0, "expected populated SEC_OPERANDS"
+        )
         assert_true(cold_img.op_count() > 0, "expected populated SEC_OPS")
         assert_true(
-            cold_img.param_expr_count() > 0, "expected populated SEC_PARAM_EXPRS"
+            cold_img.param_expr_count() > 0,
+            "expected populated SEC_PARAM_EXPRS",
         )
-        assert_true(cold_img.region_count() > 0, "expected populated SEC_REGIONS")
+        assert_true(
+            cold_img.region_count() > 0, "expected populated SEC_REGIONS"
+        )
         var saw_callee = False
         var saw_param_expr = False
         var saw_subregion = False
@@ -444,7 +494,9 @@ def test_base_image_cache_and_hello_world_timing() raises:
         assert_true(saw_callee, "expected BaseImage op with callee_decl")
         assert_true(saw_param_expr, "expected BaseImage op with param_expr")
         assert_true(saw_subregion, "expected BaseImage op with sub-region")
-        assert_true(cold_img.import_count() > 0, "expected populated SEC_IMPORTS")
+        assert_true(
+            cold_img.import_count() > 0, "expected populated SEC_IMPORTS"
+        )
         var mods_span = cold_img.modules()
         var prelude_init_id = INVALID_RAW_ID
         var os_init_id = INVALID_RAW_ID
@@ -468,7 +520,10 @@ def test_base_image_cache_and_hello_world_timing() raises:
         var prel_imps = cold_img.imports_for_module(prelude_init_id)
         assert_true(
             len(prel_imps) >= 160,
-            String("expected >=160 std.prelude.__init__ imports, got ", len(prel_imps)),
+            String(
+                "expected >=160 std.prelude.__init__ imports, got ",
+                len(prel_imps),
+            ),
         )
         var os_imps = cold_img.imports_for_module(os_init_id)
         var saw_os_path = False
@@ -477,11 +532,9 @@ def test_base_image_cache_and_hello_world_timing() raises:
             var rec = os_imps[ii]
             var exp_nm = cold_img.get_str(rec.export_name_sym)
             var src_mod = cold_img.get_str(rec.source_module_sym)
-            if (
-                exp_nm == "path"
-                and (rec.flags & (IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED))
-                == (IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED)
-            ):
+            if exp_nm == "path" and (
+                rec.flags & (IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED)
+            ) == (IMPORT_FLAG_MODULE | IMPORT_FLAG_RESOLVED):
                 saw_os_path = True
             if (
                 exp_nm == "listdir"
@@ -489,7 +542,9 @@ def test_base_image_cache_and_hello_world_timing() raises:
                 and src_mod == "os"
             ):
                 saw_os_listdir = True
-        assert_true(saw_os_path, "expected std.os.__init__ module import `path`")
+        assert_true(
+            saw_os_path, "expected std.os.__init__ module import `path`"
+        )
         assert_true(
             saw_os_listdir,
             "expected std.os.__init__ relative import `listdir` from `os`",
@@ -600,7 +655,10 @@ def test_lifetimes_and_match_end_to_end() raises:
     )
     assert_true(
         _has_diag_code(r1.diags.records, "E_EXCLUSIVITY_CONFLICT"),
-        String("expected E_EXCLUSIVITY_CONFLICT, got: ", _dump_diags(r1.diags.records)),
+        String(
+            "expected E_EXCLUSIVITY_CONFLICT, got: ",
+            _dump_diags(r1.diags.records),
+        ),
     )
 
     # 2. Disjoint field mut+mut and dual read -> 0 errors.
@@ -637,11 +695,7 @@ def test_lifetimes_and_match_end_to_end() raises:
     var f3 = engine.file_id_for_path(String("/mem/uninit.mojo"))
     var r3 = engine.check_single_file_text(
         f3,
-        String(
-            "def main():\n"
-            "    var x: Int\n"
-            "    print(x)\n"
-        ),
+        String("def main():\n    var x: Int\n    print(x)\n"),
         UInt64(1),
         String("/mem/uninit.mojo"),
     )
@@ -674,7 +728,7 @@ def test_lifetimes_and_match_end_to_end() raises:
         f5,
         String(
             "def main():\n"
-            "    var s = String(\"hi\")\n"
+            '    var s = String("hi")\n'
             "    var t = s^\n"
             "    _ = len(s.bytes()) + len(t.bytes())\n"
         ),
@@ -683,7 +737,9 @@ def test_lifetimes_and_match_end_to_end() raises:
     )
     assert_true(
         _has_diag_code(r5.diags.records, "E_USE_AFTER_MOVE"),
-        String("expected E_USE_AFTER_MOVE, got: ", _dump_diags(r5.diags.records)),
+        String(
+            "expected E_USE_AFTER_MOVE, got: ", _dump_diags(r5.diags.records)
+        ),
     )
 
     # 6. Linear type abandoned vs consumed.
@@ -691,7 +747,7 @@ def test_lifetimes_and_match_end_to_end() raises:
     var r6a = engine.check_single_file_text(
         f6a,
         String(
-            "struct Handle(not Deinitable else \"must close\", Movable):\n"
+            'struct Handle(not Deinitable else "must close", Movable):\n'
             "    var fd: Int\n"
             "    def __init__(out self, fd: Int):\n"
             "        self.fd = fd\n"
@@ -705,18 +761,23 @@ def test_lifetimes_and_match_end_to_end() raises:
     )
     assert_true(
         _has_diag_code(r6a.diags.records, "E_LINEAR_ABANDONED"),
-        String("expected E_LINEAR_ABANDONED, got: ", _dump_diags(r6a.diags.records)),
+        String(
+            "expected E_LINEAR_ABANDONED, got: ", _dump_diags(r6a.diags.records)
+        ),
     )
     assert_true(
         _has_diag_msg(r6a.diags.records, "must close"),
-        String("expected custom else message, got: ", _dump_diags(r6a.diags.records)),
+        String(
+            "expected custom else message, got: ",
+            _dump_diags(r6a.diags.records),
+        ),
     )
 
     var f6b = engine.file_id_for_path(String("/mem/linear_ok.mojo"))
     var r6b = engine.check_single_file_text(
         f6b,
         String(
-            "struct Handle(not Deinitable else \"must close\", Movable):\n"
+            'struct Handle(not Deinitable else "must close", Movable):\n'
             "    var fd: Int\n"
             "    def __init__(out self, fd: Int):\n"
             "        self.fd = fd\n"
@@ -753,7 +814,10 @@ def test_lifetimes_and_match_end_to_end() raises:
     )
     assert_true(
         _has_diag_code(r7a.diags.records, "W_NON_EXHAUSTIVE_MATCH"),
-        String("expected W_NON_EXHAUSTIVE_MATCH, got: ", _dump_diags(r7a.diags.records)),
+        String(
+            "expected W_NON_EXHAUSTIVE_MATCH, got: ",
+            _dump_diags(r7a.diags.records),
+        ),
     )
 
     var f7b = engine.file_id_for_path(String("/mem/match_ok.mojo"))
@@ -788,8 +852,12 @@ def test_lifetimes_and_match_end_to_end() raises:
         String("/mem/missing_ret.mojo"),
     )
     assert_true(
-        _has_diag_msg(r8.diags.records, "return expected at end of function with results"),
-        String("expected missing return diag, got: ", _dump_diags(r8.diags.records)),
+        _has_diag_msg(
+            r8.diags.records, "return expected at end of function with results"
+        ),
+        String(
+            "expected missing return diag, got: ", _dump_diags(r8.diags.records)
+        ),
     )
 
     # 9. Empty match emits single verbatim E_EMPTY_MATCH.
@@ -806,7 +874,10 @@ def test_lifetimes_and_match_end_to_end() raises:
         _dump_diags(r9.diags.records),
     )
     assert_true(
-        _has_diag_msg(r9.diags.records, "'match' statement must have at least one 'case' block"),
+        _has_diag_msg(
+            r9.diags.records,
+            "'match' statement must have at least one 'case' block",
+        ),
         _dump_diags(r9.diags.records),
     )
 
@@ -833,15 +904,10 @@ def test_relative_and_sibling_include_resolution() raises:
         String("def common_val() -> Int:\n    return 9\n"),
     )
     var main_src = String(
-        "import helper\n"
-        "import ext_mod\n"
-        "import common_mod\n"
-        "@deprecated(\"old\")\n"
-        "def old_fn():\n"
-        "    pass\n"
-        "def main():\n"
-        "    old_fn()\n"
-        "    _ = helper.helper_val() + ext_mod.ext_val() + common_mod.common_val()\n"
+        "import helper\nimport ext_mod\nimport"
+        ' common_mod\n@deprecated("old")\ndef old_fn():\n    pass\ndef'
+        " main():\n    old_fn()\n    _ = helper.helper_val() +"
+        " ext_mod.ext_val() + common_mod.common_val()\n"
     )
     mem.write_file(String("/proj/app/main.mojo"), main_src)
 
@@ -903,14 +969,22 @@ def test_sequential_no_diagnostic_or_fuel_leak() raises:
         )
         var file_a = join(dir_a, "a.mojo")
         var file_b = join(dir_b, "b.mojo")
-        _write_text(file_a, "import helper\ndef fa() -> Int:\n    return helper.only_a()\n")
-        _write_text(file_b, "import helper\ndef fb() -> Int:\n    return helper.only_b()\n")
+        _write_text(
+            file_a,
+            "import helper\ndef fa() -> Int:\n    return helper.only_a()\n",
+        )
+        _write_text(
+            file_b,
+            "import helper\ndef fb() -> Int:\n    return helper.only_b()\n",
+        )
 
         # File with an invalid/unresolved import followed by clean files.
         var bad_imp = join(root, "bad_imp.mojo")
         var clean1 = join(root, "clean1.mojo")
         var clean2 = join(root, "clean2.mojo")
-        _write_text(bad_imp, "import nonexistent_mod_xyz_123\ndef f():\n    pass\n")
+        _write_text(
+            bad_imp, "import nonexistent_mod_xyz_123\ndef f():\n    pass\n"
+        )
         _write_text(clean1, "def g(x: Int) -> Int:\n    return x + 1\n")
         _write_text(clean2, "from . import nope\ndef h():\n    pass\n")
 
@@ -958,7 +1032,9 @@ def test_sequential_no_diagnostic_or_fuel_leak() raises:
             UInt64(2),
             clean1,
         )
-        assert_equal(r_c1_after.errors, 0, _dump_diags(r_c1_after.diags.records))
+        assert_equal(
+            r_c1_after.errors, 0, _dump_diags(r_c1_after.diags.records)
+        )
         assert_equal(len(engine.resolver.db.diagnostics.records), 0)
 
         # 2. Sequential `-j 1` vs parallel `-j 4` with sibling-name isolation.
@@ -1034,7 +1110,9 @@ def test_check_parsed_file_and_fresh_context() raises:
     var ok_src = String("def add(a: Int, b: Int) -> Int:\n    return a + b\n")
     var ok_fid = engine.file_id_for_path(ok_path)
     var ok_lidx = FileLineIndex(ok_src)
-    var ok_tree = parse_source(ok_src, PARSE_FULL, DEFAULT_MAX_EXPR_NESTING_DEPTH)
+    var ok_tree = parse_source(
+        ok_src, PARSE_FULL, DEFAULT_MAX_EXPR_NESTING_DEPTH
+    )
     var ok_intern = StringInterner()
     var ok_it = extract_item_tree_from_tree(ok_fid, ok_tree, ok_intern)
 
@@ -1077,7 +1155,9 @@ def test_check_parsed_file_and_fresh_context() raises:
         UInt64(2),
     )
     assert_true(p_bad.errors >= 1)
-    var f_bad = engine.check_file_with_fresh_context(bad_path, bad_src, UInt64(2))
+    var f_bad = engine.check_file_with_fresh_context(
+        bad_path, bad_src, UInt64(2)
+    )
     assert_true(f_bad.errors >= 1)
     var pf_bad = engine.check_parsed_file_with_fresh_context(
         bad_path, bad_src, bad_tree, bad_lidx, bad_it, bad_intern, UInt64(2)
@@ -1103,7 +1183,14 @@ def test_check_parsed_file_and_fresh_context() raises:
     )
     assert_true(f_can.cancelled)
     var pf_can = engine.check_parsed_file_with_fresh_context(
-        ok_path, ok_src, ok_tree, ok_lidx, ok_it, ok_intern, UInt64(3), cancel=tok
+        ok_path,
+        ok_src,
+        ok_tree,
+        ok_lidx,
+        ok_it,
+        ok_intern,
+        UInt64(3),
+        cancel=tok,
     )
     assert_true(pf_can.cancelled)
 
@@ -1116,7 +1203,7 @@ def test_prepare_and_check_file_with_tables() raises:
     var path = String("/mem/tables_multi.mojo")
     var src = String(
         "def f_bad1() -> Int:\n"
-        "    return \"nope\"\n"
+        '    return "nope"\n'
         "\n"
         "def f_ok(x: Int) -> Int:\n"
         "    return x + 1\n"
@@ -1276,6 +1363,85 @@ def test_prepare_and_check_file_with_tables() raises:
     )
     assert_true(can.cancelled)
 
+    # Filtered check_file_with_tables with edited src_v2 growing past old length
+    # and enable_lints=True must refresh VFS overlay and avoid OOB on blank-line check.
+    var lcfg = CheckerConfig()
+    lcfg.enable_lints = True
+    var leng = CheckerEngine(lcfg^)
+    var d_path = String("/mem/dec_grow.mojo")
+    var d_v1 = String(
+        "struct DecS:\n"
+        "    @always_inline\n"
+        "    def m0(self):\n"
+        "        pass\n"
+        "    @always_inline\n"
+        "    def m1(self):\n"
+        "        pass\n"
+    )
+    var d_fid = leng.resolver.open_overlay(d_path, d_v1)
+    var d_tree1 = parse_source(d_v1, PARSE_FULL)
+    var d_li1 = FileLineIndex(d_v1)
+    var d_int1 = StringInterner()
+    var d_it1 = extract_item_tree_from_tree(d_fid, d_tree1, d_int1)
+    var d_tables = leng.prepare_file_tables(d_fid, d_path, d_v1, d_tree1, d_li1)
+    var d_full1 = leng.check_file_with_tables(
+        d_fid, d_path, d_v1, d_tree1, d_li1, d_it1, d_int1, d_tables, UInt64(1)
+    )
+    assert_equal(d_full1.errors, 0, _dump_diags(d_full1.diags.records))
+
+    var d_v2 = String(
+        "struct DecS:\n"
+        "    @always_inline\n"
+        "    def m0(self):\n"
+        "        var pad = 123456789\n"
+        "        _ = pad\n"
+        "        var more_pad = 987654321\n"
+        "        _ = more_pad\n"
+        "        var even_more = 111222333\n"
+        "        _ = even_more\n"
+        "    @always_inline\n"
+        "\n"
+        "    def m1(self):\n"
+        "        pass\n"
+    )
+    var d_tree2 = parse_source(d_v2, PARSE_FULL)
+    var d_li2 = FileLineIndex(d_v2)
+    var d_int2 = StringInterner()
+    var d_it2 = extract_item_tree_from_tree(d_fid, d_tree2, d_int2)
+    var dec_idx = -1
+    for ci in range(d_tree2.arena[].node_child_count(d_tree2.root)):
+        var ch = d_tree2.arena[].node_child_at(d_tree2.root, ci)
+        if d_tree2.arena[].child_kind(ch) == SyntaxKind.DECL_STRUCT:
+            dec_idx = ci
+    assert_true(dec_idx >= 0)
+    var only_dec = List[Int]()
+    only_dec.append(dec_idx)
+    var d_res2 = leng.check_file_with_tables(
+        d_fid,
+        d_path,
+        d_v2,
+        d_tree2,
+        d_li2,
+        d_it2,
+        d_int2,
+        d_tables,
+        UInt64(2),
+        only_child_indices=Optional(only_dec^),
+    )
+    assert_equal(
+        leng.resolver.state.vfs.read(d_fid).value().get().text(),
+        d_v2,
+        (
+            "filtered check_file_with_tables must update VFS overlay to edited"
+            " source"
+        ),
+    )
+    var saw_dec_blank = False
+    for di in range(len(d_res2.diags.records)):
+        if d_res2.diags.records[di].code == "E_DECORATOR":
+            saw_dec_blank = True
+    assert_true(saw_dec_blank, _dump_diags(d_res2.diags.records))
+
     # Pass-1 resolve diagnostics (e.g. invalid relative import) are preserved
     # for full passes of `check_file_with_tables` without leaking to other files.
     var rel_path = String("/mem/rel_err.mojo")
@@ -1288,7 +1454,14 @@ def test_prepare_and_check_file_with_tables() raises:
     var rel_intern = StringInterner()
     var rel_it = extract_item_tree_from_tree(rel_fid, rel_tree, rel_intern)
     var rel_base = engine.check_parsed_file(
-        rel_fid, rel_path, rel_src, rel_tree, rel_lidx, rel_it, rel_intern, UInt64(1)
+        rel_fid,
+        rel_path,
+        rel_src,
+        rel_tree,
+        rel_lidx,
+        rel_it,
+        rel_intern,
+        UInt64(1),
     )
     assert_true(rel_base.errors >= 1, "expected relative-import error")
     var rel_tables = engine.prepare_file_tables(
@@ -1350,7 +1523,7 @@ def test_work_stealing_batch_determinism() raises:
                     "\n",
                 )
             if i == 7 or i == 18:
-                body.write("def bad_", i, "() -> Int:\n    return \"oops\"\n")
+                body.write("def bad_", i, '() -> Int:\n    return "oops"\n')
             _write_text(join(root, String("m_", i, ".mojo")), body)
 
         var seq_args = List[String]()
@@ -1523,7 +1696,9 @@ def test_stdlib_unicode_cpython_no_declid_collision() raises:
     if modular_dir.byte_length() == 0:
         modular_dir = String("/home/antigravity/deps/modular")
     var stdlib_root = join(modular_dir, "Mojo/stdlib")
-    var uni_path = join(stdlib_root, "std/collections/string/_unicode_lookups.mojo")
+    var uni_path = join(
+        stdlib_root, "std/collections/string/_unicode_lookups.mojo"
+    )
     var cp_path = join(stdlib_root, "std/python/_cpython.mojo")
     if not exists(uni_path) or not exists(cp_path):
         return

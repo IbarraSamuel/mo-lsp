@@ -48,6 +48,8 @@ from mo_v4.syntax import (
     parse_source,
     reparse_edit,
     reparse_edit_in_place,
+    scan_logical_line,
+    tokenize_range,
     trees_equal,
 )
 
@@ -137,14 +139,14 @@ def _assert_inc_matches(
     var new_src = _apply_edit(src, edit_start, edit_end, replacement)
     var full_t = parse_source(new_src, mode)
     assert_true(old_t.render_bytes_eq(src), label + " old tree mutated")
-    assert_true(res.tree.render_bytes_eq(new_src), label + " inc render mismatch")
+    assert_true(
+        res.tree.render_bytes_eq(new_src), label + " inc render mismatch"
+    )
     assert_true(
         trees_equal(res.tree, full_t),
         label + " inc != full (reason=" + res.reason + ")",
     )
-    _assert_diags_equal(
-        res.tree.diagnostics[], full_t.diagnostics[], label
-    )
+    _assert_diags_equal(res.tree.diagnostics[], full_t.diagnostics[], label)
     assert_equal(res.did_fallback, expect_fallback, label + " fallback flag")
     if not expect_fallback:
         assert_equal(res.escalated, expect_escalated, label + " escalated flag")
@@ -180,7 +182,9 @@ def test_compact_sizes_and_hash_consing() raises:
     assert_equal(size_of[GreenTokenData](), 16, "GreenTokenData must be 16 B")
     assert_equal(size_of[GreenNodeData](), 32, "GreenNodeData must be 32 B")
     assert_equal(size_of[FnDef](), 4, "FnDef zero-cost wrapper must be 4 B")
-    assert_equal(size_of[StructDef](), 4, "StructDef zero-cost wrapper must be 4 B")
+    assert_equal(
+        size_of[StructDef](), 4, "StructDef zero-cost wrapper must be 4 B"
+    )
 
     var src = (
         "def a():\n"
@@ -281,7 +285,7 @@ def test_roundtrip_mojo_edge_cases() raises:
 
     var s_interp = (
         "def fmt(x: Int) -> String:\n"
-        '    var a = t"val={x + 1} {{esc}} {String(\'hi\')}"\n'
+        "    var a = t\"val={x + 1} {{esc}} {String('hi')}\"\n"
         '    var b = f"""multi\n'
         "    {x:04d}\n"
         "    def not_a_func():\n"
@@ -317,7 +321,9 @@ def test_roundtrip_mojo_edge_cases() raises:
     _assert_roundtrip_all_modes(s_dec, "decorators_continuations")
 
     # Deep nesting (> 16) exercises BracketStack heap spill.
-    var s_deep = "def deep():\n    var x = (((((((((((((((((((1)))))))))))))))))))\n"
+    var s_deep = (
+        "def deep():\n    var x = (((((((((((((((((((1)))))))))))))))))))\n"
+    )
     _assert_roundtrip_all_modes(s_deep, "deep_bracket_spill")
 
     # Tabs, mixed indent, unclosed quote, EOF without trailing newline.
@@ -425,8 +431,12 @@ def test_parser_recovery_semantics() raises:
     var s_call = "def f():\n    var a = foo(1, 2\n    var b = arr[0\n"
     var t_call = parse_source(s_call, PARSE_FULL)
     assert_true(t_call.render_bytes_eq(s_call))
-    assert_true(_has_node_kind(t_call.arena[], t_call.root, SyntaxKind.CALL_EXPR))
-    assert_true(_has_node_kind(t_call.arena[], t_call.root, SyntaxKind.ARG_LIST))
+    assert_true(
+        _has_node_kind(t_call.arena[], t_call.root, SyntaxKind.CALL_EXPR)
+    )
+    assert_true(
+        _has_node_kind(t_call.arena[], t_call.root, SyntaxKind.ARG_LIST)
+    )
     assert_true(
         _has_node_kind(t_call.arena[], t_call.root, SyntaxKind.SUBSCRIPT_LIST)
     )
@@ -471,9 +481,13 @@ def test_lazy_modes() raises:
 
     assert_equal(st_full.skipped_bodies, 0, "FULL must skip 0 bodies")
     assert_equal(st_lazy.skipped_bodies, 2, "LAZY_DECL must skip 2 fn bodies")
-    assert_equal(st_top.skipped_bodies, 2, "TOP_SKIP must skip 2 top-level bodies")
+    assert_equal(
+        st_top.skipped_bodies, 2, "TOP_SKIP must skip 2 top-level bodies"
+    )
     assert_true(st_top.nodes < st_lazy.nodes, "TOP_SKIP must build fewer nodes")
-    assert_true(st_lazy.nodes < st_full.nodes, "LAZY_DECL must build fewer nodes")
+    assert_true(
+        st_lazy.nodes < st_full.nodes, "LAZY_DECL must build fewer nodes"
+    )
 
 
 def test_incremental_reparse_invariants() raises:
@@ -544,7 +558,12 @@ def test_incremental_reparse_invariants() raises:
         s_fb, p_ret, p_end, "    if True:\n", True, "trailing_block_colon"
     )
     _assert_inc_matches(
-        s_fb, p_start, p_start, "      var shifted = 1\n", True, "first_indent_chg"
+        s_fb,
+        p_start,
+        p_start,
+        "      var shifted = 1\n",
+        True,
+        "first_indent_chg",
     )
     _assert_inc_matches(
         s_fb, p_ret, p_ret, " \tvar mix = 1\n", True, "mixed_indent"
@@ -692,9 +711,7 @@ def test_expr_nesting_limit() raises:
     chain_1010.write(_repeat_str(" + x", 1009))
     chain_1010.write("\n")
     var t_bad_chain = parse_source(chain_1010, PARSE_FULL)
-    assert_true(
-        t_bad_chain.render_bytes_eq(chain_1010), "chain_1010 lossless"
-    )
+    assert_true(t_bad_chain.render_bytes_eq(chain_1010), "chain_1010 lossless")
     assert_equal(
         _count_diag_code(t_bad_chain.diagnostics[], "E_EXPR_TOO_DEEP"),
         1,
@@ -814,7 +831,10 @@ def test_trailing_where_headers() raises:
     assert_equal(
         _count_diag_code(t_full.diagnostics[], "E-PARSE-EXPECTED-COLON"),
         1,
-        "trailing where / wrapped params must not trigger E-PARSE-EXPECTED-COLON",
+        (
+            "trailing where / wrapped params must not trigger"
+            " E-PARSE-EXPECTED-COLON"
+        ),
     )
 
 
@@ -843,7 +863,9 @@ def _assert_inc_in_place_matches(
         green_equals(arena, r_ip.root, full_t.arena[], full_t.root),
         label + " in-place != full (reason=" + r_ip.reason + ")",
     )
-    assert_equal(r_ip.did_fallback, expect_fallback, label + " in-place fallback")
+    assert_equal(
+        r_ip.did_fallback, expect_fallback, label + " in-place fallback"
+    )
 
 
 def test_incremental_unbalanced_delim_reparse() raises:
@@ -867,7 +889,9 @@ def test_incremental_unbalanced_delim_reparse() raises:
     var old_t = parse_source(src, PARSE_FULL)
     var r_break = reparse_edit(old_t, src, p_clean, p_clean + 7, broken_tok)
     var full_broken = parse_source(broken_src, PARSE_FULL)
-    assert_false(r_break.did_fallback, "introduce broken paren must not fallback")
+    assert_false(
+        r_break.did_fallback, "introduce broken paren must not fallback"
+    )
     assert_true(r_break.tree.render_bytes_eq(broken_src), "broken roundtrip")
     assert_true(
         trees_equal(r_break.tree, full_broken),
@@ -876,7 +900,9 @@ def test_incremental_unbalanced_delim_reparse() raises:
     _assert_diags_equal(
         r_break.tree.diagnostics[], full_broken.diagnostics[], "broken diags"
     )
-    assert_true(len(r_break.tree.diagnostics[]) > 0, "expected parse diagnostic")
+    assert_true(
+        len(r_break.tree.diagnostics[]) > 0, "expected parse diagnostic"
+    )
 
     # Fix `var _broken_0 = (` back to `# clean` -> did_fallback == False, 0 diags.
     var r_fix = reparse_edit(
@@ -899,7 +925,13 @@ def test_incremental_unbalanced_delim_reparse() raises:
 
     # Verify in-place API in both PARSE_FULL and PARSE_LAZY_DECL modes.
     _assert_inc_in_place_matches(
-        src, p_clean, p_clean + 7, broken_tok, False, "ip_break_full", PARSE_FULL
+        src,
+        p_clean,
+        p_clean + 7,
+        broken_tok,
+        False,
+        "ip_break_full",
+        PARSE_FULL,
     )
     _assert_inc_in_place_matches(
         broken_src,
@@ -931,17 +963,18 @@ def test_incremental_unbalanced_delim_reparse() raises:
 
     # 2. No blank line before next def, col-0 comment in trailing trivia, and EOF fn.
     var s_tight = (
-        "def alpha():\n"
-        "    var x = 1\n"
-        "    # clean\n"
-        "def beta():\n"
-        "    return 2\n"
+        "def alpha():\n    var x = 1\n    # clean\ndef beta():\n    return 2\n"
     )
     var pt = _find_sub(s_tight, "# clean")
     _assert_inc_matches(s_tight, pt, pt + 7, broken_tok, False, "tight_break")
     var s_tight_b = _apply_edit(s_tight, pt, pt + 7, broken_tok)
     _assert_inc_matches(
-        s_tight_b, pt, pt + broken_tok.byte_length(), "# clean", False, "tight_fix"
+        s_tight_b,
+        pt,
+        pt + broken_tok.byte_length(),
+        "# clean",
+        False,
+        "tight_fix",
     )
 
     var s_cmt = (
@@ -983,7 +1016,9 @@ def test_incremental_unbalanced_delim_reparse() raises:
         "    return 2\n"
     )
     var pd = _find_sub(s_diags, "# clean")
-    var multi_broken = "var _broken_0 = (\n    var extra1 = 10\n    var extra2 = 20"
+    var multi_broken = (
+        "var _broken_0 = (\n    var extra1 = 10\n    var extra2 = 20"
+    )
     var old_td = parse_source(s_diags, PARSE_FULL)
     var r_md = reparse_edit(old_td, s_diags, pd, pd + 7, multi_broken)
     var s_md = _apply_edit(s_diags, pd, pd + 7, multi_broken)
@@ -996,7 +1031,9 @@ def test_incremental_unbalanced_delim_reparse() raises:
     )
     var delta = multi_broken.byte_length() - 7
     var old_beta_d = old_td.diagnostics[][len(old_td.diagnostics[]) - 1].copy()
-    var new_beta_d = r_md.tree.diagnostics[][len(r_md.tree.diagnostics[]) - 1].copy()
+    var new_beta_d = r_md.tree.diagnostics[][
+        len(r_md.tree.diagnostics[]) - 1
+    ].copy()
     assert_equal(
         new_beta_d.start_byte,
         old_beta_d.start_byte + UInt32(delta),
@@ -1019,7 +1056,9 @@ def test_incremental_unbalanced_delim_reparse() raises:
         r_md.tree, s_md, pd, pd + multi_broken.byte_length(), "# clean"
     )
     assert_false(r_md_fix.did_fallback, "multiline fix must not fallback")
-    assert_true(r_md_fix.tree.render_bytes_eq(s_diags), "multiline fix roundtrip")
+    assert_true(
+        r_md_fix.tree.render_bytes_eq(s_diags), "multiline fix roundtrip"
+    )
     assert_true(trees_equal(r_md_fix.tree, old_td), "multiline fix inc != full")
     _assert_diags_equal(
         r_md_fix.tree.diagnostics[], old_td.diagnostics[], "multiline fix diags"
@@ -1049,11 +1088,7 @@ def test_incremental_unbalanced_delim_reparse() raises:
         "fb_col0_var_in_block",
     )
     var s_non_decl_next = (
-        "def alpha():\n"
-        "    var x = 1\n"
-        "    # clean\n"
-        "\n"
-        "var top_g = 2\n"
+        "def alpha():\n    var x = 1\n    # clean\n\nvar top_g = 2\n"
     )
     var pnd = _find_sub(s_non_decl_next, "# clean")
     _assert_inc_matches(
@@ -1074,8 +1109,10 @@ def test_incremental_unbalanced_delim_reparse() raises:
         "        pass\n"
     )
     var pm = _find_sub(s_method, "# clean")
+    # Wave 2 extended method-level unbalanced recovery and `can_unbalanced` to
+    # struct-member `DECL_FUNC` blocks, so this now reparses incrementally.
     _assert_inc_matches(
-        s_method, pm, pm + 7, broken_tok, True, "fb_struct_method"
+        s_method, pm, pm + 7, broken_tok, False, "inc_struct_method"
     )
 
 
@@ -1108,7 +1145,10 @@ def _count_kind_in_first_fn(tree: GreenTree, kind: SyntaxKind) -> Int:
                 if arena.child_kind(bch) == SyntaxKind.BLOCK:
                     var cnt = 0
                     for k in range(arena.node_child_count(bch)):
-                        if arena.child_kind(arena.node_child_at(bch, k)) == kind:
+                        if (
+                            arena.child_kind(arena.node_child_at(bch, k))
+                            == kind
+                        ):
                             cnt += 1
                     return cnt
     return -1
@@ -1136,39 +1176,72 @@ def test_multiline_return_continuation() raises:
     var s_val = "def f() -> Int:\n    return\n        17  # weird indent\n"
     var t_val = parse_source(s_val, PARSE_FULL)
     assert_true(t_val.render_bytes_eq(s_val), "multiline return lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_val), 1, "return + 17 must be 1 STMT_LINE")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_val),
+        1,
+        "return + 17 must be 1 STMT_LINE",
+    )
 
     var s_cmt_val = "def f() -> Int:\n    return\n    # note\n        17\n"
     var t_cmt_val = parse_source(s_cmt_val, PARSE_FULL)
     assert_true(t_cmt_val.render_bytes_eq(s_cmt_val), "comment+return lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_cmt_val), 1, "return + comment + 17 must be 1 STMT_LINE")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_cmt_val),
+        1,
+        "return + comment + 17 must be 1 STMT_LINE",
+    )
 
     var s_eq = "def f(a: Int, b: Int) -> Bool:\n    return\n        a == b\n"
     var t_eq = parse_source(s_eq, PARSE_FULL)
     assert_true(t_eq.render_bytes_eq(s_eq), "return == lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_eq), 1, "return + a == b must be 1 STMT_LINE")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_eq),
+        1,
+        "return + a == b must be 1 STMT_LINE",
+    )
 
     # 2. Negative guards: assignments, keywords, and non-over-indented lines stay separate.
     var s_assign = "def f():\n    return\n    x = 1\n"
     var t_assign = parse_source(s_assign, PARSE_FULL)
     assert_true(t_assign.render_bytes_eq(s_assign), "return + assign lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_assign), 2, "return + x = 1 must be 2 STMT_LINEs")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_assign),
+        2,
+        "return + x = 1 must be 2 STMT_LINEs",
+    )
 
     var s_ind_assign = "def f():\n    return\n        x = 1\n"
     var t_ind_assign = parse_source(s_ind_assign, PARSE_FULL)
-    assert_true(t_ind_assign.render_bytes_eq(s_ind_assign), "return + ind assign lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_ind_assign), 2, "return + overindented x = 1 must be 2 STMT_LINEs")
+    assert_true(
+        t_ind_assign.render_bytes_eq(s_ind_assign),
+        "return + ind assign lossless",
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_ind_assign),
+        2,
+        "return + overindented x = 1 must be 2 STMT_LINEs",
+    )
 
     var s_kw = "def f():\n    return\n        return\n"
     var t_kw = parse_source(s_kw, PARSE_FULL)
     assert_true(t_kw.render_bytes_eq(s_kw), "return + return lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_kw), 2, "return + return must be 2 STMT_LINEs")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_kw),
+        2,
+        "return + return must be 2 STMT_LINEs",
+    )
 
     var s_cmt_sib = "def f():\n    return\n# col0 comment\n    foo()\n"
     var t_cmt_sib = parse_source(s_cmt_sib, PARSE_FULL)
-    assert_true(t_cmt_sib.render_bytes_eq(s_cmt_sib), "return + cmt + sib lossless")
+    assert_true(
+        t_cmt_sib.render_bytes_eq(s_cmt_sib), "return + cmt + sib lossless"
+    )
     # Per Mojo 1.3.0 indentation rules, comment-only lines do not terminate blocks.
-    assert_equal(_count_stmt_lines_in_first_fn(t_cmt_sib), 2, "col0 comment does not terminate block")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_cmt_sib),
+        2,
+        "col0 comment does not terminate block",
+    )
 
     # 3. Incremental reparse parity on edit changing `17` -> `42`.
     var p17 = _find_sub(s_val, "17")
@@ -1183,94 +1256,264 @@ def test_multiline_return_continuation() raises:
     var s_walrus = "def f():\n    return\n        x := 2\n"
     var t_walrus = parse_source(s_walrus, PARSE_FULL)
     assert_true(t_walrus.render_bytes_eq(s_walrus), "walrus lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_walrus), 2, "return + x := 2 must be 2 STMT_LINEs")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_walrus),
+        2,
+        "return + x := 2 must be 2 STMT_LINEs",
+    )
 
     var s_ann = "def f():\n    return\n        x: Int\n"
     var t_ann = parse_source(s_ann, PARSE_FULL)
     assert_true(t_ann.render_bytes_eq(s_ann), "type ann lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_ann), 2, "return + x: Int must be 2 STMT_LINEs")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_ann),
+        2,
+        "return + x: Int must be 2 STMT_LINEs",
+    )
 
     var s_fn_ty = "def f() -> type:\n    return\n        fn(Int) -> Int\n"
     var t_fn_ty = parse_source(s_fn_ty, PARSE_FULL)
     assert_true(t_fn_ty.render_bytes_eq(s_fn_ty), "fn type lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_fn_ty), 1, "return + fn(Int) -> Int must be 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_fn_ty, SyntaxKind.DECL_FUNC), 0, "fn(Int) -> Int must not emit DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_fn_ty), 1, "fn(Int) -> Int block must have 1 non-trivia child")
-    assert_equal(len(t_fn_ty.diagnostics[]), 0, "fn(Int) -> Int must emit 0 parse diagnostics")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_fn_ty),
+        1,
+        "return + fn(Int) -> Int must be 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_fn_ty, SyntaxKind.DECL_FUNC),
+        0,
+        "fn(Int) -> Int must not emit DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_fn_ty),
+        1,
+        "fn(Int) -> Int block must have 1 non-trivia child",
+    )
+    assert_equal(
+        len(t_fn_ty.diagnostics[]),
+        0,
+        "fn(Int) -> Int must emit 0 parse diagnostics",
+    )
 
     var s_fn_sp_ty = "def f() -> type:\n    return\n        fn (Int) -> Int\n"
     var t_fn_sp_ty = parse_source(s_fn_sp_ty, PARSE_FULL)
-    assert_true(t_fn_sp_ty.render_bytes_eq(s_fn_sp_ty), "fn space type lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_fn_sp_ty), 1, "return + fn (Int) -> Int must be 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_fn_sp_ty, SyntaxKind.DECL_FUNC), 0, "fn (Int) -> Int must not emit DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_fn_sp_ty), 1, "fn (Int) -> Int block must have 1 non-trivia child")
-    assert_equal(len(t_fn_sp_ty.diagnostics[]), 0, "fn (Int) -> Int must emit 0 parse diagnostics")
+    assert_true(
+        t_fn_sp_ty.render_bytes_eq(s_fn_sp_ty), "fn space type lossless"
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_fn_sp_ty),
+        1,
+        "return + fn (Int) -> Int must be 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_fn_sp_ty, SyntaxKind.DECL_FUNC),
+        0,
+        "fn (Int) -> Int must not emit DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_fn_sp_ty),
+        1,
+        "fn (Int) -> Int block must have 1 non-trivia child",
+    )
+    assert_equal(
+        len(t_fn_sp_ty.diagnostics[]),
+        0,
+        "fn (Int) -> Int must emit 0 parse diagnostics",
+    )
 
     var s_def_ty = "def f() -> type:\n    return\n        def(Int) -> Int\n"
     var t_def_ty = parse_source(s_def_ty, PARSE_FULL)
     assert_true(t_def_ty.render_bytes_eq(s_def_ty), "def type lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_def_ty), 1, "return + def(Int) -> Int must be 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_def_ty, SyntaxKind.DECL_FUNC), 0, "def(Int) -> Int must not emit DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_def_ty), 1, "def(Int) -> Int block must have 1 non-trivia child")
-    assert_equal(len(t_def_ty.diagnostics[]), 0, "def(Int) -> Int must emit 0 parse diagnostics")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_def_ty),
+        1,
+        "return + def(Int) -> Int must be 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_def_ty, SyntaxKind.DECL_FUNC),
+        0,
+        "def(Int) -> Int must not emit DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_def_ty),
+        1,
+        "def(Int) -> Int block must have 1 non-trivia child",
+    )
+    assert_equal(
+        len(t_def_ty.diagnostics[]),
+        0,
+        "def(Int) -> Int must emit 0 parse diagnostics",
+    )
 
-    var s_gen_fn_ty = "def f() -> type:\n    return\n        fn[T: AnyType](T) -> T\n"
+    var s_gen_fn_ty = (
+        "def f() -> type:\n    return\n        fn[T: AnyType](T) -> T\n"
+    )
     var t_gen_fn_ty = parse_source(s_gen_fn_ty, PARSE_FULL)
-    assert_true(t_gen_fn_ty.render_bytes_eq(s_gen_fn_ty), "generic fn type lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_gen_fn_ty), 1, "return + fn[T: AnyType](T) -> T must be 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_gen_fn_ty, SyntaxKind.DECL_FUNC), 0, "fn[T: AnyType](T) -> T must not emit DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_gen_fn_ty), 1, "fn[T: AnyType](T) -> T block must have 1 non-trivia child")
-    assert_equal(len(t_gen_fn_ty.diagnostics[]), 0, "fn[T: AnyType](T) -> T must emit 0 parse diagnostics")
+    assert_true(
+        t_gen_fn_ty.render_bytes_eq(s_gen_fn_ty), "generic fn type lossless"
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_gen_fn_ty),
+        1,
+        "return + fn[T: AnyType](T) -> T must be 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_gen_fn_ty, SyntaxKind.DECL_FUNC),
+        0,
+        "fn[T: AnyType](T) -> T must not emit DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_gen_fn_ty),
+        1,
+        "fn[T: AnyType](T) -> T block must have 1 non-trivia child",
+    )
+    assert_equal(
+        len(t_gen_fn_ty.diagnostics[]),
+        0,
+        "fn[T: AnyType](T) -> T must emit 0 parse diagnostics",
+    )
 
-    var s_gen_def_ty = "def f() -> type:\n    return\n        def[T: AnyType](T) -> T\n"
+    var s_gen_def_ty = (
+        "def f() -> type:\n    return\n        def[T: AnyType](T) -> T\n"
+    )
     var t_gen_def_ty = parse_source(s_gen_def_ty, PARSE_FULL)
-    assert_true(t_gen_def_ty.render_bytes_eq(s_gen_def_ty), "generic def type lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_gen_def_ty), 1, "return + def[T: AnyType](T) -> T must be 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_gen_def_ty, SyntaxKind.DECL_FUNC), 0, "def[T: AnyType](T) -> T must not emit DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_gen_def_ty), 1, "def[T: AnyType](T) -> T block must have 1 non-trivia child")
-    assert_equal(len(t_gen_def_ty.diagnostics[]), 0, "def[T: AnyType](T) -> T must emit 0 parse diagnostics")
+    assert_true(
+        t_gen_def_ty.render_bytes_eq(s_gen_def_ty), "generic def type lossless"
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_gen_def_ty),
+        1,
+        "return + def[T: AnyType](T) -> T must be 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_gen_def_ty, SyntaxKind.DECL_FUNC),
+        0,
+        "def[T: AnyType](T) -> T must not emit DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_gen_def_ty),
+        1,
+        "def[T: AnyType](T) -> T block must have 1 non-trivia child",
+    )
+    assert_equal(
+        len(t_gen_def_ty.diagnostics[]),
+        0,
+        "def[T: AnyType](T) -> T must emit 0 parse diagnostics",
+    )
 
-    var s_nested_fn = "def f():\n    return\n        fn foo():\n            pass\n"
+    var s_nested_fn = (
+        "def f():\n    return\n        fn foo():\n            pass\n"
+    )
     var t_nested_fn = parse_source(s_nested_fn, PARSE_FULL)
     assert_true(t_nested_fn.render_bytes_eq(s_nested_fn), "nested fn lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_nested_fn), 1, "return + fn foo(): must have 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_nested_fn, SyntaxKind.DECL_FUNC), 1, "fn foo(): must stay a DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_nested_fn), 2, "return + fn foo(): block must have 2 non-trivia children")
-    assert_equal(len(t_nested_fn.diagnostics[]), 0, "nested fn must emit 0 parse diagnostics")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_nested_fn),
+        1,
+        "return + fn foo(): must have 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_nested_fn, SyntaxKind.DECL_FUNC),
+        1,
+        "fn foo(): must stay a DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_nested_fn),
+        2,
+        "return + fn foo(): block must have 2 non-trivia children",
+    )
+    assert_equal(
+        len(t_nested_fn.diagnostics[]),
+        0,
+        "nested fn must emit 0 parse diagnostics",
+    )
 
-    var s_nested_def = "def f():\n    return\n        def foo():\n            pass\n"
+    var s_nested_def = (
+        "def f():\n    return\n        def foo():\n            pass\n"
+    )
     var t_nested_def = parse_source(s_nested_def, PARSE_FULL)
-    assert_true(t_nested_def.render_bytes_eq(s_nested_def), "nested def lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_nested_def), 1, "return + def foo(): must have 1 STMT_LINE")
-    assert_equal(_count_kind_in_first_fn(t_nested_def, SyntaxKind.DECL_FUNC), 1, "def foo(): must stay a DECL_FUNC")
-    assert_equal(_count_non_trivia_in_first_fn(t_nested_def), 2, "return + def foo(): block must have 2 non-trivia children")
-    assert_equal(len(t_nested_def.diagnostics[]), 0, "nested def must emit 0 parse diagnostics")
+    assert_true(
+        t_nested_def.render_bytes_eq(s_nested_def), "nested def lossless"
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_nested_def),
+        1,
+        "return + def foo(): must have 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_nested_def, SyntaxKind.DECL_FUNC),
+        1,
+        "def foo(): must stay a DECL_FUNC",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_nested_def),
+        2,
+        "return + def foo(): block must have 2 non-trivia children",
+    )
+    assert_equal(
+        len(t_nested_def.diagnostics[]),
+        0,
+        "nested def must emit 0 parse diagnostics",
+    )
 
     var s_binop_ml = "def f() -> Int:\n    return\n        1 +\n            2\n"
     var t_binop_ml = parse_source(s_binop_ml, PARSE_FULL)
-    assert_true(t_binop_ml.render_bytes_eq(s_binop_ml), "multiline binop lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_binop_ml), 1, "return + 1 +\\n 2 must be 1 STMT_LINE")
-    assert_equal(_count_non_trivia_in_first_fn(t_binop_ml), 1, "multiline binop block has 1 non-trivia child")
-    assert_equal(len(t_binop_ml.diagnostics[]), 0, "multiline binop must emit 0 parse diagnostics")
+    assert_true(
+        t_binop_ml.render_bytes_eq(s_binop_ml), "multiline binop lossless"
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_binop_ml),
+        1,
+        "return + 1 +\\n 2 must be 1 STMT_LINE",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_binop_ml),
+        1,
+        "multiline binop block has 1 non-trivia child",
+    )
+    assert_equal(
+        len(t_binop_ml.diagnostics[]),
+        0,
+        "multiline binop must emit 0 parse diagnostics",
+    )
 
-    var s_binop_sib = "def f() -> Int:\n    return\n        1 +\n            2\n    var sib = 3\n"
+    var s_binop_sib = (
+        "def f() -> Int:\n    return\n        1 +\n            2\n    var sib"
+        " = 3\n"
+    )
     var t_binop_sib = parse_source(s_binop_sib, PARSE_FULL)
-    assert_true(t_binop_sib.render_bytes_eq(s_binop_sib), "multiline binop + sib lossless")
-    assert_equal(_count_stmt_lines_in_first_fn(t_binop_sib), 1, "sibling after multiline binop stays separate")
-    assert_equal(_count_kind_in_first_fn(t_binop_sib, SyntaxKind.DECL_VAR), 1, "var sib = 3 must stay a DECL_VAR")
-    assert_equal(_count_non_trivia_in_first_fn(t_binop_sib), 2, "multiline binop + sib block has 2 non-trivia children")
-    assert_equal(len(t_binop_sib.diagnostics[]), 0, "multiline binop + sib must emit 0 parse diagnostics")
+    assert_true(
+        t_binop_sib.render_bytes_eq(s_binop_sib),
+        "multiline binop + sib lossless",
+    )
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_binop_sib),
+        1,
+        "sibling after multiline binop stays separate",
+    )
+    assert_equal(
+        _count_kind_in_first_fn(t_binop_sib, SyntaxKind.DECL_VAR),
+        1,
+        "var sib = 3 must stay a DECL_VAR",
+    )
+    assert_equal(
+        _count_non_trivia_in_first_fn(t_binop_sib),
+        2,
+        "multiline binop + sib block has 2 non-trivia children",
+    )
+    assert_equal(
+        len(t_binop_sib.diagnostics[]),
+        0,
+        "multiline binop + sib must emit 0 parse diagnostics",
+    )
 
 
 def test_multiline_accesses_header_continuation() raises:
-    var src = (
-        "def f(x: Int)\n"
-        "    __accesses(imm x):\n"
-        "    pass\n"
-    )
+    var src = "def f(x: Int)\n    __accesses(imm x):\n    pass\n"
     var t_full = parse_source(src, PARSE_FULL)
     assert_true(t_full.render_bytes_eq(src), "multiline __accesses lossless")
-    assert_equal(len(t_full.diagnostics[]), 0, "multiline __accesses emits 0 parse diags")
+    assert_equal(
+        len(t_full.diagnostics[]), 0, "multiline __accesses emits 0 parse diags"
+    )
     ref arena = t_full.arena[]
     var found_hdr = False
     for i in range(arena.node_child_count(t_full.root)):
@@ -1280,22 +1523,637 @@ def test_multiline_accesses_header_continuation() raises:
                 var sub = arena.node_child_at(ch, j)
                 if arena.child_kind(sub) == SyntaxKind.HEADER:
                     var htxt = arena.render(sub)
-                    assert_true("__accesses(imm x)" in htxt, "HEADER must include __accesses(imm x)")
+                    assert_true(
+                        "__accesses(imm x)" in htxt,
+                        "HEADER must include __accesses(imm x)",
+                    )
                     found_hdr = True
     assert_true(found_hdr, "expected DECL_FUNC HEADER")
-    assert_equal(_count_stmt_lines_in_first_fn(t_full), 1, "body must contain 1 statement")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_full),
+        1,
+        "body must contain 1 statement",
+    )
+
+
+def test_multiline_accesses_with_hash_comment() raises:
+    var src = (
+        "def f(x: Int, mut y: Int)\n"
+        "    __accesses(\n"
+        "        imm x  # comment with , and ) inside\n"
+        "        , mut y\n"
+        "    ):\n"
+        "    pass\n"
+    )
+    var t_full = parse_source(src, PARSE_FULL)
+    assert_true(
+        t_full.render_bytes_eq(src), "multiline __accesses # comment lossless"
+    )
+    assert_equal(
+        len(t_full.diagnostics[]),
+        0,
+        "multiline __accesses # comment emits 0 diags",
+    )
+    ref arena = t_full.arena[]
+    var found_hdr = False
+    for i in range(arena.node_child_count(t_full.root)):
+        var ch = arena.node_child_at(t_full.root, i)
+        if arena.child_kind(ch) == SyntaxKind.DECL_FUNC:
+            for j in range(arena.node_child_count(ch)):
+                var sub = arena.node_child_at(ch, j)
+                if arena.child_kind(sub) == SyntaxKind.HEADER:
+                    var htxt = arena.render(sub)
+                    assert_true("imm x" in htxt, "HEADER must retain imm x")
+                    assert_true("mut y" in htxt, "HEADER must retain mut y")
+                    found_hdr = True
+    assert_true(found_hdr, "expected DECL_FUNC HEADER")
+    assert_equal(
+        _count_stmt_lines_in_first_fn(t_full),
+        1,
+        "body must contain 1 statement",
+    )
+
+
+def test_method_level_unbalanced_recovery_and_reparse() raises:
+    # 1. Lexer recovers unclosed delim inside indented method before sibling method.
+    var broken_struct = (
+        "struct S:\n"
+        "    def foo(self):\n"
+        "        var x = foo(\n"
+        "            1,\n"
+        "    def bar(self) -> Int:\n"
+        "        return 2\n"
+    )
+    var lex = lex_source(broken_struct)
+    var saw_recovery = False
+    for i in range(len(lex.tokens)):
+        if (lex.tokens[i].flags & FLAG_COL0_RECOVERY) != 0:
+            saw_recovery = True
+    assert_true(
+        saw_recovery, "expected FLAG_COL0_RECOVERY before indented def bar"
+    )
+    var tb = parse_source(broken_struct, PARSE_FULL)
+    assert_true(tb.render_bytes_eq(broken_struct), "broken struct lossless")
+
+    # 2. Valid indented anonymous `def(...)` inside multiline call must NOT trigger recovery.
+    var valid_anon = (
+        "struct S:\n"
+        "    def foo(self):\n"
+        "        call(\n"
+        "            def(x: Int) -> Int: return x\n"
+        "        )\n"
+    )
+    var l_valid = lex_source(valid_anon)
+    for i in range(len(l_valid.tokens)):
+        assert_equal(
+            l_valid.tokens[i].flags & FLAG_COL0_RECOVERY,
+            UInt16(0),
+            "indented anonymous def must not trigger recovery",
+        )
+
+    # 3. Incremental reparse breaking and fixing a struct-member DECL_FUNC matches full parse.
+    var clean_struct = (
+        "struct S:\n"
+        "    def foo(self):\n"
+        "        var x = 1\n"
+        "        # clean\n"
+        "    def bar(self) -> Int:\n"
+        "        return 2\n"
+    )
+    var pos = _find_sub(clean_struct, "# clean")
+    var broken_tok = "var _broken_0 = ("
+    _assert_inc_matches(
+        clean_struct, pos, pos + 7, broken_tok, False, "method_break"
+    )
+    var broken_after = _apply_edit(clean_struct, pos, pos + 7, broken_tok)
+    _assert_inc_matches(
+        broken_after,
+        pos,
+        pos + broken_tok.byte_length(),
+        "# clean",
+        False,
+        "method_fix",
+    )
+
+
+def test_cow_delta_arena_reparse() raises:
+    var src = (
+        "def f0() -> Int:\n"
+        "    var a = 1\n"
+        "    return a\n"
+        "\n"
+        "def f1() -> Int:\n"
+        "    var b = 2\n"
+        "    return b\n"
+        "\n"
+        "def f2() -> Int:\n"
+        "    var c = 3\n"
+        "    return c\n"
+    )
+    var tree0 = parse_source(src, PARSE_FULL)
+    assert_false(tree0.arena[].is_overlay(), "initial tree arena is flat")
+    var base_nodes = tree0.arena[].node_count()
+
+    var p0 = _find_sub(src, "var a = 1")
+    var r1 = reparse_edit(tree0, src, p0, p0 + 9, "var a = 42")
+    var s1 = _apply_edit(src, p0, p0 + 9, "var a = 42")
+    assert_false(r1.did_fallback, "COW reparse 1 must succeed incrementally")
+    assert_true(r1.tree.arena[].is_overlay(), "r1 arena must be COW overlay")
+    assert_true(
+        r1.tree.arena[].is_overlay_of(tree0.arena), "r1 shares tree0 base"
+    )
+    assert_true(
+        r1.tree.arena[].delta_node_count() < r1.tree.arena[].node_count(),
+        "r1 delta must be smaller than total nodes",
+    )
+    assert_equal(
+        r1.tree.arena[].node_count(),
+        base_nodes + r1.tree.arena[].delta_node_count(),
+        "node_count == base + delta",
+    )
+    assert_true(tree0.render_bytes_eq(src), "tree0 snapshot remains immutable")
+    assert_true(r1.tree.render_bytes_eq(s1), "r1 renders s1 losslessly")
+    assert_true(
+        trees_equal(r1.tree, parse_source(s1, PARSE_FULL)),
+        "r1 matches full parse",
+    )
+
+    # Second sequential edit keeps single-hop overlay pointing at tree0.
+    var p1 = _find_sub(s1, "var b = 2")
+    var r2 = reparse_edit(r1.tree, s1, p1, p1 + 9, "var b = 99")
+    var s2 = _apply_edit(s1, p1, p1 + 9, "var b = 99")
+    assert_false(r2.did_fallback, "COW reparse 2 must succeed incrementally")
+    assert_true(
+        r2.tree.arena[].is_overlay_of(tree0.arena), "single-hop invariant"
+    )
+    assert_true(
+        r2.tree.arena[].shares_base_with(r1.tree.arena[]),
+        "r1 and r2 share immutable root base",
+    )
+    assert_true(tree0.render_bytes_eq(src), "tree0 still untouched")
+    assert_true(r1.tree.render_bytes_eq(s1), "r1 still untouched")
+    assert_true(r2.tree.render_bytes_eq(s2), "r2 renders s2 losslessly")
+    assert_true(
+        trees_equal(r2.tree, parse_source(s2, PARSE_FULL)),
+        "r2 matches full parse",
+    )
+
+
+def _scan_any_col0_recovery(src: String) -> Bool:
+    var bs = src.as_bytes()
+    var pos = 0
+    while pos < len(bs):
+        var info = scan_logical_line(bs, pos, len(bs))
+        if (info.flags & FLAG_COL0_RECOVERY) != 0:
+            return True
+        if info.end <= pos:
+            break
+        pos = info.end
+    return False
+
+
+def _tok_range_has_col0_recovery(src: String) -> Tuple[Bool, Int]:
+    var arena = GreenArena()
+    var toks = List[GreenHandle]()
+    var diags = List[SyntaxDiagnostic]()
+    tokenize_range(arena, src.as_bytes(), 0, src.byte_length(), toks, diags)
+    var saw = False
+    for i in range(len(toks)):
+        if (arena.child_flags(toks[i]) & FLAG_COL0_RECOVERY) != 0:
+            saw = True
+            break
+    return (saw, len(diags))
+
+
+def _lex_has_col0_recovery(src: String) -> Tuple[Bool, Int]:
+    var lx = lex_source(src)
+    var saw = False
+    for i in range(len(lx.tokens)):
+        if (lx.tokens[i].flags & FLAG_COL0_RECOVERY) != 0:
+            saw = True
+            break
+    return (saw, len(lx.diagnostics))
+
+
+def _cst_has_col0_recovery(tree: GreenTree) -> Bool:
+    ref arena = tree.arena[]
+    var stack = List[GreenHandle]()
+    stack.append(tree.root)
+    while len(stack) > 0:
+        var h = stack.pop()
+        if (arena.child_flags(h) & FLAG_COL0_RECOVERY) != 0:
+            return True
+        if not h.is_token():
+            for i in range(arena.node_child_count(h)):
+                stack.append(arena.node_child_at(h, i))
+    return False
+
+
+def test_matmul_recovery_and_tokenize_range_indent_parity() raises:
+    # 1. Valid multiline binary `@` (__matmul__) at same indent must NOT recover.
+    var matmul_same = (
+        "struct S:\n"
+        "    def m(self, a: Int, b: Int):\n"
+        "        var x = (\n"
+        "        a\n"
+        "        @b\n"
+        "        )\n"
+    )
+    assert_false(
+        _scan_any_col0_recovery(matmul_same), "matmul same scan recovery"
+    )
+    var tr1 = _tok_range_has_col0_recovery(matmul_same)
+    assert_false(tr1[0], "matmul same tokenize_range recovery")
+    assert_equal(tr1[1], 0, "matmul same tokenize_range diags")
+    var lx1 = _lex_has_col0_recovery(matmul_same)
+    assert_false(lx1[0], "matmul same lex_source recovery")
+    assert_equal(lx1[1], 0, "matmul same lex_source diags")
+    var cst1 = parse_source(matmul_same, PARSE_FULL)
+    assert_false(_cst_has_col0_recovery(cst1), "matmul same CST recovery")
+    assert_equal(len(cst1.diagnostics[]), 0, "matmul same CST diags")
+
+    # 2. Valid multiline binary `@` (__matmul__) at outer indent must NOT recover.
+    var matmul_outer = (
+        "struct S:\n"
+        "    def m(self, a: Int, b: Int):\n"
+        "        var x = (\n"
+        "        a\n"
+        "    @b\n"
+        "        )\n"
+    )
+    assert_false(
+        _scan_any_col0_recovery(matmul_outer), "matmul outer scan recovery"
+    )
+    var tr2 = _tok_range_has_col0_recovery(matmul_outer)
+    assert_false(tr2[0], "matmul outer tokenize_range recovery")
+    assert_equal(tr2[1], 0, "matmul outer tokenize_range diags")
+    var lx2 = _lex_has_col0_recovery(matmul_outer)
+    assert_false(lx2[0], "matmul outer lex_source recovery")
+    assert_equal(lx2[1], 0, "matmul outer lex_source diags")
+    var cst2 = parse_source(matmul_outer, PARSE_FULL)
+    assert_false(_cst_has_col0_recovery(cst2), "matmul outer CST recovery")
+    assert_equal(len(cst2.diagnostics[]), 0, "matmul outer CST diags")
+
+    # 3. Sibling-method `@decorator` (single, stacked, multiline) MUST still recover.
+    var dec_single = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @staticmethod\n"
+        "    def g():\n"
+        "        pass\n"
+    )
+    assert_true(_scan_any_col0_recovery(dec_single), "dec single scan")
+    assert_true(_tok_range_has_col0_recovery(dec_single)[0], "dec single tok")
+    assert_true(_lex_has_col0_recovery(dec_single)[0], "dec single lex")
+    assert_true(
+        _cst_has_col0_recovery(parse_source(dec_single, PARSE_FULL)),
+        "dec single CST",
+    )
+
+    var dec_stacked = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @always_inline(\n"
+        '        "nodebug"\n'
+        "    )\n"
+        "    @staticmethod\n"
+        "    def g():\n"
+        "        pass\n"
+    )
+    assert_true(_scan_any_col0_recovery(dec_stacked), "dec stacked scan")
+    assert_true(_tok_range_has_col0_recovery(dec_stacked)[0], "dec stacked tok")
+    assert_true(_lex_has_col0_recovery(dec_stacked)[0], "dec stacked lex")
+    assert_true(
+        _cst_has_col0_recovery(parse_source(dec_stacked, PARSE_FULL)),
+        "dec stacked CST",
+    )
+
+    # 4. Real <= 8 indent bracket reopen parity across scan/tokenize_range/lex_source/parse_source.
+    def _recovery_lines_scan(src: String) -> List[Int]:
+        var out = List[Int]()
+        var bs = src.as_bytes()
+        var pos = 0
+        var ln = 0
+        while pos < len(bs):
+            var info = scan_logical_line(bs, pos, len(bs))
+            if (info.flags & FLAG_COL0_RECOVERY) != 0:
+                var rln = ln
+                for bi in range(pos, info.end):
+                    if bs[bi] == UInt8(ord("\n")):
+                        rln += 1
+                out.append(rln)
+            for bi in range(pos, info.end):
+                if bs[bi] == UInt8(ord("\n")):
+                    ln += 1
+            if info.end <= pos:
+                break
+            pos = info.end
+        return out^
+
+    def _recovery_lines_tok(src: String) -> List[Int]:
+        var out = List[Int]()
+        var arena = GreenArena()
+        var toks = List[GreenHandle]()
+        var diags = List[SyntaxDiagnostic]()
+        tokenize_range(arena, src.as_bytes(), 0, src.byte_length(), toks, diags)
+        for i in range(len(diags)):
+            if diags[i].code == "E-LEX-UNCLOSED-DELIM":
+                out.append(Int(diags[i].line))
+        return out^
+
+    def _recovery_lines_lex(src: String) -> List[Int]:
+        var out = List[Int]()
+        var lx = lex_source(src)
+        for i in range(len(lx.diagnostics)):
+            if lx.diagnostics[i].code == "E-LEX-UNCLOSED-DELIM":
+                out.append(Int(lx.diagnostics[i].line))
+        return out^
+
+    def _assert_3way_eq(src: String, label: String, expected: List[Int]) raises:
+        var rs = _recovery_lines_scan(src)
+        var rt = _recovery_lines_tok(src)
+        var rl = _recovery_lines_lex(src)
+        assert_equal(len(rs), len(expected), label + " scan len")
+        assert_equal(len(rt), len(expected), label + " tok len")
+        assert_equal(len(rl), len(expected), label + " lex len")
+        for i in range(len(expected)):
+            assert_equal(rs[i], expected[i], label + " scan line")
+            assert_equal(rt[i], expected[i], label + " tok line")
+            assert_equal(rl[i], expected[i], label + " lex line")
+        var cst = parse_source(src, PARSE_FULL)
+        assert_equal(cst.arena[].render(cst.root), src, label + " roundtrip")
+        if len(expected) > 0:
+            assert_true(
+                _cst_has_col0_recovery(cst), label + " CST recovery flag"
+            )
+        else:
+            assert_false(
+                _cst_has_col0_recovery(cst), label + " CST no recovery"
+            )
+
+    var reopen_8_12_sibling_4 = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "            ) + (2\n"
+        "    def g(self):\n"
+        "        pass\n"
+    )
+    var exp_l4 = List[Int]()
+    exp_l4.append(4)
+    _assert_3way_eq(reopen_8_12_sibling_4, "reopen_8_12_sibling_4", exp_l4)
+
+    var reopen_8_12_16_8_clean = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "            ) + [\n"
+        "                {\n"
+        "                    1: 2\n"
+        "                }\n"
+        "            ] + (\n"
+        "        def() -> Int:\n"
+        "            return 1\n"
+        "        )\n"
+    )
+    var exp_l8 = List[Int]()
+    exp_l8.append(8)
+    _assert_3way_eq(reopen_8_12_16_8_clean, "reopen_8_12_16_8_clean", exp_l8)
+
+    var reopen_8_12_16_8_sibling = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "            ) + [\n"
+        "                2\n"
+        "            ] + (\n"
+        "            3\n"
+        "    def g(self):\n"
+        "        pass\n"
+    )
+    var exp_l7 = List[Int]()
+    exp_l7.append(7)
+    _assert_3way_eq(
+        reopen_8_12_16_8_sibling, "reopen_8_12_16_8_sibling", exp_l7
+    )
+
+    # 5. Decorator recovery edge cases.
+    # 5a. 15 and 20 comment lines and 17 blank lines after @staticmethod must still recover at L3.
+    var exp_l3 = List[Int]()
+    exp_l3.append(3)
+    var dec_15_comments = (
+        "struct S:\n    def m(self):\n        var x = (1\n    @staticmethod\n"
+    )
+    for _ in range(15):
+        dec_15_comments += "    # comment\n"
+    dec_15_comments += "    def g():\n        pass\n"
+    _assert_3way_eq(dec_15_comments, "dec_15_comments_then_def", exp_l3)
+
+    var dec_20_comments = (
+        "struct S:\n    def m(self):\n        var x = (1\n    @staticmethod\n"
+    )
+    for _ in range(20):
+        dec_20_comments += "    # comment\n"
+    dec_20_comments += "    def g():\n        pass\n"
+    _assert_3way_eq(dec_20_comments, "dec_20_comments_then_def", exp_l3)
+
+    var dec_17_blanks = (
+        "struct S:\n    def m(self):\n        var x = (1\n    @staticmethod\n"
+    )
+    for _ in range(17):
+        dec_17_blanks += "\n"
+    dec_17_blanks += "    def g():\n        pass\n"
+    _assert_3way_eq(dec_17_blanks, "dec_17_blanks_then_def", exp_l3)
+
+    # 5b. Unclosed `(` and `{` in decorator args before sibling named `def g(self):`.
+    var dec_unclosed_paren = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @dec(\n"
+        "        arg=1\n"
+        "    def g(self):\n"
+        "        pass\n"
+    )
+    var exp_l3_l5 = List[Int]()
+    exp_l3_l5.append(3)
+    exp_l3_l5.append(5)
+    _assert_3way_eq(
+        dec_unclosed_paren, "dec_unclosed_paren_then_def", exp_l3_l5
+    )
+
+    var dec_unclosed_brace = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @dec({\n"
+        '        "k": 1\n'
+        "    def g(self):\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(
+        dec_unclosed_brace, "dec_unclosed_brace_then_def", exp_l3_l5
+    )
+
+    # 5c. `#` comment containing `)` and string containing `)` inside decorator args.
+    var dec_cmt_rparen = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @dec(a # )\n"
+        "    )\n"
+        "    def g():\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(dec_cmt_rparen, "dec_cmt_rparen", exp_l3)
+
+    var dec_str_rparen = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        '    @dec(x=")")\n'
+        "    def g():\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(dec_str_rparen, "dec_str_rparen", exp_l3)
+
+    # 5d. f-string nested double-quote inside decorator args:
+    # closed decorator recovers cleanly at L3; unclosed before indented `def inner()` does NOT falsely trigger at L4.
+    var dec_fstr_closed = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        '    @dec(f"a{")"}b")\n'
+        "    def g():\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(dec_fstr_closed, "dec_fstr_closed", exp_l3)
+
+    var dec_fstr_indented_inner = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        '    @dec(f"a{")"}b"\n'
+        "        def inner():\n"
+        "            pass\n"
+        "    )\n"
+        "    def g():\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(dec_fstr_indented_inner, "dec_fstr_indented_inner", exp_l3)
+
+    # 5e. Unclosed decorator containing f-string with nested `")` directly before sibling `def inner():`.
+    var dec_fstr_sibling = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        '    @dec(f"a{")"}b"\n'
+        "    def inner():\n"
+        "        pass\n"
+        "    )\n"
+    )
+    var exp_l3_l4 = List[Int]()
+    exp_l3_l4.append(3)
+    exp_l3_l4.append(4)
+    _assert_3way_eq(
+        dec_fstr_sibling, "dec_fstring_nested_dquote_fake_def", exp_l3_l4
+    )
+
+    # 5f. Stacked dedented `@dec2` (6 -> 4 under open_line_indent 8) updates `cur_dec_indent` cleanly.
+    var dec_stacked_dedent = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (\n"
+        "            1\n"
+        "      @dec1\n"
+        "    @dec2\n"
+        "    def g():\n"
+        "        pass\n"
+    )
+    var exp_l4_d = List[Int]()
+    exp_l4_d.append(4)
+    _assert_3way_eq(dec_stacked_dedent, "dec_stacked_dedented", exp_l4_d)
+
+    var dec_stacked_dedent_deeper_def = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (\n"
+        "            1\n"
+        "      @dec1\n"
+        "    @dec2\n"
+        "      def g():\n"
+        "          pass\n"
+    )
+    var exp_l6_d = List[Int]()
+    exp_l6_d.append(6)
+    _assert_3way_eq(
+        dec_stacked_dedent_deeper_def,
+        "dec_stacked_dedent_deeper_def",
+        exp_l6_d,
+    )
+
+    # 5g. Anonymous closure `def() -> Int:` at dec_indent inside unclosed decorator paren does NOT trigger early at L3.
+    # Variant with trailing `def g():` still recovers at L3 and L4 (both L3 decorator lookahead and L4 outer recovery).
+    var dec_unclosed_anon_closure = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @dec(\n"
+        "    def() -> Int:\n"
+        "        return 1\n"
+        "    )\n"
+        "    def g():\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(
+        dec_unclosed_anon_closure, "dec_unclosed_anon_closure", exp_l3_l4
+    )
+
+    # Non-vacuous variant without trailing `def g():`: L3 decorator lookahead skips anonymous `def() -> Int:`,
+    # so recovery only fires at L4 (outer recovery).
+    var dec_unclosed_anon_closure_only = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "    @dec(\n"
+        "    def() -> Int:\n"
+        "        return 1\n"
+        "    )\n"
+    )
+    _assert_3way_eq(
+        dec_unclosed_anon_closure_only,
+        "dec_unclosed_anon_closure_only",
+        exp_l4,
+    )
+
+    # 5h. Col-0 declaration immediately after recovering an indented unclosed delimiter must not inherit stale indent.
+    var post_rec_col0 = (
+        "struct S:\n"
+        "    def m(self):\n"
+        "        var x = (1\n"
+        "def f(\n"
+        "    def inner():\n"
+        "        pass\n"
+    )
+    _assert_3way_eq(post_rec_col0, "post_rec_col0", exp_l3)
 
 
 def main() raises:
     var runner = TestRunner("test_cst")
-    runner.run("compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing)
+    runner.run(
+        "compact_sizes_and_hash_consing", test_compact_sizes_and_hash_consing
+    )
     runner.run("keywords_coverage", test_keywords_coverage)
     runner.run("roundtrip_mojo_edge_cases", test_roundtrip_mojo_edge_cases)
     runner.run("red_node_line_col", test_red_node_line_col)
     runner.run("lexer_indent_and_recovery", test_lexer_indent_and_recovery)
     runner.run("parser_recovery_semantics", test_parser_recovery_semantics)
     runner.run("lazy_modes", test_lazy_modes)
-    runner.run("incremental_reparse_invariants", test_incremental_reparse_invariants)
+    runner.run(
+        "incremental_reparse_invariants", test_incremental_reparse_invariants
+    )
     runner.run(
         "incremental_unbalanced_delim_reparse",
         test_incremental_unbalanced_delim_reparse,
@@ -1303,9 +2161,24 @@ def main() raises:
     runner.run("ast_views", test_ast_views)
     runner.run("expr_nesting_limit", test_expr_nesting_limit)
     runner.run("trailing_where_headers", test_trailing_where_headers)
-    runner.run("multiline_return_continuation", test_multiline_return_continuation)
+    runner.run(
+        "multiline_return_continuation", test_multiline_return_continuation
+    )
     runner.run(
         "multiline_accesses_header_continuation",
         test_multiline_accesses_header_continuation,
+    )
+    runner.run(
+        "multiline_accesses_with_hash_comment",
+        test_multiline_accesses_with_hash_comment,
+    )
+    runner.run(
+        "method_level_unbalanced_recovery_and_reparse",
+        test_method_level_unbalanced_recovery_and_reparse,
+    )
+    runner.run("cow_delta_arena_reparse", test_cow_delta_arena_reparse)
+    runner.run(
+        "matmul_recovery_and_tokenize_range_indent_parity",
+        test_matmul_recovery_and_tokenize_range_indent_parity,
     )
     runner.finish()

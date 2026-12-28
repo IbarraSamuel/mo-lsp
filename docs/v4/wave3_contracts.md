@@ -1,6 +1,6 @@
 # Wave 3 Contracts: `mo_v4.core_ir` & `mo_v4.mojoc_base`
 
-> **Historical Milestone Snapshot (Wave 3 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 3 bring-up. Legacy `src/mo_check/` (referenced below as adaptation source) has since been deleted, and the schema salt is now `mov4-base-v8` (`SEC_DECL_META = 31`). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
+> **Historical Milestone Snapshot (Wave 3 Contract, 2026-12-23):** Point-in-time interface contract drafted during Wave 3 bring-up. Legacy `src/mo_check/` (referenced below as adaptation source) has since been deleted, and the schema salt is now `mov4-base-v9` (`SEC_DECL_META = 31`). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current state.
 
 All subpackages live under pure-namespace `src/mo_v4/`.
 Layer DAG: `base` -> `core_ir` -> `mojoc_base`.

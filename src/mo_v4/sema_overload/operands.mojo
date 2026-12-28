@@ -200,6 +200,7 @@ struct CallOperand(Copyable, Movable):
     var is_self: Bool
     var is_rvalue: Bool
     var is_mutable: Bool
+    var is_mut_unknown: Bool
     var is_mvalue: Bool
     var is_initialized: Bool
     var is_register_passable: Bool
@@ -220,6 +221,7 @@ struct CallOperand(Copyable, Movable):
         is_self: Bool = False,
         is_rvalue: Bool = True,
         is_mutable: Bool = False,
+        is_mut_unknown: Bool = False,
         is_mvalue: Bool = False,
         is_initialized: Bool = True,
         is_register_passable: Bool = False,
@@ -245,6 +247,7 @@ struct CallOperand(Copyable, Movable):
         self.is_self = is_self
         self.is_rvalue = is_rvalue
         self.is_mutable = is_mutable
+        self.is_mut_unknown = is_mut_unknown
         self.is_mvalue = is_mvalue
         self.is_initialized = is_initialized
         self.is_register_passable = is_register_passable
@@ -264,6 +267,7 @@ struct CallOperand(Copyable, Movable):
         self.is_self = copy.is_self
         self.is_rvalue = copy.is_rvalue
         self.is_mutable = copy.is_mutable
+        self.is_mut_unknown = copy.is_mut_unknown
         self.is_mvalue = copy.is_mvalue
         self.is_initialized = copy.is_initialized
         self.is_register_passable = copy.is_register_passable
@@ -387,9 +391,13 @@ def check_operand_convention(
 
     # `mut`: requires a mutable memory location (cannot bind rvalue or immutable).
     if expected == ArgConvention.MUT:
-        var is_mut_ok = operand.convention == ArgConvention.MUT or (
-            operand.convention == ArgConvention.MUT_REF
-        ) or (operand.is_mutable and not operand.is_rvalue)
+        if operand.is_mut_unknown and not operand.is_rvalue:
+            return None
+        var is_mut_ok = (
+            operand.convention == ArgConvention.MUT
+            or (operand.convention == ArgConvention.MUT_REF)
+            or (operand.is_mutable and not operand.is_rvalue)
+        )
         if operand.is_rvalue and operand.convention != ArgConvention.MUT:
             return Optional[Diagnostic](
                 Diagnostic(
@@ -497,6 +505,8 @@ def check_operand_convention(
                     operand.span,
                 )
             )
+        if operand.is_mut_unknown:
+            return None
         if not (
             operand.is_mutable
             or operand.convention == ArgConvention.MUT
@@ -607,11 +617,7 @@ def match_call_operands(
     # upstream: Mojo/lib/MojoParser/OverloadSet.cpp:775-779
     # Static methods drop the leading receiver `self` operand before matching.
     var effective_has_self = has_self_operand
-    if (
-        not effective_has_self
-        and num_operands > 0
-        and operands[0].is_self
-    ):
+    if not effective_has_self and num_operands > 0 and operands[0].is_self:
         effective_has_self = True
     if effective_has_self and is_static_method and num_operands > 0:
         op_idx = 1
@@ -665,16 +671,14 @@ def match_call_operands(
         if (
             arg.variadic_kind == VariadicKind.POS_VARARG
             or arg.variadic_kind == VariadicKind.PACK_VARARG
-            or (
-                arg.is_variadic
-                and arg.variadic_kind != VariadicKind.KW_VARARG
-            )
+            or (arg.is_variadic and arg.variadic_kind != VariadicKind.KW_VARARG)
         ):
             result.arg_to_operand.append(ASSIGN_VARIADIC)
             while op_idx < num_operands:
                 if (
                     not operands[op_idx].is_keyword()
-                    and operands[op_idx].unpack_style != ArgUnpackStyle.STAR_STAR
+                    and operands[op_idx].unpack_style
+                    != ArgUnpackStyle.STAR_STAR
                 ):
                     result.pos_variadic_idxs.append(op_idx)
                     var needs_orig = False
@@ -867,9 +871,7 @@ def match_call_operands(
                 if pos_only_names[p_idx] == kw_name:
                     notes.append(
                         DiagNote(
-                            String(
-                                t"argument '{kw_name}' is positional-only"
-                            ),
+                            String(t"argument '{kw_name}' is positional-only"),
                             bad_op.span,
                         )
                     )

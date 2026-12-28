@@ -105,7 +105,8 @@ def _posix_read(
 
 @inline(.always)
 def _posix_readlink_is_symlink(path: String) -> Int8:
-    """Return 1 if `path` is a symlink, 0 if non-symlink or absent, -1 on other errors."""
+    """Return 1 if `path` is a symlink, 0 if non-symlink or absent, -1 on other errors.
+    """
     comptime if CompilationTarget.is_macos() or CompilationTarget.is_linux():
         var p = path
         var buf = Array[UInt8, 64](fill=UInt8(0))
@@ -245,7 +246,8 @@ def _strip_trailing_slash(path: String) -> String:
 
 
 def _os_realpath_with_ancestor(abs_norm: String) -> String:
-    """Resolve OS symlinks for `abs_norm`, or for its nearest existing ancestor."""
+    """Resolve OS symlinks for `abs_norm`, or for its nearest existing ancestor.
+    """
     if abs_norm.byte_length() == 0:
         return String("")
     if os_exists(abs_norm):
@@ -345,7 +347,8 @@ struct Durability(
 
 
 struct FileText(Copyable, Deinitable, Equatable, Movable):
-    """Immutable UTF-8 file text snapshot with 128-bit content hash and byte length."""
+    """Immutable UTF-8 file text snapshot with 128-bit content hash and byte length.
+    """
 
     var _text: String
     var _hash_lo: UInt64
@@ -428,7 +431,8 @@ trait FileSystem:
 
 
 struct OsFileSystem(Copyable, FileSystem, Movable):
-    """OS-backed `FileSystem` performing POSIX file reads (`open`/`lseek`/`read`/`close`)."""
+    """OS-backed `FileSystem` performing POSIX file reads (`open`/`lseek`/`read`/`close`).
+    """
 
     def __init__(out self):
         pass
@@ -888,7 +892,8 @@ def _set_entry_text_locked(
 
 
 def _clear_entry_content_locked(mut entry: _VfsEntry) -> Bool:
-    """Clear content when backing file is absent; bump version if previously present."""
+    """Clear content when backing file is absent; bump version if previously present.
+    """
     entry.text = None
     if entry.has_last_content:
         entry.has_last_content = False
@@ -936,9 +941,7 @@ struct VfsStore(Deinitable, Movable, Sync):
         self._state = Optional(Self._alloc_state(AnyFileSystem.os(os_fs^)))
 
     def __init__(out self, var mem_fs: InMemoryFileSystem):
-        self._state = Optional(
-            Self._alloc_state(AnyFileSystem.memory(mem_fs^))
-        )
+        self._state = Optional(Self._alloc_state(AnyFileSystem.memory(mem_fs^)))
 
     def __init__(out self, *, deinit move: Self):
         self._state = move._state
@@ -962,7 +965,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         return self._state.value()
 
     def normalize_path(self, path: String) -> String:
-        """Canonicalize `path` consistently across OS symlinks and virtual overlays."""
+        """Canonicalize `path` consistently across OS symlinks and virtual overlays.
+        """
         if path.byte_length() == 0:
             return String("")
         var st = self._ptr()
@@ -1038,7 +1042,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         return fid
 
     def file_id_for_path(self, path: String) -> FileId:
-        """Return the stable `FileId` for `path`, allocating a monotonic ID if unseen."""
+        """Return the stable `FileId` for `path`, allocating a monotonic ID if unseen.
+        """
         var canon = self.normalize_path(path)
         var st = self._ptr()
         st[].lock.lock()
@@ -1047,7 +1052,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         return fid
 
     def lookup_file_id(self, path: String) -> Optional[FileId]:
-        """Return the `FileId` for `path` if already registered, without allocating."""
+        """Return the `FileId` for `path` if already registered, without allocating.
+        """
         var canon = self.normalize_path(path)
         var st = self._ptr()
         st[].lock.lock()
@@ -1056,7 +1062,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         return found
 
     def path_for_file_id(self, file_id: FileId) -> Optional[String]:
-        """Return the normalized path for `file_id`, or `None` if invalid/unknown."""
+        """Return the normalized path for `file_id`, or `None` if invalid/unknown.
+        """
         if not file_id.is_valid():
             return None
         var st = self._ptr()
@@ -1077,7 +1084,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         return n
 
     def change_epoch(self) -> UInt64:
-        """Return the monotonic epoch incremented on every VFS state mutation."""
+        """Return the monotonic epoch incremented on every VFS state mutation.
+        """
         var st = self._ptr()
         st[].lock.lock()
         var ep = st[].change_epoch
@@ -1102,7 +1110,9 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].entries[idx].durability = Durability.LOW
         st[].entries[idx].state_epoch += UInt64(1)
         st[].change_epoch += UInt64(1)
-        _ = _set_entry_text_locked(st[].entries[idx], text, h[0], h[1], byte_len)
+        _ = _set_entry_text_locked(
+            st[].entries[idx], text, h[0], h[1], byte_len
+        )
         st[].lock.unlock()
         return fid
 
@@ -1119,13 +1129,16 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.lock()
         var fid = self._get_or_alloc_id_locked(st, canon)
         var idx = Int(fid.raw)
+        var prev_dur = st[].entries[idx].durability
+        var prev_is_overlay = st[].entries[idx].is_overlay
         _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
-        st[].entries[idx].state_epoch += UInt64(1)
-        st[].change_epoch += UInt64(1)
         var changed = _set_entry_text_locked(
             st[].entries[idx], text, h[0], h[1], byte_len
         )
+        if changed or prev_dur != Durability.LOW or not prev_is_overlay:
+            st[].entries[idx].state_epoch += UInt64(1)
+            st[].change_epoch += UInt64(1)
         st[].lock.unlock()
         return changed
 
@@ -1145,13 +1158,16 @@ struct VfsStore(Deinitable, Movable, Sync):
         if idx >= len(st[].entries):
             st[].lock.unlock()
             return False
+        var prev_dur = st[].entries[idx].durability
+        var prev_is_overlay = st[].entries[idx].is_overlay
         _add_overlay_index_locked(st, idx)
         st[].entries[idx].durability = Durability.LOW
-        st[].entries[idx].state_epoch += UInt64(1)
-        st[].change_epoch += UInt64(1)
         var changed = _set_entry_text_locked(
             st[].entries[idx], text, h[0], h[1], byte_len
         )
+        if changed or prev_dur != Durability.LOW or not prev_is_overlay:
+            st[].entries[idx].state_epoch += UInt64(1)
+            st[].change_epoch += UInt64(1)
         st[].lock.unlock()
         return changed
 
@@ -1246,7 +1262,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         _ = self._reload_unlocked(st, idx, epoch, entry_path)
 
     def close_overlay(self, file_id: FileId):
-        """Close the editor overlay for `file_id`, restoring disk reads at `Durability.MEDIUM`."""
+        """Close the editor overlay for `file_id`, restoring disk reads at `Durability.MEDIUM`.
+        """
         if not file_id.is_valid():
             return
         var st = self._ptr()
@@ -1319,7 +1336,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         st[].lock.unlock()
 
     def set_durability(self, path: String, durability: Durability) -> FileId:
-        """Set the `Durability` tier for `path`, registering a `FileId` if unseen."""
+        """Set the `Durability` tier for `path`, registering a `FileId` if unseen.
+        """
         var canon = self.normalize_path(path)
         var st = self._ptr()
         st[].lock.lock()
@@ -1330,15 +1348,16 @@ struct VfsStore(Deinitable, Movable, Sync):
         return fid
 
     def durability(self, file_id: FileId) -> Durability:
-        """Return the `Durability` tier for `file_id` (defaults to `MEDIUM` if invalid)."""
+        """Return the `Durability` tier for `file_id` (defaults to `MEDIUM` if invalid).
+        """
         if not file_id.is_valid():
             return Durability.MEDIUM
         var st = self._ptr()
         st[].lock.lock()
         var idx = Int(file_id.raw)
         var d = (
-            st[].entries[idx].durability if idx < len(st[].entries)
-            else Durability.MEDIUM
+            st[].entries[idx].durability if idx
+            < len(st[].entries) else Durability.MEDIUM
         )
         st[].lock.unlock()
         return d
@@ -1362,20 +1381,22 @@ struct VfsStore(Deinitable, Movable, Sync):
         return self.has_overlay(found.value())
 
     def version(self, file_id: FileId) -> UInt64:
-        """Return the content-hash-deduplicated monotonic version for `file_id`."""
+        """Return the content-hash-deduplicated monotonic version for `file_id`.
+        """
         if not file_id.is_valid():
             return UInt64(0)
         var st = self._ptr()
         st[].lock.lock()
         var idx = Int(file_id.raw)
-        var v = (
-            st[].entries[idx].version if idx < len(st[].entries) else UInt64(0)
-        )
+        var v = st[].entries[idx].version if idx < len(
+            st[].entries
+        ) else UInt64(0)
         st[].lock.unlock()
         return v
 
     def read(self, file_id: FileId) -> Optional[FrozenArc[FileText]]:
-        """Read immutable `FrozenArc[FileText]` for `file_id` (overlay shadows disk)."""
+        """Read immutable `FrozenArc[FileText]` for `file_id` (overlay shadows disk).
+        """
         if not file_id.is_valid():
             return None
         var st = self._ptr()
@@ -1406,7 +1427,8 @@ struct VfsStore(Deinitable, Movable, Sync):
         return last_disk
 
     def read_path(self, path: String) -> Optional[FrozenArc[FileText]]:
-        """Register `path` if unseen and return its immutable `FrozenArc[FileText]`."""
+        """Register `path` if unseen and return its immutable `FrozenArc[FileText]`.
+        """
         return self.read(self.file_id_for_path(path))
 
     def stat_kind(self, path: String) -> UInt8:

@@ -248,10 +248,9 @@ def test_frozen_arc() raises:
         def _read_chunk(lo: Int, hi: Int) {imm ok_ptr, imm arc_ptr}:
             var local = arc_ptr[]
             for _ in range(lo, hi):
-                if (
-                    local.get().version == UInt64(3)
-                    and local.get().checksum == UInt64(0xBEEF)
-                ):
+                if local.get().version == UInt64(
+                    3
+                ) and local.get().checksum == UInt64(0xBEEF):
                     _ = ok_ptr[].fetch_add[ordering=Ordering.relaxed](1)
 
         pool[].parallel_for_chunks(0, 128, 8, _read_chunk)
@@ -444,7 +443,9 @@ def test_analysis_result_and_diag_engine() raises:
         _ = ind.unwrap()
 
     var eng = DiagnosticEngine()
-    var span_b = TextSpan("b.mojo", UInt32(10), UInt32(15), UInt32(3), UInt32(2))
+    var span_b = TextSpan(
+        "b.mojo", UInt32(10), UInt32(15), UInt32(3), UInt32(2)
+    )
     var span_a = TextSpan("a.mojo", UInt32(0), UInt32(4), UInt32(1), UInt32(1))
 
     # Indeterminate-dependent error MUST be dropped.
@@ -501,7 +502,9 @@ def test_analysis_result_and_diag_engine() raises:
     assert_equal(ordered[2].span.file_path, "b.mojo")
 
     var human = eng.render_human()
-    assert_true("a.mojo:1:1: error [type-mismatch]: expected Int, got String" in human)
+    assert_true(
+        "a.mojo:1:1: error [type-mismatch]: expected Int, got String" in human
+    )
     assert_true("(else: custom else)" in human)
     assert_true("b.mojo:3:2: warning [unused-var]: unused `x`" in human)
     assert_true("1 error(s), 1 warning(s)" in human)
@@ -509,16 +512,23 @@ def test_analysis_result_and_diag_engine() raises:
     assert_false("cascade-direct" in human)
 
     var json = eng.render_json_v1(1)
-    assert_true(json.startswith('{"schema_version":1,"tool":"mo-check","exit_code":1,"summary":{"errors":1,"warnings":1},"diagnostics":['))
+    assert_true(
+        json.startswith(
+            '{"schema_version":1,"tool":"mo-check","exit_code":1,"summary":{"errors":1,"warnings":1},"diagnostics":['
+        )
+    )
     assert_true('"code":"type-mismatch"' in json)
     assert_true('"custom_else_message":"custom else"' in json)
     assert_true('"custom_else_message":null' in json)
-    assert_true('"span":{"file":"a.mojo","start_byte":0,"end_byte":4,"line":1,"col":1}' in json)
+    assert_true(
+        '"span":{"file":"a.mojo","start_byte":0,"end_byte":4,"line":1,"col":1}'
+        in json
+    )
     assert_true('see \\"decl\\"\\nline2' in json)
     assert_false("cascade-err" in json)
     assert_false("cascade-direct" in json)
 
-    assert_equal(escape_json_string("a\tb\rc\n\"\\"), 'a\\tb\\rc\\n\\"\\\\')
+    assert_equal(escape_json_string('a\tb\rc\n"\\'), 'a\\tb\\rc\\n\\"\\\\')
 
 
 def test_file_line_index_utf16() raises:
@@ -562,7 +572,9 @@ def test_file_line_index_utf16() raises:
     # Past EOL clamps before CRLF on line 0 (byte 2).
     assert_equal(idx.byte_offset_from_utf16(src, LspPosition(0, 99)), UInt32(2))
     # Past EOF clamps to source len (byte 15).
-    assert_equal(idx.byte_offset_from_utf16(src, LspPosition(99, 5)), UInt32(15))
+    assert_equal(
+        idx.byte_offset_from_utf16(src, LspPosition(99, 5)), UInt32(15)
+    )
 
 
 def test_persistent_map_and_vec() raises:
@@ -680,12 +692,112 @@ def test_bump_arena() raises:
     assert_equal(arena.bytes_used(), 6)
 
 
+def test_try_byte_offset_from_utf16() raises:
+    # Line 0: "ab\r\n" (bytes 0..4, content len 2)
+    # Line 1: "é中\n" (bytes 4..10, 2 UTF-16 code units)
+    # Line 2: "😀z" (bytes 10..15, 3 UTF-16 code units)
+    var src = String("ab\r\né中\n😀z")
+    var idx = FileLineIndex(src)
+
+    # Valid positions & trailing-edge columns (`col == line_len`).
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(0, 0)).value(),
+        UInt32(0),
+    )
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(0, 2)).value(),
+        UInt32(2),
+    )
+    assert_false(Bool(idx.try_byte_offset_from_utf16(src, LspPosition(0, 3))))
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(1, 1)).value(),
+        UInt32(6),
+    )
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(1, 2)).value(),
+        UInt32(9),
+    )
+    assert_false(Bool(idx.try_byte_offset_from_utf16(src, LspPosition(1, 3))))
+    # Mid-surrogate col=1 snaps back to start of emoji (byte 10).
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(2, 1)).value(),
+        UInt32(10),
+    )
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(2, 2)).value(),
+        UInt32(14),
+    )
+    assert_equal(
+        idx.try_byte_offset_from_utf16(src, LspPosition(2, 3)).value(),
+        UInt32(15),
+    )
+    assert_false(Bool(idx.try_byte_offset_from_utf16(src, LspPosition(2, 4))))
+    assert_false(Bool(idx.try_byte_offset_from_utf16(src, LspPosition(3, 0))))
+
+    # Empty trailing line after final '\n'.
+    var trailing = String("a\n")
+    var tidx = FileLineIndex(trailing)
+    assert_equal(
+        tidx.try_byte_offset_from_utf16(trailing, LspPosition(0, 1)).value(),
+        UInt32(1),
+    )
+    assert_false(
+        Bool(tidx.try_byte_offset_from_utf16(trailing, LspPosition(0, 2)))
+    )
+    assert_equal(
+        tidx.try_byte_offset_from_utf16(trailing, LspPosition(1, 0)).value(),
+        UInt32(2),
+    )
+    assert_false(
+        Bool(tidx.try_byte_offset_from_utf16(trailing, LspPosition(1, 1)))
+    )
+    assert_false(
+        Bool(tidx.try_byte_offset_from_utf16(trailing, LspPosition(2, 0)))
+    )
+
+    # Empty document (`n_lines == 1`, `source_len == 0`).
+    var empty_src = String("")
+    var eidx = FileLineIndex(empty_src)
+    assert_equal(
+        eidx.try_byte_offset_from_utf16(empty_src, LspPosition(0, 0)).value(),
+        UInt32(0),
+    )
+    assert_false(
+        Bool(eidx.try_byte_offset_from_utf16(empty_src, LspPosition(0, 1)))
+    )
+    assert_false(
+        Bool(eidx.try_byte_offset_from_utf16(empty_src, LspPosition(1, 0)))
+    )
+
+    # Degenerate `n_lines == 0` guard.
+    var zidx = FileLineIndex(empty_src)
+    zidx.line_starts.clear()
+    assert_equal(
+        zidx.try_byte_offset_from_utf16(empty_src, LspPosition(0, 0)).value(),
+        UInt32(0),
+    )
+    assert_false(
+        Bool(zidx.try_byte_offset_from_utf16(empty_src, LspPosition(0, 1)))
+    )
+    assert_false(
+        Bool(zidx.try_byte_offset_from_utf16(empty_src, LspPosition(1, 0)))
+    )
+
+    # Existing clamping API remains unchanged.
+    assert_equal(idx.byte_offset_from_utf16(src, LspPosition(0, 99)), UInt32(2))
+    assert_equal(
+        idx.byte_offset_from_utf16(src, LspPosition(99, 5)), UInt32(15)
+    )
+
+
 def main() raises:
     var runner = TestRunner("mo_v4.base")
     runner.run("ids_and_decl_key", test_ids_and_decl_key)
     runner.run("hashing", test_hashing)
     runner.run("frozen_arc", test_frozen_arc)
-    runner.run("cancel_token_and_stop_source", test_cancel_token_and_stop_source)
+    runner.run(
+        "cancel_token_and_stop_source", test_cancel_token_and_stop_source
+    )
     runner.run("string_interner", test_string_interner)
     runner.run("sharded_sym_interner_mt", test_sharded_sym_interner_mt)
     runner.run("sharded_decl_interner_mt", test_sharded_decl_interner_mt)
@@ -693,6 +805,7 @@ def main() raises:
         "analysis_result_and_diag_engine", test_analysis_result_and_diag_engine
     )
     runner.run("file_line_index_utf16", test_file_line_index_utf16)
+    runner.run("try_byte_offset_from_utf16", test_try_byte_offset_from_utf16)
     runner.run("persistent_map_and_vec", test_persistent_map_and_vec)
     runner.run("bump_arena", test_bump_arena)
     runner.finish()

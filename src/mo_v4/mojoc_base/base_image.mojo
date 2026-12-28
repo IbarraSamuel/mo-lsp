@@ -132,7 +132,8 @@ comptime BASE_ERR_IO: Int32 = Int32(3)
 
 
 struct BaseImageError(Copyable, Movable, Writable):
-    """Error raised while building, writing, opening, or validating a base image."""
+    """Error raised while building, writing, opening, or validating a base image.
+    """
 
     var kind: Int32
     var code: Int32
@@ -205,9 +206,7 @@ def sanitize_version_token(ver: String) -> String:
         )
         var is_digit = b >= UInt8(ord("0")) and b <= UInt8(ord("9"))
         var is_punct = (
-            b == UInt8(ord("."))
-            or b == UInt8(ord("_"))
-            or b == UInt8(ord("-"))
+            b == UInt8(ord(".")) or b == UInt8(ord("_")) or b == UInt8(ord("-"))
         )
         if is_alpha or is_digit or is_punct:
             out.append(b)
@@ -261,9 +260,7 @@ def _name_entry_less(a: FlatNameIndexEntry, b: FlatNameIndexEntry) -> Bool:
     return a.decl_id < b.decl_id
 
 
-def _sift_down_name(
-    mut items: List[FlatNameIndexEntry], start: Int, end: Int
-):
+def _sift_down_name(mut items: List[FlatNameIndexEntry], start: Int, end: Int):
     var root = start
     while True:
         var child = root * 2 + 1
@@ -351,15 +348,15 @@ def _import_entry_less(a: FlatImportRecord, b: FlatImportRecord) -> Bool:
     return a.flags < b.flags
 
 
-def _sift_down_import(
-    mut items: List[FlatImportRecord], start: Int, end: Int
-):
+def _sift_down_import(mut items: List[FlatImportRecord], start: Int, end: Int):
     var root = start
     while True:
         var child = root * 2 + 1
         if child >= end:
             break
-        if child + 1 < end and _import_entry_less(items[child], items[child + 1]):
+        if child + 1 < end and _import_entry_less(
+            items[child], items[child + 1]
+        ):
             child += 1
         if _import_entry_less(items[root], items[child]):
             var tmp = items[root]
@@ -813,7 +810,9 @@ struct BaseImageBuilder:
             op_regs.append(module.op_regions[i].raw)
 
         # 7b. Module-level import/re-export records sorted by (module_id, export_name_sym, ...).
-        var import_records = List[FlatImportRecord](capacity=len(module.imports))
+        var import_records = List[FlatImportRecord](
+            capacity=len(module.imports)
+        )
         for i in range(len(module.imports)):
             var im = module.imports[i]
             import_records.append(
@@ -847,8 +846,7 @@ struct BaseImageBuilder:
 
         # 8. Lay out 64B-aligned sections right after the directory.
         var dir_end = (
-            FLAT_HEADER_SIZE
-            + BASE_IMAGE_SECTION_COUNT * FLAT_SECTION_DESC_SIZE
+            FLAT_HEADER_SIZE + BASE_IMAGE_SECTION_COUNT * FLAT_SECTION_DESC_SIZE
         )
         var cursor = align_up_64(dir_end)
         var descs = List[FlatSectionDesc](capacity=BASE_IMAGE_SECTION_COUNT)
@@ -889,7 +887,11 @@ struct BaseImageBuilder:
             len(mod_records),
         )
         push_sec(
-            descs, cursor, SEC_DECLS, size_of[FlatDeclRecord](), len(decl_records)
+            descs,
+            cursor,
+            SEC_DECLS,
+            size_of[FlatDeclRecord](),
+            len(decl_records),
         )
         push_sec(
             descs,
@@ -923,7 +925,11 @@ struct BaseImageBuilder:
             len(conf_records),
         )
         push_sec(
-            descs, cursor, SEC_TYPES, size_of[FlatTypeRecord](), len(type_records)
+            descs,
+            cursor,
+            SEC_TYPES,
+            size_of[FlatTypeRecord](),
+            len(type_records),
         )
         push_sec(descs, cursor, SEC_TYPE_CHILDREN, 4, len(type_children))
         push_sec(descs, cursor, SEC_TYPE_PARAM_ARGS, 4, len(type_param_args))
@@ -1079,7 +1085,8 @@ struct BaseImageBuilder:
         toolchain_hash: UInt64 = UInt64(0),
         source_checksum: UInt64 = UInt64(0),
     ) raises BaseImageError -> Int:
-        """Build `module` into a flat image and write atomically to `target_path`."""
+        """Build `module` into a flat image and write atomically to `target_path`.
+        """
         var bytes = BaseImageBuilder.build_bytes(
             module,
             toolchain_hash=toolchain_hash,
@@ -1099,7 +1106,8 @@ struct BaseImageBuilder:
         toolchain_hash: UInt64 = UInt64(0),
         cache_dir: String = "",
     ) raises BaseImageError -> String:
-        """Build and atomically store image at `<cache_dir>/base_<ver>_<sha>.moimg`."""
+        """Build and atomically store image at `<cache_dir>/base_<ver>_<sha>.moimg`.
+        """
         var dir = (
             cache_dir if cache_dir.byte_length() > 0 else default_cache_dir()
         )
@@ -1517,9 +1525,7 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     ](ref[o] self) -> Span[FlatModuleRecord, ImmOrigin(o)]:
         return self._span[FlatModuleRecord](self._arc.get().modules)
 
-    def decls[
-        o: Origin, //
-    ](ref[o] self) -> Span[FlatDeclRecord, ImmOrigin(o)]:
+    def decls[o: Origin, //](ref[o] self) -> Span[FlatDeclRecord, ImmOrigin(o)]:
         return self._span[FlatDeclRecord](self._arc.get().decls)
 
     def params[
@@ -1527,9 +1533,7 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     ](ref[o] self) -> Span[FlatParamRecord, ImmOrigin(o)]:
         return self._span[FlatParamRecord](self._arc.get().params)
 
-    def args[
-        o: Origin, //
-    ](ref[o] self) -> Span[FlatArgRecord, ImmOrigin(o)]:
+    def args[o: Origin, //](ref[o] self) -> Span[FlatArgRecord, ImmOrigin(o)]:
         return self._span[FlatArgRecord](self._arc.get().args)
 
     def fields[
@@ -1547,14 +1551,10 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     ](ref[o] self) -> Span[FlatConformanceRecord, ImmOrigin(o)]:
         return self._span[FlatConformanceRecord](self._arc.get().conformances)
 
-    def types[
-        o: Origin, //
-    ](ref[o] self) -> Span[FlatTypeRecord, ImmOrigin(o)]:
+    def types[o: Origin, //](ref[o] self) -> Span[FlatTypeRecord, ImmOrigin(o)]:
         return self._span[FlatTypeRecord](self._arc.get().types)
 
-    def type_children[
-        o: Origin, //
-    ](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
+    def type_children[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().type_children)
 
     def type_param_args[
@@ -1610,17 +1610,13 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def operands[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().operands)
 
-    def result_values[
-        o: Origin, //
-    ](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
+    def result_values[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().result_values)
 
     def value_types[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().value_types)
 
-    def value_origins[
-        o: Origin, //
-    ](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
+    def value_origins[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().value_origins)
 
     def block_args[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
@@ -1629,9 +1625,7 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def block_ops[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().block_ops)
 
-    def region_blocks[
-        o: Origin, //
-    ](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
+    def region_blocks[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
         return self._span[UInt32](self._arc.get().region_blocks)
 
     def op_regions[o: Origin, //](ref[o] self) -> Span[UInt32, ImmOrigin(o)]:
@@ -1652,7 +1646,8 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def get_str_opt[
         o: Origin, //
     ](ref[o] self, sym_raw: UInt32) -> Optional[StringSpan[ImmOrigin(o)]]:
-        """Return zero-copy UTF-8 `StringSpan` for `sym_raw`, or `None` if invalid/OOB."""
+        """Return zero-copy UTF-8 `StringSpan` for `sym_raw`, or `None` if invalid/OOB.
+        """
         if sym_raw == INVALID_RAW_ID:
             return None
         var entries = self.string_entries()
@@ -1666,7 +1661,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
         if off < 0 or n < 0 or off > len(bytes) or n > (len(bytes) - off):
             return None
         if n == 0:
-            return Optional(StringSpan(unsafe_from_utf8=Span[UInt8, ImmOrigin(o)]()))
+            return Optional(
+                StringSpan(unsafe_from_utf8=Span[UInt8, ImmOrigin(o)]())
+            )
         var ptr = ImmPointer[UInt8, ImmOrigin(o)](
             unsafe_from_address=Int(bytes.unsafe_ptr()) + off
         )
@@ -1681,7 +1678,8 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def get_str[
         o: Origin, //
     ](ref[o] self, sym_raw: UInt32) -> StringSpan[ImmOrigin(o)]:
-        """Return zero-copy UTF-8 `StringSpan` for `sym_raw` (empty if invalid/OOB)."""
+        """Return zero-copy UTF-8 `StringSpan` for `sym_raw` (empty if invalid/OOB).
+        """
         if case .some(s) = self.get_str_opt(sym_raw):
             return s
         return StringSpan(unsafe_from_utf8=Span[UInt8, ImmOrigin(o)]())
@@ -1718,7 +1716,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             return None
         return Optional(ts[idx])
 
-    def origin_record(self, origin_ref: OriginRef) -> Optional[FlatOriginRecord]:
+    def origin_record(
+        self, origin_ref: OriginRef
+    ) -> Optional[FlatOriginRecord]:
         if not origin_ref.is_base():
             return None
         var os = self.origins()
@@ -1825,7 +1825,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
 
     def decl_conformances[
         o: Origin, //
-    ](ref[o] self, decl_id: UInt32) -> Span[FlatConformanceRecord, ImmOrigin(o)]:
+    ](ref[o] self, decl_id: UInt32) -> Span[
+        FlatConformanceRecord, ImmOrigin(o)
+    ]:
         if case .some(d) = self.decl_record(decl_id):
             return self._subslice(
                 self.conformances(), d.conformance_start, d.conformance_count
@@ -1834,18 +1836,18 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
 
     def param_constraints[
         o: Origin, //
-    ](
-        ref[o] self, param: FlatParamRecord
-    ) -> Span[FlatConstraintRecord, ImmOrigin(o)]:
+    ](ref[o] self, param: FlatParamRecord) -> Span[
+        FlatConstraintRecord, ImmOrigin(o)
+    ]:
         return self._subslice(
             self.constraints(), param.constraint_start, param.constraint_count
         )
 
     def conformance_constraints[
         o: Origin, //
-    ](
-        ref[o] self, conf: FlatConformanceRecord
-    ) -> Span[FlatConstraintRecord, ImmOrigin(o)]:
+    ](ref[o] self, conf: FlatConformanceRecord) -> Span[
+        FlatConstraintRecord, ImmOrigin(o)
+    ]:
         return self._subslice(
             self.constraints(), conf.constraint_start, conf.constraint_count
         )
@@ -1853,7 +1855,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def type_children_slice[
         o: Origin, //
     ](ref[o] self, ty: FlatTypeRecord) -> Span[UInt32, ImmOrigin(o)]:
-        return self._subslice(self.type_children(), ty.child_start, ty.child_count)
+        return self._subslice(
+            self.type_children(), ty.child_start, ty.child_count
+        )
 
     def type_param_args_slice[
         o: Origin, //
@@ -1893,7 +1897,8 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def lookup_decls_by_name(
         self, module_id: UInt32, name: StringSpan[_]
     ) -> List[DeclId]:
-        """Return all declarations in `module_id` matching `name` (handles overloads)."""
+        """Return all declarations in `module_id` matching `name` (handles overloads).
+        """
         var target_hash = fnv1a_64(name.as_bytes())
         var idx = self.name_index()
         var pos = self._lower_bound_name_hash(target_hash)
@@ -1913,7 +1918,8 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
     def lookup_decl_by_name(
         self, module_id: UInt32, name: StringSpan[_]
     ) -> Optional[DeclId]:
-        """Return first declaration in `module_id` matching `name`, or `None`."""
+        """Return first declaration in `module_id` matching `name`, or `None`.
+        """
         var target_hash = fnv1a_64(name.as_bytes())
         var idx = self.name_index()
         var pos = self._lower_bound_name_hash(target_hash)
@@ -1981,10 +1987,11 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
 
     def conformances_for_subject[
         o: Origin, //
-    ](
-        ref[o] self, subject_decl: UInt32
-    ) -> Span[FlatConformanceIndexEntry, ImmOrigin(o)]:
-        """Return contiguous zero-copy slice of all conformances for `subject_decl`."""
+    ](ref[o] self, subject_decl: UInt32) -> Span[
+        FlatConformanceIndexEntry, ImmOrigin(o)
+    ]:
+        """Return contiguous zero-copy slice of all conformances for `subject_decl`.
+        """
         var idx = self.conformance_index()
         var start = self._lower_bound_subject(subject_decl)
         var end = start
@@ -2014,10 +2021,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
 
     def imports_for_module[
         o: Origin, //
-    ](
-        ref[o] self, module_id: UInt32
-    ) -> Span[FlatImportRecord, ImmOrigin(o)]:
-        """Return contiguous zero-copy slice of all imports recorded for `module_id`."""
+    ](ref[o] self, module_id: UInt32) -> Span[FlatImportRecord, ImmOrigin(o)]:
+        """Return contiguous zero-copy slice of all imports recorded for `module_id`.
+        """
         var imps = self.imports()
         var start = self._lower_bound_import_module(module_id)
         var end = start
@@ -2034,7 +2040,8 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
         )
 
     def decl_meta(self, decl_id: UInt32) -> Optional[FlatDeclMetaRecord]:
-        """O(log N) binary search over sparse `SEC_DECL_META` sorted by `decl_id`."""
+        """O(log N) binary search over sparse `SEC_DECL_META` sorted by `decl_id`.
+        """
         if decl_id == INVALID_RAW_ID:
             return None
         var dms = self.decl_metas()
@@ -2076,10 +2083,73 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
 
     # -- Alias-preserving formatting over zero-copy mmap records --
 
+    @staticmethod
+    def _pow_lhs_needs_parens(op: ParamOpKind, is_neg: Bool) -> Bool:
+        if is_neg:
+            return True
+        if (
+            op == ParamOpKind.POW
+            or op == ParamOpKind.NEG
+            or op == ParamOpKind.POS
+            or op == ParamOpKind.BIT_NOT
+            or op == ParamOpKind.NOT
+        ):
+            return True
+        return (
+            op == ParamOpKind.ADD
+            or op == ParamOpKind.SUB
+            or op == ParamOpKind.MUL
+            or op == ParamOpKind.DIV
+            or op == ParamOpKind.FLOOR_DIV
+            or op == ParamOpKind.MOD
+            or op == ParamOpKind.BIT_AND
+            or op == ParamOpKind.BIT_OR
+            or op == ParamOpKind.BIT_XOR
+            or op == ParamOpKind.SHL
+            or op == ParamOpKind.SHR
+            or op == ParamOpKind.LOG_AND
+            or op == ParamOpKind.LOG_OR
+            or op == ParamOpKind.EQ
+            or op == ParamOpKind.NE
+            or op == ParamOpKind.LT
+            or op == ParamOpKind.LE
+            or op == ParamOpKind.GT
+            or op == ParamOpKind.GE
+            or op == ParamOpKind.SELECT
+        )
+
+    @staticmethod
+    def _pow_rhs_needs_parens(op: ParamOpKind) -> Bool:
+        if op == ParamOpKind.NOT:
+            return True
+        return (
+            op == ParamOpKind.ADD
+            or op == ParamOpKind.SUB
+            or op == ParamOpKind.MUL
+            or op == ParamOpKind.DIV
+            or op == ParamOpKind.FLOOR_DIV
+            or op == ParamOpKind.MOD
+            or op == ParamOpKind.BIT_AND
+            or op == ParamOpKind.BIT_OR
+            or op == ParamOpKind.BIT_XOR
+            or op == ParamOpKind.SHL
+            or op == ParamOpKind.SHR
+            or op == ParamOpKind.LOG_AND
+            or op == ParamOpKind.LOG_OR
+            or op == ParamOpKind.EQ
+            or op == ParamOpKind.NE
+            or op == ParamOpKind.LT
+            or op == ParamOpKind.LE
+            or op == ParamOpKind.GT
+            or op == ParamOpKind.GE
+            or op == ParamOpKind.SELECT
+        )
+
     def format_param_expr(
         self, expr_id: UInt32, depth: Int = 0, quote_strings: Bool = True
     ) -> String:
-        """Format a `FlatParamExprRecord` directly from zero-copy mmap tables."""
+        """Format a `FlatParamExprRecord` directly from zero-copy mmap tables.
+        """
         if depth > 16 or expr_id == INVALID_RAW_ID:
             return String("")
         var opt = self.param_expr_record(expr_id)
@@ -2117,7 +2187,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             for i in range(len(args)):
                 if i > 0:
                     out.write(", ")
-                out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
+                out.write(
+                    self.format_param_expr(args[i], depth + 1, quote_strings)
+                )
             out.write(")")
             return out^
         if op == ParamOpKind.LIST:
@@ -2125,7 +2197,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             for i in range(len(args)):
                 if i > 0:
                     out.write(", ")
-                out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
+                out.write(
+                    self.format_param_expr(args[i], depth + 1, quote_strings)
+                )
             out.write("]")
             return out^
         if op == ParamOpKind.SELECT and len(args) == 3:
@@ -2141,7 +2215,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             for i in range(len(args)):
                 if i > 0:
                     out.write(", ")
-                out.write(self.format_param_expr(args[i], depth + 1, quote_strings))
+                out.write(
+                    self.format_param_expr(args[i], depth + 1, quote_strings)
+                )
             out.write(")")
             return out^
         if len(args) == 1:
@@ -2169,6 +2245,24 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
                 return String(t"{lhs} // {rhs}")
             if op == ParamOpKind.MOD:
                 return String(t"{lhs} % {rhs}")
+            if op == ParamOpKind.POW:
+                var l_op = ParamOpKind.UNKNOWN_SYMBOLIC
+                var l_neg = lhs.startswith("-")
+                if case .some(l_rec) = self.param_expr_record(args[0]):
+                    l_op = ParamOpKind(l_rec.op)
+                    if (
+                        l_op == ParamOpKind.INT_CONST
+                        and Int64(l_rec.payload) < 0
+                    ):
+                        l_neg = True
+                var r_op = ParamOpKind.UNKNOWN_SYMBOLIC
+                if case .some(r_rec) = self.param_expr_record(args[1]):
+                    r_op = ParamOpKind(r_rec.op)
+                if Self._pow_lhs_needs_parens(l_op, l_neg):
+                    lhs = String("(", lhs, ")")
+                if Self._pow_rhs_needs_parens(r_op):
+                    rhs = String("(", rhs, ")")
+                return String(t"{lhs} ** {rhs}")
             if op == ParamOpKind.BIT_AND:
                 return String(t"{lhs} & {rhs}")
             if op == ParamOpKind.BIT_OR:
@@ -2200,7 +2294,8 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
         return String(op.as_str())
 
     def format_type(self, type_id: UInt32, depth: Int = 0) -> String:
-        """Format a `FlatTypeRecord` preserving `ALIAS_REF` names (e.g. `Int`)."""
+        """Format a `FlatTypeRecord` preserving `ALIAS_REF` names (e.g. `Int`).
+        """
         if depth > 16 or type_id == INVALID_RAW_ID:
             return String("")
         var opt = self.type_record(type_id)
@@ -2223,7 +2318,9 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
         if k == CoreTypeKind.STRING_LITERAL:
             return String("StringLiteral")
         if k == CoreTypeKind.INT:
-            var prefix = "UInt" if (rec.flags & TYPE_FLAG_UNSIGNED) != 0 else "Int"
+            var prefix = (
+                "UInt" if (rec.flags & TYPE_FLAG_UNSIGNED) != 0 else "Int"
+            )
             if rec.aux > 0:
                 return String(t"{prefix}{rec.aux}")
             return String(prefix)
@@ -2290,7 +2387,14 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
                 out.write(self.format_type(rec.primary_type, depth + 1))
             return out^
         if k == CoreTypeKind.REF:
-            return self.format_type(rec.primary_type, depth + 1)
+            var inner = self.format_type(rec.primary_type, depth + 1)
+            if rec.param_expr != INVALID_RAW_ID:
+                var origin_s = self.format_param_expr(
+                    rec.param_expr, depth + 1, quote_strings=False
+                )
+                if origin_s.byte_length() > 0:
+                    return String(t"ref[{origin_s}] {inner}")
+            return String(t"ref {inner}")
         if k == CoreTypeKind.POINTER:
             var inner = self.format_type(rec.primary_type, depth + 1)
             return String(t"Pointer[{inner}]")

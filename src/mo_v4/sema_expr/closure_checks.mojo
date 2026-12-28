@@ -77,7 +77,8 @@ def _is_ident_cont(b: UInt8) -> Bool:
 
 
 def _contains_ident_token(haystack: String, needle: String) -> Bool:
-    """Return True iff `needle` occurs as a standalone identifier token outside quotes."""
+    """Return True iff `needle` occurs as a standalone identifier token outside quotes.
+    """
     var nb = needle.as_bytes()
     var nlen = len(nb)
     if nlen == 0:
@@ -174,6 +175,16 @@ def _contains_str(s: String, needle: StaticString) -> Bool:
 def _skip_quoted(b: Span[UInt8, _], start: Int) -> Int:
     var n = len(b)
     var q = b[start]
+    if start + 2 < n and b[start + 1] == q and b[start + 2] == q:
+        var i = start + 3
+        while i < n:
+            if b[i] == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if i + 2 < n and b[i] == q and b[i + 1] == q and b[i + 2] == q:
+                return i + 3
+            i += 1
+        return n
     var i = start + 1
     while i < n:
         if b[i] == UInt8(ord("\\")) and i + 1 < n:
@@ -183,6 +194,58 @@ def _skip_quoted(b: Span[UInt8, _], start: Int) -> Int:
             return i + 1
         i += 1
     return n
+
+
+def _strip_comments_quote_aware(s: String) -> String:
+    var b = s.as_bytes()
+    var n = len(b)
+    var out = String("")
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q_end = _skip_quoted(b, i)
+            out.write(StringSpan(unsafe_from_utf8=b[i:q_end]))
+            i = q_end
+            continue
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        out.write(StringSpan(unsafe_from_utf8=b[i : i + 1]))
+        i += 1
+    return out^
+
+
+def _trim_ws_and_comments_span(
+    b: Span[UInt8, _], start: Int, end: Int
+) -> Tuple[Int, Int]:
+    var first_s = -1
+    var last_e = start
+    var i = start
+    while i < end:
+        var c = b[i]
+        if _is_ws(c):
+            i += 1
+            continue
+        if c == UInt8(ord("#")):
+            while i < end and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if first_s < 0:
+            first_s = i
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            var q_end = _skip_quoted(b, i)
+            if q_end > end:
+                q_end = end
+            last_e = q_end
+            i = q_end
+            continue
+        last_e = i + 1
+        i += 1
+    if first_s < 0:
+        return (start, start)
+    return (first_s, last_e)
 
 
 def _find_matching(
@@ -221,13 +284,12 @@ def _is_plain_ident(s: String) -> Bool:
 
 
 def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
-    """Split `s` on top-level commas returning `(trimmed_text, byte_start, byte_end)`."""
+    """Split `s` on top-level commas returning `(trimmed_text, byte_start, byte_end)`.
+    """
     var out = List[Tuple[String, Int, Int]]()
     var b = s.as_bytes()
     var n = len(b)
-    var pd = 0
-    var bd = 0
-    var cd = 0
+    var stack = List[UInt8]()
     var seg_s = 0
     var i = 0
     while i < n:
@@ -240,18 +302,25 @@ def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
             i = _skip_quoted(b, i)
             continue
         if c == UInt8(ord("(")):
-            pd += 1
-        elif c == UInt8(ord(")")) and pd > 0:
-            pd -= 1
+            stack.append(UInt8(ord(")")))
         elif c == UInt8(ord("[")):
-            bd += 1
-        elif c == UInt8(ord("]")) and bd > 0:
-            bd -= 1
+            stack.append(UInt8(ord("]")))
         elif c == UInt8(ord("{")):
-            cd += 1
-        elif c == UInt8(ord("}")) and cd > 0:
-            cd -= 1
-        elif c == UInt8(ord(",")) and pd == 0 and bd == 0 and cd == 0:
+            stack.append(UInt8(ord("}")))
+        elif (
+            c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))
+        ):
+            var match_idx = -1
+            var si = len(stack) - 1
+            while si >= 0:
+                if stack[si] == c:
+                    match_idx = si
+                    break
+                si -= 1
+            if match_idx >= 0:
+                while len(stack) > match_idx:
+                    _ = stack.pop()
+        elif c == UInt8(ord(",")) and len(stack) == 0:
             var lo = seg_s
             var hi = i
             while lo < hi and _is_ws(b[lo]):
@@ -259,7 +328,9 @@ def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
             while hi > lo and _is_ws(b[hi - 1]):
                 hi -= 1
             if lo < hi:
-                out.append((String(StringSpan(unsafe_from_utf8=b[lo:hi])), lo, hi))
+                out.append(
+                    (String(StringSpan(unsafe_from_utf8=b[lo:hi])), lo, hi)
+                )
             seg_s = i + 1
         i += 1
     var lo = seg_s
@@ -271,6 +342,54 @@ def _split_top_level_comma(s: String) -> List[Tuple[String, Int, Int]]:
     if lo < hi:
         out.append((String(StringSpan(unsafe_from_utf8=b[lo:hi])), lo, hi))
     return out^
+
+
+def _find_matching_clause_close(b: Span[UInt8, _], start: Int) -> Int:
+    """Find outer `)` matching `(` at `start`, tracking nested `()`/`[]`/`{}`, quotes, and `#` comments.
+    """
+    var n = len(b)
+    var stack = List[UInt8]()
+    var i = start
+    while i < n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted(b, i)
+            continue
+        if c == UInt8(ord("(")):
+            stack.append(UInt8(ord(")")))
+        elif c == UInt8(ord("[")):
+            stack.append(UInt8(ord("]")))
+        elif c == UInt8(ord("{")):
+            stack.append(UInt8(ord("}")))
+        elif (
+            c == UInt8(ord(")")) or c == UInt8(ord("]")) or c == UInt8(ord("}"))
+        ):
+            if len(stack) == 0:
+                return -1
+            if stack[len(stack) - 1] == c:
+                _ = stack.pop()
+                if len(stack) == 0:
+                    return i
+            else:
+                # Ignore stray `)` inside nested `[...]`/`{...}` so sibling args stay intact;
+                # for mismatched `]`/`}` matching an enclosing nested opener, unwind to it.
+                if c != UInt8(ord(")")):
+                    var match_idx = -1
+                    var si = len(stack) - 1
+                    while si >= 1:
+                        if stack[si] == c:
+                            match_idx = si
+                            break
+                        si -= 1
+                    if match_idx >= 1:
+                        while len(stack) > match_idx:
+                            _ = stack.pop()
+        i += 1
+    return -1
 
 
 def _strip_type_head(t: String) -> String:
@@ -520,7 +639,8 @@ def check_legacy_closure_decorator(
     line_index: FileLineIndex,
     mut body: TypedBody,
 ) -> Bool:
-    """Emit always-on errors for removed legacy closure decorators (`@__parameter`, `@parameter`, etc.)."""
+    """Emit always-on errors for removed legacy closure decorators (`@__parameter`, `@parameter`, etc.).
+    """
     if dname == "__parameter":
         _ = body.emit_error(
             String("E_LEGACY_CLOSURE"),
@@ -626,7 +746,12 @@ def validate_fn_decl_header_effects(
                     dcd += 1
                 elif dc == UInt8(ord("}")) and dcd > 0:
                     dcd -= 1
-                elif dc == UInt8(ord("\n")) and dpd == 0 and dbd == 0 and dcd == 0:
+                elif (
+                    dc == UInt8(ord("\n"))
+                    and dpd == 0
+                    and dbd == 0
+                    and dcd == 0
+                ):
                     break
                 i += 1
             continue
@@ -746,8 +871,10 @@ def validate_fn_decl_header_effects(
                 _ = body.emit_error(
                     String("E_CLOSURE_CONV"),
                     String(
-                        "a `self` convention can only be written on a function"
-                        " type; remove '",
+                        (
+                            "a `self` convention can only be written on a"
+                            " function type; remove '"
+                        ),
                         kw_s,
                         "' from the definition",
                     ),
@@ -855,7 +982,8 @@ def validate_fn_type_effects_and_args(
     line_index: FileLineIndex,
     mut body: TypedBody,
 ):
-    """Validate effects, conventions, and parametric runtime-arg ban on a parsed `FnTypeSig`."""
+    """Validate effects, conventions, and parametric runtime-arg ban on a parsed `FnTypeSig`.
+    """
     if fn_sig.has_capturing:
         _ = body.emit_error(
             String("E_LEGACY_CLOSURE"),
@@ -924,7 +1052,9 @@ def validate_fn_type_effects_and_args(
     if fn_sig.dup_closure_conv:
         _ = body.emit_error(
             String("E_CLOSURE_CONV"),
-            String("closure convention was already specified; remove the duplicate"),
+            String(
+                "closure convention was already specified; remove the duplicate"
+            ),
             span_start,
             span_end,
             line_index,
@@ -961,7 +1091,8 @@ def validate_fn_type_effects_and_args(
 
 # upstream: Mojo/lib/MojoParser/IREmitter.cpp:1653-1671
 def is_non_concrete_some_fn_type(type_str: String) -> Bool:
-    """Return True if `type_str` is `Some[def(...) -> ...]` (non-concrete return type)."""
+    """Return True if `type_str` is `Some[def(...) -> ...]` (non-concrete return type).
+    """
     var t = _trim_s(type_str)
     if not _starts_with(t, "Some[") or not _ends_with(t, "]"):
         return False
@@ -1000,7 +1131,8 @@ def parse_capture_list_d3(
     mut body: TypedBody,
     emit_diags: Bool = True,
 ) -> ParsedCaptureList:
-    """Parse a `{...}` capture list and diagnose malformed entries without aborting on `read`."""
+    """Parse a `{...}` capture list and diagnose malformed entries without aborting on `read`.
+    """
     var res = ParsedCaptureList()
     res.has_list = True
     res.open_off = open_off
@@ -1083,7 +1215,9 @@ def parse_capture_list_d3(
                 item.is_explicit_conv = True
                 item.is_move = True
                 caret_prefix = True
-                var tmp = _trim(StringSpan(unsafe_from_utf8=after_tok.as_bytes()[1:]))
+                var tmp = _trim(
+                    StringSpan(unsafe_from_utf8=after_tok.as_bytes()[1:])
+                )
                 rest = tmp^
             else:
                 var kw_c = _parse_conv_kw(first_tok)
@@ -1108,7 +1242,9 @@ def parse_capture_list_d3(
         var caret_suffix = False
         if len(rtb) > 0 and rtb[len(rtb) - 1] == UInt8(ord("^")):
             caret_suffix = True
-            var tmp_rt = _trim(StringSpan(unsafe_from_utf8=rtb[0 : len(rtb) - 1]))
+            var tmp_rt = _trim(
+                StringSpan(unsafe_from_utf8=rtb[0 : len(rtb) - 1])
+            )
             r_trim = tmp_rt^
         if not _is_plain_ident(r_trim):
             item.is_expr = True
@@ -1128,7 +1264,10 @@ def parse_capture_list_d3(
                 item.conv = CAP_CONV_MOVE
                 item.is_move = True
             elif not item.is_explicit_conv:
-                if not res.has_default_conv or res.default_conv == CAP_CONV_COPY:
+                if (
+                    not res.has_default_conv
+                    or res.default_conv == CAP_CONV_COPY
+                ):
                     item.conv = CAP_CONV_MOVE
                     item.is_move = True
                 else:
@@ -1200,7 +1339,9 @@ def emit_uncaptured_outer_error(
     # upstream: Mojo/lib/MojoParser/ExprNodes.cpp:1693-1696
     _ = body.emit_error(
         String("E_UNCAPTURED_VAR"),
-        String("Could not infer capture convention of the captured value ", name),
+        String(
+            "Could not infer capture convention of the captured value ", name
+        ),
         start,
         end,
         line_index,
@@ -1289,7 +1430,9 @@ def emit_capture_mut_immut_error(
     # upstream: Mojo/lib/MojoParser/ClosureEmitter.cpp:2498-2500
     _ = body.emit_error(
         String("E_CAPTURE_MUT_IMMUT"),
-        String("Cannot capture ", name, " by mut because it could be immutable"),
+        String(
+            "Cannot capture ", name, " by mut because it could be immutable"
+        ),
         start,
         end,
         line_index,
@@ -1327,7 +1470,9 @@ def emit_capture_non_movable_error(
     # upstream: Mojo/lib/MojoParser/ClosureEmitter.cpp:2538-2541
     _ = body.emit_error(
         String("E_CAPTURE_NON_MOVABLE"),
-        String("Cannot capture ", name, " by move because the type is not movable"),
+        String(
+            "Cannot capture ", name, " by move because the type is not movable"
+        ),
         start,
         end,
         line_index,
@@ -1350,8 +1495,10 @@ def emit_capture_non_copyable_errors(
         String(
             "value of type '",
             type_name,
-            "' cannot be implicitly copied, it does not conform to"
-            " 'ImplicitlyCopyable'",
+            (
+                "' cannot be implicitly copied, it does not conform to"
+                " 'ImplicitlyCopyable'"
+            ),
         ),
         decl_start,
         decl_end,
@@ -1386,8 +1533,10 @@ def emit_nested_fn_recursion_error(
     _ = body.emit_error(
         String("E_NESTED_RECURSION"),
         String(
-            "recursive references to nested functions are not supported;"
-            " define '",
+            (
+                "recursive references to nested functions are not supported;"
+                " define '"
+            ),
             fn_name,
             "' at file scope",
         ),
@@ -1425,7 +1574,8 @@ def check_abi_c_no_captures(
 
 
 def _same_fn_redef_sig(a: DeclSignature, b: DeclSignature) -> Bool:
-    """Return True if two declarations collide as redefinitions (ignoring `abi_kind`)."""
+    """Return True if two declarations collide as redefinitions (ignoring `abi_kind`).
+    """
     if a.name != b.name or a.owner_name != b.owner_name:
         return False
     if a.decl_byte_offset == b.decl_byte_offset:
@@ -1475,7 +1625,8 @@ def check_fn_redefinition(
     line_index: FileLineIndex,
     mut body: TypedBody,
 ) -> Bool:
-    """Emit redefinition error if `new_sig` matches a prior signature (ignoring `abi_kind`)."""
+    """Emit redefinition error if `new_sig` matches a prior signature (ignoring `abi_kind`).
+    """
     # Only flag when ABI differs OR exact same scope/signature with distinct offset.
     # For safety against conditional `comptime if` branches & valid corpus overloads
     # that differ only by unresolved types, require concrete non-empty arg types or
@@ -1492,7 +1643,8 @@ def check_fn_redefinition(
                             body,
                             line_index,
                             prev.decl_byte_offset,
-                            prev.decl_byte_offset + max(UInt32(1), prev.decl_byte_len),
+                            prev.decl_byte_offset
+                            + max(UInt32(1), prev.decl_byte_len),
                         ),
                     )
                 )
@@ -1518,7 +1670,8 @@ def check_fn_redefinition(
 
 
 def _is_valid_access_path(path: String) -> Bool:
-    """Return True if `path` is a dotted identifier or subscript element path."""
+    """Return True if `path` is a dotted identifier or subscript element path.
+    """
     var p = _trim_s(path)
     var b = p.as_bytes()
     var n = len(b)
@@ -1531,10 +1684,41 @@ def _is_valid_access_path(path: String) -> Bool:
         while i < n and _is_ident_cont(b[i]):
             i += 1
         while i < n and b[i] == UInt8(ord("[")):
-            var close = _find_matching(b, i, UInt8(ord("[")), UInt8(ord("]")))
-            if close < 0:
+            var delim_stack = List[UInt8]()
+            var closed = False
+            while i < n:
+                var ch = b[i]
+                if ch == UInt8(ord("#")):
+                    while i < n and b[i] != UInt8(ord("\n")):
+                        i += 1
+                    continue
+                if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+                    i = _skip_quoted(b, i)
+                    continue
+                if ch == UInt8(ord("[")):
+                    delim_stack.append(UInt8(ord("]")))
+                elif ch == UInt8(ord("(")):
+                    delim_stack.append(UInt8(ord(")")))
+                elif ch == UInt8(ord("{")):
+                    delim_stack.append(UInt8(ord("}")))
+                elif (
+                    ch == UInt8(ord("]"))
+                    or ch == UInt8(ord(")"))
+                    or ch == UInt8(ord("}"))
+                ):
+                    if (
+                        len(delim_stack) == 0
+                        or delim_stack[len(delim_stack) - 1] != ch
+                    ):
+                        break
+                    _ = delim_stack.pop()
+                    if len(delim_stack) == 0:
+                        i += 1
+                        closed = True
+                        break
+                i += 1
+            if not closed:
                 return False
-            i = close + 1
         if i == n:
             return True
         if b[i] != UInt8(ord(".")):
@@ -1572,7 +1756,10 @@ def _access_root_name(path: String) -> String:
 
 
 def _default_access_kind_for_arg(a: ArgSig, params: List[ParamSig]) -> UInt8:
-    if a.convention == ArgConvention.MUT or a.convention == ArgConvention.MUT_REF:
+    if (
+        a.convention == ArgConvention.MUT
+        or a.convention == ArgConvention.MUT_REF
+    ):
         return ACCESS_MUTABLE
     if a.convention == ArgConvention.REF:
         var rp = _trim_s(a.ref_prefix)
@@ -1600,30 +1787,57 @@ def validate_accesses_clause(
     line_index: FileLineIndex,
     mut body: TypedBody,
 ):
-    """Validate every `__accesses(...)` clause in a `def` header or function type."""
-    if "__accesses(" not in hdr_or_type_text:
+    """Validate every `__accesses(...)` clause in a `def` header or function type.
+    """
+    if "__accesses" not in hdr_or_type_text:
         return
     var b = hdr_or_type_text.as_bytes()
     var n = len(b)
     var i = 0
     var seen_paths = List[Tuple[String, UInt32, UInt32]]()
-    while i + 11 <= n:
+    while i + 10 <= n:
+        var c = b[i]
+        if c == UInt8(ord("#")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord('"')) or c == UInt8(ord("'")):
+            i = _skip_quoted(b, i)
+            continue
         var prev_id = i > 0 and _is_ident_cont(b[i - 1])
         if (
             not prev_id
-            and StringSpan(unsafe_from_utf8=b[i : i + 11]) == "__accesses("
+            and StringSpan(unsafe_from_utf8=b[i : i + 10]) == "__accesses"
+            and (i + 10 >= n or not _is_ident_cont(b[i + 10]))
         ):
-            var close_p = _find_matching(b, i + 10, UInt8(ord("(")), UInt8(ord(")")))
+            var open_p = i + 10
+            while open_p < n and _is_ws(b[open_p]):
+                open_p += 1
+            if open_p >= n or b[open_p] != UInt8(ord("(")):
+                i += 10
+                continue
+            var close_p = _find_matching_clause_close(b, open_p)
             if close_p < 0:
+                _ = body.emit_error(
+                    String("E_ACCESSES_PATH"),
+                    String("unclosed '(' in '__accesses' clause"),
+                    base_abs_off + UInt32(i),
+                    base_abs_off + UInt32(n),
+                    line_index,
+                )
                 return
             var clause_s = base_abs_off + UInt32(i)
             var clause_e = base_abs_off + UInt32(close_p + 1)
-            var inner_raw = String(StringSpan(unsafe_from_utf8=b[i + 11 : close_p]))
-            var inner = _trim_s(inner_raw)
+            var inner_raw = String(
+                StringSpan(unsafe_from_utf8=b[open_p + 1 : close_p])
+            )
+            var inner = _trim_s(_strip_comments_quote_aware(inner_raw))
             if inner.byte_length() == 0:
                 _ = body.emit_error(
                     String("E_ACCESSES_EMPTY"),
-                    String("'__accesses' requires at least one access specifier"),
+                    String(
+                        "'__accesses' requires at least one access specifier"
+                    ),
                     clause_s,
                     clause_e,
                     line_index,
@@ -1631,10 +1845,23 @@ def validate_accesses_clause(
                 i = close_p + 1
                 continue
             var parts = _split_top_level_comma(inner_raw)
+            var inner_bytes = inner_raw.as_bytes()
             for pi in range(len(parts)):
-                var item = _trim_s(parts[pi][0])
-                var p_s = base_abs_off + UInt32(i + 11 + parts[pi][1])
-                var p_e = base_abs_off + UInt32(i + 11 + parts[pi][2])
+                var span_trim = _trim_ws_and_comments_span(
+                    inner_bytes, parts[pi][1], parts[pi][2]
+                )
+                if span_trim[1] <= span_trim[0]:
+                    continue
+                var p_s = base_abs_off + UInt32(open_p + 1 + span_trim[0])
+                var p_e = base_abs_off + UInt32(open_p + 1 + span_trim[1])
+                var part_raw = String(
+                    StringSpan(
+                        unsafe_from_utf8=inner_bytes[
+                            span_trim[0] : span_trim[1]
+                        ]
+                    )
+                )
+                var item = _trim_s(_strip_comments_quote_aware(part_raw))
                 if item.byte_length() == 0:
                     continue
                 # Quoted experimental access set strings.
@@ -1649,12 +1876,18 @@ def validate_accesses_clause(
                         if item.byte_length() >= 2:
                             unq = String(
                                 StringSpan(
-                                    unsafe_from_utf8=item.as_bytes()[1 : item.byte_length() - 1]
+                                    unsafe_from_utf8=item.as_bytes()[
+                                        1 : item.byte_length() - 1
+                                    ]
                                 )
                             )
                         _ = body.emit_error(
                             String("E_ACCESSES_UNKNOWN"),
-                            String('unsupported experimental access set "', unq, '"'),
+                            String(
+                                'unsupported experimental access set "',
+                                unq,
+                                '"',
+                            ),
                             p_s,
                             p_e,
                             line_index,
@@ -1662,24 +1895,50 @@ def validate_accesses_clause(
                     continue
                 var spec_kind = ACCESS_IMMUTABLE
                 var path = item
-                if _starts_with(item, "mut ") or _starts_with(item, "mut\t"):
+                var ib = item.as_bytes()
+                if _starts_with(item, "mut") and len(ib) > 3 and _is_ws(ib[3]):
                     spec_kind = ACCESS_MUTABLE
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[4:]))
-                elif _starts_with(item, "imm ") or _starts_with(item, "imm\t"):
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[4:]))
+                elif (
+                    _starts_with(item, "imm") and len(ib) > 3 and _is_ws(ib[3])
+                ):
                     spec_kind = ACCESS_IMMUTABLE
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[4:]))
-                elif _starts_with(item, "read ") or _starts_with(item, "read\t"):
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[4:]))
+                elif (
+                    _starts_with(item, "read") and len(ib) > 4 and _is_ws(ib[4])
+                ):
                     spec_kind = ACCESS_IMMUTABLE
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[5:]))
-                elif _starts_with(item, "none ") or _starts_with(item, "none\t"):
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[5:]))
+                elif (
+                    _starts_with(item, "none") and len(ib) > 4 and _is_ws(ib[4])
+                ):
                     spec_kind = ACCESS_NONE_SPEC
-                    path = _trim(StringSpan(unsafe_from_utf8=item.as_bytes()[5:]))
+                    path = _trim(StringSpan(unsafe_from_utf8=ib[5:]))
+                elif (
+                    item == "mut"
+                    or item == "imm"
+                    or item == "read"
+                    or item == "none"
+                ):
+                    _ = body.emit_error(
+                        String("E_ACCESSES_PATH"),
+                        String(
+                            "invalid __accesses entry '",
+                            item,
+                            "'; expected '<perm> <origin>'",
+                        ),
+                        p_s,
+                        p_e,
+                        line_index,
+                    )
+                    continue
 
                 if not _is_valid_access_path(path):
                     _ = body.emit_error(
                         String("E_ACCESSES_PATH"),
                         String(
-                            "access origin must be a name, field, or element path"
+                            "access origin must be a name, field, or element"
+                            " path"
                         ),
                         p_s,
                         p_e,
@@ -1713,7 +1972,12 @@ def validate_accesses_clause(
                         notes.append(
                             DiagNote(
                                 String("previous access specification is here"),
-                                _span_of(body, line_index, seen_paths[si][1], seen_paths[si][2]),
+                                _span_of(
+                                    body,
+                                    line_index,
+                                    seen_paths[si][1],
+                                    seen_paths[si][2],
+                                ),
                             )
                         )
                         _ = body.emit_error(
@@ -1733,7 +1997,9 @@ def validate_accesses_clause(
                 var root = _access_root_name(path)
                 var arg_idx = -1
                 for ai in range(len(args)):
-                    if args[ai].name == root and _arg_has_explicit_name(args[ai]):
+                    if args[ai].name == root and _arg_has_explicit_name(
+                        args[ai]
+                    ):
                         arg_idx = ai
                         break
                 if arg_idx < 0:
@@ -1751,7 +2017,10 @@ def validate_accesses_clause(
                         line_index,
                     )
                     continue
-                if arg.convention == ArgConvention.VAR or arg.convention == ArgConvention.OWNED:
+                if (
+                    arg.convention == ArgConvention.VAR
+                    or arg.convention == ArgConvention.OWNED
+                ):
                     _ = body.emit_error(
                         String("E_ACCESSES_VAR"),
                         String(
@@ -1881,7 +2150,8 @@ def check_nested_origins_decorator_no_effect(
     line_index: FileLineIndex,
     mut body: TypedBody,
 ):
-    """Warn when `@__unsafe_nested_origins_read_only` / `_read_none` has no nested origins."""
+    """Warn when `@__unsafe_nested_origins_read_only` / `_read_none` has no nested origins.
+    """
     if (not is_read_only and not is_read_none) or owner_is_trait:
         return
     var generic_type_params = Set[String]()
@@ -1958,7 +2228,8 @@ def compute_closure_props(
     cap_is_ic: List[Bool],
     cap_is_device_passable: List[Bool],
 ) -> ClosureProps:
-    """Compute wrapper marker traits (`RP`, `TrivialRP`, `Copyable`, `ImplicitlyCopyable`, `DevicePassable`)."""
+    """Compute wrapper marker traits (`RP`, `TrivialRP`, `Copyable`, `ImplicitlyCopyable`, `DevicePassable`).
+    """
     var props = ClosureProps()
     for i in range(len(captured_names)):
         var nm = captured_names[i]
@@ -1966,7 +2237,9 @@ def compute_closure_props(
         if conv == CAP_CONV_NONE:
             conv = CAP_CONV_IMM
         props.has_any_runtime_capture = True
-        var is_by_ref = conv == CAP_CONV_IMM or conv == CAP_CONV_MUT or conv == CAP_CONV_REF
+        var is_by_ref = (
+            conv == CAP_CONV_IMM or conv == CAP_CONV_MUT or conv == CAP_CONV_REF
+        )
         if is_by_ref:
             props.has_by_ref_capture = True
             props.is_device_passable = False
@@ -2000,7 +2273,8 @@ def compute_closure_props(
 
 # upstream: Mojo/lib/MojoParser/ExprConversions.cpp:1908-1915
 def can_rebind_closure_convention(src_conv: UInt8, tgt_conv: UInt8) -> Bool:
-    """Strict closure `self` convention equality (`def() -> Int` != `def() imm -> Int`)."""
+    """Strict closure `self` convention equality (`def() -> Int` != `def() imm -> Int`).
+    """
     var s = CLOSURE_CONV_MUT if src_conv == CLOSURE_CONV_NONE else src_conv
     var t = CLOSURE_CONV_MUT if tgt_conv == CLOSURE_CONV_NONE else tgt_conv
     return s == t
@@ -2009,7 +2283,8 @@ def can_rebind_closure_convention(src_conv: UInt8, tgt_conv: UInt8) -> Bool:
 def _effective_arg_access_entries(
     sig: FnTypeSig, arg_idx: Int
 ) -> List[Tuple[UInt8, String]]:
-    """Return `(access_kind, field_suffix)` entries governing `sig.args[arg_idx]`."""
+    """Return `(access_kind, field_suffix)` entries governing `sig.args[arg_idx]`.
+    """
     var out = List[Tuple[UInt8, String]]()
     if arg_idx < 0 or arg_idx >= len(sig.args):
         return out^
@@ -2026,7 +2301,9 @@ def _effective_arg_access_entries(
                 if ac.origin_name.byte_length() > aname.byte_length():
                     suffix = String(
                         StringSpan(
-                            unsafe_from_utf8=ac.origin_name.as_bytes()[aname.byte_length() :]
+                            unsafe_from_utf8=ac.origin_name.as_bytes()[
+                                aname.byte_length() :
+                            ]
                         )
                     )
                 out.append((ac.kind, suffix))
@@ -2039,7 +2316,9 @@ def _access_kind_allows(actual_kind: UInt8, expected_kind: UInt8) -> Bool:
     if expected_kind == ACCESS_MUTABLE:
         return True
     if expected_kind == ACCESS_IMMUTABLE:
-        return actual_kind == ACCESS_IMMUTABLE or actual_kind == ACCESS_NONE_SPEC
+        return (
+            actual_kind == ACCESS_IMMUTABLE or actual_kind == ACCESS_NONE_SPEC
+        )
     if expected_kind == ACCESS_NONE_SPEC:
         return actual_kind == ACCESS_NONE_SPEC
     return True
@@ -2067,7 +2346,8 @@ def are_argument_accesses_subtype(
     expected_sig: FnTypeSig,
     expected_idx: Int,
 ) -> Bool:
-    """Return True if actual arg's `__accesses` are permitted by expected arg's `__accesses`."""
+    """Return True if actual arg's `__accesses` are permitted by expected arg's `__accesses`.
+    """
     var act_entries = _effective_arg_access_entries(actual_sig, actual_idx)
     var exp_entries = _effective_arg_access_entries(expected_sig, expected_idx)
     # Every actual access `(ak, asuf)` must be covered by some expected entry
@@ -2128,11 +2408,17 @@ def _types_match_with_alpha(
     act_map: Dict[String, String],
     exp_map: Dict[String, String],
 ) -> Bool:
-    var ca = _canonicalize_dtype_shorthand(_canonicalize_type_with_param_map(act_t, act_map))
-    var ce = _canonicalize_dtype_shorthand(_canonicalize_type_with_param_map(exp_t, exp_map))
+    var ca = _canonicalize_dtype_shorthand(
+        _canonicalize_type_with_param_map(act_t, act_map)
+    )
+    var ce = _canonicalize_dtype_shorthand(
+        _canonicalize_type_with_param_map(exp_t, exp_map)
+    )
     if ca == ce:
         return True
-    if (ca == "None" and ce == "NoneType") or (ca == "NoneType" and ce == "None"):
+    if (ca == "None" and ce == "NoneType") or (
+        ca == "NoneType" and ce == "None"
+    ):
         return True
     if "[" in ca and "[" in ce:
         var pa = _split_head_and_bracket_args(ca)
@@ -2141,7 +2427,10 @@ def _types_match_with_alpha(
             var all_ok = True
             for i in range(len(pa[1])):
                 if not _types_match_with_alpha(
-                    pa[1][i], pe[1][i], Dict[String, String](), Dict[String, String]()
+                    pa[1][i],
+                    pe[1][i],
+                    Dict[String, String](),
+                    Dict[String, String](),
                 ):
                     all_ok = False
                     break
@@ -2168,7 +2457,9 @@ def _extract_typelist_elem_trait(param_type: String) -> Tuple[Bool, String]:
     """Extract `T` from `TypeList[Trait=T, ...]` or `*T`."""
     var pt = _trim_s(param_type)
     if _starts_with(pt, "TypeList[") and _ends_with(pt, "]"):
-        var inner = String(StringSpan(unsafe_from_utf8=pt.as_bytes()[9 : pt.byte_length() - 1]))
+        var inner = String(
+            StringSpan(unsafe_from_utf8=pt.as_bytes()[9 : pt.byte_length() - 1])
+        )
         var parts = _split_top_level_comma(inner)
         for i in range(len(parts)):
             var p = _trim_s(parts[i][0])
@@ -2221,7 +2512,8 @@ def match_fn_type_sigs(
     wildcard_params: Optional[Set[String]] = None,
     exp_convs_unknown: Bool = False,
 ) -> FnMatchResult:
-    """Compare `actual` against `expected` matching upstream `ParamMatcher::matchFunctionTypes`."""
+    """Compare `actual` against `expected` matching upstream `ParamMatcher::matchFunctionTypes`.
+    """
     # Build positional alpha-renaming maps for generic params (`w` vs `n`).
     var act_map = Dict[String, String]()
     var exp_map = Dict[String, String]()
@@ -2238,12 +2530,15 @@ def match_fn_type_sigs(
             exp_pack_trait = tl[1]
 
     # Check variadic pack parameter mismatches for partially typed lambdas (`lambda [T](*x)`).
-    if is_partially_typed and len(actual.params) > 0 and len(expected.params) > 0:
+    if (
+        is_partially_typed
+        and len(actual.params) > 0
+        and len(expected.params) > 0
+    ):
         if len(actual.params) == len(expected.params):
             for pi in range(len(expected.params)):
-                var e_is_pack = (
-                    expected.params[pi].is_variadic
-                    or _starts_with(_trim_s(expected.params[pi].type_name), "TypeList[")
+                var e_is_pack = expected.params[pi].is_variadic or _starts_with(
+                    _trim_s(expected.params[pi].type_name), "TypeList["
                 )
                 var a_is_pack = actual.params[pi].is_variadic
                 if e_is_pack and not a_is_pack:
@@ -2266,7 +2561,11 @@ def match_fn_type_sigs(
                 "' has no match in the expected type",
             ),
         )
-    elif len(actual.params) > 0 and exp_has_pack_param and len(expected.params) == 1:
+    elif (
+        len(actual.params) > 0
+        and exp_has_pack_param
+        and len(expected.params) == 1
+    ):
         # `issue3_compile[issue3_device_func_unusedT]` — concrete pack cannot absorb `[T: AnyType]`.
         var a_has_matching_pack = (
             len(actual.params) == 1 and actual.params[0].is_variadic
@@ -2294,15 +2593,17 @@ def match_fn_type_sigs(
     # `raises` compatibility (cannot pass raising fn to non-raising expected fn).
     if not is_partially_typed:
         if actual.raises and not expected.raises:
-            return FnMatchResult(False, False, String("function must not be 'raises'"))
+            return FnMatchResult(
+                False, False, String("function must not be 'raises'")
+            )
         # ABI compatibility.
         if expected.abi_kind == ABI_C and actual.abi_kind != ABI_C:
             return FnMatchResult(
-                False, False, String('function must be \'abi("C")\'')
+                False, False, String("function must be 'abi(\"C\")'")
             )
         if expected.abi_kind != ABI_C and actual.abi_kind == ABI_C:
             return FnMatchResult(
-                False, False, String('function must not be \'abi("C")\'')
+                False, False, String("function must not be 'abi(\"C\")'")
             )
         # Nested-origins compatibility (D3-F direct errors).
         if (
@@ -2322,10 +2623,12 @@ def match_fn_type_sigs(
 
     # `**kwargs` presence check.
     var exp_has_kw = len(expected.args) > 0 and (
-        expected.args[len(expected.args) - 1].variadic_kind == VariadicKind.KW_VARARG
+        expected.args[len(expected.args) - 1].variadic_kind
+        == VariadicKind.KW_VARARG
     )
     var act_has_kw = len(actual.args) > 0 and (
-        actual.args[len(actual.args) - 1].variadic_kind == VariadicKind.KW_VARARG
+        actual.args[len(actual.args) - 1].variadic_kind
+        == VariadicKind.KW_VARARG
     )
     if exp_has_kw and not act_has_kw:
         return FnMatchResult(
@@ -2352,19 +2655,28 @@ def match_fn_type_sigs(
         for i in range(exp_n):
             ref ea = expected.args[i]
             ref aa = actual.args[i]
-            if ea.variadic_kind == VariadicKind.POS_VARARG and aa.variadic_kind == VariadicKind.NONE:
+            if (
+                ea.variadic_kind == VariadicKind.POS_VARARG
+                and aa.variadic_kind == VariadicKind.NONE
+            ):
                 return FnMatchResult(
                     False,
                     False,
                     String("argument '", aa.name, "' must be variadic"),
                 )
-            if ea.variadic_kind == VariadicKind.PACK_VARARG and aa.variadic_kind == VariadicKind.NONE:
+            if (
+                ea.variadic_kind == VariadicKind.PACK_VARARG
+                and aa.variadic_kind == VariadicKind.NONE
+            ):
                 return FnMatchResult(
                     False,
                     False,
                     String("argument '", aa.name, "' must be a variadic pack"),
                 )
-            if ea.variadic_kind == VariadicKind.NONE and aa.variadic_kind != VariadicKind.NONE:
+            if (
+                ea.variadic_kind == VariadicKind.NONE
+                and aa.variadic_kind != VariadicKind.NONE
+            ):
                 return FnMatchResult(
                     False,
                     False,
@@ -2410,7 +2722,9 @@ def match_fn_type_sigs(
             )
 
     # Compare fixed arguments.
-    var fixed_check = min(act_n, exp_fixed if (exp_has_pack_arg or exp_has_pos_va) else exp_n)
+    var fixed_check = min(
+        act_n, exp_fixed if (exp_has_pack_arg or exp_has_pos_va) else exp_n
+    )
     for i in range(fixed_check):
         ref aa = actual.args[i]
         ref ea = expected.args[i]
@@ -2441,7 +2755,11 @@ def match_fn_type_sigs(
                 ),
             )
         if ea.passing_kind == PassingKind.KW_ONLY:
-            if _arg_has_explicit_name(ea) and _arg_has_explicit_name(aa) and aa.name != ea.name:
+            if (
+                _arg_has_explicit_name(ea)
+                and _arg_has_explicit_name(aa)
+                and aa.name != ea.name
+            ):
                 return FnMatchResult(
                     False,
                     False,
@@ -2460,8 +2778,10 @@ def match_fn_type_sigs(
                     False,
                     False,
                     String(
-                        "function may exceed the permitted accesses for"
-                        " argument '",
+                        (
+                            "function may exceed the permitted accesses for"
+                            " argument '"
+                        ),
                         aname,
                         "'",
                     ),
@@ -2474,7 +2794,9 @@ def match_fn_type_sigs(
                 is_wild = True
             if not is_wild and exp_convs_unknown:
                 for pi_s in range(len(expected.params)):
-                    if _strip_single_digit_suffix_match(e_ty, expected.params[pi_s].name):
+                    if _strip_single_digit_suffix_match(
+                        e_ty, expected.params[pi_s].name
+                    ):
                         is_wild = True
                         break
             if not is_wild and wildcard_params:
@@ -2487,7 +2809,9 @@ def match_fn_type_sigs(
                         if _contains_ident_token(e_ty, wk):
                             is_wild = True
                             break
-            if not is_wild and not _types_match_with_alpha(a_ty, e_ty, act_map, exp_map):
+            if not is_wild and not _types_match_with_alpha(
+                a_ty, e_ty, act_map, exp_map
+            ):
                 return FnMatchResult(False, False, String("type mismatch"))
             if not param_subtrait_ok:
                 return FnMatchResult(False, False, String("trait mismatch"))
@@ -2522,7 +2846,9 @@ def match_fn_type_sigs(
                 aa.variadic_kind == VariadicKind.PACK_VARARG
                 or aa.variadic_kind == VariadicKind.POS_VARARG
             ) and is_partially_typed:
-                if _norm_conv(aa.convention) != _norm_conv(expected.args[exp_n - 1].convention):
+                if _norm_conv(aa.convention) != _norm_conv(
+                    expected.args[exp_n - 1].convention
+                ):
                     return FnMatchResult(
                         False,
                         False,
@@ -2530,7 +2856,9 @@ def match_fn_type_sigs(
                             "argument '",
                             aa.name,
                             "': expected '",
-                            _conv_label(_norm_conv(expected.args[exp_n - 1].convention)),
+                            _conv_label(
+                                _norm_conv(expected.args[exp_n - 1].convention)
+                            ),
                             "' convention, found '",
                             _conv_label(_norm_conv(aa.convention)),
                             "'",
@@ -2570,33 +2898,53 @@ def match_fn_type_sigs(
                     if _contains_ident_token(er, wk):
                         ret_wild = True
                         break
-        if not ret_wild and not _types_match_with_alpha(ar, er, act_map, exp_map):
+        if not ret_wild and not _types_match_with_alpha(
+            ar, er, act_map, exp_map
+        ):
             if allow_return_convert:
                 var ar_clean = ar
                 if _starts_with(ar_clean, "ref["):
-                    var rc = _find_matching(ar_clean.as_bytes(), 3, UInt8(ord("[")), UInt8(ord("]")))
+                    var rc = _find_matching(
+                        ar_clean.as_bytes(), 3, UInt8(ord("[")), UInt8(ord("]"))
+                    )
                     if rc >= 0:
-                        var tmp_ac = _trim(StringSpan(unsafe_from_utf8=ar_clean.as_bytes()[rc + 1 :]))
+                        var tmp_ac = _trim(
+                            StringSpan(
+                                unsafe_from_utf8=ar_clean.as_bytes()[rc + 1 :]
+                            )
+                        )
                         ar_clean = tmp_ac^
                 elif _starts_with(ar_clean, "ref "):
-                    var tmp_ac2 = _trim(StringSpan(unsafe_from_utf8=ar_clean.as_bytes()[4:]))
+                    var tmp_ac2 = _trim(
+                        StringSpan(unsafe_from_utf8=ar_clean.as_bytes()[4:])
+                    )
                     ar_clean = tmp_ac2^
-                var ok_ret = _types_match_with_alpha(ar_clean, er, act_map, exp_map)
-                if not ok_ret and (ar_clean == "Int" or ar_clean == "IntLiteral") and (
-                    er == "Float32" or er == "Float64" or er == "Float16"
+                var ok_ret = _types_match_with_alpha(
+                    ar_clean, er, act_map, exp_map
+                )
+                if (
+                    not ok_ret
+                    and (ar_clean == "Int" or ar_clean == "IntLiteral")
+                    and (er == "Float32" or er == "Float64" or er == "Float16")
                 ):
                     ok_ret = True
                 if not ok_ret:
-                    return FnMatchResult(False, False, String("return type mismatch"))
+                    return FnMatchResult(
+                        False, False, String("return type mismatch")
+                    )
             else:
-                return FnMatchResult(False, False, String("return type mismatch"))
+                return FnMatchResult(
+                    False, False, String("return type mismatch")
+                )
 
     # Closure `self` convention rebind check.
     if check_closure_conv and not expected.is_thin:
         if not can_rebind_closure_convention(
             actual.closure_convention, expected.closure_convention
         ):
-            return FnMatchResult(False, False, String("closure convention mismatch"))
+            return FnMatchResult(
+                False, False, String("closure convention mismatch")
+            )
 
     _ = trait_checker_known
     _ = exp_pack_param_name
@@ -2628,7 +2976,8 @@ def is_explicit_fn_trait_str(raw_trait: String) -> Bool:
 
 
 def format_fn_trait_with_extras(sig: FnTypeSig) -> String:
-    """Print `def(...) -> R` followed by ` & ExtraTrait` (matching `unified_closures_diags.mojo:360`)."""
+    """Print `def(...) -> R` followed by ` & ExtraTrait` (matching `unified_closures_diags.mojo:360`).
+    """
     var out = print_fn_type_sig(sig, include_name=False)
     for i in range(len(sig.extra_intersection_traits)):
         out.write(" & ", sig.extra_intersection_traits[i])
@@ -2715,11 +3064,14 @@ def format_fn_does_not_conform(
 def parse_conforms_to_marker_where(
     where_text: String,
 ) -> Tuple[Bool, String, String]:
-    """Parse `conforms_to(Param, MarkerTrait)` for D3 Test 2 (`closure_marker_conformance_refinement_diags`)."""
+    """Parse `conforms_to(Param, MarkerTrait)` for D3 Test 2 (`closure_marker_conformance_refinement_diags`).
+    """
     var t = _trim_s(where_text)
     if not _starts_with(t, "conforms_to(") or not _ends_with(t, ")"):
         return (False, String(""), String(""))
-    var inner = String(StringSpan(unsafe_from_utf8=t.as_bytes()[12 : t.byte_length() - 1]))
+    var inner = String(
+        StringSpan(unsafe_from_utf8=t.as_bytes()[12 : t.byte_length() - 1])
+    )
     var parts = _split_top_level_comma(inner)
     if len(parts) != 2:
         return (False, String(""), String(""))
@@ -2735,8 +3087,11 @@ def fn_method_sig_for_diag(
     struct_display_name: String,
     include_arg_names: Bool = True,
 ) -> FnTypeSig:
-    """Convert a struct method `DeclSignature` to a printable `FnTypeSig` substituting `Self`."""
-    var fs = FnTypeSig.from_decl_signature(sig, is_thin=True, include_name=False)
+    """Convert a struct method `DeclSignature` to a printable `FnTypeSig` substituting `Self`.
+    """
+    var fs = FnTypeSig.from_decl_signature(
+        sig, is_thin=True, include_name=False
+    )
     for i in range(len(fs.args)):
         var t = _trim_s(fs.args[i].type_name)
         if fs.args[i].name == "self" and (t.byte_length() == 0 or t == "Self"):
@@ -2757,7 +3112,8 @@ def expected_call_sig_from_fn_trait(
     trait_sig: FnTypeSig,
     struct_display_name: String,
 ) -> FnTypeSig:
-    """Prepend unnamed `struct_display_name` as `self` arg for `__call__` diagnostics."""
+    """Prepend unnamed `struct_display_name` as `self` arg for `__call__` diagnostics.
+    """
     var out = FnTypeSig()
     out.is_thin = True
     out.raises = trait_sig.raises
@@ -2828,15 +3184,23 @@ def check_explicit_fn_trait_conformance(
         var spn = _trim_s(disp_parts[1][spi])
         if _is_plain_ident(spn):
             struct_param_names.add(spn)
-    var exp_call = expected_call_sig_from_fn_trait(trait_sig, struct_display_name)
+    var exp_call = expected_call_sig_from_fn_trait(
+        trait_sig, struct_display_name
+    )
     for mi in range(len(call_methods)):
-        var act_call = fn_method_sig_for_diag(call_methods[mi], struct_display_name, True)
+        var act_call = fn_method_sig_for_diag(
+            call_methods[mi], struct_display_name, True
+        )
         # Match ignoring `self` at index 0.
         var act_no_self = FnTypeSig()
         act_no_self.params = act_call.params.copy()
         act_no_self.return_type = act_call.return_type
         if _starts_with(act_no_self.return_type, "Self."):
-            var r_sub = String(StringSpan(unsafe_from_utf8=act_no_self.return_type.as_bytes()[5:]))
+            var r_sub = String(
+                StringSpan(
+                    unsafe_from_utf8=act_no_self.return_type.as_bytes()[5:]
+                )
+            )
             if r_sub in struct_param_names:
                 act_no_self.return_type = r_sub
         act_no_self.has_explicit_return = act_call.has_explicit_return
@@ -2848,7 +3212,9 @@ def check_explicit_fn_trait_conformance(
         for ai in range(1, len(act_call.args)):
             var aa = act_call.args[ai].copy()
             if _starts_with(aa.type_name, "Self."):
-                var a_sub = String(StringSpan(unsafe_from_utf8=aa.type_name.as_bytes()[5:]))
+                var a_sub = String(
+                    StringSpan(unsafe_from_utf8=aa.type_name.as_bytes()[5:])
+                )
                 if a_sub in struct_param_names:
                     aa.type_name = a_sub
             act_no_self.args.append(aa^)
@@ -2856,7 +3222,9 @@ def check_explicit_fn_trait_conformance(
         if mr.matched:
             return True
 
-    var exp_str = print_fn_type_sig(exp_call, include_name=False, include_arg_names=False)
+    var exp_str = print_fn_type_sig(
+        exp_call, include_name=False, include_arg_names=False
+    )
     var notes = List[DiagNote]()
     notes.append(
         DiagNote(
@@ -2865,8 +3233,12 @@ def check_explicit_fn_trait_conformance(
         )
     )
     for mi in range(len(call_methods)):
-        var cand_sig = fn_method_sig_for_diag(call_methods[mi], struct_display_name, True)
-        var cand_str = print_fn_type_sig(cand_sig, include_name=False, include_arg_names=True)
+        var cand_sig = fn_method_sig_for_diag(
+            call_methods[mi], struct_display_name, True
+        )
+        var cand_str = print_fn_type_sig(
+            cand_sig, include_name=False, include_arg_names=True
+        )
         var ms = method_spans[mi][0] if mi < len(method_spans) else decl_start
         var me = method_spans[mi][1] if mi < len(method_spans) else decl_end
         notes.append(
@@ -2896,7 +3268,8 @@ def check_explicit_fn_trait_conformance(
 # upstream: Mojo/lib/MojoParser/ParserExprs.cpp:1507-1556
 # upstream: Mojo/lib/MojoParser/ParamInf.cpp:251-310
 def parse_partial_lambda_sig(raw_hdr_text: String) -> Optional[FnTypeSig]:
-    """Parse a partially typed `lambda [params](args) {caps} [-> Ret]` header via `parse_fn_type_sig`."""
+    """Parse a partially typed `lambda [params](args) {caps} [-> Ret]` header via `parse_fn_type_sig`.
+    """
     var s = _trim_s(raw_hdr_text)
     if not _starts_with(s, "lambda"):
         return None
@@ -2934,7 +3307,11 @@ def parse_partial_lambda_sig(raw_hdr_text: String) -> Optional[FnTypeSig]:
                 if c == UInt8(ord("{")):
                     arg_end = j
                     break
-                if c == UInt8(ord("-")) and j + 1 < rn and rb[j + 1] == UInt8(ord(">")):
+                if (
+                    c == UInt8(ord("-"))
+                    and j + 1 < rn
+                    and rb[j + 1] == UInt8(ord(">"))
+                ):
                     arg_end = j
                     break
             j += 1
@@ -2956,7 +3333,9 @@ def parse_partial_lambda_sig(raw_hdr_text: String) -> Optional[FnTypeSig]:
         if lp >= 0:
             var rp = _find_matching(db, lp, UInt8(ord("(")), UInt8(ord(")")))
             if rp > lp:
-                var inner_a = String(StringSpan(unsafe_from_utf8=db[lp + 1 : rp]))
+                var inner_a = String(
+                    StringSpan(unsafe_from_utf8=db[lp + 1 : rp])
+                )
                 var asegs = _split_top_level_comma(inner_a)
                 for ai in range(min(len(out.args), len(asegs))):
                     var seg_t = _trim_s(asegs[ai][0])
@@ -2973,4 +3352,3 @@ def parse_partial_lambda_sig(raw_hdr_text: String) -> Optional[FnTypeSig]:
                     out.args[ai].has_explicit_conv = has_kw
         return out^
     return None
-

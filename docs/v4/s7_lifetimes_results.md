@@ -1,6 +1,6 @@
 # `mo-lsp` v4: S7 Lifetimes, Origins, Match Space & Upstream LSP Parity
 
-> **Historical Milestone Snapshot (S7, 2026-12-23):** Point-in-time S7 snapshot. `bin/mo-check-v4` has since been promoted to `bin/mo-check`, legacy `src/mo_check/` has been deleted, and schema salt `mov4-base-v2` below has evolved to `mov4-base-v8` (`SEC_DECL_META = 31`). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
+> **Historical Milestone Snapshot (S7, 2026-12-23):** Point-in-time S7 snapshot. `bin/mo-check-v4` has since been promoted to `bin/mo-check`, legacy `src/mo_check/` has been deleted, and schema salt `mov4-base-v2` below has evolved to `mov4-base-v9` (`SEC_DECL_META = 31`). See [`correctness_delivery.md`](correctness_delivery.md), [`benchmarks.md`](benchmarks.md), and [`README.md`](../../README.md) for current metrics.
 
 - **Date**: 2026-12-23
 - **Branch**: `v4` (`Mojo 1.3.0 (421b1046)`)
