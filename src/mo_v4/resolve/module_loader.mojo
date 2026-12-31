@@ -674,6 +674,46 @@ def _has_excluded_path_segment(
     return False
 
 
+def _is_priority_source_dir(name: String) -> Bool:
+    """Return True for primary project source directories visited first."""
+    return (
+        name == "src"
+        or name == "packages"
+        or name == "pkg"
+        or name == "lib"
+        or name == "app"
+        or name == "cmd"
+        or name == "tests"
+    )
+
+
+def _is_deferred_workspace_dir(name: String) -> Bool:
+    """Return True for vendored directories deferred behind project sources."""
+    return name == "third_party" or name == "vendor"
+
+
+def _has_deferred_path_segment(norm_path: String, root_norm: String) -> Bool:
+    """Return True if any segment of `norm_path` below its common prefix with `root_norm` is deferred.
+    """
+    var p_segs = _split_path_segments(norm_path)
+    if len(p_segs) == 0:
+        return False
+    var r_segs = _split_path_segments(root_norm)
+    var common = 0
+    var min_len = len(p_segs) if len(p_segs) < len(r_segs) else len(r_segs)
+    while common < min_len and p_segs[common] == r_segs[common]:
+        common += 1
+    for i in range(common, len(p_segs)):
+        if _is_deferred_workspace_dir(p_segs[i]):
+            return True
+    return False
+
+
+# upstream: Mojo/lib/MojoParser/ModuleLoader.cpp:341 (traverseImportDirectories)
+# mo-lsp diverges by using 3-tier iterative stacks (priority source dirs ->
+# normal project dirs -> deferred `third_party`/`vendor`) so `max_files`
+# truncation favors first-party code while `list_module_files_impl` still
+# sorts the returned list deterministically.
 def _walk_mojo_files(
     vfs: VfsStore,
     root_dir: String,
@@ -684,26 +724,51 @@ def _walk_mojo_files(
 ):
     """Iteratively discover Mojo source files with symlink-cycle and exclusion guards.
     """
-    var worklist = List[String]()
+    var priority_stack = List[String]()
+    var normal_stack = List[String]()
+    var deferred_stack = List[String]()
+    var deferred_files = List[String]()
     var visited_dirs = Set[String]()
     var visited_files = Set[String]()
     var root_norm = vfs.normalize_path(root_dir)
     visited_dirs.add(root_norm)
-    worklist.append(root_norm)
+    normal_stack.append(root_norm)
 
-    while len(worklist) > 0:
+    while (
+        len(priority_stack) > 0
+        or len(normal_stack) > 0
+        or len(deferred_stack) > 0
+    ):
         if cancel.is_cancelled():
             return
         if max_files > 0 and len(out) >= max_files:
             return
-        var dir_path = worklist.pop()
+        var dir_path: String
+        var in_deferred = False
+        if len(priority_stack) > 0:
+            dir_path = priority_stack.pop()
+        elif len(normal_stack) > 0:
+            dir_path = normal_stack.pop()
+        else:
+            if len(deferred_files) > 0:
+                for df_i in range(len(deferred_files)):
+                    if cancel.is_cancelled():
+                        return
+                    if max_files > 0 and len(out) >= max_files:
+                        return
+                    out.append(deferred_files[df_i].copy())
+                deferred_files.clear()
+            dir_path = deferred_stack.pop()
+            in_deferred = True
         var entries: List[String]
         try:
             entries = vfs.list_dir(dir_path)
         except:
             continue
         sort(entries)
-        var subdirs = List[String]()
+        var priority_subdirs = List[String]()
+        var normal_subdirs = List[String]()
+        var deferred_subdirs = List[String]()
         for i in range(len(entries)):
             if cancel.is_cancelled():
                 return
@@ -730,7 +795,16 @@ def _walk_mojo_files(
                 if norm_dir in visited_dirs:
                     continue
                 visited_dirs.add(norm_dir)
-                subdirs.append(norm_dir^)
+                if (
+                    in_deferred
+                    or _is_deferred_workspace_dir(name)
+                    or _has_deferred_path_segment(norm_dir, root_norm)
+                ):
+                    deferred_subdirs.append(norm_dir^)
+                elif _is_priority_source_dir(name):
+                    priority_subdirs.append(norm_dir^)
+                else:
+                    normal_subdirs.append(norm_dir^)
             elif _is_mojo_source_ext(name):
                 if not vfs.exists(full):
                     continue
@@ -742,11 +816,33 @@ def _walk_mojo_files(
                 if norm_file in visited_files:
                     continue
                 visited_files.add(norm_file)
-                out.append(norm_file^)
-        var j = len(subdirs)
+                if (
+                    not skip_third_party
+                    and not in_deferred
+                    and _has_deferred_path_segment(norm_file, root_norm)
+                ):
+                    deferred_files.append(norm_file^)
+                else:
+                    out.append(norm_file^)
+        var j = len(priority_subdirs)
         while j > 0:
             j -= 1
-            worklist.append(subdirs[j].copy())
+            priority_stack.append(priority_subdirs[j].copy())
+        j = len(normal_subdirs)
+        while j > 0:
+            j -= 1
+            normal_stack.append(normal_subdirs[j].copy())
+        j = len(deferred_subdirs)
+        while j > 0:
+            j -= 1
+            deferred_stack.append(deferred_subdirs[j].copy())
+
+    for df_i in range(len(deferred_files)):
+        if cancel.is_cancelled():
+            return
+        if max_files > 0 and len(out) >= max_files:
+            return
+        out.append(deferred_files[df_i].copy())
 
 
 def list_module_files_impl(

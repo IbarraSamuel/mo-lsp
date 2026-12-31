@@ -32,7 +32,7 @@ Optional hook structs (`SemanticTypeHint`, `MentionIndexSnapshot`) allow
 
 from std.collections import Dict, List, Optional, Set
 from std.memory import MutPointer, Pointer
-from std.os.path import basename, dirname, normpath
+from std.os.path import basename, dirname
 
 from mo_v4.base import (
     CancelToken,
@@ -51,6 +51,7 @@ from mo_v4.base import (
 from mo_v4.core_ir import (
     ARG_SPEC_IMPLICIT,
     ARG_SPEC_SELF,
+    ArgConvention,
     CoreDeclKind,
     CoreTypeStore,
     ParamExprStore,
@@ -64,6 +65,7 @@ from mo_v4.lifetimes import (
     check_match_exhaustiveness,
 )
 from mo_v4.lsp.completion import (
+    AutoImportCandidate,
     CompletionLocalBinding,
     _classify_header_line,
     _find_enclosing_call_context,
@@ -79,12 +81,20 @@ from mo_v4.lsp.completion import (
     _parse_type_expr_from_annotation,
     _strip_generic_args,
     _trim_ws,
+    build_auto_import_edit,
     extract_enclosing_block_slice,
     scan_block_locals,
 )
+from mo_v4.lsp.json import JsonDoc, JsonWriter
 from mo_v4.lsp.protocol import (
+    CODE_ACTION_FIX_ALL,
+    CODE_ACTION_ORGANIZE_IMPORTS,
     CODE_ACTION_QUICKFIX,
     CODE_ACTION_REFACTOR,
+    CODE_ACTION_REFACTOR_EXTRACT,
+    CODE_ACTION_REFACTOR_REWRITE,
+    LSP_DIAG_TAG_DEPRECATED,
+    LSP_DIAG_TAG_UNNECESSARY,
     LSP_HIGHLIGHT_READ,
     LSP_HIGHLIGHT_WRITE,
     LSP_INLAY_PARAMETER,
@@ -95,6 +105,7 @@ from mo_v4.lsp.protocol import (
     LspDocumentHighlight,
     LspFnSigSummary,
     LspInlayHint,
+    LspInlayHintLabelPart,
     LspLocation,
     LspParamInfo,
     LspPrepareRenameResult,
@@ -110,10 +121,13 @@ from mo_v4.lsp.syntax_features import (
     _is_byte_in_string_or_comment,
     build_ml_spans_index,
     compute_item_byte_offsets,
+    extract_declared_traits_from_cst_header,
     find_item_byte_offset,
     make_mojoc_virtual_uri,
 )
 from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.mojoc_base.mpkg import safe_normpath
+from mo_v4.vfs import OsFileSystem
 from mo_v4.resolve import (
     PRELUDE_MODULE_NAME,
     ResolverContext,
@@ -712,25 +726,203 @@ def _extract_declared_traits_list(
 # ---------------------------------------------------------------------------
 
 
+def _extract_sig_param_slot_labels(label: String) -> List[String]:
+    """Split the outer `(...)` parameter list of a printed signature into trimmed slot strings.
+    """
+    var slots = List[String]()
+    var bs = label.as_bytes()
+    var n = len(bs)
+    var open_p = -1
+    var close_p = -1
+    var bd = 0
+    var q: UInt8 = 0
+    var i = 0
+    while i < n:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            i += 1
+            continue
+        if b == UInt8(ord("[")):
+            bd += 1
+        elif b == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif bd == 0 and b == UInt8(ord("(")):
+            open_p = i
+            break
+        i += 1
+    if open_p < 0:
+        return slots^
+    var pd = 1
+    q = 0
+    i = open_p + 1
+    while i < n and pd > 0:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            i += 1
+            continue
+        if b == UInt8(ord("(")):
+            pd += 1
+        elif b == UInt8(ord(")")):
+            pd -= 1
+            if pd == 0:
+                close_p = i
+                break
+        i += 1
+    if close_p <= open_p + 1:
+        return slots^
+    var seg_s = open_p + 1
+    pd = 0
+    bd = 0
+    var cd = 0
+    q = 0
+    i = open_p + 1
+    while i <= close_p:
+        var at_end = i == close_p
+        var b: UInt8 = UInt8(ord(",")) if at_end else bs[i]
+        if not at_end:
+            if q != 0:
+                if b == UInt8(ord("\\")) and i + 1 < close_p:
+                    i += 2
+                    continue
+                if b == q:
+                    q = 0
+                i += 1
+                continue
+            if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+                q = b
+                i += 1
+                continue
+            if b == UInt8(ord("(")):
+                pd += 1
+            elif b == UInt8(ord(")")) and pd > 0:
+                pd -= 1
+            elif b == UInt8(ord("[")):
+                bd += 1
+            elif b == UInt8(ord("]")) and bd > 0:
+                bd -= 1
+            elif b == UInt8(ord("{")):
+                cd += 1
+            elif b == UInt8(ord("}")) and cd > 0:
+                cd -= 1
+        if pd == 0 and bd == 0 and cd == 0 and b == UInt8(ord(",")):
+            var seg = _trim_ws(String(label[byte=seg_s:i]))
+            if seg.byte_length() > 0:
+                slots.append(seg^)
+            seg_s = i + 1
+        i += 1
+    return slots^
+
+
+def _slot_matches_param_name(slot: String, name: String) -> Bool:
+    if name.byte_length() == 0:
+        return False
+    var s = _trim_ws(slot)
+    if s == "/" or s == "*":
+        return False
+    while s.startswith("*"):
+        var tail_s = String(s[byte=1:])
+        s = tail_s^
+    # Skip leading Mojo ownership keywords (`read `, `mut `, `var `, `out `, `owned `, `deinit `, `borrowed `, `inout `, `ref[...] `).
+    var skipped = True
+    while skipped:
+        skipped = False
+        var kws: List[StaticString] = [
+            "read ",
+            "mut ",
+            "var ",
+            "out ",
+            "owned ",
+            "deinit ",
+            "borrowed ",
+            "inout ",
+        ]
+        for ki in range(len(kws)):
+            var kw = String(kws[ki])
+            if s.startswith(kw):
+                s = _trim_ws(String(s[byte = kw.byte_length() :]))
+                skipped = True
+                break
+        if not skipped and s.startswith("ref"):
+            var rlen = s.byte_length()
+            if rlen > 3 and s.as_bytes()[3] == UInt8(ord("[")):
+                var bd = 1
+                var p = 4
+                while p < rlen and bd > 0:
+                    if s.as_bytes()[p] == UInt8(ord("[")):
+                        bd += 1
+                    elif s.as_bytes()[p] == UInt8(ord("]")):
+                        bd -= 1
+                    p += 1
+                if bd == 0:
+                    s = _trim_ws(String(s[byte=p:]))
+                    skipped = True
+            elif rlen > 3 and s.as_bytes()[3] == UInt8(ord(" ")):
+                s = _trim_ws(String(s[byte=4:]))
+                skipped = True
+    if not s.startswith(name):
+        return False
+    if s.byte_length() == name.byte_length():
+        return True
+    var after = s.as_bytes()[name.byte_length()]
+    return not _is_ident_char(after)
+
+
+def _match_slot_label_for_param(
+    slots: List[String], mut slot_cursor: Int, param_name: String
+) -> Optional[String]:
+    for si in range(slot_cursor, len(slots)):
+        if _slot_matches_param_name(slots[si], param_name):
+            slot_cursor = si + 1
+            return Optional(slots[si].copy())
+    return None
+
+
 def _sig_to_lsp_sig_info(
     sig: DeclSignature, strip_self: Bool
 ) -> LspSignatureInfo:
     var label = print_decl_signature(sig)
+    var slots = _extract_sig_param_slot_labels(label)
+    var slot_cursor = 0
     var params = List[LspParamInfo]()
     for i in range(len(sig.args)):
         ref a = sig.args[i]
         if a.is_synthetic or a.passing_kind == PassingKind.IMPLICIT:
             continue
         if strip_self and (a.is_self or (i == 0 and a.name == "self")):
+            _ = _match_slot_label_for_param(slots, slot_cursor, a.name)
             continue
-        var plabel = a.name.copy()
-        if a.type_name.byte_length() > 0:
-            plabel.write(": ")
-            plabel.write(a.type_name)
         var has_def = a.default_expr.byte_length() > 0
-        if has_def:
-            plabel.write(" = ")
-            plabel.write(a.default_expr)
+        var plabel: String
+        if case .some(exact_slot) = _match_slot_label_for_param(
+            slots, slot_cursor, a.name
+        ):
+            plabel = exact_slot.copy()
+        else:
+            plabel = a.name.copy()
+            if a.type_name.byte_length() > 0:
+                plabel.write(": ")
+                plabel.write(a.type_name)
+            if has_def:
+                plabel.write(" = ")
+                plabel.write(a.default_expr)
         params.append(LspParamInfo(plabel^, a.type_name.copy(), has_def))
     return LspSignatureInfo(label^, None, params^, sig.decl_id)
 
@@ -768,7 +960,7 @@ def _strip_mojo_mod_ext(rel: String) -> String:
 
 
 def _strip_trailing_slash_lsp(p: String) -> String:
-    var np = normpath(p)
+    var np = safe_normpath(p)
     var n = np.byte_length()
     if n > 1 and np.as_bytes()[n - 1] == UInt8(ord("/")):
         return String(np[byte = 0 : n - 1])
@@ -1096,26 +1288,35 @@ def _extract_call_args_before_cursor(
 def _snap_sig_to_lsp_sig_info(
     fs: LspFnSigSummary, strip_self: Bool
 ) -> LspSignatureInfo:
-    var params = List[LspParamInfo]()
-    for i in range(len(fs.arg_names)):
-        var nm = fs.arg_names[i]
-        if strip_self and i == 0 and nm == "self":
-            continue
-        var ty = fs.arg_types[i] if i < len(fs.arg_types) else String("")
-        var has_def = (
-            fs.arg_has_default[i] if i < len(fs.arg_has_default) else False
-        )
-        var pl = nm.copy()
-        if ty.byte_length() > 0:
-            pl.write(": ")
-            pl.write(ty)
-        params.append(LspParamInfo(pl^, ty^, has_def))
     var label = fs.signature_text.copy()
     if label.byte_length() == 0:
         label = String("def ", fs.name, "(...)")
         if fs.return_type.byte_length() > 0:
             label.write(" -> ")
             label.write(fs.return_type)
+    var slots = _extract_sig_param_slot_labels(label)
+    var slot_cursor = 0
+    var params = List[LspParamInfo]()
+    for i in range(len(fs.arg_names)):
+        var nm = fs.arg_names[i]
+        if strip_self and i == 0 and nm == "self":
+            _ = _match_slot_label_for_param(slots, slot_cursor, nm)
+            continue
+        var ty = fs.arg_types[i] if i < len(fs.arg_types) else String("")
+        var has_def = (
+            fs.arg_has_default[i] if i < len(fs.arg_has_default) else False
+        )
+        var pl: String
+        if case .some(exact_slot) = _match_slot_label_for_param(
+            slots, slot_cursor, nm
+        ):
+            pl = exact_slot.copy()
+        else:
+            pl = nm.copy()
+            if ty.byte_length() > 0:
+                pl.write(": ")
+                pl.write(ty)
+        params.append(LspParamInfo(pl^, ty^, has_def))
     return LspSignatureInfo(label^, None, params^, DeclId.INVALID)
 
 
@@ -1158,7 +1359,7 @@ def _compute_signature_help_impl(
         return None
 
     var binfo = extract_enclosing_block_slice(
-        src, cursor, ml_spans_opt=eff_ml_opt
+        src, cursor, ml_spans_opt=ml_spans_opt
     )
     var call_ctx = _find_enclosing_call_context(src, bs, binfo[0], cursor)
     if not call_ctx[0]:
@@ -1172,7 +1373,7 @@ def _compute_signature_help_impl(
     var cur_kw = _current_arg_kw_name(src, bs, binfo[0], cursor)
 
     var locals_list = scan_block_locals(
-        src, binfo[0], cursor, binfo[3], extra_locals
+        src, binfo[0], cursor, binfo[3], extra_locals, ml_spans_opt=eff_ml_opt
     )
     var is_method = callee_recv.byte_length() > 0
     var recv_type = String("")
@@ -1661,16 +1862,654 @@ def compute_signature_help_with_ctx_snap(
 # ---------------------------------------------------------------------------
 
 
-def _infer_rhs_type_for_hint(
-    rhs_raw: String,
-    locals_list: List[CompletionLocalBinding],
+comptime MAX_MULTILINE_CALL_SCAN_LINES: Int = 24
+
+
+def _subst_self_return_type(
+    ret_ty: String, owner_raw: String, owner_base: String
+) -> String:
+    if _trim_ws(ret_ty) == "Self":
+        if owner_raw.byte_length() > 0:
+            return owner_raw.copy()
+        return owner_base.copy()
+    return ret_ty.copy()
+
+
+def _lookup_method_return_type_on_type(
+    owner_type_raw: String,
+    method_name: String,
     tree: GreenTree,
     item_tree: ItemTree,
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
 ) -> String:
-    var rhs = _trim_ws(rhs_raw)
+    var owner = _strip_generic_args(
+        _unwrap_snap_alias_sem(owner_type_raw, sem_snapshot)
+    )
+    if owner.byte_length() == 0:
+        owner = _strip_generic_args(owner_type_raw)
+    if owner.byte_length() == 0:
+        return String("")
+
+    # 1. Local CST struct/trait/enum/union/extension.
+    for i in range(len(item_tree.items)):
+        ref it = item_tree.items[i]
+        if (
+            it.kind == ItemKind.STRUCT
+            or it.kind == ItemKind.TRAIT
+            or it.kind == ItemKind.ENUM
+            or it.kind == ItemKind.UNION
+            or it.kind == ItemKind.EXTENSION
+        ) and _strip_generic_args(interner.resolve(it.name)) == owner:
+            var kids = item_tree.children_of(i)
+            for k in range(len(kids)):
+                ref kit = item_tree.items[kids[k]]
+                if (
+                    kit.kind == ItemKind.FUNC
+                    and interner.resolve(kit.name) == method_name
+                ):
+                    var sres = build_decl_signature_from_cst(
+                        tree.arena[],
+                        kit,
+                        interner,
+                        DeclId(UInt32(kids[k])),
+                        owner,
+                        True,
+                    )
+                    if (
+                        sres.is_known()
+                        and sres.value.value().return_type.byte_length() > 0
+                    ):
+                        return _subst_self_return_type(
+                            sres.value.value().return_type,
+                            owner_type_raw,
+                            owner,
+                        )
+
+    # 2. `LspSemanticSnapshot` member / fn_sig fallback.
+    if case .some(ref snap) = sem_snapshot:
+        if snap.valid:
+            if case .some(ms) = snap.lookup_member(owner, method_name):
+                if ms.type_name.byte_length() > 0 and not ms.is_method:
+                    return _subst_self_return_type(
+                        ms.type_name, owner_type_raw, owner
+                    )
+                if ms.is_method:
+                    var fn_key = String(owner, ".", method_name)
+                    if case .some(fsigs) = snap.local_fn_sigs.find(fn_key):
+                        if (
+                            len(fsigs) > 0
+                            and fsigs[0].return_type.byte_length() > 0
+                        ):
+                            return _subst_self_return_type(
+                                fsigs[0].return_type, owner_type_raw, owner
+                            )
+                    if ms.type_name.byte_length() > 0:
+                        return _subst_self_return_type(
+                            ms.type_name, owner_type_raw, owner
+                        )
+
+    # 3. `FrozenBaseImage` method return type.
+    if case .some(img) = base_image:
+        var omatches = img.lookup_decls_by_name_global(owner)
+        for oi in range(len(omatches)):
+            var odid = _follow_base_alias_chain(img, omatches[oi].raw)
+            if case .some(orec) = img.decl_record(odid):
+                var cands = img.lookup_decls_by_name(
+                    orec.module_id, method_name
+                )
+                for ci in range(len(cands)):
+                    if case .some(crec) = img.decl_record(cands[ci].raw):
+                        if (
+                            crec.parent_decl == odid
+                            and crec.kind == CoreDeclKind.FN.code
+                            and crec.return_type != INVALID_RAW_ID
+                        ):
+                            return _subst_self_return_type(
+                                img.format_type(crec.return_type),
+                                owner_type_raw,
+                                owner,
+                            )
+    return String("")
+
+
+def _split_chained_expr_segments(
+    rhs: String,
+) -> Tuple[Bool, List[Tuple[String, Bool]]]:
+    """Split `a.foo().bar().baz` into `(ok, [(name, is_call), ...])`."""
+    var segs = List[Tuple[String, Bool]]()
+    var bs = rhs.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        while i < n and (bs[i] == UInt8(ord(" ")) or bs[i] == UInt8(ord("\t"))):
+            i += 1
+        var ns = i
+        while i < n and _is_ident_char(bs[i]):
+            i += 1
+        if i == ns:
+            return (False, List[Tuple[String, Bool]]())
+        var nm = String(rhs[byte=ns:i])
+        while i < n and (bs[i] == UInt8(ord(" ")) or bs[i] == UInt8(ord("\t"))):
+            i += 1
+        if i < n and bs[i] == UInt8(ord("[")):
+            var bd = 1
+            i += 1
+            while i < n and bd > 0:
+                if bs[i] == UInt8(ord("[")):
+                    bd += 1
+                elif bs[i] == UInt8(ord("]")):
+                    bd -= 1
+                i += 1
+            if bd != 0:
+                return (False, List[Tuple[String, Bool]]())
+            while i < n and (
+                bs[i] == UInt8(ord(" ")) or bs[i] == UInt8(ord("\t"))
+            ):
+                i += 1
+        var is_call = False
+        if i < n and bs[i] == UInt8(ord("(")):
+            is_call = True
+            var pd = 1
+            var q: UInt8 = 0
+            i += 1
+            while i < n and pd > 0:
+                var ch = bs[i]
+                if q != 0:
+                    if ch == UInt8(ord("\\")) and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == q:
+                        q = 0
+                    i += 1
+                    continue
+                if ch == UInt8(ord('"')) or ch == UInt8(ord("'")):
+                    q = ch
+                elif ch == UInt8(ord("(")):
+                    pd += 1
+                elif ch == UInt8(ord(")")):
+                    pd -= 1
+                i += 1
+            if pd != 0:
+                return (False, List[Tuple[String, Bool]]())
+        segs.append((nm^, is_call))
+        while i < n and (bs[i] == UInt8(ord(" ")) or bs[i] == UInt8(ord("\t"))):
+            i += 1
+        if i >= n:
+            break
+        if bs[i] == UInt8(ord(".")):
+            i += 1
+            continue
+        return (False, List[Tuple[String, Bool]]())
+    return (len(segs) > 0, segs^)
+
+
+def _strip_rhs_comment_and_parens(raw: String) -> String:
+    var s = _trim_ws(raw)
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var q: UInt8 = 0
+    var code_end = n
+    var i = 0
+    while i < n:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            code_end = i
+            break
+        i += 1
+    if code_end < n:
+        s = _trim_ws(String(s[byte=0:code_end]))
+    while s.byte_length() >= 2:
+        var sbs = s.as_bytes()
+        var sn = len(sbs)
+        if sbs[0] != UInt8(ord("(")) or sbs[sn - 1] != UInt8(ord(")")):
+            break
+        var pd = 0
+        var sq: UInt8 = 0
+        var j = 0
+        var wraps_all = True
+        while j < sn:
+            var cb = sbs[j]
+            if sq != 0:
+                if cb == UInt8(ord("\\")) and j + 1 < sn:
+                    j += 2
+                    continue
+                if cb == sq:
+                    sq = 0
+                j += 1
+                continue
+            if cb == UInt8(ord('"')) or cb == UInt8(ord("'")):
+                sq = cb
+                j += 1
+                continue
+            if cb == UInt8(ord("(")):
+                pd += 1
+            elif cb == UInt8(ord(")")):
+                pd -= 1
+                if pd == 0 and j < sn - 1:
+                    wraps_all = False
+                    break
+            j += 1
+        if not wraps_all or pd != 0:
+            break
+        s = _trim_ws(String(s[byte = 1 : sn - 1]))
+    return s^
+
+
+def _is_word_kw_at(
+    bs: Span[UInt8, _], pos: Int, n: Int, kw: StaticString
+) -> Bool:
+    var kbs = kw.as_bytes()
+    var kn = len(kbs)
+    if pos + kn > n:
+        return False
+    if pos > 0 and _is_ident_char(bs[pos - 1]):
+        return False
+    if pos + kn < n and _is_ident_char(bs[pos + kn]):
+        return False
+    for i in range(kn):
+        if bs[pos + i] != kbs[i]:
+            return False
+    return True
+
+
+def _is_binary_sign_ctx(bs: Span[UInt8, _], last_nb: Int) -> Bool:
+    if last_nb < 0:
+        return False
+    var pb = bs[last_nb]
+    if (
+        pb == UInt8(ord("("))
+        or pb == UInt8(ord("["))
+        or pb == UInt8(ord("{"))
+        or pb == UInt8(ord(","))
+        or pb == UInt8(ord(":"))
+        or pb == UInt8(ord(";"))
+        or pb == UInt8(ord("="))
+        or pb == UInt8(ord("+"))
+        or pb == UInt8(ord("-"))
+        or pb == UInt8(ord("*"))
+        or pb == UInt8(ord("/"))
+        or pb == UInt8(ord("%"))
+        or pb == UInt8(ord("<"))
+        or pb == UInt8(ord(">"))
+        or pb == UInt8(ord("!"))
+        or pb == UInt8(ord("&"))
+        or pb == UInt8(ord("|"))
+        or pb == UInt8(ord("^"))
+        or pb == UInt8(ord("~"))
+    ):
+        return False
+    if _is_ident_char(pb):
+        var ks = last_nb
+        while ks > 0 and _is_ident_char(bs[ks - 1]):
+            ks -= 1
+        var klen = last_nb - ks + 1
+        if (
+            klen == 2
+            and bs[ks] == UInt8(ord("o"))
+            and bs[ks + 1] == UInt8(ord("r"))
+        ):
+            return False
+        if (
+            klen == 2
+            and bs[ks] == UInt8(ord("i"))
+            and (bs[ks + 1] == UInt8(ord("s")) or bs[ks + 1] == UInt8(ord("n")))
+        ):
+            return False
+        if (
+            klen == 3
+            and bs[ks] == UInt8(ord("a"))
+            and bs[ks + 1] == UInt8(ord("n"))
+            and bs[ks + 2] == UInt8(ord("d"))
+        ):
+            return False
+        if (
+            klen == 3
+            and bs[ks] == UInt8(ord("n"))
+            and bs[ks + 1] == UInt8(ord("o"))
+            and bs[ks + 2] == UInt8(ord("t"))
+        ):
+            return False
+        # Skip scientific-notation exponents such as `1e-5` or `1.0E+3`.
+        if klen >= 2 and (pb == UInt8(ord("e")) or pb == UInt8(ord("E"))):
+            if bs[ks] >= UInt8(ord("0")) and bs[ks] <= UInt8(ord("9")):
+                return False
+    return True
+
+
+def _find_top_level_binop(bs: Span[UInt8, _], n: Int) -> Tuple[Int, Int, Int]:
+    """Return `(op_start, op_end, prec)` for lowest-precedence rightmost top-level binop.
+    """
+    var best_s = -1
+    var best_e = -1
+    var best_prec = 999
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var q: UInt8 = 0
+    var last_nb = -1
+    var i = 0
+    while i < n:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+                last_nb = i
+            i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            if i + 2 < n and bs[i + 1] == b and bs[i + 2] == b:
+                i += 3
+                while i + 2 < n:
+                    if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+                        i += 2
+                        continue
+                    if bs[i] == b and bs[i + 1] == b and bs[i + 2] == b:
+                        last_nb = i + 2
+                        i += 3
+                        break
+                    i += 1
+                continue
+            q = b
+            i += 1
+            continue
+        if b == UInt8(ord("(")):
+            pd += 1
+            last_nb = i
+            i += 1
+            continue
+        if b == UInt8(ord(")")):
+            if pd > 0:
+                pd -= 1
+            last_nb = i
+            i += 1
+            continue
+        if b == UInt8(ord("[")):
+            bd += 1
+            last_nb = i
+            i += 1
+            continue
+        if b == UInt8(ord("]")):
+            if bd > 0:
+                bd -= 1
+            last_nb = i
+            i += 1
+            continue
+        if b == UInt8(ord("{")):
+            cd += 1
+            last_nb = i
+            i += 1
+            continue
+        if b == UInt8(ord("}")):
+            if cd > 0:
+                cd -= 1
+            last_nb = i
+            i += 1
+            continue
+        if pd == 0 and bd == 0 and cd == 0:
+            var op_e = -1
+            var prec = 999
+            if b == UInt8(ord("o")) and _is_word_kw_at(bs, i, n, "or"):
+                op_e = i + 2
+                prec = 1
+            elif b == UInt8(ord("a")) and _is_word_kw_at(bs, i, n, "and"):
+                op_e = i + 3
+                prec = 2
+            elif b == UInt8(ord("i")) and _is_word_kw_at(bs, i, n, "is"):
+                var j = i + 2
+                while j < n and (
+                    bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))
+                ):
+                    j += 1
+                if j < n and _is_word_kw_at(bs, j, n, "not"):
+                    op_e = j + 3
+                else:
+                    op_e = i + 2
+                prec = 3
+            elif b == UInt8(ord("n")) and _is_word_kw_at(bs, i, n, "not"):
+                var j = i + 3
+                while j < n and (
+                    bs[j] == UInt8(ord(" ")) or bs[j] == UInt8(ord("\t"))
+                ):
+                    j += 1
+                if j < n and _is_word_kw_at(bs, j, n, "in"):
+                    op_e = j + 2
+                    prec = 3
+            elif b == UInt8(ord("i")) and _is_word_kw_at(bs, i, n, "in"):
+                op_e = i + 2
+                prec = 3
+            elif (
+                b == UInt8(ord("="))
+                and i + 1 < n
+                and bs[i + 1] == UInt8(ord("="))
+            ):
+                op_e = i + 2
+                prec = 3
+            elif (
+                b == UInt8(ord("!"))
+                and i + 1 < n
+                and bs[i + 1] == UInt8(ord("="))
+            ):
+                op_e = i + 2
+                prec = 3
+            elif b == UInt8(ord("<")):
+                if i + 1 < n and bs[i + 1] == UInt8(ord("<")):
+                    op_e = i + 2
+                    prec = 7
+                elif i + 1 < n and bs[i + 1] == UInt8(ord("=")):
+                    op_e = i + 2
+                    prec = 3
+                else:
+                    op_e = i + 1
+                    prec = 3
+            elif b == UInt8(ord(">")):
+                if i + 1 < n and bs[i + 1] == UInt8(ord(">")):
+                    op_e = i + 2
+                    prec = 7
+                elif i + 1 < n and bs[i + 1] == UInt8(ord("=")):
+                    op_e = i + 2
+                    prec = 3
+                else:
+                    op_e = i + 1
+                    prec = 3
+            elif b == UInt8(ord("|")) and not (
+                i + 1 < n and bs[i + 1] == UInt8(ord("="))
+            ):
+                op_e = i + 1
+                prec = 4
+            elif b == UInt8(ord("^")) and not (
+                i + 1 < n and bs[i + 1] == UInt8(ord("="))
+            ):
+                op_e = i + 1
+                prec = 5
+            elif b == UInt8(ord("&")) and not (
+                i + 1 < n and bs[i + 1] == UInt8(ord("="))
+            ):
+                op_e = i + 1
+                prec = 6
+            elif (
+                (b == UInt8(ord("+")) or b == UInt8(ord("-")))
+                and not (i + 1 < n and bs[i + 1] == UInt8(ord("=")))
+                and not (
+                    b == UInt8(ord("-"))
+                    and i + 1 < n
+                    and bs[i + 1] == UInt8(ord(">"))
+                )
+                and _is_binary_sign_ctx(bs, last_nb)
+            ):
+                op_e = i + 1
+                prec = 8
+            elif b == UInt8(ord("*")):
+                if i + 1 < n and bs[i + 1] == UInt8(ord("*")):
+                    op_e = i + 2
+                    prec = 10
+                elif not (i + 1 < n and bs[i + 1] == UInt8(ord("="))):
+                    op_e = i + 1
+                    prec = 9
+            elif b == UInt8(ord("/")):
+                if i + 1 < n and bs[i + 1] == UInt8(ord("/")):
+                    op_e = i + 2
+                    prec = 9
+                elif not (i + 1 < n and bs[i + 1] == UInt8(ord("="))):
+                    op_e = i + 1
+                    prec = 9
+            elif b == UInt8(ord("%")) and not (
+                i + 1 < n and bs[i + 1] == UInt8(ord("="))
+            ):
+                op_e = i + 1
+                prec = 9
+            if op_e > i:
+                if prec < best_prec or (prec == best_prec and prec != 10):
+                    best_s = i
+                    best_e = op_e
+                    best_prec = prec
+                last_nb = op_e - 1
+                i = op_e
+                continue
+        if (
+            b != UInt8(ord(" "))
+            and b != UInt8(ord("\t"))
+            and b != UInt8(ord("\r"))
+        ):
+            last_nb = i
+        i += 1
+    return (best_s, best_e, best_prec)
+
+
+def _is_numeric_literal_hint(bs: Span[UInt8, _], n: Int) -> Tuple[Bool, Bool]:
+    """Return `(is_num, is_float)` for a complete numeric literal."""
+    var i = 0
+    if n == 0:
+        return (False, False)
+    if bs[0] == UInt8(ord("-")) or bs[0] == UInt8(ord("+")):
+        i = 1
+    if i >= n or bs[i] < UInt8(ord("0")) or bs[i] > UInt8(ord("9")):
+        return (False, False)
+    var saw_dot = False
+    var saw_exp = False
+    if (
+        bs[i] == UInt8(ord("0"))
+        and i + 1 < n
+        and (
+            bs[i + 1] == UInt8(ord("x"))
+            or bs[i + 1] == UInt8(ord("X"))
+            or bs[i + 1] == UInt8(ord("b"))
+            or bs[i + 1] == UInt8(ord("B"))
+            or bs[i + 1] == UInt8(ord("o"))
+            or bs[i + 1] == UInt8(ord("O"))
+        )
+    ):
+        var j = i + 2
+        if j >= n:
+            return (False, False)
+        while j < n:
+            var cb = bs[j]
+            var ok = (
+                (cb >= UInt8(ord("0")) and cb <= UInt8(ord("9")))
+                or (cb >= UInt8(ord("a")) and cb <= UInt8(ord("f")))
+                or (cb >= UInt8(ord("A")) and cb <= UInt8(ord("F")))
+                or cb == UInt8(ord("_"))
+            )
+            if not ok:
+                return (False, False)
+            j += 1
+        return (True, False)
+    while i < n:
+        var cb = bs[i]
+        if (cb >= UInt8(ord("0")) and cb <= UInt8(ord("9"))) or cb == UInt8(
+            ord("_")
+        ):
+            i += 1
+        elif cb == UInt8(ord(".")) and not saw_dot and not saw_exp:
+            saw_dot = True
+            i += 1
+        elif (cb == UInt8(ord("e")) or cb == UInt8(ord("E"))) and not saw_exp:
+            saw_exp = True
+            i += 1
+            if i < n and (bs[i] == UInt8(ord("+")) or bs[i] == UInt8(ord("-"))):
+                i += 1
+            if i >= n or bs[i] < UInt8(ord("0")) or bs[i] > UInt8(ord("9")):
+                return (False, False)
+        else:
+            return (False, False)
+    return (True, saw_dot or saw_exp)
+
+
+def _combine_binop_types(
+    lhs_ty: String, op: String, rhs_ty: String, prec: Int
+) -> String:
+    if prec >= 1 and prec <= 3:
+        return String("Bool")
+    if op == "/":
+        if (lhs_ty == "Int" or lhs_ty == "Float64") and (
+            rhs_ty == "Int" or rhs_ty == "Float64"
+        ):
+            return String("Float64")
+        return String("")
+    if op == "+" and lhs_ty == "String" and rhs_ty == "String":
+        return String("String")
+    if op == "*":
+        if (lhs_ty == "String" and rhs_ty == "Int") or (
+            lhs_ty == "Int" and rhs_ty == "String"
+        ):
+            return String("String")
+    if prec >= 8:
+        if lhs_ty == "Int" and rhs_ty == "Int":
+            return String("Int")
+        if (lhs_ty == "Float64" or lhs_ty == "Int") and (
+            rhs_ty == "Float64" or rhs_ty == "Int"
+        ):
+            return String("Float64")
+        if (
+            lhs_ty.byte_length() > 0
+            and lhs_ty == rhs_ty
+            and (
+                lhs_ty == "Float32"
+                or lhs_ty == "UInt"
+                or lhs_ty == "UInt64"
+                or lhs_ty == "UInt32"
+                or lhs_ty == "Int64"
+                or lhs_ty == "Int32"
+            )
+        ):
+            return lhs_ty.copy()
+        return String("")
+    if prec >= 4 and prec <= 7:
+        if prec <= 6 and lhs_ty == "Bool" and rhs_ty == "Bool":
+            return String("Bool")
+        if lhs_ty == "Int" and rhs_ty == "Int":
+            return String("Int")
+    return String("")
+
+
+def _infer_atom_rhs_type_for_hint(
+    rhs_raw: String,
+    locals_list: List[CompletionLocalBinding],
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    chained_types: Bool,
+    extra_fn_rets: Dict[String, String],
+) -> String:
+    var rhs = _strip_rhs_comment_and_parens(rhs_raw)
     var n = rhs.byte_length()
     if n == 0:
         return String("")
@@ -1681,38 +2520,106 @@ def _infer_rhs_type_for_hint(
         return String("Bool")
     if rhs == "None":
         return String("NoneType")
-    if (bs[0] >= UInt8(ord("0")) and bs[0] <= UInt8(ord("9"))) or (
-        bs[0] == UInt8(ord("-"))
-        and n > 1
-        and bs[1] >= UInt8(ord("0"))
-        and bs[1] <= UInt8(ord("9"))
-    ):
-        for i in range(n):
-            if bs[i] == UInt8(ord(".")):
-                return String("Float64")
-        return String("Int")
+    if _is_word_kw_at(bs, 0, n, "not") and n > 3:
+        return String("Bool")
+    var num_info = _is_numeric_literal_hint(bs, n)
+    if num_info[0]:
+        return String("Float64") if num_info[1] else String("Int")
 
-    # Field access `obj.field`
-    if case .some(dot_idx) = rhs.find("."):
-        if dot_idx > 0 and dot_idx + 1 < n and not ("(" in rhs):
-            var obj_nm = _trim_ws(String(rhs[byte=0:dot_idx]))
-            var fld_nm = _trim_ws(String(rhs[byte = dot_idx + 1 :]))
-            var obj_ty = _unwrap_snap_alias_sem(
-                _lookup_local_type(locals_list, obj_nm), sem_snapshot
-            )
-            if obj_ty.byte_length() > 0:
-                var fty = _lookup_field_type_on_type(
-                    obj_ty, fld_nm, tree, item_tree, interner, base_image
-                )
-                if fty.byte_length() == 0:
+    # Chained field / method expression (`obj.field`, `a.foo().bar()`, `Outer().get_inner().val()`).
+    if chained_types and ("." in rhs):
+        var chain = _split_chained_expr_segments(rhs)
+        if chain[0] and len(chain[1]) >= 2:
+            var cur_ty: String
+            var head = chain[1][0][0]
+            var head_is_call = chain[1][0][1]
+            if head_is_call:
+                var h0 = head.as_bytes()[0]
+                if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
+                    cur_ty = head.copy()
+                else:
+                    cur_ty = _lookup_fn_return_type(
+                        head, tree, item_tree, interner, base_image
+                    )
+                    if cur_ty.byte_length() == 0:
+                        if case .some(ref snap) = sem_snapshot:
+                            if snap.valid:
+                                if case .some(fsigs) = snap.local_fn_sigs.find(
+                                    head
+                                ):
+                                    if (
+                                        len(fsigs) > 0
+                                        and fsigs[0].return_type.byte_length()
+                                        > 0
+                                    ):
+                                        cur_ty = fsigs[0].return_type.copy()
+                    if cur_ty.byte_length() == 0:
+                        if case .some(eret) = extra_fn_rets.find(head):
+                            cur_ty = eret.copy()
+            else:
+                cur_ty = _lookup_local_type(locals_list, head)
+                if cur_ty.byte_length() == 0:
                     if case .some(ref snap) = sem_snapshot:
                         if snap.valid:
-                            if case .some(ms) = snap.lookup_member(
-                                obj_ty, fld_nm
-                            ):
-                                fty = ms.type_name.copy()
-                if fty.byte_length() > 0:
-                    return fty^
+                            cur_ty = snap.lookup_symbol_type(head)
+            for si in range(1, len(chain[1])):
+                if cur_ty.byte_length() == 0:
+                    break
+                var seg_nm = chain[1][si][0]
+                var seg_call = chain[1][si][1]
+                if seg_call:
+                    cur_ty = _lookup_method_return_type_on_type(
+                        cur_ty,
+                        seg_nm,
+                        tree,
+                        item_tree,
+                        interner,
+                        base_image,
+                        sem_snapshot,
+                    )
+                else:
+                    var unwrapped = _unwrap_snap_alias_sem(cur_ty, sem_snapshot)
+                    var fty = _lookup_field_type_on_type(
+                        unwrapped,
+                        seg_nm,
+                        tree,
+                        item_tree,
+                        interner,
+                        base_image,
+                    )
+                    if fty.byte_length() == 0:
+                        if case .some(ref snap) = sem_snapshot:
+                            if snap.valid:
+                                if case .some(ms) = snap.lookup_member(
+                                    unwrapped, seg_nm
+                                ):
+                                    fty = ms.type_name.copy()
+                    cur_ty = fty^
+            if cur_ty.byte_length() > 0:
+                return cur_ty^
+
+    # Simple field access `obj.field` fallback (when `chained_types=False`).
+    if not chained_types:
+        if case .some(dot_idx) = rhs.find("."):
+            if dot_idx > 0 and dot_idx + 1 < n and not ("(" in rhs):
+                var obj_nm = _trim_ws(String(rhs[byte=0:dot_idx]))
+                var fld_nm = _trim_ws(String(rhs[byte = dot_idx + 1 :]))
+                var obj_ty = _unwrap_snap_alias_sem(
+                    _lookup_local_type(locals_list, obj_nm), sem_snapshot
+                )
+                if obj_ty.byte_length() > 0:
+                    var fty = _lookup_field_type_on_type(
+                        obj_ty, fld_nm, tree, item_tree, interner, base_image
+                    )
+                    if fty.byte_length() == 0:
+                        if case .some(ref snap) = sem_snapshot:
+                            if snap.valid:
+                                if case .some(ms) = snap.lookup_member(
+                                    obj_ty, fld_nm
+                                ):
+                                    fty = ms.type_name.copy()
+                    if fty.byte_length() > 0:
+                        return fty^
 
     # Call or constructor `foo(...)` or `Type[T](...)`
     var head_end = 0
@@ -1765,10 +2672,111 @@ def _infer_rhs_type_for_hint(
             )
             if ret.byte_length() > 0:
                 return ret^
+            if case .some(eret) = extra_fn_rets.find(head):
+                if eret.byte_length() > 0:
+                    return eret.copy()
     return String("")
 
 
-def _lookup_callee_param_names(
+struct _BinopEvalFrame(Copyable, Movable):
+    var rhs_expr: String
+    var op: String
+    var prec: Int
+    var stage: Int  # 0=eval rhs, 1=combine with lhs_ty
+    var lhs_ty: String
+
+    def __init__(
+        out self,
+        rhs_expr: String,
+        op: String,
+        prec: Int,
+        stage: Int = 0,
+        lhs_ty: String = "",
+    ):
+        self.rhs_expr = rhs_expr.copy()
+        self.op = op.copy()
+        self.prec = prec
+        self.stage = stage
+        self.lhs_ty = lhs_ty.copy()
+
+    def __init__(out self, *, copy: Self):
+        self.rhs_expr = copy.rhs_expr.copy()
+        self.op = copy.op.copy()
+        self.prec = copy.prec
+        self.stage = copy.stage
+        self.lhs_ty = copy.lhs_ty.copy()
+
+
+def _infer_rhs_type_for_hint(
+    rhs_raw: String,
+    locals_list: List[CompletionLocalBinding],
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    chained_types: Bool = True,
+    extra_fn_rets: Dict[String, String] = Dict[String, String](),
+) -> String:
+    var frames = List[_BinopEvalFrame]()
+    var cur_expr = _strip_rhs_comment_and_parens(rhs_raw)
+    var split_ops = 0
+    var cur_ty = String("")
+    var evaluating = True
+    while True:
+        if evaluating:
+            if cur_expr.byte_length() == 0:
+                cur_ty = String("")
+                evaluating = False
+                continue
+            var ebs = cur_expr.as_bytes()
+            var en = len(ebs)
+            var bpos = _find_top_level_binop(ebs, en)
+            if bpos[0] >= 0:
+                if split_ops >= 128 or len(frames) >= 64:
+                    return String("")
+                split_ops += 1
+                var lhs_s = _strip_rhs_comment_and_parens(
+                    String(cur_expr[byte = 0 : bpos[0]])
+                )
+                var op_s = String(cur_expr[byte = bpos[0] : bpos[1]])
+                var rhs_s = _strip_rhs_comment_and_parens(
+                    String(cur_expr[byte = bpos[1] :])
+                )
+                frames.append(_BinopEvalFrame(rhs_s, op_s, bpos[2], 0))
+                cur_expr = lhs_s^
+                continue
+            cur_ty = _infer_atom_rhs_type_for_hint(
+                cur_expr,
+                locals_list,
+                tree,
+                item_tree,
+                interner,
+                base_image,
+                sem_snapshot,
+                chained_types,
+                extra_fn_rets,
+            )
+            evaluating = False
+            continue
+        if len(frames) == 0:
+            return cur_ty^
+        var top_i = len(frames) - 1
+        if frames[top_i].stage == 0:
+            frames[top_i].lhs_ty = cur_ty.copy()
+            frames[top_i].stage = 1
+            cur_expr = frames[top_i].rhs_expr.copy()
+            evaluating = True
+        else:
+            var op_s = frames[top_i].op.copy()
+            var prec_v = frames[top_i].prec
+            var lty = frames[top_i].lhs_ty.copy()
+            _ = frames.pop()
+            cur_ty = _combine_binop_types(lty, op_s, cur_ty, prec_v)
+            evaluating = False
+
+
+def _lookup_callee_param_meta(
     callee_name: String,
     recv_name: String,
     locals_list: List[CompletionLocalBinding],
@@ -1777,8 +2785,9 @@ def _lookup_callee_param_names(
     interner: StringInterner,
     base_image: Optional[FrozenBaseImage],
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
-) -> List[String]:
-    var names = List[String]()
+) -> List[Tuple[String, ArgConvention]]:
+    """Return `(param_name, ArgConvention)` pairs for a callable or method."""
+    var out = List[Tuple[String, ArgConvention]]()
     var is_method = recv_name.byte_length() > 0
     var recv_type = String("")
     if is_method:
@@ -1820,17 +2829,21 @@ def _lookup_callee_param_names(
                                     ai == 0 and args[ai].name == "self"
                                 ):
                                     continue
-                                names.append(args[ai].name.copy())
-                            return names^
+                                out.append(
+                                    (args[ai].name.copy(), args[ai].convention)
+                                )
+                            return out^
         if case .some(ref snap) = sem_snapshot:
             if snap.valid:
                 if case .some(ms) = snap.lookup_member(recv_type, callee_name):
                     for ai in range(len(ms.arg_names)):
                         if ai == 0 and ms.arg_names[ai] == "self":
                             continue
-                        names.append(ms.arg_names[ai].copy())
-                    if len(names) > 0:
-                        return names^
+                        out.append(
+                            (ms.arg_names[ai].copy(), ArgConvention.READ)
+                        )
+                    if len(out) > 0:
+                        return out^
     else:
         for i in range(len(item_tree.items)):
             ref it = item_tree.items[i]
@@ -1845,8 +2858,8 @@ def _lookup_callee_param_names(
                     for ai in range(len(args)):
                         if args[ai].is_self:
                             continue
-                        names.append(args[ai].name.copy())
-                    return names^
+                        out.append((args[ai].name.copy(), args[ai].convention))
+                    return out^
             elif it.kind == ItemKind.STRUCT:
                 var lres = build_struct_layout_from_cst(
                     tree.arena[], it, interner, DeclId(UInt32(i))
@@ -1863,15 +2876,22 @@ def _lookup_callee_param_names(
                                     ai == 0 and args[ai].name == "self"
                                 ):
                                     continue
-                                names.append(args[ai].name.copy())
-                            return names^
+                                out.append(
+                                    (args[ai].name.copy(), args[ai].convention)
+                                )
+                            return out^
         if case .some(ref snap) = sem_snapshot:
             if snap.valid:
                 if case .some(fsigs) = snap.local_fn_sigs.find(callee_name):
                     if len(fsigs) > 0:
                         for ai in range(len(fsigs[0].arg_names)):
-                            names.append(fsigs[0].arg_names[ai].copy())
-                        return names^
+                            out.append(
+                                (
+                                    fsigs[0].arg_names[ai].copy(),
+                                    ArgConvention.READ,
+                                )
+                            )
+                        return out^
 
     if case .some(img) = base_image:
         if not is_method:
@@ -1886,8 +2906,39 @@ def _lookup_callee_param_names(
                                 args[ai].flags & ARG_SPEC_IMPLICIT
                             ) != 0:
                                 continue
-                            names.append(String(img.get_str(args[ai].name_sym)))
-                        return names^
+                            out.append(
+                                (
+                                    String(img.get_str(args[ai].name_sym)),
+                                    ArgConvention(args[ai].convention),
+                                )
+                            )
+                        return out^
+    return out^
+
+
+def _lookup_callee_param_names(
+    callee_name: String,
+    recv_name: String,
+    locals_list: List[CompletionLocalBinding],
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> List[String]:
+    var meta = _lookup_callee_param_meta(
+        callee_name,
+        recv_name,
+        locals_list,
+        tree,
+        item_tree,
+        interner,
+        base_image,
+        sem_snapshot,
+    )
+    var names = List[String](capacity=len(meta))
+    for i in range(len(meta)):
+        names.append(meta[i][0].copy())
     return names^
 
 
@@ -1904,6 +2955,115 @@ def _line_starts_with_ascii_lit(
     return True
 
 
+def _ownership_hint_prefix(conv: ArgConvention, arg_seg: String) -> String:
+    if conv == ArgConvention.MUT or conv == ArgConvention.MUT_REF:
+        return String("mut ")
+    if (
+        conv == ArgConvention.OWNED
+        or conv == ArgConvention.VAR
+        or conv == ArgConvention.DEINIT
+    ) and not arg_seg.endswith("^"):
+        return String("^ ")
+    return String("")
+
+
+def _make_type_hint_data_json(doc_uri: String, type_name: String) -> String:
+    var w = JsonWriter(
+        capacity=doc_uri.byte_length() + type_name.byte_length() + 48
+    )
+    w.write_raw_lit('{"kind":"type","uri":')
+    w.write_str(doc_uri)
+    w.write_raw_lit(',"name":')
+    w.write_str(_strip_generic_args(type_name))
+    w.write_raw_lit("}")
+    return w^.take()
+
+
+def _make_param_hint_data_json(
+    doc_uri: String, callee: String, recv: String, param: String
+) -> String:
+    var w = JsonWriter(
+        capacity=doc_uri.byte_length()
+        + callee.byte_length()
+        + recv.byte_length()
+        + param.byte_length()
+        + 64
+    )
+    w.write_raw_lit('{"kind":"param","uri":')
+    w.write_str(doc_uri)
+    w.write_raw_lit(',"callee":')
+    w.write_str(callee)
+    if recv.byte_length() > 0:
+        w.write_raw_lit(',"recv":')
+        w.write_str(recv)
+    w.write_raw_lit(',"param":')
+    w.write_str(param)
+    w.write_raw_lit("}")
+    return w^.take()
+
+
+def _find_matching_call_close(
+    bs: Span[UInt8, _], open_p: Int, limit_end: Int, multiline: Bool
+) -> Int:
+    var n = len(bs)
+    var scan_end = limit_end if not multiline else n
+    var pd = 1
+    var lines_seen = 0
+    var q: UInt8 = 0
+    var triple = False
+    var j = open_p + 1
+    while j < scan_end and pd > 0:
+        var jb = bs[j]
+        if q != 0:
+            if jb == UInt8(ord("\\")) and j + 1 < scan_end:
+                j += 2
+                continue
+            if triple:
+                if (
+                    jb == q
+                    and j + 2 < scan_end
+                    and bs[j + 1] == q
+                    and bs[j + 2] == q
+                ):
+                    q = 0
+                    triple = False
+                    j += 3
+                    continue
+            elif jb == q:
+                q = 0
+            if jb == UInt8(ord("\n")):
+                lines_seen += 1
+                if lines_seen > MAX_MULTILINE_CALL_SCAN_LINES:
+                    return -1
+            j += 1
+            continue
+        if jb == UInt8(ord("#")):
+            while j < scan_end and bs[j] != UInt8(ord("\n")):
+                j += 1
+            continue
+        if jb == UInt8(ord("\n")):
+            if not multiline:
+                return -1
+            lines_seen += 1
+            if lines_seen > MAX_MULTILINE_CALL_SCAN_LINES:
+                return -1
+            j += 1
+            continue
+        if jb == UInt8(ord('"')) or jb == UInt8(ord("'")):
+            q = jb
+            triple = j + 2 < scan_end and bs[j + 1] == jb and bs[j + 2] == jb
+            j += 3 if triple else 1
+            continue
+        if jb == UInt8(ord("(")):
+            pd += 1
+        elif jb == UInt8(ord(")")):
+            pd -= 1
+            if pd == 0:
+                return j
+        j += 1
+    return -1
+
+
 def compute_inlay_hints(
     src: String,
     line_index: FileLineIndex,
@@ -1916,10 +3076,20 @@ def compute_inlay_hints(
         CompletionLocalBinding
     ](),
     sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    type_hints: Bool = True,
+    param_hints: Bool = True,
+    ownership_hints: Bool = True,
+    chained_types: Bool = True,
+    multiline_calls: Bool = True,
+    use_label_parts: Bool = False,
+    doc_uri: String = "",
+    extra_fn_rets: Dict[String, String] = Dict[String, String](),
 ) -> List[LspInlayHint]:
-    """Compute LSP `InlayHint[]` for inferred local `var` types and call parameter names.
+    """Compute LSP 3.17 `InlayHint[]` for inferred local `var` types (incl. chained calls), multi-line call parameter names, and ownership hints (`mut ` / `^ `).
     """
     var hints = List[LspInlayHint]()
+    if not type_hints and not param_hints and not ownership_hints:
+        return hints^
     if range_filter.end.line < range_filter.start.line:
         return hints^
     var bs = src.as_bytes()
@@ -2045,6 +3215,8 @@ def compute_inlay_hints(
                                 interner,
                                 base_image,
                                 sem_snapshot,
+                                chained_types=chained_types,
+                                extra_fn_rets=extra_fn_rets,
                             )
                         if inf_ty.byte_length() > 0:
                             locals_list.append(
@@ -2052,15 +3224,24 @@ def compute_inlay_hints(
                                     vname, inf_ty, False, False, UInt32(pos)
                                 )
                             )
-                            if in_range and lead_ind > 0:
+                            if type_hints and in_range and lead_ind > 0:
                                 var hpos = line_index.utf16_pos(
                                     src, UInt32(nm_end)
                                 )
                                 if _pos_in_range(hpos, range_filter):
+                                    var hlabel = String(": ", inf_ty)
+                                    var parts = List[LspInlayHintLabelPart]()
+                                    if use_label_parts:
+                                        parts.append(
+                                            LspInlayHintLabelPart(hlabel.copy())
+                                        )
+                                    var data_j = _make_type_hint_data_json(
+                                        doc_uri, inf_ty
+                                    )
                                     hints.append(
                                         LspInlayHint(
                                             hpos,
-                                            String(": ", inf_ty),
+                                            hlabel,
                                             LSP_INLAY_TYPE,
                                             False,
                                             False,
@@ -2068,11 +3249,13 @@ def compute_inlay_hints(
                                                 String(
                                                     "Inferred type: ", inf_ty
                                                 )
-                                            ),
+                                            ) if not use_label_parts else None,
+                                            label_parts=parts,
+                                            data_json=data_j,
                                         )
                                     )
 
-            # 2. Call argument parameter-name hints on non-declaration lines.
+            # 2. Call argument parameter-name & ownership hints on non-declaration lines.
             var is_decl_hdr = (
                 trimmed.startswith("def ")
                 or trimmed.startswith("fn ")
@@ -2084,7 +3267,11 @@ def compute_inlay_hints(
                 or trimmed.startswith("union ")
                 or trimmed.startswith("__extension ")
             )
-            if in_range and not is_decl_hdr:
+            if (
+                (param_hints or ownership_hints)
+                and in_range
+                and not is_decl_hdr
+            ):
                 var i = pos
                 while i < nl:
                     var b = bs[i]
@@ -2120,26 +3307,11 @@ def compute_inlay_hints(
                                         rs -= 1
                                     if rs < re:
                                         recv = String(src[byte=rs:re])
-                                var close_p = -1
-                                var pd = 1
-                                var j = i + 1
-                                while j < nl and pd > 0:
-                                    var jb = bs[j]
-                                    if jb == UInt8(ord('"')) or jb == UInt8(
-                                        ord("'")
-                                    ):
-                                        j = _skip_string_literal(bs, j, nl)
-                                        continue
-                                    if jb == UInt8(ord("(")):
-                                        pd += 1
-                                    elif jb == UInt8(ord(")")):
-                                        pd -= 1
-                                        if pd == 0:
-                                            close_p = j
-                                            break
-                                    j += 1
+                                var close_p = _find_matching_call_close(
+                                    bs, i, nl, multiline_calls
+                                )
                                 if close_p > i + 1:
-                                    var pnames = _lookup_callee_param_names(
+                                    var pmeta = _lookup_callee_param_meta(
                                         cname,
                                         recv,
                                         locals_list,
@@ -2149,11 +3321,12 @@ def compute_inlay_hints(
                                         base_image,
                                         sem_snapshot,
                                     )
-                                    if len(pnames) > 0:
+                                    if len(pmeta) > 0:
                                         var arg_s = i + 1
                                         var arg_idx = 0
                                         var sub_p = 0
                                         var sub_b = 0
+                                        var sub_c = 0
                                         var k = i + 1
                                         while k <= close_p:
                                             var at_c = k == close_p
@@ -2161,6 +3334,12 @@ def compute_inlay_hints(
                                                 ord(",")
                                             ) if at_c else bs[k]
                                             if not at_c:
+                                                if kb == UInt8(ord("#")):
+                                                    while k < close_p and bs[
+                                                        k
+                                                    ] != UInt8(ord("\n")):
+                                                        k += 1
+                                                    continue
                                                 if kb == UInt8(
                                                     ord('"')
                                                 ) or kb == UInt8(ord("'")):
@@ -2182,9 +3361,17 @@ def compute_inlay_hints(
                                                     and sub_b > 0
                                                 ):
                                                     sub_b -= 1
+                                                elif kb == UInt8(ord("{")):
+                                                    sub_c += 1
+                                                elif (
+                                                    kb == UInt8(ord("}"))
+                                                    and sub_c > 0
+                                                ):
+                                                    sub_c -= 1
                                             if (
                                                 sub_p == 0
                                                 and sub_b == 0
+                                                and sub_c == 0
                                                 and kb == UInt8(ord(","))
                                             ):
                                                 var as_trim = arg_s
@@ -2193,16 +3380,118 @@ def compute_inlay_hints(
                                                     == UInt8(ord(" "))
                                                     or bs[as_trim]
                                                     == UInt8(ord("\t"))
+                                                    or bs[as_trim]
+                                                    == UInt8(ord("\r"))
+                                                    or bs[as_trim]
+                                                    == UInt8(ord("\n"))
                                                 ):
                                                     as_trim += 1
+                                                # Skip leading comment lines in multiline calls.
+                                                while as_trim < k and bs[
+                                                    as_trim
+                                                ] == UInt8(ord("#")):
+                                                    while as_trim < k and bs[
+                                                        as_trim
+                                                    ] != UInt8(ord("\n")):
+                                                        as_trim += 1
+                                                    while as_trim < k and (
+                                                        bs[as_trim]
+                                                        == UInt8(ord(" "))
+                                                        or bs[as_trim]
+                                                        == UInt8(ord("\t"))
+                                                        or bs[as_trim]
+                                                        == UInt8(ord("\r"))
+                                                        or bs[as_trim]
+                                                        == UInt8(ord("\n"))
+                                                    ):
+                                                        as_trim += 1
                                                 var seg = _trim_ws(
                                                     String(src[byte=as_trim:k])
                                                 )
                                                 var is_kw = False
                                                 var sbs = seg.as_bytes()
-                                                for si in range(len(sbs)):
-                                                    if sbs[si] == UInt8(
-                                                        ord("=")
+                                                var sq: UInt8 = 0
+                                                var sq_triple = False
+                                                var s_pd = 0
+                                                var s_bd = 0
+                                                var s_cd = 0
+                                                var si = 0
+                                                while si < len(sbs):
+                                                    var sb_c = sbs[si]
+                                                    if sq != 0:
+                                                        if sb_c == UInt8(
+                                                            ord("\\")
+                                                        ) and si + 1 < len(sbs):
+                                                            si += 2
+                                                            continue
+                                                        if sq_triple:
+                                                            if (
+                                                                sb_c == sq
+                                                                and si + 2
+                                                                < len(sbs)
+                                                                and sbs[si + 1]
+                                                                == sq
+                                                                and sbs[si + 2]
+                                                                == sq
+                                                            ):
+                                                                sq = 0
+                                                                sq_triple = (
+                                                                    False
+                                                                )
+                                                                si += 3
+                                                                continue
+                                                        elif sb_c == sq:
+                                                            sq = 0
+                                                        si += 1
+                                                        continue
+                                                    if sb_c == UInt8(
+                                                        ord('"')
+                                                    ) or sb_c == UInt8(
+                                                        ord("'")
+                                                    ):
+                                                        sq = sb_c
+                                                        sq_triple = (
+                                                            si + 2 < len(sbs)
+                                                            and sbs[si + 1]
+                                                            == sb_c
+                                                            and sbs[si + 2]
+                                                            == sb_c
+                                                        )
+                                                        si += (
+                                                            3 if sq_triple else 1
+                                                        )
+                                                        continue
+                                                    if sb_c == UInt8(ord("(")):
+                                                        s_pd += 1
+                                                    elif (
+                                                        sb_c == UInt8(ord(")"))
+                                                        and s_pd > 0
+                                                    ):
+                                                        s_pd -= 1
+                                                    elif sb_c == UInt8(
+                                                        ord("[")
+                                                    ):
+                                                        s_bd += 1
+                                                    elif (
+                                                        sb_c == UInt8(ord("]"))
+                                                        and s_bd > 0
+                                                    ):
+                                                        s_bd -= 1
+                                                    elif sb_c == UInt8(
+                                                        ord("{")
+                                                    ):
+                                                        s_cd += 1
+                                                    elif (
+                                                        sb_c == UInt8(ord("}"))
+                                                        and s_cd > 0
+                                                    ):
+                                                        s_cd -= 1
+                                                    elif (
+                                                        s_pd == 0
+                                                        and s_bd == 0
+                                                        and s_cd == 0
+                                                        and sb_c
+                                                        == UInt8(ord("="))
                                                     ):
                                                         var is_cmp = (
                                                             si > 0
@@ -2232,32 +3521,66 @@ def compute_inlay_hints(
                                                         if not is_cmp:
                                                             is_kw = True
                                                         break
+                                                    si += 1
                                                 if (
                                                     seg.byte_length() > 0
                                                     and not is_kw
-                                                    and arg_idx < len(pnames)
+                                                    and arg_idx < len(pmeta)
                                                 ):
-                                                    var pn = pnames[arg_idx]
-                                                    if (
-                                                        pn.byte_length() > 0
+                                                    var pn = pmeta[arg_idx][0]
+                                                    var conv = pmeta[arg_idx][1]
+                                                    var own_pfx = _ownership_hint_prefix(
+                                                        conv, seg
+                                                    ) if ownership_hints else String(
+                                                        ""
+                                                    )
+                                                    var emit_nm = (
+                                                        param_hints
+                                                        and pn.byte_length() > 0
                                                         and seg != pn
+                                                    )
+                                                    var hlabel = String("")
+                                                    if emit_nm:
+                                                        hlabel = String(
+                                                            own_pfx, pn, ": "
+                                                        )
+                                                    elif (
+                                                        own_pfx.byte_length()
+                                                        > 0
                                                     ):
+                                                        hlabel = own_pfx.copy()
+                                                    if hlabel.byte_length() > 0:
                                                         var apos = line_index.utf16_pos(
                                                             src, UInt32(as_trim)
                                                         )
                                                         if _pos_in_range(
                                                             apos, range_filter
                                                         ):
+                                                            var parts = List[
+                                                                LspInlayHintLabelPart
+                                                            ]()
+                                                            if use_label_parts:
+                                                                parts.append(
+                                                                    LspInlayHintLabelPart(
+                                                                        hlabel.copy()
+                                                                    )
+                                                                )
+                                                            var data_j = _make_param_hint_data_json(
+                                                                doc_uri,
+                                                                cname,
+                                                                recv,
+                                                                pn,
+                                                            )
                                                             hints.append(
                                                                 LspInlayHint(
                                                                     apos,
-                                                                    String(
-                                                                        pn, ": "
-                                                                    ),
+                                                                    hlabel,
                                                                     LSP_INLAY_PARAMETER,
                                                                     False,
                                                                     False,
                                                                     None,
+                                                                    label_parts=parts,
+                                                                    data_json=data_j,
                                                                 )
                                                             )
                                                 arg_idx += 1
@@ -2267,6 +3590,277 @@ def compute_inlay_hints(
         pos = nl + 1
         line_no += UInt32(1)
     return hints^
+
+
+def resolve_inlay_hint(
+    hint: LspInlayHint,
+    src: String,
+    line_index: FileLineIndex,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    uri: String = "",
+    base_image: Optional[FrozenBaseImage] = None,
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+) -> LspInlayHint:
+    """Lazily resolve `location` and rich `tooltip` for an `LspInlayHint` using `hint.data_json`.
+    """
+    var out = LspInlayHint(
+        hint.position,
+        hint.label,
+        hint.kind,
+        hint.padding_left,
+        hint.padding_right,
+        hint.tooltip,
+        hint.label_parts,
+        hint.data_json,
+    )
+    if out.data_json.byte_length() == 0:
+        return out^
+    var parsed = JsonDoc.parse(out.data_json)
+    if not parsed.ok:
+        return out^
+    var doc = parsed.doc.copy()
+    var hkind = doc.obj_get_string(doc.root, "kind").or_else(String(""))
+    var target_uri = doc.obj_get_string(doc.root, "uri").or_else(String(""))
+    if target_uri.byte_length() == 0:
+        target_uri = uri.copy()
+    var resolved_loc: Optional[LspLocation] = None
+    var resolved_tip = String("")
+
+    if hkind == "type":
+        var tname = doc.obj_get_string(doc.root, "name").or_else(String(""))
+        if tname.byte_length() > 0:
+            var offsets = compute_item_byte_offsets(tree, item_tree)
+            for i in range(len(item_tree.items)):
+                ref it = item_tree.items[i]
+                if (
+                    it.kind == ItemKind.STRUCT
+                    or it.kind == ItemKind.TRAIT
+                    or it.kind == ItemKind.ENUM
+                    or it.kind == ItemKind.UNION
+                    or it.kind == ItemKind.ALIAS
+                ) and _strip_generic_args(interner.resolve(it.name)) == tname:
+                    var rng = line_index.utf16_range(
+                        src,
+                        offsets[i] + it.anchor_rel_offset,
+                        offsets[i]
+                        + it.anchor_rel_offset
+                        + UInt32(tname.byte_length()),
+                    )
+                    if target_uri.byte_length() > 0:
+                        resolved_loc = Optional(LspLocation(target_uri, rng))
+                    resolved_tip = String("Type `", tname, "`")
+                    break
+            if not resolved_loc:
+                if case .some(img) = base_image:
+                    var matches = img.lookup_decls_by_name_global(tname)
+                    if len(matches) > 0:
+                        var mod_q = String("std")
+                        if case .some(rec) = img.decl_record(matches[0].raw):
+                            if case .some(mrec) = img.module_record(
+                                rec.module_id
+                            ):
+                                mod_q = String(
+                                    img.get_str(mrec.qualified_name_sym)
+                                )
+                        var vuri = make_mojoc_virtual_uri(mod_q, tname)
+                        resolved_loc = Optional(
+                            LspLocation(
+                                vuri,
+                                LspRange(
+                                    LspPosition(UInt32(0), UInt32(0)),
+                                    LspPosition(UInt32(0), UInt32(0)),
+                                ),
+                            )
+                        )
+                        resolved_tip = String(
+                            "Type `", tname, "` from `", mod_q, "`"
+                        )
+            if resolved_tip.byte_length() == 0:
+                resolved_tip = String("Inferred type: ", tname)
+    elif hkind == "param":
+        var callee = doc.obj_get_string(doc.root, "callee").or_else(String(""))
+        var recv = doc.obj_get_string(doc.root, "recv").or_else(String(""))
+        var pname = doc.obj_get_string(doc.root, "param").or_else(String(""))
+        var offsets = compute_item_byte_offsets(tree, item_tree)
+        var recv_type = String("")
+        if recv.byte_length() > 0:
+            for ti in range(len(item_tree.items)):
+                ref tit = item_tree.items[ti]
+                if (
+                    tit.kind == ItemKind.STRUCT
+                    or tit.kind == ItemKind.TRAIT
+                    or tit.kind == ItemKind.ENUM
+                    or tit.kind == ItemKind.UNION
+                ) and _strip_generic_args(interner.resolve(tit.name)) == recv:
+                    recv_type = recv.copy()
+                    break
+            if recv_type.byte_length() == 0 and recv != "self":
+                var byte_off = Int(
+                    line_index.byte_offset_from_utf16(src, hint.position)
+                )
+                var binfo = extract_enclosing_block_slice(src, byte_off)
+                var locals_list = scan_block_locals(
+                    src, binfo[0], byte_off, binfo[3]
+                )
+                recv_type = _strip_generic_args(
+                    _lookup_local_type(locals_list, recv)
+                )
+            elif recv_type.byte_length() == 0 and recv == "self":
+                var byte_off = Int(
+                    line_index.byte_offset_from_utf16(src, hint.position)
+                )
+                for ti in range(len(item_tree.items)):
+                    ref tit = item_tree.items[ti]
+                    if (
+                        tit.kind == ItemKind.STRUCT
+                        or tit.kind == ItemKind.TRAIT
+                        or tit.kind == ItemKind.ENUM
+                        or tit.kind == ItemKind.UNION
+                    ):
+                        var t_s = Int(offsets[ti])
+                        var t_e = t_s + Int(
+                            tree.arena[].child_text_len(tit.node_handle)
+                        )
+                        if byte_off >= t_s and byte_off <= t_e:
+                            recv_type = _strip_generic_args(
+                                interner.resolve(tit.name)
+                            )
+                            break
+        var best_idx = -1
+        var first_match = -1
+        for i in range(len(item_tree.items)):
+            ref it = item_tree.items[i]
+            if it.kind == ItemKind.FUNC and interner.resolve(it.name) == callee:
+                if first_match < 0:
+                    first_match = i
+                if recv_type.byte_length() > 0:
+                    if it.parent_idx >= 0 and (
+                        _strip_generic_args(
+                            interner.resolve(
+                                item_tree.items[Int(it.parent_idx)].name
+                            )
+                        )
+                        == recv_type
+                    ):
+                        best_idx = i
+                        break
+                elif recv.byte_length() == 0 and it.parent_idx < 0:
+                    best_idx = i
+                    break
+        var chosen_idx = best_idx if best_idx >= 0 else (
+            first_match if recv.byte_length() == 0 else -1
+        )
+        if chosen_idx >= 0:
+            ref it = item_tree.items[chosen_idx]
+            var rng = line_index.utf16_range(
+                src,
+                offsets[chosen_idx] + it.anchor_rel_offset,
+                offsets[chosen_idx]
+                + it.anchor_rel_offset
+                + UInt32(callee.byte_length()),
+            )
+            if target_uri.byte_length() > 0:
+                resolved_loc = Optional(LspLocation(target_uri, rng))
+            var is_method = it.parent_idx >= 0
+            var owner_name = _strip_generic_args(
+                interner.resolve(item_tree.items[Int(it.parent_idx)].name)
+            ) if is_method else String("")
+            var sres = build_decl_signature_from_cst(
+                tree.arena[],
+                it,
+                interner,
+                DeclId(UInt32(chosen_idx)),
+                owner_name,
+                is_method,
+            )
+            if sres.is_known():
+                resolved_tip = String(
+                    "Parameter `",
+                    pname,
+                    "` of `",
+                    print_decl_signature(sres.value.value()),
+                    "`",
+                )
+            else:
+                resolved_tip = String(
+                    "Parameter `", pname, "` of `", callee, "`"
+                )
+        if not resolved_loc and callee.byte_length() > 0:
+            if case .some(img) = base_image:
+                var matches = img.lookup_decls_by_name_global(callee)
+                if len(matches) > 0:
+                    var chosen_bid = (
+                        matches[0].raw if recv.byte_length()
+                        == 0 else INVALID_RAW_ID
+                    )
+                    var match_owner = (
+                        recv_type if recv_type.byte_length() > 0 else recv
+                    )
+                    if match_owner.byte_length() > 0:
+                        for mi in range(len(matches)):
+                            if case .some(mrec) = img.decl_record(
+                                matches[mi].raw
+                            ):
+                                if mrec.parent_decl != INVALID_RAW_ID:
+                                    if case .some(prec) = img.decl_record(
+                                        mrec.parent_decl
+                                    ):
+                                        if (
+                                            String(img.get_str(prec.name_sym))
+                                            == match_owner
+                                        ):
+                                            chosen_bid = matches[mi].raw
+                                            break
+                    if chosen_bid != INVALID_RAW_ID:
+                        var mod_q = String("std")
+                        if case .some(rec) = img.decl_record(chosen_bid):
+                            if case .some(mrec) = img.module_record(
+                                rec.module_id
+                            ):
+                                mod_q = String(
+                                    img.get_str(mrec.qualified_name_sym)
+                                )
+                        var vuri = make_mojoc_virtual_uri(mod_q, callee)
+                        resolved_loc = Optional(
+                            LspLocation(
+                                vuri,
+                                LspRange(
+                                    LspPosition(UInt32(0), UInt32(0)),
+                                    LspPosition(UInt32(0), UInt32(0)),
+                                ),
+                            )
+                        )
+        if resolved_tip.byte_length() == 0:
+            if recv.byte_length() > 0:
+                resolved_tip = String(
+                    "Parameter `", pname, "` of `", recv, ".", callee, "`"
+                )
+            else:
+                resolved_tip = String(
+                    "Parameter `", pname, "` of `", callee, "`"
+                )
+
+    if resolved_tip.byte_length() > 0:
+        out.tooltip = Optional(resolved_tip.copy())
+    if len(out.label_parts) > 0:
+        if resolved_loc:
+            out.label_parts[0].location = resolved_loc.copy()
+        if resolved_tip.byte_length() > 0:
+            out.label_parts[0].tooltip = Optional(resolved_tip.copy())
+    elif resolved_loc or resolved_tip.byte_length() > 0:
+        var tip_opt: Optional[String] = None
+        if resolved_tip.byte_length() > 0:
+            tip_opt = Optional(resolved_tip^)
+        out.label_parts.append(
+            LspInlayHintLabelPart(
+                out.label.copy(),
+                tip_opt,
+                resolved_loc,
+            )
+        )
+    return out^
 
 
 # ---------------------------------------------------------------------------
@@ -2529,7 +4123,6 @@ def _promote_nested_fn_block(
     var eff_ml_spans = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
         MlSpansIndex
     ](build_ml_spans_index(bs, b_start))
-    var eff_ml_opt = Optional(eff_ml_spans)
     ref ml_spans = eff_ml_spans.get().spans
     var scan_end = b_start
     while scan_end > 0:
@@ -2553,7 +4146,7 @@ def _promote_nested_fn_block(
         var hdr = _classify_header_line(src, bs, ls, le)
         if hdr[0] == 1:
             return extract_enclosing_block_slice(
-                src, ls, ml_spans_opt=eff_ml_opt
+                src, ls, ml_spans_opt=ml_spans_opt
             )
         if hdr[0] == 2:
             return binfo
@@ -2563,7 +4156,7 @@ def _promote_nested_fn_block(
             )
             if ml_hdr[0] >= 0:
                 return extract_enclosing_block_slice(
-                    src, ml_hdr[0], ml_spans_opt=eff_ml_opt
+                    src, ml_hdr[0], ml_spans_opt=ml_spans_opt
                 )
             return binfo
     return binfo
@@ -5435,6 +7028,63 @@ def _suggest_near_miss_ident(
     return None
 
 
+def _is_signature_convention_kw_site(
+    bs: Span[UInt8, _],
+    line_start: Int,
+    abs_s: Int,
+    abs_e: Int,
+    line_end: Int,
+    ml_opt: Optional[FrozenArc[MlSpansIndex]],
+) -> Bool:
+    if _is_byte_in_string_or_comment(bs, abs_s, ml_spans_opt=ml_opt):
+        return False
+    var bp = abs_s
+    while bp > line_start and (
+        bs[bp - 1] == UInt8(ord(" ")) or bs[bp - 1] == UInt8(ord("\t"))
+    ):
+        bp -= 1
+    var prev_e = bp
+    while bp > line_start and _is_ident_char(bs[bp - 1]):
+        bp -= 1
+    if bp < prev_e:
+        var pw = String(StringSpan(unsafe_from_utf8=bs[bp:prev_e]))
+        if (
+            pw == "var"
+            or pw == "comptime"
+            or pw == "alias"
+            or pw == "def"
+            or pw == "fn"
+            or pw == "struct"
+            or pw == "trait"
+            or pw == "class"
+        ):
+            return False
+    var np = abs_e
+    while np < line_end and (
+        bs[np] == UInt8(ord(" ")) or bs[np] == UInt8(ord("\t"))
+    ):
+        np += 1
+    if np >= line_end or not _is_ident_start(bs[np]):
+        return False
+    var next_s = np
+    while np < line_end and _is_ident_char(bs[np]):
+        np += 1
+    var nw = String(StringSpan(unsafe_from_utf8=bs[next_s:np]))
+    if (
+        nw == "and"
+        or nw == "or"
+        or nw == "in"
+        or nw == "is"
+        or nw == "not"
+        or nw == "if"
+        or nw == "else"
+        or nw == "for"
+        or nw == "as"
+    ):
+        return False
+    return True
+
+
 def _replace_word_on_line(
     uri: String,
     src: String,
@@ -5447,30 +7097,2491 @@ def _replace_word_on_line(
     is_preferred: Bool,
     mut actions: List[LspCodeAction],
     diag_opt: Optional[LspDiagnostic] = None,
+    require_sig_kw: Bool = False,
+    ml_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ):
     var sub = String(src[byte=line_start:line_end])
-    if case .some(rel) = sub.find(word):
+    var bs = src.as_bytes()
+    var search_from = 0
+    while search_from < sub.byte_length():
+        var found_opt = String(sub[byte=search_from:]).find(word)
+        if not found_opt:
+            break
+        var rel = search_from + found_opt.value()
+        search_from = rel + word.byte_length()
         var abs_s = line_start + rel
         var abs_e = abs_s + word.byte_length()
-        var bs = src.as_bytes()
         var left_ok = abs_s == line_start or not _is_ident_char(bs[abs_s - 1])
         var right_ok = abs_e >= line_end or not _is_ident_char(bs[abs_e])
-        if left_ok and right_ok:
-            var rng = line_index.utf16_range(src, UInt32(abs_s), UInt32(abs_e))
-            var edit = LspWorkspaceEdit()
-            edit.add_edit(uri, LspTextEdit(rng, replacement))
-            var diags = List[LspDiagnostic]()
-            if case .some(d) = diag_opt:
-                diags.append(d.copy())
-            actions.append(
-                LspCodeAction(
-                    title=title,
-                    kind=String(CODE_ACTION_QUICKFIX),
-                    is_preferred=is_preferred,
-                    edit=Optional(edit^),
-                    diagnostics=diags,
+        if not (left_ok and right_ok):
+            continue
+        if require_sig_kw and not _is_signature_convention_kw_site(
+            bs, line_start, abs_s, abs_e, line_end, ml_opt
+        ):
+            continue
+        var rng = line_index.utf16_range(src, UInt32(abs_s), UInt32(abs_e))
+        var edit = LspWorkspaceEdit()
+        edit.add_edit(uri, LspTextEdit(rng, replacement))
+        var diags = List[LspDiagnostic]()
+        if case .some(d) = diag_opt:
+            diags.append(d.copy())
+        actions.append(
+            LspCodeAction(
+                title=title,
+                kind=String(CODE_ACTION_QUICKFIX),
+                is_preferred=is_preferred,
+                edit=Optional(edit^),
+                diagnostics=diags,
+            )
+        )
+        break
+
+
+def _ascii_lower_str(s: String) -> String:
+    var bs = s.as_bytes()
+    var out = List[UInt8](capacity=len(bs))
+    for i in range(len(bs)):
+        var b = bs[i]
+        if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
+            out.append(b + UInt8(32))
+        else:
+            out.append(b)
+    var res = String()
+    res.write(StringSpan(unsafe_from_utf8=Span(out)))
+    return res^
+
+
+def classify_diag_tags(code: String, message: String) -> List[Int]:
+    """Map compiler/LSP diagnostic codes and messages to LSP 3.17 `DiagnosticTag[]`.
+    """
+    var tags = List[Int]()
+    var lc = _ascii_lower_str(code)
+    var lm = _ascii_lower_str(message)
+    var is_err = lc.startswith("e_") or lc == "error"
+    var is_dep = (
+        lc == "w_deprecated"
+        or lc.startswith("w_deprecated_")
+        or lc == "w_explicit_destroy_deprecated"
+        or lc == "w_explicit_destroy_trait_deprecated"
+        or (not is_err and "deprecated" in lc)
+        or (
+            not is_err
+            and "deprecated" in lm
+            and not ("not deprecated" in lm)
+            and not ("no longer deprecated" in lm)
+        )
+    )
+    var is_unnec = (
+        lc == "w_unused"
+        or lc.startswith("w_unused_")
+        or "unused" in lm
+        or "never used" in lm
+        or "never read" in lm
+    )
+    if is_unnec:
+        tags.append(LSP_DIAG_TAG_UNNECESSARY)
+    if is_dep:
+        tags.append(LSP_DIAG_TAG_DEPRECATED)
+    return tags^
+
+
+def _is_init_file_uri(uri: String) -> Bool:
+    return (
+        uri.endswith("/__init__.mojo")
+        or uri.endswith("/__init__.🔥")
+        or uri == "__init__.mojo"
+        or uri == "__init__.🔥"
+    )
+
+
+def _uri_to_fs_path_local(uri: String) -> String:
+    if uri.startswith("file://"):
+        return String(uri[byte=7:])
+    return uri.copy()
+
+
+def _collect_ident_tokens_outside_ranges(
+    src: String,
+    start_byte: Int,
+    end_byte: Int,
+    skip_start: Int,
+    skip_end: Int,
+    cancel: CancelToken = CancelToken.none(),
+) -> Set[String]:
+    """Collect identifier tokens in `[start_byte, end_byte)` skipping strings, comments, and `[skip_start, skip_end)`.
+    """
+    var out = Set[String]()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var lo = start_byte if start_byte >= 0 else 0
+    var hi = end_byte if end_byte <= n else n
+    var i = lo
+    var triple_q: UInt8 = 0
+    while i < hi:
+        if (i & 1023) == 0 and cancel.is_cancelled():
+            break
+        if i >= skip_start and i < skip_end:
+            i = skip_end
+            continue
+        var b = bs[i]
+        if triple_q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < hi:
+                i += 2
+                continue
+            if (
+                b == triple_q
+                and i + 2 < hi
+                and bs[i + 1] == triple_q
+                and bs[i + 2] == triple_q
+            ):
+                triple_q = 0
+                i += 3
+                continue
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            while i < hi and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            if i + 2 < hi and bs[i + 1] == b and bs[i + 2] == b:
+                triple_q = b
+                i += 3
+                continue
+            i = _skip_string_literal(bs, i, hi)
+            continue
+        if _is_ident_start(b):
+            var s = i
+            while i < hi and _is_ident_char(bs[i]):
+                i += 1
+            out.add(String(src[byte=s:i]))
+            continue
+        i += 1
+    return out^
+
+
+struct _ImportLineEntry(Copyable, Movable):
+    var is_from: Bool
+    var module_name: String
+    var is_wildcard: Bool
+    var items: List[Tuple[String, String]]  # (orig_name, alias_or_empty)
+    var raw_text: String
+    var start_line: UInt32
+    var end_line: UInt32
+    var start_byte: Int
+    var end_byte: Int
+
+    def __init__(
+        out self,
+        is_from: Bool,
+        module_name: String,
+        is_wildcard: Bool,
+        items: List[Tuple[String, String]],
+        raw_text: String,
+        start_line: UInt32,
+        end_line: UInt32,
+        start_byte: Int,
+        end_byte: Int,
+    ):
+        self.is_from = is_from
+        self.module_name = module_name.copy()
+        self.is_wildcard = is_wildcard
+        self.items = items.copy()
+        self.raw_text = raw_text.copy()
+        self.start_line = start_line
+        self.end_line = end_line
+        self.start_byte = start_byte
+        self.end_byte = end_byte
+
+    def __init__(out self, *, copy: Self):
+        self.is_from = copy.is_from
+        self.module_name = copy.module_name.copy()
+        self.is_wildcard = copy.is_wildcard
+        self.items = copy.items.copy()
+        self.raw_text = copy.raw_text.copy()
+        self.start_line = copy.start_line
+        self.end_line = copy.end_line
+        self.start_byte = copy.start_byte
+        self.end_byte = copy.end_byte
+
+
+def _parse_top_level_import_entries(
+    src: String,
+) -> Tuple[List[_ImportLineEntry], Int, Int, UInt32, UInt32]:
+    """Parse the leading top-level import block into structured entries.
+
+    Returns `(entries, block_start_byte, block_end_byte, block_start_line, block_end_line)`.
+    """
+    var entries = List[_ImportLineEntry]()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = 0
+    var line_no: UInt32 = 0
+    var block_start_b = -1
+    var block_end_b = -1
+    var block_start_ln: UInt32 = 0
+    var block_end_ln: UInt32 = 0
+    var saw_doc = False
+    var in_triple: UInt8 = 0
+
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        var line = String(src[byte=p:nl])
+        var trimmed = _trim_ws(line)
+        if in_triple != 0:
+            var qpat = String('"""') if in_triple == UInt8(
+                ord('"')
+            ) else String("'''")
+            if qpat in trimmed:
+                in_triple = 0
+                saw_doc = True
+            p = nl + 1 if nl < n else n
+            line_no += UInt32(1)
+            continue
+        if len(entries) == 0:
+            if trimmed.byte_length() == 0 or trimmed.startswith("#"):
+                p = nl + 1 if nl < n else n
+                line_no += UInt32(1)
+                continue
+            if not saw_doc and (
+                trimmed.startswith('"""') or trimmed.startswith("'''")
+            ):
+                var qch = trimmed.as_bytes()[0]
+                var qpat = String('"""') if qch == UInt8(ord('"')) else String(
+                    "'''"
+                )
+                if qpat in String(trimmed[byte=3:]):
+                    saw_doc = True
+                else:
+                    in_triple = qch
+                p = nl + 1 if nl < n else n
+                line_no += UInt32(1)
+                continue
+        else:
+            if trimmed.byte_length() == 0 or trimmed.startswith("#"):
+                p = nl + 1 if nl < n else n
+                line_no += UInt32(1)
+                continue
+
+        var col0 = (
+            p < n and bs[p] != UInt8(ord(" ")) and bs[p] != UInt8(ord("\t"))
+        )
+        if not col0 or (
+            not line.startswith("from ") and not line.startswith("import ")
+        ):
+            break
+
+        var stmt_sb = p
+        var stmt_sl = line_no
+        var stmt_el = line_no
+        var stmt_eb = nl
+        var first_nc = _strip_inline_hash_comment(line)
+        var body_acc = first_nc.copy()
+        if "(" in first_nc and not (")" in first_nc):
+            var scan = nl + 1
+            var sl = line_no + UInt32(1)
+            while scan < n:
+                var snl = scan
+                while snl < n and bs[snl] != UInt8(ord("\n")):
+                    snl += 1
+                var sline_nc = _strip_inline_hash_comment(
+                    String(src[byte=scan:snl])
+                )
+                body_acc.write(" ")
+                body_acc.write(sline_nc)
+                stmt_el = sl
+                stmt_eb = snl
+                nl = snl
+                line_no = sl
+                if ")" in sline_nc:
+                    break
+                scan = snl + 1
+                sl += UInt32(1)
+
+        if block_start_b < 0:
+            block_start_b = stmt_sb
+            block_start_ln = stmt_sl
+        block_end_b = stmt_eb
+        block_end_ln = stmt_el
+
+        var no_cmt = body_acc
+        var raw_txt = String(src[byte=stmt_sb:stmt_eb])
+
+        if first_nc.startswith("from "):
+            if case .some(imp_idx) = no_cmt.find(" import "):
+                var mod_nm = _trim_ws(String(no_cmt[byte=5:imp_idx]))
+                var rhs = _trim_ws(String(no_cmt[byte = imp_idx + 8 :]))
+                var items = List[Tuple[String, String]]()
+                var is_wc = False
+                if rhs == "*":
+                    is_wc = True
+                else:
+                    rhs = rhs.replace("(", " ").replace(")", " ")
+                    var parts = rhs.split(",")
+                    for pi in range(len(parts)):
+                        var pt = _trim_ws(String(parts[pi]))
+                        if pt.byte_length() == 0:
+                            continue
+                        if pt == "*":
+                            is_wc = True
+                            continue
+                        if case .some(as_idx) = pt.find(" as "):
+                            var orig = _trim_ws(String(pt[byte=0:as_idx]))
+                            var al = _trim_ws(String(pt[byte = as_idx + 4 :]))
+                            items.append((orig^, al^))
+                        else:
+                            items.append((pt^, String("")))
+                entries.append(
+                    _ImportLineEntry(
+                        True,
+                        mod_nm,
+                        is_wc,
+                        items,
+                        raw_txt,
+                        stmt_sl,
+                        stmt_el,
+                        stmt_sb,
+                        stmt_eb,
+                    )
+                )
+        else:
+            var rhs = _trim_ws(String(no_cmt[byte=7:]))
+            var items = List[Tuple[String, String]]()
+            var parts = rhs.split(",")
+            for pi in range(len(parts)):
+                var pt = _trim_ws(String(parts[pi]))
+                if pt.byte_length() == 0:
+                    continue
+                if case .some(as_idx) = pt.find(" as "):
+                    var orig = _trim_ws(String(pt[byte=0:as_idx]))
+                    var al = _trim_ws(String(pt[byte = as_idx + 4 :]))
+                    items.append((orig^, al^))
+                else:
+                    items.append((pt^, String("")))
+            var first_mod = items[0][0] if len(items) > 0 else String("")
+            entries.append(
+                _ImportLineEntry(
+                    False,
+                    first_mod,
+                    False,
+                    items,
+                    raw_txt,
+                    stmt_sl,
+                    stmt_el,
+                    stmt_sb,
+                    stmt_eb,
                 )
             )
+
+        p = nl + 1 if nl < n else n
+        line_no += UInt32(1)
+    return (entries^, block_start_b, block_end_b, block_start_ln, block_end_ln)
+
+
+def _import_local_binding_name(
+    is_from: Bool, orig: String, alias_nm: String
+) -> String:
+    if alias_nm.byte_length() > 0:
+        return alias_nm.copy()
+    if is_from:
+        return orig.copy()
+    if case .some(dot_idx) = orig.find("."):
+        return String(orig[byte=0:dot_idx])
+    return orig.copy()
+
+
+def _sort_strings_insertion(mut items: List[String]):
+    for i in range(1, len(items)):
+        var key = items[i].copy()
+        var j = i - 1
+        while j >= 0 and items[j] > key:
+            items[j + 1] = items[j].copy()
+            j -= 1
+        items[j + 1] = key^
+
+
+def _sort_import_group(mut grp_list: List[Tuple[String, String]]):
+    for i in range(1, len(grp_list)):
+        var kmod = grp_list[i][0].copy()
+        var kline = grp_list[i][1].copy()
+        var j = i - 1
+        while j >= 0 and (
+            grp_list[j][0] > kmod
+            or (grp_list[j][0] == kmod and grp_list[j][1] > kline)
+        ):
+            grp_list[j + 1] = (
+                grp_list[j][0].copy(),
+                grp_list[j][1].copy(),
+            )
+            j -= 1
+        grp_list[j + 1] = (kmod^, kline^)
+
+
+def _append_import_group(
+    mut out_txt: String, grp_list: List[Tuple[String, String]]
+):
+    if len(grp_list) == 0:
+        return
+    if out_txt.byte_length() > 0:
+        out_txt.write("\n\n")
+    for i in range(len(grp_list)):
+        if i > 0:
+            out_txt.write("\n")
+        out_txt.write(grp_list[i][1])
+
+
+def _unused_is_line_in_ml_spans(
+    spans: List[Tuple[Int, Int]], line_start: Int
+) -> Bool:
+    var lo = 0
+    var hi = len(spans)
+    while lo < hi:
+        var mid = lo + (hi - lo) // 2
+        var sp = spans[mid]
+        if line_start <= sp[0]:
+            hi = mid
+        elif line_start >= sp[1]:
+            lo = mid + 1
+        else:
+            return True
+    return False
+
+
+def _unused_classify_block_header(
+    src: String, bs: ImmSpan[UInt8, _], ws_p: Int, nl: Int
+) -> Int:
+    """Return `1` for `def`/`fn` header, `2` for `struct`/`trait`/`enum`/`union`, else `0`.
+    """
+    var rem = nl - ws_p
+    if rem >= 4:
+        if (
+            bs[ws_p] == UInt8(ord("d"))
+            and String(src[byte = ws_p : ws_p + 4]) == "def "
+        ):
+            return 1
+        if (
+            rem >= 3
+            and bs[ws_p] == UInt8(ord("f"))
+            and String(src[byte = ws_p : ws_p + 3]) == "fn "
+        ):
+            return 1
+        if (
+            rem >= 10
+            and bs[ws_p] == UInt8(ord("a"))
+            and String(src[byte = ws_p : ws_p + 6]) == "async "
+        ):
+            var p2 = ws_p + 6
+            while p2 < nl and (
+                bs[p2] == UInt8(ord(" ")) or bs[p2] == UInt8(ord("\t"))
+            ):
+                p2 += 1
+            if (p2 + 4 <= nl and String(src[byte = p2 : p2 + 4]) == "def ") or (
+                p2 + 3 <= nl and String(src[byte = p2 : p2 + 3]) == "fn "
+            ):
+                return 1
+        if (
+            rem >= 7
+            and bs[ws_p] == UInt8(ord("s"))
+            and String(src[byte = ws_p : ws_p + 7]) == "struct "
+        ):
+            return 2
+        if (
+            rem >= 6
+            and bs[ws_p] == UInt8(ord("t"))
+            and String(src[byte = ws_p : ws_p + 6]) == "trait "
+        ):
+            return 2
+        if (
+            rem >= 5
+            and bs[ws_p] == UInt8(ord("e"))
+            and String(src[byte = ws_p : ws_p + 5]) == "enum "
+        ):
+            return 2
+        if (
+            rem >= 6
+            and bs[ws_p] == UInt8(ord("u"))
+            and String(src[byte = ws_p : ws_p + 6]) == "union "
+        ):
+            return 2
+    return 0
+
+
+def _unused_scan_header_line_state(
+    bs: ImmSpan[UInt8, _],
+    ls: Int,
+    le: Int,
+    mut pd: Int,
+    mut bd: Int,
+) -> Bool:
+    """Update paren/bracket depth across `bs[ls:le]`; return True if a top-level `:` ends the header.
+    """
+    var i = ls
+    var q: UInt8 = 0
+    while i < le:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < le:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            break
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            i += 1
+            continue
+        if b == UInt8(ord("(")):
+            pd += 1
+        elif b == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif b == UInt8(ord("[")):
+            bd += 1
+        elif b == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif b == UInt8(ord(":")) and pd == 0 and bd == 0:
+            return True
+        i += 1
+    return False
+
+
+def _collect_ident_counts_in_range(
+    src: String,
+    start_byte: Int,
+    end_byte: Int,
+    cancel: CancelToken = CancelToken.none(),
+) -> Dict[String, Int]:
+    """Count identifier occurrences in `[start_byte, end_byte)` skipping strings and comments.
+    """
+    var out = Dict[String, Int]()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var lo = start_byte if start_byte >= 0 else 0
+    var hi = end_byte if end_byte <= n else n
+    var i = lo
+    var triple_q: UInt8 = 0
+    while i < hi:
+        if (i & 1023) == 0 and cancel.is_cancelled():
+            break
+        var b = bs[i]
+        if triple_q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < hi:
+                i += 2
+                continue
+            if (
+                b == triple_q
+                and i + 2 < hi
+                and bs[i + 1] == triple_q
+                and bs[i + 2] == triple_q
+            ):
+                triple_q = 0
+                i += 3
+                continue
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            while i < hi and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            if i + 2 < hi and bs[i + 1] == b and bs[i + 2] == b:
+                triple_q = b
+                i += 3
+                continue
+            i = _skip_string_literal(bs, i, hi)
+            continue
+        if _is_ident_start(b):
+            var s = i
+            while i < hi and _is_ident_char(bs[i]):
+                i += 1
+            var tok = String(src[byte=s:i])
+            if case .some(prev) = out.find(tok):
+                out[tok] = prev + 1
+            else:
+                out[tok^] = 1
+            continue
+        i += 1
+    return out^
+
+
+struct _UnusedFnBlock(Copyable, Movable):
+    var start_byte: Int
+    var end_byte: Int
+    var is_fn: Bool
+    var vars: List[Tuple[Int, Int, String]]
+
+    def __init__(out self, start_byte: Int, end_byte: Int, is_fn: Bool):
+        self.start_byte = start_byte
+        self.end_byte = end_byte
+        self.is_fn = is_fn
+        self.vars = List[Tuple[Int, Int, String]]()
+
+    def __init__(out self, *, copy: Self):
+        self.start_byte = copy.start_byte
+        self.end_byte = copy.end_byte
+        self.is_fn = copy.is_fn
+        self.vars = copy.vars.copy()
+
+
+def collect_unused_symbol_diagnostics(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    cancel: CancelToken = CancelToken.none(),
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
+) -> List[LspDiagnostic]:
+    """Detect provably unused imports and local variables with `LSP_DIAG_TAG_UNNECESSARY`.
+    """
+    var out = List[LspDiagnostic]()
+    if cancel.is_cancelled() or src.byte_length() == 0:
+        return out^
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var is_init = _is_init_file_uri(uri)
+
+    # 1. Unused imports (skip `__init__.mojo` re-exports, `*`, and `_`-prefixed names).
+    if not is_init:
+        var parsed = _parse_top_level_import_entries(src)
+        ref entries = parsed[0]
+        if len(entries) > 0:
+            var used = _collect_ident_tokens_outside_ranges(
+                src, 0, n, parsed[1], parsed[2], cancel
+            )
+            if cancel.is_cancelled():
+                return out^
+            for ei in range(len(entries)):
+                ref ent = entries[ei]
+                if ent.is_wildcard:
+                    continue
+                for ii in range(len(ent.items)):
+                    var bind_nm = _import_local_binding_name(
+                        ent.is_from, ent.items[ii][0], ent.items[ii][1]
+                    )
+                    if bind_nm.byte_length() == 0 or bind_nm.startswith("_"):
+                        continue
+                    if bind_nm not in used:
+                        var r = line_index.utf16_range(
+                            src, UInt32(ent.start_byte), UInt32(ent.end_byte)
+                        )
+                        var tags = List[Int]()
+                        tags.append(LSP_DIAG_TAG_UNNECESSARY)
+                        out.append(
+                            LspDiagnostic(
+                                uri,
+                                r,
+                                Severity.WARNING,
+                                String("W_UNUSED_IMPORT"),
+                                String("Unused import '", bind_nm, "'"),
+                                source=String("mojo"),
+                                category=String("Warning"),
+                                tags=tags,
+                            )
+                        )
+
+    # 2. Reuse cached multiline string spans (or build ONCE for the whole file),
+    #    collect enclosing blocks and `var` candidates in a single O(N) pass,
+    #    then scan each block containing at least one `var` candidate once.
+    var ml_arc = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
+        MlSpansIndex
+    ](build_ml_spans_index(bs, n, cancel=cancel))
+    if cancel.is_cancelled():
+        return out^
+    ref ml_spans = ml_arc.get().spans
+
+    var blocks = List[_UnusedFnBlock]()
+    var stack = List[Tuple[Int, Int]]()  # (indent_cols, block_idx)
+    var header_wait_colon = False
+    var hdr_pd = 0
+    var hdr_bd = 0
+    var hdr_indent = 0
+    var line_ctr = 0
+    var p = 0
+    while p < n:
+        if (line_ctr & 63) == 0 and cancel.is_cancelled():
+            return out^
+        line_ctr += 1
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        if not _unused_is_line_in_ml_spans(ml_spans, p):
+            var ws_p = p
+            while ws_p < nl and (
+                bs[ws_p] == UInt8(ord(" ")) or bs[ws_p] == UInt8(ord("\t"))
+            ):
+                ws_p += 1
+            if (
+                ws_p < nl
+                and bs[ws_p] != UInt8(ord("#"))
+                and bs[ws_p] != UInt8(ord("\r"))
+            ):
+                var ind = _line_indent_cols(bs, p, nl)
+                if header_wait_colon:
+                    var hdr_check = _unused_classify_block_header(
+                        src, bs, ws_p, nl
+                    )
+                    if hdr_check != 0 and ind <= hdr_indent:
+                        # Recover from malformed header missing `:`.
+                        header_wait_colon = False
+                        hdr_pd = 0
+                        hdr_bd = 0
+                    elif (
+                        hdr_pd == 0
+                        and hdr_bd == 0
+                        and bs[ws_p] != UInt8(ord(")"))
+                        and bs[ws_p] != UInt8(ord("]"))
+                        and bs[ws_p] != UInt8(ord("-"))
+                        and not (
+                            ws_p + 6 <= nl
+                            and String(src[byte = ws_p : ws_p + 6]) == "where "
+                        )
+                    ):
+                        header_wait_colon = False
+                    else:
+                        if _unused_scan_header_line_state(
+                            bs, ws_p, nl, hdr_pd, hdr_bd
+                        ):
+                            header_wait_colon = False
+                        p = nl + 1 if nl < n else n
+                        continue
+                if not header_wait_colon:
+                    while len(stack) > 0 and stack[len(stack) - 1][0] >= ind:
+                        var popped = stack.pop()
+                        blocks[popped[1]].end_byte = p
+                    var hkind = _unused_classify_block_header(src, bs, ws_p, nl)
+                    if hkind != 0:
+                        var bidx = len(blocks)
+                        blocks.append(_UnusedFnBlock(p, n, hkind == 1))
+                        stack.append((ind, bidx))
+                        hdr_pd = 0
+                        hdr_bd = 0
+                        hdr_indent = ind
+                        if not _unused_scan_header_line_state(
+                            bs, ws_p, nl, hdr_pd, hdr_bd
+                        ):
+                            header_wait_colon = True
+                    elif (
+                        ind > 0
+                        and len(stack) > 0
+                        and blocks[stack[len(stack) - 1][1]].is_fn
+                        and ws_p + 4 <= nl
+                        and bs[ws_p] == UInt8(ord("v"))
+                        and String(src[byte = ws_p : ws_p + 4]) == "var "
+                    ):
+                        var ns = ws_p + 4
+                        while ns < nl and (
+                            bs[ns] == UInt8(ord(" "))
+                            or bs[ns] == UInt8(ord("\t"))
+                        ):
+                            ns += 1
+                        var ne = ns
+                        while ne < nl and _is_ident_char(bs[ne]):
+                            ne += 1
+                        var vname = String(src[byte=ns:ne])
+                        if (
+                            ne > ns
+                            and vname != "self"
+                            and not vname.startswith("_")
+                        ):
+                            var rest = _trim_ws(String(src[byte=ne:nl]))
+                            if (
+                                rest.startswith("=") or rest.startswith(":")
+                            ) and not rest.startswith("=="):
+                                var cur_bidx = stack[len(stack) - 1][1]
+                                blocks[cur_bidx].vars.append((ns, ne, vname^))
+        p = nl + 1 if nl < n else n
+
+    while len(stack) > 0:
+        var popped = stack.pop()
+        blocks[popped[1]].end_byte = n
+
+    var var_diags = List[LspDiagnostic]()
+    for bi in range(len(blocks)):
+        ref blk = blocks[bi]
+        if not blk.is_fn or len(blk.vars) == 0:
+            continue
+        if cancel.is_cancelled():
+            return out^
+        var ident_counts = _collect_ident_counts_in_range(
+            src, blk.start_byte, blk.end_byte, cancel
+        )
+        if cancel.is_cancelled():
+            return out^
+        var decl_counts = Dict[String, Int]()
+        for vi in range(len(blk.vars)):
+            ref vname = blk.vars[vi][2]
+            if case .some(prev) = decl_counts.find(vname):
+                decl_counts[vname] = prev + 1
+            else:
+                decl_counts[vname] = 1
+        for vi in range(len(blk.vars)):
+            var ns = blk.vars[vi][0]
+            var ne = blk.vars[vi][1]
+            ref vname = blk.vars[vi][2]
+            var total_cnt = 0
+            if case .some(tc) = ident_counts.find(vname):
+                total_cnt = tc
+            var decl_cnt = 1
+            if case .some(dc) = decl_counts.find(vname):
+                decl_cnt = dc
+            if total_cnt <= decl_cnt:
+                var vr = line_index.utf16_range(src, UInt32(ns), UInt32(ne))
+                var tags = List[Int]()
+                tags.append(LSP_DIAG_TAG_UNNECESSARY)
+                var_diags.append(
+                    LspDiagnostic(
+                        uri,
+                        vr,
+                        Severity.WARNING,
+                        String("W_UNUSED_VARIABLE"),
+                        String("Unused local variable '", vname, "'"),
+                        source=String("mojo"),
+                        category=String("Warning"),
+                        tags=tags,
+                    )
+                )
+    # Sort local variable diagnostics in source order when nested blocks interleave.
+    for i in range(1, len(var_diags)):
+        var key = var_diags[i].copy()
+        var kl = key.range.start.line
+        var kc = key.range.start.col
+        var j = i - 1
+        while j >= 0 and (
+            var_diags[j].range.start.line > kl
+            or (
+                var_diags[j].range.start.line == kl
+                and var_diags[j].range.start.col > kc
+            )
+        ):
+            var_diags[j + 1] = var_diags[j].copy()
+            j -= 1
+        var_diags[j + 1] = key^
+    for i in range(len(var_diags)):
+        out.append(var_diags[i].copy())
+    return out^
+
+
+def _classify_import_group(
+    mod_name: String, uri: String, include_roots: List[String]
+) -> Int:
+    """Return `0` for stdlib (`std.*`), `1` for third-party, `2` for local/relative.
+    """
+    if mod_name == "std" or mod_name.startswith("std."):
+        return 0
+    if mod_name.startswith("."):
+        return 2
+    var top = mod_name
+    if case .some(dot_idx) = mod_name.find("."):
+        top = String(mod_name[byte=0:dot_idx])
+    var osfs = OsFileSystem()
+    var fpath = _uri_to_fs_path_local(uri)
+    var fdir = dirname(fpath) if fpath.byte_length() > 0 else String("")
+    if fdir.byte_length() > 0:
+        var in_tp_dir = "/third_party" in fdir or "/vendor" in fdir
+        if not in_tp_dir:
+            if (
+                osfs.exists(String(fdir, "/", top, ".mojo"))
+                or osfs.exists(String(fdir, "/", top, "/__init__.mojo"))
+                or osfs.exists(String(fdir, "/", top, ".🔥"))
+                or osfs.exists(String(fdir, "/", top, "/__init__.🔥"))
+            ):
+                return 2
+        if osfs.exists(String(fdir, "/third_party/", top)) or osfs.exists(
+            String(fdir, "/vendor/", top)
+        ):
+            return 1
+    for i in range(len(include_roots)):
+        var r = _strip_trailing_slash_lsp(include_roots[i])
+        if r.byte_length() == 0:
+            continue
+        var r_is_tp = r.endswith("/third_party") or r.endswith("/vendor")
+        if (
+            osfs.exists(String(r, "/", top, ".mojo"))
+            or osfs.exists(String(r, "/", top, "/__init__.mojo"))
+            or osfs.exists(String(r, "/", top, ".🔥"))
+            or osfs.exists(String(r, "/", top, "/__init__.🔥"))
+        ):
+            return 1 if r_is_tp else 2
+        if osfs.exists(String(r, "/third_party/", top)) or osfs.exists(
+            String(r, "/vendor/", top)
+        ):
+            return 1
+    return 1
+
+
+def _add_organize_imports_action(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    include_roots: List[String],
+    mut actions: List[LspCodeAction],
+):
+    var parsed = _parse_top_level_import_entries(src)
+    ref entries = parsed[0]
+    if len(entries) == 0:
+        return
+    var is_init = _is_init_file_uri(uri)
+    var used = Set[String]()
+    if not is_init:
+        used = _collect_ident_tokens_outside_ranges(
+            src, 0, src.byte_length(), parsed[1], parsed[2]
+        )
+
+    var from_map = Dict[String, List[String]]()
+    var from_keys = List[String]()
+    var wildcard_lines = List[Tuple[String, String]]()  # (mod, line)
+    var plain_lines = List[Tuple[String, String]]()  # (mod, line)
+
+    for ei in range(len(entries)):
+        ref ent = entries[ei]
+        if ent.is_from:
+            if ent.is_wildcard:
+                var wc_line = String("from ", ent.module_name, " import *")
+                var dup_wc = False
+                for wi in range(len(wildcard_lines)):
+                    if wildcard_lines[wi][1] == wc_line:
+                        dup_wc = True
+                        break
+                if not dup_wc:
+                    wildcard_lines.append((ent.module_name.copy(), wc_line^))
+                continue
+            for ii in range(len(ent.items)):
+                var orig = ent.items[ii][0]
+                var al = ent.items[ii][1]
+                var bind_nm = _import_local_binding_name(True, orig, al)
+                if (
+                    not is_init
+                    and not bind_nm.startswith("_")
+                    and bind_nm not in used
+                ):
+                    continue
+                var spec = (
+                    String(orig, " as ", al) if al.byte_length() > 0 else orig
+                )
+                if ent.module_name not in from_map:
+                    from_map[ent.module_name] = List[String]()
+                    from_keys.append(ent.module_name.copy())
+                var dup = False
+                if case .some(existing) = from_map.find(ent.module_name):
+                    for xi in range(len(existing)):
+                        if existing[xi] == spec:
+                            dup = True
+                            break
+                if not dup:
+                    if case .some(existing) = from_map.find(ent.module_name):
+                        var next_lst = existing.copy()
+                        next_lst.append(spec^)
+                        from_map[ent.module_name] = next_lst^
+        else:
+            var kept_items = List[String]()
+            var first_kept_mod = ent.module_name.copy()
+            for ii in range(len(ent.items)):
+                var orig = ent.items[ii][0]
+                var al = ent.items[ii][1]
+                var bind_nm = _import_local_binding_name(False, orig, al)
+                if (
+                    not is_init
+                    and not bind_nm.startswith("_")
+                    and bind_nm not in used
+                ):
+                    continue
+                var spec = (
+                    String(orig, " as ", al) if al.byte_length() > 0 else orig
+                )
+                if len(kept_items) == 0:
+                    first_kept_mod = orig.copy()
+                kept_items.append(spec^)
+            if len(kept_items) > 0:
+                _sort_strings_insertion(kept_items)
+                var line_s = String("import ")
+                for ki in range(len(kept_items)):
+                    if ki > 0:
+                        line_s.write(", ")
+                    line_s.write(kept_items[ki])
+                var dup_p = False
+                for pi in range(len(plain_lines)):
+                    if plain_lines[pi][1] == line_s:
+                        dup_p = True
+                        break
+                if not dup_p:
+                    plain_lines.append((first_kept_mod^, line_s^))
+
+    var g0 = List[Tuple[String, String]]()
+    var g1 = List[Tuple[String, String]]()
+    var g2 = List[Tuple[String, String]]()
+    for pi in range(len(plain_lines)):
+        var grp = _classify_import_group(plain_lines[pi][0], uri, include_roots)
+        var pair = (plain_lines[pi][0].copy(), plain_lines[pi][1].copy())
+        if grp == 0:
+            g0.append(pair^)
+        elif grp == 1:
+            g1.append(pair^)
+        else:
+            g2.append(pair^)
+    for fi in range(len(from_keys)):
+        var mod_k = from_keys[fi]
+        if case .some(items_ref) = from_map.find(mod_k):
+            var items_cp = items_ref.copy()
+            if len(items_cp) == 0:
+                continue
+            _sort_strings_insertion(items_cp)
+            var ln = String("from ", mod_k, " import ")
+            for ii in range(len(items_cp)):
+                if ii > 0:
+                    ln.write(", ")
+                ln.write(items_cp[ii])
+            var grp = _classify_import_group(mod_k, uri, include_roots)
+            var pair = (mod_k.copy(), ln^)
+            if grp == 0:
+                g0.append(pair^)
+            elif grp == 1:
+                g1.append(pair^)
+            else:
+                g2.append(pair^)
+    for wi in range(len(wildcard_lines)):
+        var grp = _classify_import_group(
+            wildcard_lines[wi][0], uri, include_roots
+        )
+        var pair = (wildcard_lines[wi][0].copy(), wildcard_lines[wi][1].copy())
+        if grp == 0:
+            g0.append(pair^)
+        elif grp == 1:
+            g1.append(pair^)
+        else:
+            g2.append(pair^)
+
+    _sort_import_group(g0)
+    _sort_import_group(g1)
+    _sort_import_group(g2)
+
+    var out_txt = String("")
+    _append_import_group(out_txt, g0)
+    _append_import_group(out_txt, g1)
+    _append_import_group(out_txt, g2)
+
+    var orig_rng = line_index.utf16_range(
+        src, UInt32(parsed[1]), UInt32(parsed[2])
+    )
+    var orig_txt = String(src[byte = parsed[1] : parsed[2]])
+    if out_txt == orig_txt:
+        return
+    var edit = LspWorkspaceEdit()
+    edit.add_edit(uri, LspTextEdit(orig_rng, out_txt^))
+    actions.append(
+        LspCodeAction(
+            title=String("Organize imports"),
+            kind=String(CODE_ACTION_ORGANIZE_IMPORTS),
+            is_preferred=True,
+            edit=Optional(edit^),
+        )
+    )
+
+
+def _extract_quoted_sym_from_msg(msg: String) -> String:
+    var bs = msg.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        var b = bs[i]
+        if b == UInt8(ord("'")) or b == UInt8(ord("`")):
+            var s = i + 1
+            var e = s
+            while e < n and _is_ident_char(bs[e]):
+                e += 1
+            if e > s and e < n and bs[e] == b:
+                return String(msg[byte=s:e])
+        i += 1
+    return String("")
+
+
+def _add_auto_import_quickfixes(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    bad_sym: String,
+    diag: LspDiagnostic,
+    module_name: String,
+    base_image: Optional[FrozenBaseImage],
+    ws_symbol_candidates: List[AutoImportCandidate],
+    mut actions: List[LspCodeAction],
+):
+    if bad_sym.byte_length() == 0 or not _is_ident_start(bad_sym.as_bytes()[0]):
+        return
+    var seen_mods = Set[String]()
+    var added = 0
+    for i in range(len(ws_symbol_candidates)):
+        if added >= 5:
+            break
+        ref c = ws_symbol_candidates[i]
+        if c.name != bad_sym or c.module_name.byte_length() == 0:
+            continue
+        if module_name.byte_length() > 0 and c.module_name == module_name:
+            continue
+        if c.module_name in seen_mods:
+            continue
+        var ed = build_auto_import_edit(src, line_index, c.module_name, bad_sym)
+        if ed.new_text.byte_length() == 0:
+            continue
+        seen_mods.add(c.module_name.copy())
+        var wedit = LspWorkspaceEdit()
+        wedit.add_edit(uri, ed)
+        var dlist = List[LspDiagnostic]()
+        dlist.append(diag.copy())
+        actions.append(
+            LspCodeAction(
+                title=String(
+                    "Import '", bad_sym, "' from '", c.module_name, "'"
+                ),
+                kind=String(CODE_ACTION_QUICKFIX),
+                is_preferred=False,
+                edit=Optional(wedit^),
+                diagnostics=dlist,
+            )
+        )
+        added += 1
+    if added < 5:
+        if case .some(img) = base_image:
+            var matches = img.lookup_decls_by_name_global(bad_sym)
+            for mi in range(len(matches)):
+                if added >= 5:
+                    break
+                if case .some(rec) = img.decl_record(matches[mi].raw):
+                    if rec.parent_decl != INVALID_RAW_ID:
+                        if case .some(prec) = img.decl_record(rec.parent_decl):
+                            if (
+                                prec.kind != CoreDeclKind.MODULE.code
+                                and prec.kind != CoreDeclKind.PACKAGE.code
+                            ):
+                                continue
+                    if case .some(mrec) = img.module_record(rec.module_id):
+                        var mod_q = String(img.get_str(mrec.qualified_name_sym))
+                        if mod_q.endswith(".__init__"):
+                            var stripped_mod = String(
+                                mod_q[byte = 0 : mod_q.byte_length() - 9]
+                            )
+                            mod_q = stripped_mod^
+                        if (
+                            mod_q.byte_length() == 0
+                            or "._" in mod_q
+                            or mod_q in seen_mods
+                        ):
+                            continue
+                        var ed = build_auto_import_edit(
+                            src, line_index, mod_q, bad_sym
+                        )
+                        if ed.new_text.byte_length() == 0:
+                            continue
+                        seen_mods.add(mod_q.copy())
+                        var wedit = LspWorkspaceEdit()
+                        wedit.add_edit(uri, ed)
+                        var dlist = List[LspDiagnostic]()
+                        dlist.append(diag.copy())
+                        actions.append(
+                            LspCodeAction(
+                                title=String(
+                                    "Import '", bad_sym, "' from '", mod_q, "'"
+                                ),
+                                kind=String(CODE_ACTION_QUICKFIX),
+                                is_preferred=False,
+                                edit=Optional(wedit^),
+                                diagnostics=dlist,
+                            )
+                        )
+                        added += 1
+
+
+def _strip_inline_hash_comment(line: String) -> String:
+    if case .some(hi) = line.find("#"):
+        return String(line[byte=0:hi])
+    return line.copy()
+
+
+def _find_header_colon_in_line(bs: Span[UInt8, _], ls: Int, le: Int) -> Int:
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var q: UInt8 = 0
+    var i = ls
+    while i < le:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < le:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            break
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+        elif b == UInt8(ord("(")):
+            pd += 1
+        elif b == UInt8(ord(")")) and pd > 0:
+            pd -= 1
+        elif b == UInt8(ord("[")):
+            bd += 1
+        elif b == UInt8(ord("]")) and bd > 0:
+            bd -= 1
+        elif b == UInt8(ord("{")):
+            cd += 1
+        elif b == UInt8(ord("}")) and cd > 0:
+            cd -= 1
+        elif b == UInt8(ord(":")) and pd == 0 and bd == 0 and cd == 0:
+            return i
+        i += 1
+    return -1
+
+
+def _collect_trait_method_stubs(
+    trait_name: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
+    module_name: String,
+    existing_methods: Set[String],
+) -> List[Tuple[String, String]]:
+    """Return `(method_name, signature_line)` pairs required by `trait_name` (and supertraits via iterative BFS) missing from `existing_methods`.
+    """
+    var stubs = List[Tuple[String, String]]()
+    var seen_stubs = Set[String]()
+    var queue = List[Tuple[String, String, UInt32]]()
+    queue.append((trait_name.copy(), module_name.copy(), INVALID_RAW_ID))
+    var q_head = 0
+    var visited = Set[String]()
+    var visited_base = Set[UInt32]()
+
+    while q_head < len(queue) and len(visited) + len(visited_base) < 64:
+        var cur_trait = queue[q_head][0].copy()
+        var cur_mod = queue[q_head][1].copy()
+        var cur_base_did = queue[q_head][2]
+        q_head += 1
+
+        var from_direct_did = cur_base_did != INVALID_RAW_ID
+        if from_direct_did:
+            if cur_base_did in visited_base:
+                continue
+            visited_base.add(cur_base_did)
+        else:
+            var vkey = String(cur_mod, "\x00", cur_trait)
+            if vkey in visited:
+                continue
+            visited.add(vkey^)
+
+        var handled = False
+
+        # 1. Local CST trait.
+        if not from_direct_did:
+            for i in range(len(item_tree.items)):
+                ref it = item_tree.items[i]
+                if (
+                    it.kind == ItemKind.TRAIT
+                    and _strip_generic_args(interner.resolve(it.name))
+                    == cur_trait
+                ):
+                    var parents = extract_declared_traits_from_cst_header(
+                        tree.arena[], it.node_handle
+                    )
+                    for pi in range(len(parents)):
+                        queue.append(
+                            (
+                                parents[pi].copy(),
+                                cur_mod.copy(),
+                                INVALID_RAW_ID,
+                            )
+                        )
+                    var kids = item_tree.children_of(i)
+                    for ki in range(len(kids)):
+                        ref kit = item_tree.items[kids[ki]]
+                        if kit.kind != ItemKind.FUNC:
+                            continue
+                        var mname = interner.resolve(kit.name)
+                        if mname in existing_methods or mname in seen_stubs:
+                            continue
+                        var sres = build_decl_signature_from_cst(
+                            tree.arena[],
+                            kit,
+                            interner,
+                            DeclId(UInt32(kids[ki])),
+                            cur_trait,
+                            True,
+                        )
+                        if sres.is_known():
+                            var sig_txt = print_decl_signature(
+                                sres.value.value()
+                            )
+                            if sig_txt.byte_length() > 0:
+                                stubs.append((mname.copy(), sig_txt^))
+                                seen_stubs.add(mname^)
+                    handled = True
+                    break
+
+        # 2. Cross-file workspace trait via `rctx_opt`.
+        if not handled and not from_direct_did:
+            if case .some(rcp) = rctx_opt:
+                var try_mods = List[String]()
+                var eff_mod = cur_mod if cur_mod.byte_length() > 0 else String(
+                    PRELUDE_MODULE_NAME
+                )
+                try_mods.append(eff_mod.copy())
+                if module_name.byte_length() > 0 and eff_mod != module_name:
+                    try_mods.append(module_name.copy())
+                for tmi in range(len(try_mods)):
+                    if handled:
+                        break
+                    var try_mod = try_mods[tmi].copy()
+                    var sres = module_scope(rcp[], try_mod)
+                    if not sres.is_known():
+                        continue
+                    var rres = resolve_path(
+                        rcp[], sres.value.value(), cur_trait
+                    )
+                    if not rres.is_known():
+                        continue
+                    var syms = rres.value.value().copy()
+                    for si in range(len(syms)):
+                        ref sym = syms[si]
+                        if (
+                            sym.source_kind == SYMBOL_ORIGIN_SOURCE
+                            and sym.item_index >= 0
+                        ):
+                            var tres = load_module_item_tree(rcp[], sym.file_id)
+                            var gt_opt = rcp[].green_tree_for_file(sym.file_id)
+                            if tres.is_known() and gt_opt:
+                                var tit = tres.value.value().copy()
+                                var gt = gt_opt.value().copy()
+                                var tidx = Int(sym.item_index)
+                                if tidx < len(tit.items):
+                                    var parents = (
+                                        extract_declared_traits_from_cst_header(
+                                            gt.arena[],
+                                            tit.items[tidx].node_handle,
+                                        )
+                                    )
+                                    var next_mod = String("")
+                                    if case .some(
+                                        def_path
+                                    ) = rcp[].state.vfs.path_for_file_id(
+                                        sym.file_id
+                                    ):
+                                        next_mod = compute_lsp_module_name(
+                                            def_path,
+                                            rcp[].state.include_roots,
+                                        )
+                                    if next_mod.byte_length() == 0:
+                                        next_mod = (
+                                            sym.target_module.copy() if sym.target_module.byte_length()
+                                            > 0 else try_mod.copy()
+                                        )
+                                    for pi in range(len(parents)):
+                                        queue.append(
+                                            (
+                                                parents[pi].copy(),
+                                                next_mod.copy(),
+                                                INVALID_RAW_ID,
+                                            )
+                                        )
+                                var kids = tit.children_of(tidx)
+                                for ki in range(len(kids)):
+                                    var kcopy = tit.items[kids[ki]].copy()
+                                    if kcopy.kind != ItemKind.FUNC:
+                                        continue
+                                    var mn = rcp[].sym_name(kcopy.name)
+                                    if (
+                                        mn in existing_methods
+                                        or mn in seen_stubs
+                                    ):
+                                        continue
+                                    var tmp_i = StringInterner()
+                                    kcopy.name = tmp_i.intern(mn)
+                                    var msres = build_decl_signature_from_cst(
+                                        gt.arena[],
+                                        kcopy,
+                                        tmp_i,
+                                        DeclId(UInt32(kids[ki])),
+                                        cur_trait,
+                                        True,
+                                    )
+                                    if msres.is_known():
+                                        var sig_txt = print_decl_signature(
+                                            msres.value.value()
+                                        )
+                                        if sig_txt.byte_length() > 0:
+                                            stubs.append((mn.copy(), sig_txt^))
+                                            seen_stubs.add(mn^)
+                                handled = True
+                                break
+                        elif (
+                            sym.source_kind == SYMBOL_ORIGIN_BASE
+                            and sym.base_decl_idx != INVALID_RAW_ID
+                        ):
+                            cur_base_did = sym.base_decl_idx
+                            from_direct_did = True
+                            break
+
+        # 3. `FrozenBaseImage` stdlib trait (preserving `__dunder__` methods and walking conformances).
+        if not handled:
+            if case .some(img) = base_image:
+                var cand_ids = List[UInt32]()
+                if from_direct_did:
+                    cand_ids.append(cur_base_did)
+                else:
+                    var matches = img.lookup_decls_by_name_global(cur_trait)
+                    for mi in range(len(matches)):
+                        cand_ids.append(matches[mi].raw)
+                for mi in range(len(cand_ids)):
+                    var tdid = _follow_base_alias_chain(img, cand_ids[mi])
+                    if not from_direct_did and tdid in visited_base:
+                        continue
+                    if case .some(trec) = img.decl_record(tdid):
+                        if trec.kind != CoreDeclKind.TRAIT.code:
+                            continue
+                        visited_base.add(tdid)
+                        var confs = img.conformances_for_subject(tdid)
+                        for ci in range(len(confs)):
+                            var ptid = _follow_base_alias_chain(
+                                img, confs[ci].trait_decl
+                            )
+                            if ptid in visited_base:
+                                continue
+                            if case .some(ptrec) = img.decl_record(ptid):
+                                if ptrec.kind == CoreDeclKind.TRAIT.code:
+                                    queue.append(
+                                        (
+                                            String(img.get_str(ptrec.name_sym)),
+                                            String(""),
+                                            ptid,
+                                        )
+                                    )
+                        var all_decls = img.decls()
+                        for di in range(len(all_decls)):
+                            if (
+                                all_decls[di].parent_decl == tdid
+                                and all_decls[di].kind == CoreDeclKind.FN.code
+                            ):
+                                var mn = String(
+                                    img.get_str(all_decls[di].name_sym)
+                                )
+                                if (
+                                    mn.byte_length() == 0
+                                    or mn in existing_methods
+                                    or mn in seen_stubs
+                                    or (
+                                        mn.startswith("_")
+                                        and not (
+                                            mn.startswith("__")
+                                            and mn.endswith("__")
+                                        )
+                                    )
+                                ):
+                                    continue
+                                var msres = (
+                                    build_decl_signature_from_base_image(
+                                        img, DeclId(all_decls[di].decl_id)
+                                    )
+                                )
+                                if msres.is_known():
+                                    var sig_txt = print_decl_signature(
+                                        msres.value.value()
+                                    )
+                                    if sig_txt.byte_length() > 0:
+                                        stubs.append((mn.copy(), sig_txt^))
+                                        seen_stubs.add(mn^)
+                        break
+    return stubs^
+
+
+def _add_implement_trait_method_actions(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    req_range: LspRange,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    rctx_opt: Optional[MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]],
+    module_name: String,
+    mut actions: List[LspCodeAction],
+):
+    var offsets = compute_item_byte_offsets(tree, item_tree)
+    for i in range(len(item_tree.items)):
+        ref it = item_tree.items[i]
+        if it.kind != ItemKind.STRUCT:
+            continue
+        var sb = offsets[i]
+        var eb = sb + tree.arena[].child_text_len(it.node_handle)
+        var s_rng = line_index.utf16_range(src, sb, eb)
+        if not _ranges_overlap(s_rng, req_range):
+            continue
+        var traits = extract_declared_traits_from_cst_header(
+            tree.arena[], it.node_handle
+        )
+        if len(traits) == 0:
+            continue
+        var existing = Set[String]()
+        var kids = item_tree.children_of(i)
+        for ki in range(len(kids)):
+            ref kit = item_tree.items[kids[ki]]
+            if kit.kind == ItemKind.FUNC:
+                existing.add(interner.resolve(kit.name))
+
+        var bs = src.as_bytes()
+        var n = len(bs)
+        var struct_ls = Int(sb)
+        while struct_ls > 0 and bs[struct_ls - 1] != UInt8(ord("\n")):
+            struct_ls -= 1
+        var struct_le = struct_ls
+        while struct_le < n and bs[struct_le] != UInt8(ord("\n")):
+            struct_le += 1
+        var base_ind = _line_indent_cols(bs, struct_ls, struct_le)
+        var indent_m = String("")
+        var indent_b = String("")
+        for _ in range(base_ind + 4):
+            indent_m.write(" ")
+        for _ in range(base_ind + 8):
+            indent_b.write(" ")
+
+        var ins_byte = Int(eb)
+        while ins_byte > Int(sb) and (
+            bs[ins_byte - 1] == UInt8(ord(" "))
+            or bs[ins_byte - 1] == UInt8(ord("\t"))
+            or bs[ins_byte - 1] == UInt8(ord("\n"))
+            or bs[ins_byte - 1] == UInt8(ord("\r"))
+        ):
+            ins_byte -= 1
+        var edit_start_b = ins_byte
+        var inline_prefix = String("")
+        if ins_byte <= struct_le:
+            var colon_pos = _find_header_colon_in_line(bs, struct_ls, struct_le)
+            if colon_pos >= 0:
+                var after_colon = colon_pos + 1
+                while after_colon < ins_byte and (
+                    bs[after_colon] == UInt8(ord(" "))
+                    or bs[after_colon] == UInt8(ord("\t"))
+                ):
+                    after_colon += 1
+                if after_colon < ins_byte:
+                    var inline_body = _trim_ws(
+                        String(src[byte=after_colon:ins_byte])
+                    )
+                    edit_start_b = colon_pos + 1
+                    if inline_body != "pass" and inline_body != "...":
+                        inline_prefix = String("\n", indent_m, inline_body)
+        var edit_rng = line_index.utf16_range(
+            src, UInt32(edit_start_b), UInt32(ins_byte)
+        )
+
+        for ti in range(len(traits)):
+            var tname = traits[ti]
+            var stubs = _collect_trait_method_stubs(
+                tname,
+                tree,
+                item_tree,
+                interner,
+                base_image,
+                rctx_opt,
+                module_name,
+                existing,
+            )
+            if len(stubs) == 0:
+                continue
+            var stub_txt = inline_prefix.copy()
+            for si in range(len(stubs)):
+                stub_txt.write("\n")
+                stub_txt.write(indent_m)
+                stub_txt.write(stubs[si][1])
+                stub_txt.write(":\n")
+                stub_txt.write(indent_b)
+                stub_txt.write("pass")
+            var edit = LspWorkspaceEdit()
+            edit.add_edit(uri, LspTextEdit(edit_rng, stub_txt^))
+            var sname = interner.resolve(it.name)
+            actions.append(
+                LspCodeAction(
+                    title=String(
+                        "Implement missing trait methods from '",
+                        tname,
+                        "' for '",
+                        sname,
+                        "'",
+                    ),
+                    kind=String(CODE_ACTION_QUICKFIX),
+                    is_preferred=False,
+                    edit=Optional(edit^),
+                )
+            )
+
+
+def _add_explicit_type_annotation_actions(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    req_range: LspRange,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    sem_snapshot: Optional[LspSemanticSnapshot],
+    mut actions: List[LspCodeAction],
+):
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = 0
+    var line_no: UInt32 = 0
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        if line_no >= req_range.start.line and line_no <= req_range.end.line:
+            var trimmed = _trim_ws(String(src[byte=p:nl]))
+            if trimmed.startswith("var ") and not trimmed.startswith(
+                "var self"
+            ):
+                var ws_p = p
+                while ws_p < nl and (
+                    bs[ws_p] == UInt8(ord(" ")) or bs[ws_p] == UInt8(ord("\t"))
+                ):
+                    ws_p += 1
+                var ns = ws_p + 4
+                while ns < nl and (
+                    bs[ns] == UInt8(ord(" ")) or bs[ns] == UInt8(ord("\t"))
+                ):
+                    ns += 1
+                var ne = ns
+                while ne < nl and _is_ident_char(bs[ne]):
+                    ne += 1
+                if ne > ns:
+                    var after_nm = _trim_ws(String(src[byte=ne:nl]))
+                    if after_nm.startswith("=") and not after_nm.startswith(
+                        "=="
+                    ):
+                        var rhs = String(after_nm[byte=1:])
+                        var binfo = extract_enclosing_block_slice(src, p)
+                        if binfo[2].byte_length() == 0:
+                            p = nl + 1 if nl < n else n
+                            line_no += UInt32(1)
+                            continue
+                        var locals_list = scan_block_locals(
+                            src, binfo[0], p, binfo[3]
+                        )
+                        var inf_ty = _infer_rhs_type_for_hint(
+                            rhs,
+                            locals_list,
+                            tree,
+                            item_tree,
+                            interner,
+                            base_image,
+                            sem_snapshot,
+                            chained_types=True,
+                        )
+                        if inf_ty.byte_length() > 0:
+                            var ins_pos = line_index.utf16_pos(src, UInt32(ne))
+                            var edit = LspWorkspaceEdit()
+                            edit.add_edit(
+                                uri,
+                                LspTextEdit(
+                                    LspRange(ins_pos, ins_pos),
+                                    String(": ", inf_ty),
+                                ),
+                            )
+                            actions.append(
+                                LspCodeAction(
+                                    title=String(
+                                        "Add explicit type annotation ': ",
+                                        inf_ty,
+                                        "'",
+                                    ),
+                                    kind=String(CODE_ACTION_REFACTOR_REWRITE),
+                                    is_preferred=False,
+                                    edit=Optional(edit^),
+                                )
+                            )
+        p = nl + 1 if nl < n else n
+        line_no += UInt32(1)
+
+
+def _add_extract_variable_action(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    req_range: LspRange,
+    mut actions: List[LspCodeAction],
+):
+    if req_range.start.line != req_range.end.line:
+        return
+    if req_range.end.col <= req_range.start.col:
+        return
+    var s_off = Int(line_index.byte_offset_from_utf16(src, req_range.start))
+    var e_off = Int(line_index.byte_offset_from_utf16(src, req_range.end))
+    var bs = src.as_bytes()
+    var n = len(bs)
+    if s_off < 0 or e_off <= s_off or e_off > n:
+        return
+    var expr = _trim_ws(String(src[byte=s_off:e_off]))
+    if expr.byte_length() == 0 or "\n" in expr or ";" in expr:
+        return
+    if (
+        expr.startswith("var ")
+        or expr.startswith("return ")
+        or expr.startswith("def ")
+        or expr.startswith("fn ")
+        or expr.startswith("if ")
+        or expr.startswith("elif ")
+        or expr.startswith("else:")
+        or expr.startswith("for ")
+        or expr.startswith("while ")
+        or expr.startswith("except ")
+        or expr.startswith("finally:")
+        or expr.startswith("case ")
+        or expr.startswith("match ")
+        or expr.startswith("try:")
+        or expr.startswith("with ")
+        or expr.startswith("struct ")
+        or expr.startswith("trait ")
+        or expr.startswith("import ")
+        or expr.startswith("from ")
+        or expr.startswith("assert ")
+        or expr.startswith("raise ")
+        or expr.startswith("@")
+        or expr == "pass"
+        or expr.startswith("pass ")
+        or expr == "break"
+        or expr.startswith("break ")
+        or expr == "continue"
+        or expr.startswith("continue ")
+    ):
+        return
+    var ls = s_off
+    while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
+        ls -= 1
+    var le = ls
+    while le < n and bs[le] != UInt8(ord("\n")):
+        le += 1
+    var ws_end = ls
+    while ws_end < le and (
+        bs[ws_end] == UInt8(ord(" ")) or bs[ws_end] == UInt8(ord("\t"))
+    ):
+        ws_end += 1
+    if ws_end <= ls or ws_end >= le:
+        return
+    if bs[ws_end] == UInt8(ord("@")):
+        return
+    var kw_end = ws_end
+    while kw_end < le and _is_ident_char(bs[kw_end]):
+        kw_end += 1
+    var line_kw = String("")
+    if kw_end > ws_end:
+        line_kw = String(src[byte=ws_end:kw_end])
+        if (
+            line_kw == "elif"
+            or line_kw == "else"
+            or line_kw == "except"
+            or line_kw == "finally"
+            or line_kw == "case"
+            or line_kw == "def"
+            or line_kw == "fn"
+            or line_kw == "struct"
+            or line_kw == "trait"
+            or line_kw == "enum"
+            or line_kw == "union"
+            or line_kw == "extension"
+            or line_kw == "__extension"
+            or line_kw == "import"
+            or line_kw == "from"
+        ):
+            return
+    var indent = String(src[byte=ls:ws_end])
+    var binfo = extract_enclosing_block_slice(src, ls)
+    if binfo[2].byte_length() == 0:
+        return
+
+    # Adjust selection range to trimmed expression bounds before string/comment/parse checks.
+    var ts = s_off
+    while ts < e_off and (
+        bs[ts] == UInt8(ord(" ")) or bs[ts] == UInt8(ord("\t"))
+    ):
+        ts += 1
+    var te = e_off
+    while te > ts and (
+        bs[te - 1] == UInt8(ord(" ")) or bs[te - 1] == UInt8(ord("\t"))
+    ):
+        te -= 1
+    if te <= ts or bs[ts] == UInt8(ord("#")):
+        return
+    var ml_idx = FrozenArc[MlSpansIndex](build_ml_spans_index(bs, n))
+    if _is_byte_in_string_or_comment(
+        bs, ts, exclude_open_start=True, ml_spans_opt=Optional(ml_idx)
+    ):
+        return
+    # Reject selections inside an open multiline `def`/`fn` header (e.g. default arg expressions).
+    if binfo[0] >= 0 and binfo[0] < ls:
+        var h_pd = 0
+        var h_bd = 0
+        var h_cd = 0
+        var h_q: UInt8 = 0
+        var h_tq: UInt8 = 0
+        var h_saw_colon = False
+        ref ml_spans = ml_idx.get().spans
+        var ml_si = 0
+        var hi = binfo[0]
+        while hi < ls:
+            while ml_si < len(ml_spans) and ml_spans[ml_si][1] <= hi:
+                ml_si += 1
+            if (
+                h_tq == 0
+                and h_q == 0
+                and ml_si < len(ml_spans)
+                and ml_spans[ml_si][0] <= hi
+            ):
+                hi = ml_spans[ml_si][1]
+                continue
+            var hb = bs[hi]
+            if h_tq != 0:
+                if hb == UInt8(ord("\\")) and hi + 1 < ls:
+                    hi += 2
+                    continue
+                if (
+                    hb == h_tq
+                    and hi + 2 < ls
+                    and bs[hi + 1] == h_tq
+                    and bs[hi + 2] == h_tq
+                ):
+                    h_tq = 0
+                    hi += 3
+                    continue
+                hi += 1
+                continue
+            if h_q != 0:
+                if hb == UInt8(ord("\\")) and hi + 1 < ls:
+                    hi += 2
+                    continue
+                if hb == h_q:
+                    h_q = 0
+                hi += 1
+                continue
+            if hb == UInt8(ord("#")):
+                while hi < ls and bs[hi] != UInt8(ord("\n")):
+                    hi += 1
+                continue
+            if hb == UInt8(ord('"')) or hb == UInt8(ord("'")):
+                if hi + 2 < ls and bs[hi + 1] == hb and bs[hi + 2] == hb:
+                    h_tq = hb
+                    hi += 3
+                    continue
+                h_q = hb
+                hi += 1
+                continue
+            elif hb == UInt8(ord("(")):
+                h_pd += 1
+            elif hb == UInt8(ord(")")) and h_pd > 0:
+                h_pd -= 1
+            elif hb == UInt8(ord("[")):
+                h_bd += 1
+            elif hb == UInt8(ord("]")) and h_bd > 0:
+                h_bd -= 1
+            elif hb == UInt8(ord("{")):
+                h_cd += 1
+            elif hb == UInt8(ord("}")) and h_cd > 0:
+                h_cd -= 1
+            elif (
+                hb == UInt8(ord(":")) and h_pd == 0 and h_bd == 0 and h_cd == 0
+            ):
+                h_saw_colon = True
+                break
+            hi += 1
+        if not h_saw_colon:
+            return
+        # Reject selections inside a multiline `for (...) in ...:` binding target tuple.
+        var f_pd = 0
+        var f_bd = 0
+        var f_cd = 0
+        var f_q: UInt8 = 0
+        var f_tq: UInt8 = 0
+        var f_stmt_start = True
+        var f_in_target = False
+        var fi_ml = hi + 1
+        while fi_ml < ts:
+            while ml_si < len(ml_spans) and ml_spans[ml_si][1] <= fi_ml:
+                ml_si += 1
+            if ml_si < len(ml_spans) and ml_spans[ml_si][0] <= fi_ml:
+                fi_ml = ml_spans[ml_si][1]
+                continue
+            var fb = bs[fi_ml]
+            if f_tq != 0:
+                if fb == UInt8(ord("\\")) and fi_ml + 1 < ts:
+                    fi_ml += 2
+                    continue
+                if (
+                    fb == f_tq
+                    and fi_ml + 2 < ts
+                    and bs[fi_ml + 1] == f_tq
+                    and bs[fi_ml + 2] == f_tq
+                ):
+                    f_tq = 0
+                    fi_ml += 3
+                    continue
+                fi_ml += 1
+                continue
+            if f_q != 0:
+                if fb == UInt8(ord("\\")) and fi_ml + 1 < ts:
+                    fi_ml += 2
+                    continue
+                if fb == f_q:
+                    f_q = 0
+                fi_ml += 1
+                continue
+            if fb == UInt8(ord("#")):
+                while fi_ml < ts and bs[fi_ml] != UInt8(ord("\n")):
+                    fi_ml += 1
+                if fi_ml < ts and f_pd == 0 and f_bd == 0 and f_cd == 0:
+                    f_stmt_start = True
+                    f_in_target = False
+                    fi_ml += 1
+                continue
+            if fb == UInt8(ord('"')) or fb == UInt8(ord("'")):
+                f_stmt_start = False
+                if (
+                    fi_ml + 2 < ts
+                    and bs[fi_ml + 1] == fb
+                    and bs[fi_ml + 2] == fb
+                ):
+                    f_tq = fb
+                    fi_ml += 3
+                    continue
+                f_q = fb
+                fi_ml += 1
+                continue
+            if fb == UInt8(ord("(")):
+                f_stmt_start = False
+                f_pd += 1
+            elif fb == UInt8(ord(")")) and f_pd > 0:
+                f_pd -= 1
+            elif fb == UInt8(ord("[")):
+                f_stmt_start = False
+                f_bd += 1
+            elif fb == UInt8(ord("]")) and f_bd > 0:
+                f_bd -= 1
+            elif fb == UInt8(ord("{")):
+                f_stmt_start = False
+                f_cd += 1
+            elif fb == UInt8(ord("}")) and f_cd > 0:
+                f_cd -= 1
+            elif (
+                (fb == UInt8(ord("\n")) or fb == UInt8(ord(";")))
+                and f_pd == 0
+                and f_bd == 0
+                and f_cd == 0
+            ):
+                var is_line_cont = False
+                if fb == UInt8(ord("\n")):
+                    var bk = fi_ml
+                    while bk > hi + 1 and (
+                        bs[bk - 1] == UInt8(ord(" "))
+                        or bs[bk - 1] == UInt8(ord("\t"))
+                        or bs[bk - 1] == UInt8(ord("\r"))
+                    ):
+                        bk -= 1
+                    if bk > hi + 1 and bs[bk - 1] == UInt8(ord("\\")):
+                        is_line_cont = True
+                if not is_line_cont:
+                    f_stmt_start = True
+                    f_in_target = False
+            elif (
+                fb == UInt8(ord(":")) and f_pd == 0 and f_bd == 0 and f_cd == 0
+            ):
+                f_stmt_start = True
+                f_in_target = False
+            elif _is_ident_char(fb):
+                var ws_i = fi_ml
+                while fi_ml < ts and _is_ident_char(bs[fi_ml]):
+                    fi_ml += 1
+                if f_pd == 0 and f_bd == 0 and f_cd == 0:
+                    var wlen = fi_ml - ws_i
+                    if (
+                        f_stmt_start
+                        and wlen == 3
+                        and bs[ws_i] == UInt8(ord("f"))
+                        and bs[ws_i + 1] == UInt8(ord("o"))
+                        and bs[ws_i + 2] == UInt8(ord("r"))
+                    ):
+                        f_in_target = True
+                    elif (
+                        f_in_target
+                        and wlen == 2
+                        and bs[ws_i] == UInt8(ord("i"))
+                        and bs[ws_i + 1] == UInt8(ord("n"))
+                    ):
+                        f_in_target = False
+                    f_stmt_start = False
+                continue
+            elif (
+                fb != UInt8(ord(" "))
+                and fb != UInt8(ord("\t"))
+                and fb != UInt8(ord("\r"))
+            ):
+                f_stmt_start = False
+            fi_ml += 1
+        if f_in_target:
+            return
+    # Reject `for <target> in <iter>:` binding target selections.
+    if line_kw == "for":
+        var f_pd = 0
+        var f_bd = 0
+        var f_cd = 0
+        var f_q: UInt8 = 0
+        var in_end = -1
+        var fi = kw_end
+        while fi < le:
+            var fb = bs[fi]
+            if f_q != 0:
+                if fb == UInt8(ord("\\")) and fi + 1 < le:
+                    fi += 2
+                    continue
+                if fb == f_q:
+                    f_q = 0
+                fi += 1
+                continue
+            if fb == UInt8(ord("#")):
+                break
+            if fb == UInt8(ord('"')) or fb == UInt8(ord("'")):
+                f_q = fb
+            elif fb == UInt8(ord("(")):
+                f_pd += 1
+            elif fb == UInt8(ord(")")) and f_pd > 0:
+                f_pd -= 1
+            elif fb == UInt8(ord("[")):
+                f_bd += 1
+            elif fb == UInt8(ord("]")) and f_bd > 0:
+                f_bd -= 1
+            elif fb == UInt8(ord("{")):
+                f_cd += 1
+            elif fb == UInt8(ord("}")) and f_cd > 0:
+                f_cd -= 1
+            elif (
+                f_pd == 0
+                and f_bd == 0
+                and f_cd == 0
+                and fi + 2 <= le
+                and fb == UInt8(ord("i"))
+                and bs[fi + 1] == UInt8(ord("n"))
+                and (fi == kw_end or not _is_ident_char(bs[fi - 1]))
+                and (fi + 2 >= le or not _is_ident_char(bs[fi + 2]))
+            ):
+                in_end = fi + 2
+                break
+            fi += 1
+        if in_end < 0 or ts < in_end:
+            return
+    var after_p = te
+    while after_p < le and (
+        bs[after_p] == UInt8(ord(" ")) or bs[after_p] == UInt8(ord("\t"))
+    ):
+        after_p += 1
+    if after_p < le:
+        var ab0 = bs[after_p]
+        var ab1 = bs[after_p + 1] if after_p + 1 < le else UInt8(0)
+        var ab2 = bs[after_p + 2] if after_p + 2 < le else UInt8(0)
+        if ab0 == UInt8(ord(":")):
+            return
+        if ab0 == UInt8(ord("=")) and ab1 != UInt8(ord("=")):
+            return
+        if ab1 == UInt8(ord("=")) and (
+            ab0 == UInt8(ord("+"))
+            or ab0 == UInt8(ord("-"))
+            or ab0 == UInt8(ord("*"))
+            or ab0 == UInt8(ord("/"))
+            or ab0 == UInt8(ord("%"))
+            or ab0 == UInt8(ord("&"))
+            or ab0 == UInt8(ord("|"))
+            or ab0 == UInt8(ord("^"))
+            or ab0 == UInt8(ord("@"))
+        ):
+            return
+        if ab2 == UInt8(ord("=")) and (
+            (ab0 == UInt8(ord("/")) and ab1 == UInt8(ord("/")))
+            or (ab0 == UInt8(ord("*")) and ab1 == UInt8(ord("*")))
+            or (ab0 == UInt8(ord("<")) and ab1 == UInt8(ord("<")))
+            or (ab0 == UInt8(ord(">")) and ab1 == UInt8(ord(">")))
+        ):
+            return
+    var eb = expr.as_bytes()
+    var elen = len(eb)
+    if elen == 0:
+        return
+    var first_b = eb[0]
+    var last_b = eb[elen - 1]
+    if (
+        first_b == UInt8(ord("*"))
+        or first_b == UInt8(ord("/"))
+        or first_b == UInt8(ord("%"))
+        or first_b == UInt8(ord("="))
+        or first_b == UInt8(ord("<"))
+        or first_b == UInt8(ord(">"))
+        or first_b == UInt8(ord("&"))
+        or first_b == UInt8(ord("|"))
+        or first_b == UInt8(ord("^"))
+        or first_b == UInt8(ord(","))
+        or first_b == UInt8(ord(":"))
+        or first_b == UInt8(ord("."))
+        or first_b == UInt8(ord("\\"))
+        or first_b == UInt8(ord(")"))
+        or first_b == UInt8(ord("]"))
+        or first_b == UInt8(ord("}"))
+    ):
+        return
+    if (
+        last_b == UInt8(ord("+"))
+        or last_b == UInt8(ord("-"))
+        or last_b == UInt8(ord("*"))
+        or last_b == UInt8(ord("/"))
+        or last_b == UInt8(ord("%"))
+        or last_b == UInt8(ord("="))
+        or last_b == UInt8(ord("<"))
+        or last_b == UInt8(ord(">"))
+        or last_b == UInt8(ord("&"))
+        or last_b == UInt8(ord("|"))
+        or last_b == UInt8(ord("^"))
+        or last_b == UInt8(ord("~"))
+        or last_b == UInt8(ord(","))
+        or last_b == UInt8(ord(":"))
+        or last_b == UInt8(ord("."))
+        or last_b == UInt8(ord("\\"))
+    ):
+        return
+    var e_pd = 0
+    var e_bd = 0
+    var e_cd = 0
+    var e_q: UInt8 = 0
+    var e_triple = False
+    var ei = 0
+    while ei < elen:
+        var cb = eb[ei]
+        if e_q != 0:
+            if cb == UInt8(ord("\\")) and ei + 1 < elen:
+                ei += 2
+                continue
+            if e_triple:
+                if (
+                    cb == e_q
+                    and ei + 2 < elen
+                    and eb[ei + 1] == e_q
+                    and eb[ei + 2] == e_q
+                ):
+                    e_q = 0
+                    e_triple = False
+                    ei += 3
+                    continue
+            elif cb == e_q:
+                e_q = 0
+            ei += 1
+            continue
+        if cb == UInt8(ord("#")):
+            return
+        if cb == UInt8(ord('"')) or cb == UInt8(ord("'")):
+            e_q = cb
+            e_triple = ei + 2 < elen and eb[ei + 1] == cb and eb[ei + 2] == cb
+            ei += 3 if e_triple else 1
+            continue
+        if cb == UInt8(ord("(")):
+            e_pd += 1
+        elif cb == UInt8(ord(")")):
+            e_pd -= 1
+            if e_pd < 0:
+                return
+        elif cb == UInt8(ord("[")):
+            e_bd += 1
+        elif cb == UInt8(ord("]")):
+            e_bd -= 1
+            if e_bd < 0:
+                return
+        elif cb == UInt8(ord("{")):
+            e_cd += 1
+        elif cb == UInt8(ord("}")):
+            e_cd -= 1
+            if e_cd < 0:
+                return
+        elif (
+            cb == UInt8(ord("="))
+            and e_pd == 0
+            and e_bd == 0
+            and e_cd == 0
+            and not (
+                ei > 0
+                and (
+                    eb[ei - 1] == UInt8(ord("!"))
+                    or eb[ei - 1] == UInt8(ord("<"))
+                    or eb[ei - 1] == UInt8(ord(">"))
+                    or eb[ei - 1] == UInt8(ord("="))
+                )
+            )
+            and not (ei + 1 < elen and eb[ei + 1] == UInt8(ord("=")))
+        ):
+            return
+        elif cb == UInt8(ord(":")) and e_pd == 0 and e_bd == 0 and e_cd == 0:
+            return
+        ei += 1
+    if e_q != 0 or e_pd != 0 or e_bd != 0 or e_cd != 0:
+        return
+    if _is_ident_char(last_b):
+        var tks = elen
+        while tks > 0 and _is_ident_char(eb[tks - 1]):
+            tks -= 1
+        var tail_kw = String(expr[byte=tks:elen])
+        if (
+            tail_kw == "and"
+            or tail_kw == "or"
+            or tail_kw == "in"
+            or tail_kw == "is"
+            or tail_kw == "not"
+            or tail_kw == "if"
+            or tail_kw == "else"
+            or tail_kw == "as"
+        ):
+            return
+    if _is_ident_start(first_b):
+        var hke = 0
+        while hke < elen and _is_ident_char(eb[hke]):
+            hke += 1
+        var head_kw = String(expr[byte=0:hke])
+        if (
+            head_kw == "and"
+            or head_kw == "or"
+            or head_kw == "in"
+            or head_kw == "is"
+            or head_kw == "else"
+            or head_kw == "as"
+        ):
+            return
+    var probe_tree = parse_source(
+        String("def _p():\n    var _v = ", expr, "\n"), PARSE_FULL
+    )
+    if probe_tree.has_errors():
+        return
+
+    var used = _collect_ident_tokens_outside_ranges(
+        src, binfo[0], binfo[1] if binfo[1] > ls else n, -1, -1
+    )
+    var var_name = String("extracted")
+    if var_name in used:
+        var suffix = 1
+        while suffix <= 64:
+            var cand = String("extracted_", suffix)
+            if cand not in used:
+                var_name = cand^
+                break
+            suffix += 1
+
+    var rep_rng = line_index.utf16_range(src, UInt32(ts), UInt32(te))
+    var ins_pos = LspPosition(req_range.start.line, UInt32(0))
+    var edit = LspWorkspaceEdit()
+    edit.add_edit(
+        uri,
+        LspTextEdit(
+            LspRange(ins_pos, ins_pos),
+            String(indent, "var ", var_name, " = ", expr, "\n"),
+        ),
+    )
+    edit.add_edit(uri, LspTextEdit(rep_rng, var_name.copy()))
+    actions.append(
+        LspCodeAction(
+            title=String("Extract variable '", var_name, "'"),
+            kind=String(CODE_ACTION_REFACTOR_EXTRACT),
+            is_preferred=False,
+            edit=Optional(edit^),
+        )
+    )
+
+
+def _byte_range_overlaps_any(
+    s: Int, e: Int, existing: List[Tuple[Int, Int]]
+) -> Bool:
+    for i in range(len(existing)):
+        var es = existing[i][0]
+        var ee = existing[i][1]
+        if s == e and es == ee:
+            if s == es:
+                return True
+        elif s < ee and es < e:
+            return True
+    return False
+
+
+def _add_fix_all_action(
+    uri: String,
+    src: String,
+    line_index: FileLineIndex,
+    diagnostics: List[LspDiagnostic],
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    mut actions: List[LspCodeAction],
+):
+    """Aggregate safe non-overlapping preferred migration & diagnostic quickfixes.
+    """
+    var collected = List[LspTextEdit]()
+    var used_ranges = List[Tuple[Int, Int]]()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var ml_spans = FrozenArc[MlSpansIndex](build_ml_spans_index(bs, n))
+    var ml_opt = Optional(ml_spans)
+    var p = 0
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        var line = String(src[byte=p:nl])
+        var words: List[StaticString] = [
+            "fn",
+            "alias",
+            "borrowed",
+            "owned",
+            "inout",
+        ]
+        var repls: List[StaticString] = [
+            "def",
+            "comptime",
+            "read",
+            "var",
+            "mut",
+        ]
+        var trimmed = _trim_ws(line)
+        for wi in range(len(words)):
+            var w = String(words[wi])
+            var r = String(repls[wi])
+            var needle = String(w, " ")
+            if wi <= 1:
+                if not trimmed.startswith(needle):
+                    continue
+                if case .some(rel) = line.find(needle):
+                    var abs_s = p + rel
+                    var abs_e = abs_s + w.byte_length()
+                    var left_ok = abs_s == p or not _is_ident_char(
+                        bs[abs_s - 1]
+                    )
+                    var right_ok = abs_e >= nl or not _is_ident_char(bs[abs_e])
+                    if (
+                        left_ok
+                        and right_ok
+                        and not _is_byte_in_string_or_comment(
+                            bs, abs_s, ml_spans_opt=ml_opt
+                        )
+                        and not _byte_range_overlaps_any(
+                            abs_s, abs_e, used_ranges
+                        )
+                    ):
+                        used_ranges.append((abs_s, abs_e))
+                        collected.append(
+                            LspTextEdit(
+                                line_index.utf16_range(
+                                    src, UInt32(abs_s), UInt32(abs_e)
+                                ),
+                                r.copy(),
+                            )
+                        )
+                continue
+            var search_from = 0
+            while search_from < line.byte_length():
+                var found_opt = String(line[byte=search_from:]).find(needle)
+                if not found_opt:
+                    break
+                var rel = search_from + found_opt.value()
+                search_from = rel + w.byte_length()
+                var abs_s = p + rel
+                var abs_e = abs_s + w.byte_length()
+                var left_ok = abs_s == p or not _is_ident_char(bs[abs_s - 1])
+                var right_ok = abs_e >= nl or not _is_ident_char(bs[abs_e])
+                if (
+                    left_ok
+                    and right_ok
+                    and _is_signature_convention_kw_site(
+                        bs, p, abs_s, abs_e, nl, ml_opt
+                    )
+                    and not _byte_range_overlaps_any(abs_s, abs_e, used_ranges)
+                ):
+                    used_ranges.append((abs_s, abs_e))
+                    collected.append(
+                        LspTextEdit(
+                            line_index.utf16_range(
+                                src, UInt32(abs_s), UInt32(abs_e)
+                            ),
+                            r.copy(),
+                        )
+                    )
+        p = nl + 1 if nl < n else n
+
+    for di in range(len(diagnostics)):
+        ref d = diagnostics[di]
+        var s_off = Int(line_index.byte_offset_from_utf16(src, d.range.start))
+        var e_off = Int(line_index.byte_offset_from_utf16(src, d.range.end))
+        if "value is unused; assign to '_' to discard the result" in d.message:
+            if not _byte_range_overlaps_any(s_off, s_off, used_ranges):
+                used_ranges.append((s_off, s_off))
+                collected.append(
+                    LspTextEdit(
+                        LspRange(d.range.start, d.range.start), String("_ = ")
+                    )
+                )
+        elif "unused" in d.message:
+            var span_txt = (
+                String(src[byte=s_off:e_off]) if s_off >= 0
+                and e_off >= s_off
+                and e_off <= n else String("")
+            )
+            if span_txt.byte_length() > 0 and not span_txt.startswith("_"):
+                var lc_code = _ascii_lower_str(d.code)
+                var lm = _ascii_lower_str(d.message)
+                var d_ls = s_off if s_off >= 0 and s_off <= n else 0
+                while d_ls > 0 and bs[d_ls - 1] != UInt8(ord("\n")):
+                    d_ls -= 1
+                var d_le = s_off if s_off >= 0 and s_off <= n else 0
+                while d_le < n and bs[d_le] != UInt8(ord("\n")):
+                    d_le += 1
+                var line_trim = _trim_ws(String(src[byte=d_ls:d_le]))
+                if (
+                    lc_code == "w_unused_import"
+                    or lc_code == "unused_import"
+                    or "import " in lm
+                    or "import'" in lm
+                    or line_trim.startswith("from ")
+                    or line_trim.startswith("import ")
+                    or span_txt.startswith("from ")
+                    or span_txt.startswith("import ")
+                    or " " in span_txt
+                    or "\n" in span_txt
+                    or not _is_ident_start(span_txt.as_bytes()[0])
+                ):
+                    continue
+                if not _byte_range_overlaps_any(s_off, s_off, used_ranges):
+                    used_ranges.append((s_off, s_off))
+                    collected.append(
+                        LspTextEdit(
+                            LspRange(d.range.start, d.range.start), String("_")
+                        )
+                    )
+
+    if len(collected) == 0:
+        return
+    var edit = LspWorkspaceEdit()
+    for i in range(len(collected)):
+        edit.add_edit(uri, collected[i].copy())
+    actions.append(
+        LspCodeAction(
+            title=String("Fix all auto-fixable issues"),
+            kind=String(CODE_ACTION_FIX_ALL),
+            is_preferred=True,
+            edit=Optional(edit^),
+        )
+    )
 
 
 def compute_code_actions(
@@ -5484,17 +9595,32 @@ def compute_code_actions(
     interner: StringInterner,
     only_kinds: List[String] = List[String](),
     match_client_diags_any_range: Bool = False,
+    base_image: Optional[FrozenBaseImage] = None,
+    rctx_opt: Optional[
+        MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]
+    ] = None,
+    module_name: String = "",
+    sem_snapshot: Optional[LspSemanticSnapshot] = None,
+    ws_symbol_candidates: List[AutoImportCandidate] = List[
+        AutoImportCandidate
+    ](),
+    include_roots: List[String] = List[String](),
 ) -> List[LspCodeAction]:
-    """Generate LSP quick-fix and refactor code actions matching upstream Mojo 1.3.0.
+    """Generate LSP quick-fix, refactor, and source code actions matching upstream Mojo 1.3.0.
     """
     var actions = List[LspCodeAction]()
     var want_quickfix = _wants_kind(only_kinds, CODE_ACTION_QUICKFIX)
     var want_refactor = _wants_kind(only_kinds, CODE_ACTION_REFACTOR)
+    var want_rewrite = _wants_kind(only_kinds, CODE_ACTION_REFACTOR_REWRITE)
+    var want_extract = _wants_kind(only_kinds, CODE_ACTION_REFACTOR_EXTRACT)
+    var want_organize = _wants_kind(only_kinds, CODE_ACTION_ORGANIZE_IMPORTS)
+    var want_fix_all = _wants_kind(only_kinds, CODE_ACTION_FIX_ALL)
     var bs = src.as_bytes()
     var n = len(bs)
 
     if want_quickfix:
         # 1. Line-level syntax / migration fix-its mirroring upstream MojoParser FixIts.
+        var qa_ml_opt: Optional[FrozenArc[MlSpansIndex]] = None
         var pos = 0
         var line_no: UInt32 = 0
         while pos < n:
@@ -5535,6 +9661,14 @@ def compute_code_actions(
                         actions,
                     )
                 # upstream: Mojo/lib/MojoParser/Signatures.cpp:295,301,1597
+                if (
+                    "borrowed " in trimmed
+                    or "owned " in trimmed
+                    or "inout " in trimmed
+                ) and not qa_ml_opt:
+                    qa_ml_opt = Optional(
+                        FrozenArc[MlSpansIndex](build_ml_spans_index(bs, n))
+                    )
                 if "borrowed " in trimmed:
                     _replace_word_on_line(
                         uri,
@@ -5547,6 +9681,8 @@ def compute_code_actions(
                         String("Replace deprecated 'borrowed' with 'read'"),
                         True,
                         actions,
+                        require_sig_kw=True,
+                        ml_opt=qa_ml_opt,
                     )
                 if "owned " in trimmed:
                     _replace_word_on_line(
@@ -5560,6 +9696,8 @@ def compute_code_actions(
                         String("Replace deprecated 'owned' with 'var'"),
                         True,
                         actions,
+                        require_sig_kw=True,
+                        ml_opt=qa_ml_opt,
                     )
                 if "inout " in trimmed:
                     _replace_word_on_line(
@@ -5573,6 +9711,8 @@ def compute_code_actions(
                         String("Replace deprecated 'inout' with 'mut'"),
                         True,
                         actions,
+                        require_sig_kw=True,
+                        ml_opt=qa_ml_opt,
                     )
             pos = nl + 1
             line_no += UInt32(1)
@@ -5626,9 +9766,25 @@ def compute_code_actions(
                 or "has no attribute" in msg
             ):
                 var bad = span_txt.copy()
-                if bad.byte_length() == 0:
+                if bad.byte_length() == 0 or not _is_ident_start(
+                    bad.as_bytes()[0]
+                ):
                     bad = _extract_ident_span_at_byte(src, s_off)[0]
+                if bad.byte_length() == 0:
+                    bad = _extract_quoted_sym_from_msg(msg)
                 if bad.byte_length() > 0:
+                    if not ("has no attribute" in msg):
+                        _add_auto_import_quickfixes(
+                            uri,
+                            src,
+                            line_index,
+                            bad,
+                            d,
+                            module_name,
+                            base_image,
+                            ws_symbol_candidates,
+                            actions,
+                        )
                     if case .some(sugg) = _suggest_near_miss_ident(
                         bad, src, s_off, item_tree, interner
                     ):
@@ -5772,10 +9928,63 @@ def compute_code_actions(
                     )
                 )
 
+        # 2b. Implement missing trait methods quickfix.
+        _add_implement_trait_method_actions(
+            uri,
+            src,
+            line_index,
+            req_range,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            rctx_opt,
+            module_name,
+            actions,
+        )
+
     # 3. Exhaustive `match` missing-case scaffold (plain `"refactor"` action, no quickfix duplicate).
     if want_refactor:
         _add_match_exhaustive_actions(
             uri, src, line_index, req_range, tree, item_tree, interner, actions
+        )
+
+    # 4. Add explicit type annotation (`refactor.rewrite`).
+    if want_rewrite:
+        _add_explicit_type_annotation_actions(
+            uri,
+            src,
+            line_index,
+            req_range,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            sem_snapshot,
+            actions,
+        )
+
+    # 5. Extract variable (`refactor.extract`).
+    if want_extract:
+        _add_extract_variable_action(uri, src, line_index, req_range, actions)
+
+    # 6. `source.organizeImports`.
+    if want_organize:
+        _add_organize_imports_action(
+            uri, src, line_index, include_roots, actions
+        )
+
+    # 7. `source.fixAll`.
+    if want_fix_all:
+        _add_fix_all_action(
+            uri,
+            src,
+            line_index,
+            diagnostics,
+            tree,
+            item_tree,
+            interner,
+            actions,
         )
 
     return actions^

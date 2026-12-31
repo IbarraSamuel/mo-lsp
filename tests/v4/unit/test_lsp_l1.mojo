@@ -56,9 +56,13 @@ from mo_v4.lsp.syntax_features import (
     compute_hover_local,
     compute_selection_ranges,
     compute_workspace_symbols,
+    extract_cst_decorator_meta,
+    extract_declared_traits_from_cst_header,
 )
 from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.resolve import ResolverContext
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
+from mo_v4.vfs import InMemoryFileSystem, VfsStore
 from perno import Duration, FiberIo, sim_run
 from perno.spi import SimProactor, WorkerHandle
 from perno.sys.thread import Thread
@@ -788,6 +792,198 @@ def test_bit5_strings_eof_and_hover_meta() raises:
     assert_true(len(md_lines) >= 2 and "old_fn" in String(md_lines[1]))
 
 
+def test_hover_multiarg_decorators_and_enriched_md() raises:
+    var src = String(
+        "trait Shape:\n"
+        "    def area(self) -> Int: ...\n\n"
+        "struct Circle(Shape):\n"
+        '    """Circle geometry docs."""\n'
+        "    var radius: Int\n"
+        "    def area(self) -> Int:\n"
+        "        return self.radius * self.radius\n\n"
+        '@deprecated("old msg", use=new_fn)\n'
+        "def old_fn() -> Int:\n"
+        '    """Legacy helper doc."""\n'
+        "    return 1\n\n"
+        "@deprecated(use=new_fn)\n"
+        "def only_use_fn() -> Int:\n"
+        "    return 2\n\n"
+        "@deprecated(\n"
+        '    "escaped \\"quote\\", msg",\n'
+        "    use=pkg.alt_fn,\n"
+        ")\n"
+        "def multiline_dep() -> Int:\n"
+        "    return 3\n\n"
+        '@unavailable("not here", use=new_fn)\n'
+        "def gone_fn() -> Int:\n"
+        "    return 4\n\n"
+        '@stable(since="2.1")\n'
+        "def new_fn() -> Int:\n"
+        "    return 5\n\n"
+        "# Leading hash doc\n"
+        "def hash_doc_fn() -> Int:\n"
+        "    return 6\n"
+    )
+    var li = FileLineIndex(src)
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var itree = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+    var uri = String("file:///tmp/diag_hover.mojo")
+
+    # Struct hover: docstring + conformances + fields + module breadcrumb.
+    var h_circ = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(3), UInt32(8))
+    )
+    assert_true(Bool(h_circ))
+    var md_circ = h_circ.value().contents
+    assert_true("diag_hover" in md_circ)
+    assert_true("Circle geometry docs." in md_circ)
+    assert_true("Conformances:" in md_circ and "Shape" in md_circ)
+    assert_true("Fields:" in md_circ and "radius" in md_circ)
+
+    # 2-arg @deprecated("old msg", use=new_fn) emits `(use `new_fn`)` once + docstring.
+    var h_old = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(10), UInt32(5))
+    )
+    assert_true(Bool(h_old))
+    var md_old = h_old.value().contents
+    assert_true("old msg" in md_old)
+    assert_true("(use `new_fn`)" in md_old)
+    assert_true("Legacy helper doc." in md_old)
+    assert_true("diag_hover" in md_old)
+
+    # 1-arg @deprecated(use=new_fn) does NOT duplicate `(use `new_fn`)`.
+    var h_only = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(15), UInt32(5))
+    )
+    assert_true(Bool(h_only))
+    var md_only = h_only.value().contents
+    assert_true("**Deprecated**" in md_only and "new_fn" in md_only)
+    assert_true(not ("(use `new_fn`)" in md_only))
+
+    # Multiline @deprecated with escaped quotes & dotted `use=pkg.alt_fn`.
+    var ml_def_off = src.find("def multiline_dep").value()
+    var ml_meta = extract_cst_decorator_meta(src, ml_def_off)
+    assert_true(ml_meta.is_deprecated)
+    assert_true('escaped "quote", msg' in ml_meta.deprecated_message)
+    assert_true(ml_meta.deprecated_replacement == "pkg.alt_fn")
+
+    # 2-arg @unavailable("not here", use=new_fn).
+    var h_un = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(26), UInt32(5))
+    )
+    assert_true(Bool(h_un))
+    var md_un = h_un.value().contents
+    assert_true("**Unavailable**" in md_un and "not here" in md_un)
+    assert_true("(use `new_fn`)" in md_un)
+
+    # @stable(since="2.1").
+    var h_st = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(30), UInt32(5))
+    )
+    assert_true(Bool(h_st))
+    assert_true("Since: 2.1" in h_st.value().contents)
+
+    # Leading `#` comment fallback docstring.
+    var h_hd = compute_hover_local(
+        uri, tree, itree, interner, src, li, LspPosition(UInt32(34), UInt32(5))
+    )
+    assert_true(Bool(h_hd))
+    assert_true("Leading hash doc" in h_hd.value().contents)
+
+
+def test_wave1_decorator_traits_and_crossfile_hover() raises:
+    # 1. Multiline @deprecated with inline `# comment)` before `use=new_api`.
+    var dec_src = String(
+        "@deprecated(\n"
+        '    "don\'t use \\"old\\"",  # inline comment)\n'
+        "    use=new_api,\n"
+        ")\n"
+        "def old_api() -> Int:\n"
+        "    return 1\n\n"
+        '@deprecated("""keep = literal""")\n'
+        "def triple_dep() -> Int:\n"
+        "    return 2\n"
+    )
+    var old_off = dec_src.find("def old_api").value()
+    var old_meta = extract_cst_decorator_meta(dec_src, old_off)
+    assert_true(old_meta.is_deprecated)
+    assert_true(old_meta.deprecated_replacement == "new_api")
+    assert_true('don\'t use "old"' in old_meta.deprecated_message)
+    var t_off = dec_src.find("def triple_dep").value()
+    var t_meta = extract_cst_decorator_meta(dec_src, t_off)
+    assert_true(t_meta.is_deprecated)
+    assert_true("keep = literal" in t_meta.deprecated_message)
+
+    # 2. Bracket-depth trait extraction on multi-param generic trait.
+    var tr_src = String("trait Sub(MapTrait[K, V], Other):\n    pass\n")
+    var tr_tree = parse_source(tr_src, PARSE_FULL)
+    var tr_int = StringInterner()
+    var tr_it = extract_item_tree_from_tree(FileId(UInt32(0)), tr_tree, tr_int)
+    assert_true(len(tr_it.items) >= 1)
+    var bases = extract_declared_traits_from_cst_header(
+        tr_tree.arena[], tr_it.items[0].node_handle
+    )
+    assert_equal(len(bases), 2)
+    assert_equal(bases[0], String("MapTrait"))
+    assert_equal(bases[1], String("Other"))
+
+    # 3. Cross-file enum hover via ResolverContext with non-zero SymIds.
+    var types_src = String(
+        "def _pad_zero() -> Int:\n"
+        "    return 0\n"
+        "def _pad_one() -> Int:\n"
+        "    return 1\n"
+        "enum Color:\n"
+        "    case Red\n"
+        "    case Green\n"
+    )
+    var caller_src = String(
+        "from types_mod import Color\n"
+        "def pick() -> Int:\n"
+        "    var c = Color.Red\n"
+        "    _ = c\n"
+        "    return 0\n"
+    )
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    mem.write_file("/ws/types_mod.mojo", types_src)
+    mem.write_file("/ws/caller_mod.mojo", caller_src)
+    var roots = List[String]()
+    roots.append(String("/ws"))
+    var rctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=None,
+        include_roots=roots.copy(),
+        working_dir="/ws",
+    )
+    var c_tree = parse_source(caller_src, PARSE_FULL)
+    var c_int = StringInterner()
+    var c_it = extract_item_tree_from_tree(FileId(UInt32(1)), c_tree, c_int)
+    var c_li = FileLineIndex(caller_src)
+    var col_off = caller_src.find("Color.Red").value()
+    var col_pos = c_li.utf16_pos(caller_src, UInt32(col_off + 1))
+    var hov = compute_hover_l1(
+        String("file:///ws/caller_mod.mojo"),
+        String("/ws/caller_mod.mojo"),
+        c_tree,
+        c_it,
+        c_int,
+        caller_src,
+        c_li,
+        col_pos,
+        None,
+        rctx,
+        String("caller_mod"),
+    )
+    assert_true(Bool(hov), "expected cross-file hover for Color")
+    var hmd = hov.value().contents
+    assert_true(
+        "Variants:" in hmd and "`Red`" in hmd and "`Green`" in hmd,
+        String("expected actual variant names in hover, got: ", hmd),
+    )
+    assert_false("`Color`" in hmd and "Variants: `Color`" in hmd)
+
+
 def test_hover_deprecated_and_since_version(
     bimg: Optional[FrozenBaseImage],
 ) raises:
@@ -1446,6 +1642,14 @@ def main() raises:
     runner.run(
         "workspace_symbol_closed_files_and_invalidation",
         test_workspace_symbol_closed_files_and_invalidation,
+    )
+    runner.run(
+        "hover_multiarg_decorators_and_enriched_md",
+        test_hover_multiarg_decorators_and_enriched_md,
+    )
+    runner.run(
+        "wave1_decorator_traits_and_crossfile_hover",
+        test_wave1_decorator_traits_and_crossfile_hover,
     )
     runner.run(
         "ml_spans_cache_parity_and_invalidation",
