@@ -41,6 +41,7 @@ pixi run ci             # python3 tools/v4_ci.py --self-contained
 ./bin/mo-lsp --version
 ./bin/mo-lsp --help
 ./bin/mo-lsp --extended-capabilities
+./bin/mo-lsp --doctor   # see docs/editors.md
 ```
 
 ### Key Tooling Commands
@@ -55,7 +56,7 @@ pixi run ci             # python3 tools/v4_ci.py --self-contained
 
 ## Architecture — 17-Layer `src/mo_v4/` Acyclic DAG
 
-Verified via `lint_v4.py --strict-warnings` (`tests/v4/invariants/lint_v4.py`) and `tools/v4_layer_cache.py`: **`17` layers, `114` `.mojo` files, `193,666` LOC (`\n`), `76` cross-layer edges, `0` cycles, `0` order violations**. `cli` has zero dependency on `lsp`, and `interp` has zero dependency on `sema_*`.
+Verified via `lint_v4.py --strict-warnings` (`tests/v4/invariants/lint_v4.py`) and `tools/v4_layer_cache.py`: **`17` layers, `118` `.mojo` files, `215,700` LOC (`\n`), `76` cross-layer edges, `0` cycles, `0` order violations**. `cli` has zero dependency on `lsp`, and `interp` has zero dependency on `sema_*`.
 
 | Rank | Layer | `.mojo` Files | LOC | Direct Cross-Layer Deps | Responsibility |
 |---:|---|---:|---:|---|---|
@@ -64,8 +65,8 @@ Verified via `lint_v4.py --strict-warnings` (`tests/v4/invariants/lint_v4.py`) a
 | 2 | `vfs` | 2 | 1,555 | `base` | `FileSystem` / `OsFileSystem` / `VfsStore` overlays & path-canonicalization caches |
 | 3 | `query_db` | 3 | 2,492 | `base` | Incremental query engine & disk cache |
 | 4 | `core_ir` | 6 | 5,787 | `base` | CoreIR types/ops/origins/`ParamExprId`/`ParamExprNode`/`ParamExprStore`, `MOV4BASE` v1 31-section flat format (incl. `SEC_DECL_META = 31`) |
-| 5 | `mojoc_base` | 16 | 23,801 | `base`, `core_ir` | `MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` reader, 6 `.td`-generated dialect decoders (9 generated files total under `generated/`), CoreIR lowering, POSIX `mmap` `FrozenBaseImage`, golden dumper |
-| 6 | `resolve` | 4 | 5,076 | `base`, `core_ir`, `mojoc_base`, `query_db`, `syntax`, `vfs` | Package precedence, iterative filtered module walker, lexical scopes, import/re-export resolution |
+| 5 | `mojoc_base` | 16 | 23,923 | `base`, `core_ir` | `MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` reader, 6 `.td`-generated dialect decoders (9 generated files total under `generated/`), CoreIR lowering, POSIX `mmap` `FrozenBaseImage`, golden dumper |
+| 6 | `resolve` | 4 | 5,172 | `base`, `core_ir`, `mojoc_base`, `query_db`, `syntax`, `vfs` | Package precedence, iterative filtered module walker, lexical scopes, import/re-export resolution |
 | 7 | `sig` | 5 | 7,170 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve`, `syntax` | Signature model, builder (incl. `img.decl_meta` (`SEC_DECL_META`) metadata), `where` parsing, signature printer (`MUT_REF`, `CoreTypeKind.REF`) |
 | 8 | `interp` | 9 | 10,052 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve` | Single CoreIR comptime interpreter, symbolic folding, builtins, instantiation, fail-closed `ComptimeFFIPolicy` |
 | 9 | `sema_infer` | 4 | 4,687 | `base`, `core_ir`, `interp` | `InferenceState`, `ParamBinding`, `MetaVar`, `DeferredObligation`, `InferCallResult` |
@@ -74,48 +75,60 @@ Verified via `lint_v4.py --strict-warnings` (`tests/v4/invariants/lint_v4.py`) a
 | 12 | `sema_expr` | 13 | 59,344 | `base`, `core_ir`, `interp`, `resolve`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax` | `check_body` (`37,333` LOC), `TypedBody`, method-level incremental checking, closures, conversions, decorators, docstrings, linear/origin/match/`where` checks, opt-in lints |
 | 13 | `lifetimes` | 10 | 11,930 | `base`, `core_ir`, `sema_expr` | `TypedBody` CFG, `__accesses` contracts, exclusivity, `UInt64` bitset init/deinit, interior origins, match space |
 | 14 | `engine` | 3 | 5,963 | `base`, `core_ir`, `interp`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sig`, `syntax`, `vfs` | `CheckerEngine` (schema salt `mov4-base-v9`), parallel work-stealing driver, workspace indices |
-| 15 | `lsp` | 10 | 29,096 | `base`, `core_ir`, `engine`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax`, `vfs` | Concurrent `perno` LSP server (`0.4.0`), JSON-RPC transport, protocol codec, `_LspDispatchWorker` cancel decoupling, `MlSpansIndex` cache, `notebook.mojo` cell translation, completion, syntax & semantic features |
+| 15 | `lsp` | 14 | 50,912 | `base`, `core_ir`, `engine`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax`, `vfs` | Concurrent `perno` LSP server (`0.4.0`), JSON-RPC transport, protocol codec, `_LspDispatchWorker` cancel decoupling, `MlSpansIndex` cache, `notebook.mojo` cell translation, `workspace_config`, `hierarchy`, `code_lens`, `formatting`, completion, syntax & semantic features |
 | 16 | `cli` | 2 | 927 | `engine` | `bin/mo-check` argument parser, path discovery, rendering frontend |
-| **Total** | **17 layers** | **114** | **193,666** | **76 edges** | **`0` cycles, `0` order violations** |
+| **Total** | **17 layers** | **118** | **215,700** | **76 edges** | **`0` cycles, `0` order violations** |
 
 ---
 
 ## LSP Server (`bin/mo-lsp`)
 
-- **Version & Identity**: `MO_LSP_V4_VERSION = "0.4.0"` (`src/mo_v4/lsp/server.mojo:240`); `serverInfo.name = "mojo-lsp-server"` (matching upstream `initialize-params.test`).
+See **[`docs/editors.md`](docs/editors.md)** for drop-in configurations (**VS Code**, **Neovim** `vim.lsp.config` / `nvim-lspconfig`, **Helix**, **Zed**, **Emacs** `eglot`), project config schemas (`mo-lsp.json`, `.mo-lsp.json`, `[tool.mo-lsp]` in `pixi.toml` / `mojoproject.toml` / `pyproject.toml`), precedence order, and troubleshooting.
+
+- **Version & Identity**: `MO_LSP_V4_VERSION = "0.4.0"` (`src/mo_v4/lsp/server.mojo`); `serverInfo.name = "mojo-lsp-server"` (matching upstream `initialize-params.test`).
 - **CLI Flags** (`./bin/mo-lsp --help`):
-  - `-I <dir>` — add module search root (repeatable)
+  - `--stdio` — standard no-op transport flag accepted for editor compatibility
+  - `-I <dir>` — add module search root (repeatable; optional for standard layouts with O(1) auto-discovery)
   - `--cache-dir <dir>` — override `BaseImage` mmap cache directory (default: `$XDG_CACHE_HOME/mo-lsp` or `~/.cache/mo-lsp`)
   - `--record-transcript <path>` — record framed stdio requests for replay
   - `--replay <path>` — replay recorded transcript deterministically
-  - `--max-workspace-files <N>` — maximum closed workspace files scanned (default: `2048`)
+  - `--max-workspace-files <N>` — maximum closed workspace files scanned (runtime default: `2048`)
   - `--disable-prebuilt-packages` — disable precompiled `.mojoc`/`.moimg` loading
-  - `--extended-capabilities` — advertise `typeDefinitionProvider: true` and `workspaceSymbolProvider: true`
+  - `--extended-capabilities` — enable the full 29-key modern LSP 3.17 capability profile even for bare `initialize` params (unless `--compat-upstream` is set)
+  - `--compat-upstream` — force legacy 18-key `initialize` response and omit `"code"` in push diagnostics
+  - `--log-level <error|warn|info|debug>` — filter structured stderr logging by severity (default: `warn`)
+  - `--doctor [workspace_dir] [--json]` — inspect workspace, `std.mojoc`, `.moimg` cache state & mmap time, `mojo` formatter path, auto include roots, config file, and capability profile
   - `-V`, `--version` — print `mo-lsp 0.4.0` and exit
   - `-h`, `--help` — print help and exit
 
-### Default vs `--extended-capabilities`
+### Zero-Config Startup & Capability Negotiation
 
-By default, `encode_initialize_result` (`src/mo_v4/lsp/protocol.mojo:2241`) emits **18 capability keys** and omits `typeDefinitionProvider` and `workspaceSymbolProvider` even though both request handlers are implemented. This preserves byte-order compatibility with upstream Modular `Mojo/test/mojo-lsp-server/initialize-params.test`, which asserts `CHECK-NEXT:` directly after `"textDocumentSync"` (when serialized with `json.dumps(..., sort_keys=True)`, any key sorting alphabetically after `"textDocumentSync"` breaks that assertion and drops `lsp_replayer.py` from `12/12` to `11/12`). Pass **`--extended-capabilities`** to advertise all **20 capability keys** for editors that gate Go to Type Definition and Workspace Symbol search on server capabilities.
+- **Zero-Config Discovery** (`src/mo_v4/lsp/workspace_config.mojo`, `src/mo_v4/mojoc_base/mpkg.mojo`): deferred `initialize`-aware `std.mojoc`/`.moimg` lookup (`.pixi/envs/{default,*}`, `.magic/envs/*`, configured `mojoPath`/`stdMojocPath`, `CONDA_PREFIX`, or `mojo` on `PATH`), O(1) auto include roots (`<root>`, `<root>/src`, `<root>/packages`, direct `<root>/third_party/*` packages), and optional project config files (`mo-lsp.json`, `.mo-lsp.json`, or `[tool.mo-lsp]` in `pixi.toml` / `mojoproject.toml` / `pyproject.toml`). Precedence: `CLI flags > workspace/didChangeConfiguration > initializationOptions > project config file > auto-detected defaults`.
+- **Automatic Capability Negotiation** (`src/mo_v4/lsp/protocol.mojo:2307-2474, 3231-3334`):
+  - **Modern editors** (non-empty `clientInfo.name`, any declared modern LSP 3.17 capability, or `--extended-capabilities`) receive all **29 LSP 3.17 capability keys** automatically.
+  - **Bare legacy `initialize` params** (`{}` / `{"capabilities":{}}`) and **`--compat-upstream`** receive the exact **18 legacy capability keys** and omit `"code"` in `publishDiagnostics` to preserve byte-order compatibility with Modular's `Mojo/test/mojo-lsp-server/initialize-params.test` (`CHECK-NEXT:` directly after `"textDocumentSync"` under `sort_keys=True`).
+  - Codec `encode_initialize_result(..., include_extended_caps=True, modern_caps=False)` also preserves the 20-key mode (legacy 18 + `typeDefinitionProvider` + `workspaceSymbolProvider`).
 
 ### Capabilities & Handled Methods Matrix
 
-| Family | Method(s) | Advertised | Notes |
+| Family | Method(s) | Advertised (Modern / Legacy) | Notes |
 |---|---|---|---|
-| **Lifecycle** | `initialize`, `initialized`, `shutdown`, `exit`, `$/cancelRequest`, `$/sync` | N/A (core / custom barrier) | Live in-flight `$/cancelRequest` dispatch thread; deterministic shutdown/EOF exit; `$/sync` flushes pending diagnostics |
+| **Lifecycle** | `initialize`, `initialized`, `shutdown`, `exit`, `$/cancelRequest`, `$/sync` | Core / custom barrier | Live `$/cancelRequest` dispatch thread; `$/sync` flushes pending diagnostics; immediate active-request `exit` cancellation |
 | **Document Sync** | `textDocument/{didOpen,didChange,didSave,didClose}` | `textDocumentSync`: `change: 2`, `openClose: true`, `save: true` | Incremental UTF-16 edits; `positionEncoding: "utf-16"` |
-| **Notebooks** | `notebookDocument/{didOpen,didChange,didSave,didClose}` | `notebookDocumentSync` (`jupyter-notebook` / `mojo` cells) | Full cell translation (`src/mo_v4/lsp/notebook.mojo`, `mo-notebook://` virtual URI) |
-| **Workspace Watch/Config** | `workspace/{didChangeWatchedFiles,didChangeConfiguration}` | N/A | Reloads non-open watched files from disk |
-| **Navigation** | `textDocument/{hover,definition,implementation,references,documentHighlight}` | `hoverProvider`, `definitionProvider`, `implementationProvider`, `referencesProvider`, `documentHighlightProvider` | Cross-file & `mojoc://` virtual document targets |
-| **Extended Navigation** | `textDocument/typeDefinition`, `workspace/symbol` | Default: omitted; `--extended-capabilities`: `true` | Handlers always enabled; opt-in advertisement for `initialize-params.test` |
-| **Symbols & Structure** | `textDocument/{documentSymbol,foldingRange,selectionRange}` | `documentSymbolProvider`, `foldingRangeProvider`, `selectionRangeProvider` | CST-backed structural ranges |
+| **Notebooks** | `notebookDocument/{didOpen,didChange,didSave,didClose}` | `notebookDocumentSync` (`jupyter-notebook` / `mojo` cells) | Full cell translation (`src/mo_v4/lsp/notebook.mojo`, `mo-notebook://` virtual URI; 0-cell/`didClose` push suppressed) |
+| **Workspace Watch, Config & Progress** | `workspace/{didChangeWatchedFiles,didChangeConfiguration,didChangeWorkspaceFolders}`, `window/workDoneProgress` (`$/progress`), `client/registerCapability`, `workspace/*/refresh` | `workspace.workspaceFolders` (`supported: true`, `changeNotifications: true`) in modern mode | Dynamic 6-glob watchers, live `LspRuntimeSettings` + refresh requests, live cold `.moimg` build progress |
+| **Navigation** | `textDocument/{hover,definition,implementation,references,documentHighlight}` | `hoverProvider`, `definitionProvider`, `implementationProvider`, `referencesProvider`, `documentHighlightProvider` | Cross-file & `mojoc://` targets; enriched hover Markdown + CST `@deprecated`/`@unavailable` `(use ...)` extraction |
+| **Extended Navigation** | `textDocument/typeDefinition`, `workspace/symbol` | Modern / `--extended-capabilities`: `true`; Legacy: omitted | Handlers always enabled; opt-in advertisement preserves `initialize-params.test` |
+| **Call & Type Hierarchy** | `textDocument/{prepareCallHierarchy,prepareTypeHierarchy}`, `callHierarchy/{incomingCalls,outgoingCalls}`, `typeHierarchy/{supertypes,subtypes}` | Modern: `true`; Legacy: omitted | `hierarchy.mojo` with `CancelToken`, `mojoc://`, and cross-cell notebook translation |
+| **Symbols, Links & Lenses** | `textDocument/{documentSymbol,foldingRange,selectionRange,documentLink,codeLens}`, `codeLens/resolve` | `documentSymbol/foldingRange/selectionRange`; modern adds `documentLinkProvider`, `codeLensProvider` (`resolveProvider: true`) | `code_lens.mojo`: sub-ms `ItemTree` lenses (`refs`/`impls`/`main`/`test_*`) + lazy resolve; clickable `file://`, `mojoc://`, `http(s)://` links |
+| **Formatting & Linked Editing** | `textDocument/{formatting,rangeFormatting,onTypeFormatting,linkedEditingRange}` | Modern: `documentFormattingProvider`, `documentRangeFormattingProvider`, `documentOnTypeFormattingProvider` (`"\n"`, `":"`), `linkedEditingRangeProvider`; Legacy: omitted | `formatting.mojo`: bounded `mblack`/`mojo format` with minimal diff & lossless CST fallback; `< 0.5 ms` in-process on-type indent/dedent & linked editing |
 | **Semantic Tokens** | `textDocument/semanticTokens/{full,full/delta,range}` | `semanticTokensProvider` (`full.delta: true`, `range: true`) | Incremental delta and viewport range |
-| **Diagnostics** | `textDocument/diagnostic`, `workspace/diagnostic` (plus `publishDiagnostics`) | `diagnosticProvider` (`identifier: "mo-lsp"`, `interFileDependencies: true`, `workspaceDiagnostics: true`) | Pull & push with digest dedup |
-| **Completion & Help** | `textDocument/completion`, `completionItem/resolve`, `textDocument/signatureHelp` | `completionProvider` (`resolveProvider: true`, triggers `[".", "("]`), `signatureHelpProvider` (triggers `["(", ","]`) | Cross-file imported-member cache |
-| **Editing & Hints** | `textDocument/{prepareRename,rename,codeAction,inlayHint}` | `renameProvider` (`prepareProvider: true`), `codeActionProvider`, `inlayHintProvider` | Scoped member/local rename, match/diagnostic code actions |
+| **Diagnostics** | `textDocument/diagnostic`, `workspace/diagnostic` (plus `publishDiagnostics`) | `diagnosticProvider` (`identifier: "mo-lsp"`, `interFileDependencies: true`, `workspaceDiagnostics: true`) | Pull & push with digest dedup; LSP diagnostic `tags` (`1` Unnecessary, `2` Deprecated) & `"code"` field in modern mode |
+| **Completion & Signature Help** | `textDocument/completion`, `completionItem/resolve`, `textDocument/signatureHelp` | `completionProvider` (`resolveProvider: true`, triggers `[".", "("]`), `signatureHelpProvider` (modern adds `retriggerCharacters: [",", ")"]`) | LSP 3.17 `insertTextFormat`, `labelDetails`, `additionalTextEdits`, `tags:[1]`, `commitCharacters`; callable & keyword snippets, lazy bounded auto-import, postfix (`.var/.print/.return/.not/.if/.len`), fuzzy ranking, `P8` module-member completion; UTF-16 `[start, end]` parameter label offsets |
+| **Editing & Hints** | `textDocument/{prepareRename,rename,codeAction,inlayHint}`, `inlayHint/resolve` | `renameProvider` (`prepareProvider: true`), `codeActionProvider` (modern lists `codeActionKinds`), `inlayHintProvider` (modern adds `resolveProvider: true`) | 6 new code actions (`source.organizeImports`, auto-import quickfix, implement missing trait methods, `refactor.rewrite` type annotation, `refactor.extract` variable, `source.fixAll`) + exhaustive `match` scaffold; `InlayHintLabelPart[]`, multi-line call params, chained return types & configurable `ownershipHints` |
 | **Custom Virtual Docs** | `mo-lsp/virtualDocument` | N/A (custom request) | Serves synthesized `mojoc://` source views |
 
-*(Total dispatched in `src/mo_v4/lsp/server.mojo`: 13 notifications + 26 requests = 39 handlers.)*
+*(`src/mo_v4/lsp/server.mojo` dispatches 14 notifications + 40 requests = 54 handlers.)*
 
 ---
 
@@ -236,6 +249,7 @@ Measured on Linux `x86_64` (`nproc=4`), `Mojo 1.3.0 (421b1046)`, against the rel
 
 ## Documentation
 
+- **Editor Setup & Configuration Guide (`mo-lsp`)**: [`docs/editors.md`](docs/editors.md)
 - **Master Plan & Historical v3 Ledger**: [`docs/PLAN.md`](docs/PLAN.md)
 - **Language Semantics & Design Blueprint**: [`docs/design/README.md`](docs/design/README.md)
 - **v4 Reports & Milestone Index**: [`docs/v4/README.md`](docs/v4/README.md)

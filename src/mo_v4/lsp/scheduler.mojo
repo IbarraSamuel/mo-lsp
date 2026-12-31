@@ -122,9 +122,10 @@ def classify_method_priority(method: String) -> UInt8:
     if (
         method == "textDocument/completion"
         or method == "completionItem/resolve"
+        or method == "textDocument/signatureHelp"
+        or method == "textDocument/onTypeFormatting"
+        or method == "textDocument/linkedEditingRange"
     ):
-        return PRIO_LATENCY
-    if method == "textDocument/signatureHelp":
         return PRIO_LATENCY
     if (
         method == "textDocument/hover"
@@ -137,6 +138,16 @@ def classify_method_priority(method: String) -> UInt8:
         or method == "textDocument/rename"
         or method == "textDocument/prepareRename"
         or method == "textDocument/inlayHint"
+        or method == "inlayHint/resolve"
+        or method == "textDocument/prepareCallHierarchy"
+        or method == "callHierarchy/incomingCalls"
+        or method == "callHierarchy/outgoingCalls"
+        or method == "textDocument/prepareTypeHierarchy"
+        or method == "typeHierarchy/supertypes"
+        or method == "typeHierarchy/subtypes"
+        or method == "textDocument/formatting"
+        or method == "textDocument/rangeFormatting"
+        or method == "codeLens/resolve"
     ):
         return PRIO_INTERACTIVE
     if (
@@ -146,6 +157,8 @@ def classify_method_priority(method: String) -> UInt8:
         or method == "textDocument/documentSymbol"
         or method == "textDocument/foldingRange"
         or method == "textDocument/selectionRange"
+        or method == "textDocument/codeLens"
+        or method == "textDocument/documentLink"
     ):
         return PRIO_SEMANTIC
     if method == "textDocument/diagnostic":
@@ -154,6 +167,8 @@ def classify_method_priority(method: String) -> UInt8:
         method == "workspace/diagnostic"
         or method == "workspace/symbol"
         or method == "workspace/didChangeWatchedFiles"
+        or method == "workspace/didChangeWorkspaceFolders"
+        or method == "workspace/didChangeConfiguration"
     ):
         return PRIO_WORKSPACE
     return PRIO_INTERACTIVE
@@ -487,6 +502,24 @@ struct PriorityQueue(Copyable, Movable):
     def cancel_stale_diags_for_uri(mut self, uri: String) -> Int:
         return Self._mark_cancelled_uri(self._q4, uri)
 
+    @staticmethod
+    def _mark_all_cancelled(mut q: List[ScheduledTask]) -> Int:
+        var hits = 0
+        for i in range(len(q)):
+            if not q[i].cancelled:
+                q[i].cancelled = True
+                hits += 1
+        return hits
+
+    def cancel_all(mut self) -> Int:
+        var hits = 0
+        hits += Self._mark_all_cancelled(self._q1)
+        hits += Self._mark_all_cancelled(self._q2)
+        hits += Self._mark_all_cancelled(self._q3)
+        hits += Self._mark_all_cancelled(self._q4)
+        hits += Self._mark_all_cancelled(self._q5)
+        return hits
+
 
 # ---------------------------------------------------------------------------
 # Bounded `cancelled_ids` map & `StopSource` request tracker
@@ -776,6 +809,42 @@ struct ActiveRequestTable(Deinitable, not Movable):
         self._lock.unlock()
         for i in range(len(errs)):
             _log_scheduler_warn("ActiveRequestTable.cancel_for_uri", errs[i])
+        for i in range(len(to_stop)):
+            var sp = to_stop[i]
+            sp[].cancel_flag[].store[ordering=Ordering.release](UInt64(1))
+            _ = sp[].stop_src.request_stop(worker)
+            _release_stop_entry(sp)
+        return len(to_stop)
+
+    def cancel_all(
+        mut self,
+        mut worker: WorkerHandle,
+        kind: UInt8 = CANCEL_REQUESTED,
+    ) -> Int:
+        """Immediately cancel every active in-flight request (e.g. on `exit`).
+        """
+        var to_stop = List[
+            MutPointer[_PinnedStopEntry, MutUnsafeUntrackedOrigin]
+        ]()
+        var errs = List[String]()
+        self._lock.lock()
+        var keys = List[String]()
+        for kv in self._active.items():
+            keys.append(kv.key)
+        for i in range(len(keys)):
+            var k = keys[i]
+            try:
+                var entry = self._active[k].copy()
+                entry.cancel_kind = kind
+                self._active[k] = entry.copy()
+                _retain_stop_entry(entry.stop_ptr)
+                self._cancelled.mark(k, kind)
+                to_stop.append(entry.stop_ptr)
+            except err:
+                errs.append(String("cancel_all failed for ", k, ": ", err))
+        self._lock.unlock()
+        for i in range(len(errs)):
+            _log_scheduler_warn("ActiveRequestTable.cancel_all", errs[i])
         for i in range(len(to_stop)):
             var sp = to_stop[i]
             sp[].cancel_flag[].store[ordering=Ordering.release](UInt64(1))
@@ -1412,6 +1481,13 @@ struct LspScheduler(Deinitable, not Movable):
         var wh = WorkerHandle.standalone()
         var stopped = self.requests.cancel_request(req_id, wh, kind)
         _ = self.queue.cancel_by_id(req_id)
+        return stopped
+
+    def cancel_all(mut self, kind: UInt8 = CANCEL_REQUESTED) -> Int:
+        """Immediately cancel all active in-flight requests and queued tasks."""
+        var wh = WorkerHandle.standalone()
+        var stopped = self.requests.cancel_all(wh, kind)
+        _ = self.queue.cancel_all()
         return stopped
 
     def pending_cancel_kind(mut self, req_id: String) -> UInt8:

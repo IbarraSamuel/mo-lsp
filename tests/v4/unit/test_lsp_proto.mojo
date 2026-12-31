@@ -16,21 +16,36 @@ from mo_v4.lsp.json import (
 )
 from mo_v4.lsp.notebook import OpenNotebook, partition_diagnostics_by_cell
 from mo_v4.lsp.protocol import (
+    CODE_ACTION_FIX_ALL,
+    CODE_ACTION_ORGANIZE_IMPORTS,
+    CODE_ACTION_QUICKFIX,
+    CODE_ACTION_REFACTOR,
+    CODE_ACTION_REFACTOR_EXTRACT,
+    CODE_ACTION_REFACTOR_REWRITE,
     CONTENT_MODIFIED,
     DocumentSymbolTree,
     ERR_CONTENT_MODIFIED,
     ERR_REQUEST_CANCELLED,
     ERR_SERVER_CANCELLED,
     JsonRpcId,
+    LSP_DIAG_TAG_DEPRECATED,
+    LSP_DIAG_TAG_UNNECESSARY,
     LSP_HIGHLIGHT_READ,
     LSP_HIGHLIGHT_WRITE,
     LSP_INLAY_PARAMETER,
     LSP_INLAY_TYPE,
+    LSP_INSERT_TEXT_PLAIN,
+    LSP_INSERT_TEXT_SNIPPET,
     LSP_SYM_FUNCTION,
     LSP_SYM_METHOD,
     LSP_SYM_STRUCT,
     LSP_WATCH_CHANGED,
+    LspCallHierarchyIncomingCall,
+    LspCallHierarchyItem,
+    LspCallHierarchyOutgoingCall,
     LspCodeAction,
+    LspCodeLens,
+    LspCommand,
     LspCompletionItem,
     LspCompletionKind,
     LspCompletionList,
@@ -39,15 +54,19 @@ from mo_v4.lsp.protocol import (
     LspDiagnosticNote,
     LspDiagnosticsResult,
     LspDocumentHighlight,
+    LspDocumentLink,
     LspFoldingRange,
     LspHover,
     LspInlayHint,
+    LspInlayHintLabelPart,
+    LspLinkedEditingRanges,
     LspLocation,
     LspParamInfo,
     LspPrepareRenameResult,
     LspSignatureHelp,
     LspSignatureInfo,
     LspTextEdit,
+    LspTypeHierarchyItem,
     LspWorkspaceEdit,
     LspWorkspaceSymbol,
     REQUEST_CANCELLED,
@@ -60,17 +79,25 @@ from mo_v4.lsp.protocol import (
     WorkspaceDocumentDiagnosticReport,
     apply_content_changes,
     compute_semantic_tokens_delta,
+    decode_call_hierarchy_item,
     decode_cancel_id,
     decode_code_action_params,
+    decode_code_lens_resolve,
     decode_completion_item_resolve,
     decode_completion_params,
     decode_did_change_configuration,
     decode_did_change_params,
+    decode_did_change_workspace_folders,
     decode_did_close_uri,
     decode_did_open_params,
     decode_did_save_params,
     decode_document_diagnostic_params,
+    decode_document_formatting_params,
+    decode_document_on_type_formatting_params,
+    decode_document_range_formatting_params,
+    decode_formatting_options,
     decode_inlay_hint_params,
+    decode_inlay_hint_resolve,
     decode_initialize_client_caps,
     decode_initialize_roots,
     decode_jsonrpc_message,
@@ -83,11 +110,18 @@ from mo_v4.lsp.protocol import (
     decode_selection_range_params,
     decode_semantic_tokens_delta_params,
     decode_semantic_tokens_range_params,
+    decode_type_hierarchy_item,
     decode_watched_file_events,
     decode_workspace_diagnostic_params,
     decode_workspace_symbol_query,
     default_semantic_tokens_legend,
+    encode_call_hierarchy_incoming_calls,
+    encode_call_hierarchy_items,
+    encode_call_hierarchy_outgoing_calls,
     encode_code_actions,
+    encode_code_lens,
+    encode_code_lens_refresh_request,
+    encode_code_lenses,
     encode_completion_item,
     encode_completion_items,
     encode_completion_list,
@@ -97,24 +131,32 @@ from mo_v4.lsp.protocol import (
     encode_document_diagnostic_full,
     encode_document_diagnostic_unchanged,
     encode_document_highlights,
+    encode_document_links,
     encode_document_symbols,
     encode_folding_ranges,
     encode_hover,
     encode_initialize_result,
+    encode_inlay_hint,
+    encode_inlay_hint_refresh_request,
     encode_inlay_hints,
+    encode_linked_editing_ranges,
     encode_prepare_rename,
     encode_progress_begin,
     encode_progress_end,
     encode_progress_report,
     encode_publish_diagnostics,
     encode_references,
+    encode_register_watched_files_multi_request,
     encode_register_watched_files_request,
     encode_response_error,
     encode_response_result,
     encode_selection_ranges,
     encode_semantic_tokens,
     encode_semantic_tokens_delta,
+    encode_semantic_tokens_refresh_request,
     encode_signature_help,
+    encode_text_edits,
+    encode_type_hierarchy_items,
     encode_unregister_capability_request,
     encode_virtual_document,
     encode_work_done_progress_create,
@@ -1519,6 +1561,1070 @@ def test_notebook_codecs_and_translation() raises:
     assert_equal(mix_nb.cells[0].version, Int64(9))
 
 
+def test_client_caps_and_modern_initialize() raises:
+    assert_equal(
+        String(CODE_ACTION_REFACTOR_REWRITE), String("refactor.rewrite")
+    )
+    assert_equal(
+        String(CODE_ACTION_REFACTOR_EXTRACT), String("refactor.extract")
+    )
+    assert_equal(String(CODE_ACTION_FIX_ALL), String("source.fixAll"))
+    assert_equal(LSP_INSERT_TEXT_PLAIN, 1)
+    assert_equal(LSP_INSERT_TEXT_SNIPPET, 2)
+
+    # Bare / minimal legacy init params must NOT trigger modern caps.
+    var bare = decode_jsonrpc_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    var bare_cc = decode_initialize_client_caps(bare.doc, bare.params_node)
+    assert_false(bare_cc.has_client_info)
+    assert_false(bare_cc.has_any_modern_cap)
+    assert_equal(bare_cc.init_options_node, -1)
+
+    var min_caps = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{"textDocument":{}}}}'
+        )
+    )
+    var min_cc = decode_initialize_client_caps(
+        min_caps.doc, min_caps.params_node
+    )
+    assert_false(min_cc.has_client_info)
+    assert_false(min_cc.has_any_modern_cap)
+
+    # clientInfo alone sets has_client_info without claiming caps.
+    var ci_only = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"clientInfo":{"name":"nvim","version":"0.11"}}}'
+        )
+    )
+    var ci_cc = decode_initialize_client_caps(ci_only.doc, ci_only.params_node)
+    assert_true(ci_cc.has_client_info)
+    assert_false(ci_cc.has_any_modern_cap)
+
+    # Full modern capabilities parse cleanly.
+    var full_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"initialize","params":{'
+            '"clientInfo":{"name":"vscode","version":"1.99"},'
+            '"initializationOptions":{"inlayHints":{"enabled":false}},'
+            '"capabilities":{'
+            '"window":{"workDoneProgress":true},'
+            '"textDocument":{'
+            '"diagnostic":{},'
+            '"typeDefinition":{},'
+            '"callHierarchy":{},'
+            '"typeHierarchy":{},'
+            '"codeLens":{},'
+            '"documentLink":{},'
+            '"linkedEditingRange":{},'
+            '"formatting":{},'
+            '"rangeFormatting":{},'
+            '"onTypeFormatting":{},'
+            '"inlayHint":{"resolveSupport":{"properties":["tooltip"]}},'
+            '"codeAction":{"resolveSupport":{"properties":["edit"]}},'
+            '"completion":{"completionItem":{"snippetSupport":true,"labelDetailsSupport":true,"tagSupport":{"valueSet":[1]},"commitCharactersSupport":true}},'
+            '"signatureHelp":{"signatureInformation":{"parameterInformation":{"labelOffsetSupport":true}}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":[1,2]}},'
+            '"semanticTokens":{"requests":{"full":{"delta":true}}}'
+            "},"
+            '"workspace":{'
+            '"symbol":{},'
+            '"workspaceFolders":true,'
+            '"configuration":true,'
+            '"didChangeWatchedFiles":{"dynamicRegistration":true},'
+            '"inlayHint":{"refreshSupport":true},'
+            '"codeLens":{"refreshSupport":true},'
+            '"semanticTokens":{"refreshSupport":true},'
+            '"diagnostics":{"refreshSupport":true}'
+            "}}}}"
+        )
+    )
+    var fc = decode_initialize_client_caps(full_msg.doc, full_msg.params_node)
+    assert_true(fc.has_client_info)
+    assert_true(fc.has_any_modern_cap)
+    assert_true(fc.init_options_node >= 0)
+    assert_true(fc.pull_diagnostics)
+    assert_true(fc.work_done_progress)
+    assert_true(fc.dynamic_watched_files)
+    assert_true(fc.semantic_tokens_delta)
+    assert_true(fc.td_type_definition)
+    assert_true(fc.td_call_hierarchy)
+    assert_true(fc.td_type_hierarchy)
+    assert_true(fc.td_code_lens)
+    assert_true(fc.td_document_link)
+    assert_true(fc.td_linked_editing_range)
+    assert_true(fc.td_formatting)
+    assert_true(fc.td_range_formatting)
+    assert_true(fc.td_on_type_formatting)
+    assert_true(fc.inlay_hint_resolve_support)
+    assert_true(fc.code_action_resolve_support)
+    assert_true(fc.completion_snippet_support)
+    assert_true(fc.completion_label_details_support)
+    assert_true(fc.completion_tag_support)
+    assert_true(fc.completion_commit_chars_support)
+    assert_true(fc.sig_help_label_offset_support)
+    assert_true(fc.diag_tag_support)
+    assert_true(fc.ws_symbol)
+    assert_true(fc.ws_folders)
+    assert_true(fc.ws_configuration)
+    assert_true(fc.ws_inlay_hint_refresh)
+    assert_true(fc.ws_code_lens_refresh)
+    assert_true(fc.ws_semantic_tokens_refresh)
+    assert_true(fc.ws_diagnostics_refresh)
+
+    # Extended legacy mode keeps exactly 20 keys (no callHierarchyProvider / workspace).
+    var ext_raw = encode_initialize_result(include_extended_caps=True)
+    var ext_p = JsonDoc.parse(ext_raw)
+    assert_true(ext_p.ok)
+    var ext_caps = ext_p.doc.obj_get_object(
+        ext_p.doc.root, "capabilities"
+    ).value()
+    assert_equal(len(ext_p.doc.nodes[ext_caps].obj_keys), 20)
+    assert_false(Bool(ext_p.doc.obj_get(ext_caps, "callHierarchyProvider")))
+    assert_false(Bool(ext_p.doc.obj_get(ext_caps, "workspace")))
+
+    # Modern mode emits all 29 alphabetically sorted keys and sorted inner keys.
+    var mod_raw = encode_initialize_result(
+        modern_caps=True, client_caps=Optional(fc^)
+    )
+    var mod_p = JsonDoc.parse(mod_raw)
+    assert_true(mod_p.ok, mod_p.error_message)
+    var mod_caps = mod_p.doc.obj_get_object(
+        mod_p.doc.root, "capabilities"
+    ).value()
+    ref keys = mod_p.doc.nodes[mod_caps].obj_keys
+    assert_equal(len(keys), 29)
+    for i in range(1, len(keys)):
+        assert_true(keys[i - 1] < keys[i], String("unsorted key: ", keys[i]))
+    var ca_id = mod_p.doc.obj_get_object(mod_caps, "codeActionProvider").value()
+    var kinds_arr = mod_p.doc.obj_get_array(ca_id, "codeActionKinds").value()
+    assert_equal(mod_p.doc.arr_len(kinds_arr), 6)
+    assert_equal(
+        mod_p.doc.as_string(mod_p.doc.arr_get(kinds_arr, 0)).value(),
+        String(CODE_ACTION_QUICKFIX),
+    )
+    assert_equal(
+        mod_p.doc.as_string(mod_p.doc.arr_get(kinds_arr, 5)).value(),
+        String(CODE_ACTION_ORGANIZE_IMPORTS),
+    )
+    var otf_id = mod_p.doc.obj_get_object(
+        mod_caps, "documentOnTypeFormattingProvider"
+    ).value()
+    assert_equal(
+        mod_p.doc.obj_get_string(otf_id, "firstTriggerCharacter").value(),
+        String("\n"),
+    )
+    var mtc_id = mod_p.doc.obj_get_array(otf_id, "moreTriggerCharacter").value()
+    assert_equal(
+        mod_p.doc.as_string(mod_p.doc.arr_get(mtc_id, 0)).value(), String(":")
+    )
+    var sh_id = mod_p.doc.obj_get_object(
+        mod_caps, "signatureHelpProvider"
+    ).value()
+    var rtc_id = mod_p.doc.obj_get_array(sh_id, "retriggerCharacters").value()
+    assert_equal(mod_p.doc.arr_len(rtc_id), 2)
+    var ih_id = mod_p.doc.obj_get_object(mod_caps, "inlayHintProvider").value()
+    assert_true(mod_p.doc.obj_get_bool(ih_id, "resolveProvider").value())
+    var cl_id = mod_p.doc.obj_get_object(mod_caps, "codeLensProvider").value()
+    assert_true(mod_p.doc.obj_get_bool(cl_id, "resolveProvider").value())
+    var ws_id = mod_p.doc.obj_get_object(mod_caps, "workspace").value()
+    var wf_id = mod_p.doc.obj_get_object(ws_id, "workspaceFolders").value()
+    assert_true(mod_p.doc.obj_get_bool(wf_id, "supported").value())
+    assert_true(mod_p.doc.obj_get_bool(wf_id, "changeNotifications").value())
+
+
+def test_completion_317_inlay_parts_and_sighelp_offsets() raises:
+    # Default completion item omits new optional LSP 3.17 fields.
+    var plain_it = LspCompletionItem(String("foo"), LspCompletionKind.function)
+    var plain_json = encode_completion_item(plain_it)
+    assert_false("insertTextFormat" in plain_json)
+    assert_false("labelDetails" in plain_json)
+    assert_false("additionalTextEdits" in plain_json)
+    assert_false("commitCharacters" in plain_json)
+    assert_false('"tags"' in plain_json)
+
+    # Full LSP 3.17 completion item round-trips cleanly.
+    var add_edits = List[LspTextEdit]()
+    add_edits.append(
+        LspTextEdit(_rng(0, 0, 0, 0), String("from m import sym\n"))
+    )
+    var cchars = List[String]()
+    cchars.append(String("("))
+    cchars.append(String("."))
+    var rich_it = LspCompletionItem(
+        label=String("sym"),
+        kind=LspCompletionKind.function,
+        detail=String("def sym(x: Int) -> Int"),
+        insert_text=String("sym($1)$0"),
+        docstring=Optional(String("doc")),
+        sort_priority=UInt8(2),
+        filter_text=String("sym"),
+        data_json=String('{"k":1}'),
+        insert_text_format=LSP_INSERT_TEXT_SNIPPET,
+        label_detail=String("(x: Int)"),
+        label_description=String("from m"),
+        additional_text_edits=add_edits,
+        deprecated=True,
+        commit_characters=cchars,
+    )
+    var rich_json = encode_completion_item(rich_it)
+    var rich_p = JsonDoc.parse(rich_json)
+    assert_true(rich_p.ok, rich_p.error_message)
+    var dec_it_opt = decode_completion_item_resolve(rich_p.doc, rich_p.doc.root)
+    assert_true(Bool(dec_it_opt))
+    var dec_it = dec_it_opt.take()
+    assert_equal(dec_it.insert_text_format, LSP_INSERT_TEXT_SNIPPET)
+    assert_equal(dec_it.label_detail, String("(x: Int)"))
+    assert_equal(dec_it.label_description, String("from m"))
+    assert_true(dec_it.deprecated)
+    assert_equal(len(dec_it.commit_characters), 2)
+    assert_equal(len(dec_it.additional_text_edits), 1)
+    assert_equal(
+        dec_it.additional_text_edits[0].new_text, String("from m import sym\n")
+    )
+    assert_equal(dec_it.data_json, String('{"k":1}'))
+    assert_true(dec_it != plain_it)
+
+    # InlayHint label parts + data_json round-trip.
+    var parts = List[LspInlayHintLabelPart]()
+    parts.append(LspInlayHintLabelPart(String(": ")))
+    parts.append(
+        LspInlayHintLabelPart(
+            String("Int"),
+            Optional(String("64-bit signed integer")),
+            Optional(LspLocation(String("/std/int.mojo"), _rng(10, 0, 10, 10))),
+        )
+    )
+    var ih = LspInlayHint(
+        LspPosition(UInt32(2), UInt32(5)),
+        String(": Int"),
+        LSP_INLAY_TYPE,
+        padding_left=False,
+        padding_right=True,
+        tooltip=Optional(String("inferred type")),
+        label_parts=parts,
+        data_json=String('{"sym":"Int"}'),
+    )
+    var ih_json = encode_inlay_hint(ih)
+    var ih_p = JsonDoc.parse(ih_json)
+    assert_true(ih_p.ok, ih_p.error_message)
+    var dec_ih = decode_inlay_hint_resolve(ih_p.doc, ih_p.doc.root)
+    assert_true(Bool(dec_ih))
+    var ih2 = dec_ih.take()
+    assert_equal(ih2.label, String(": Int"))
+    assert_equal(len(ih2.label_parts), 2)
+    assert_equal(ih2.label_parts[1].value, String("Int"))
+    assert_true(Bool(ih2.label_parts[1].location))
+    assert_equal(
+        ih2.label_parts[1].location.value().file_path,
+        String("file:///std/int.mojo"),
+    )
+    assert_equal(ih2.data_json, String('{"sym":"Int"}'))
+
+    # SignatureHelp UTF-16 label offsets (including non-BMP surrogate pair 🔥).
+    var params = List[LspParamInfo]()
+    params.append(LspParamInfo(String("a: Int"), String("Int"), False))
+    params.append(LspParamInfo(String("b: String"), String("String"), False))
+    var sigs = List[LspSignatureInfo]()
+    sigs.append(
+        LspSignatureInfo(
+            String("def 🔥(a: Int, b: String) -> Bool"),
+            None,
+            params^,
+            DeclId(1),
+        )
+    )
+    var sh = LspSignatureHelp(sigs^, 0, 1)
+    # Default keeps string labels.
+    var sh_str = encode_signature_help(sh)
+    assert_true('"label":"a: Int"' in sh_str)
+    # With label_offset_support=True: "def " (4) + "🔥" (2 UTF-16 units!) + "(" (1) = 7
+    var sh_off = encode_signature_help(sh, label_offset_support=True)
+    assert_true('"label":[7,13]' in sh_off, sh_off)
+    assert_true('"label":[15,24]' in sh_off, sh_off)
+
+    # Ambiguous / missing param falls back cleanly to string label.
+    var bad_params = List[LspParamInfo]()
+    bad_params.append(LspParamInfo(String("Int"), String("Int"), False))
+    var bad_sigs = List[LspSignatureInfo]()
+    bad_sigs.append(
+        LspSignatureInfo(
+            String("def f(x: Int, y: Int)"), None, bad_params^, DeclId(2)
+        )
+    )
+    var bad_off = encode_signature_help(
+        LspSignatureHelp(bad_sigs^, 0, 0), label_offset_support=True
+    )
+    assert_true('"label":"Int"' in bad_off, bad_off)
+
+
+def test_ws_c_and_b_protocol_codecs() raises:
+    # Call Hierarchy round-trip.
+    var tags = List[Int]()
+    tags.append(1)
+    var ch = LspCallHierarchyItem(
+        String("caller"),
+        LSP_SYM_FUNCTION,
+        String("file:///a.mojo"),
+        _rng(1, 0, 5, 0),
+        _rng(1, 4, 1, 10),
+        detail=String("mod_a"),
+        tags=tags,
+        data_json=String('{"id":7}'),
+    )
+    var ch_list = List[LspCallHierarchyItem]()
+    ch_list.append(ch.copy())
+    var ch_json = encode_call_hierarchy_items(ch_list)
+    var ch_p = JsonDoc.parse(ch_json)
+    assert_true(ch_p.ok, ch_p.error_message)
+    var ch_dec = decode_call_hierarchy_item(
+        ch_p.doc, ch_p.doc.arr_get(ch_p.doc.root, 0)
+    )
+    assert_true(Bool(ch_dec))
+    assert_true(ch_dec.value() == ch)
+
+    var wrapped_ch = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"callHierarchy/incomingCalls","params":{"item":'
+        )
+        + encode_call_hierarchy_items(ch_list)[
+            byte = 1 : ch_json.byte_length() - 1
+        ]
+        + String("}}")
+    )
+    assert_true(
+        Bool(decode_call_hierarchy_item(wrapped_ch.doc, wrapped_ch.params_node))
+    )
+
+    var frs = List[LspRange]()
+    frs.append(_rng(3, 4, 3, 10))
+    var inc = List[LspCallHierarchyIncomingCall]()
+    inc.append(LspCallHierarchyIncomingCall(ch.copy(), frs.copy()))
+    assert_true(JsonDoc.parse(encode_call_hierarchy_incoming_calls(inc)).ok)
+    var outc = List[LspCallHierarchyOutgoingCall]()
+    outc.append(LspCallHierarchyOutgoingCall(ch.copy(), frs^))
+    assert_true(JsonDoc.parse(encode_call_hierarchy_outgoing_calls(outc)).ok)
+
+    # Type Hierarchy round-trip.
+    var th = LspTypeHierarchyItem(
+        String("MyStruct"),
+        LSP_SYM_STRUCT,
+        String("file:///b.mojo"),
+        _rng(0, 0, 10, 0),
+        _rng(0, 7, 0, 15),
+    )
+    var th_list = List[LspTypeHierarchyItem]()
+    th_list.append(th.copy())
+    var th_p = JsonDoc.parse(encode_type_hierarchy_items(th_list))
+    assert_true(th_p.ok)
+    var th_dec = decode_type_hierarchy_item(
+        th_p.doc, th_p.doc.arr_get(th_p.doc.root, 0)
+    )
+    assert_true(Bool(th_dec))
+    assert_true(th_dec.value() == th)
+
+    # Code Lens encode + resolve decode.
+    var lens = LspCodeLens(
+        _rng(0, 0, 0, 10),
+        Optional(
+            LspCommand(
+                String("2 references"),
+                String("editor.action.showReferences"),
+                String('["file:///a.mojo"]'),
+            )
+        ),
+        data_json=String('{"sym":"foo"}'),
+    )
+    var lenses = List[LspCodeLens]()
+    lenses.append(lens.copy())
+    var cl_json = encode_code_lenses(lenses)
+    assert_true(JsonDoc.parse(cl_json).ok)
+    var cl_single = JsonDoc.parse(encode_code_lens(lens))
+    assert_true(cl_single.ok)
+    var cl_dec = decode_code_lens_resolve(cl_single.doc, cl_single.doc.root)
+    assert_true(Bool(cl_dec))
+    assert_true(cl_dec.value() == lens)
+
+    # Document Links.
+    var links = List[LspDocumentLink]()
+    links.append(
+        LspDocumentLink(
+            _rng(0, 7, 0, 10),
+            String("file:///src/foo.mojo"),
+            String("Open foo"),
+        )
+    )
+    var dl_p = JsonDoc.parse(encode_document_links(links))
+    assert_true(dl_p.ok)
+    assert_equal(dl_p.doc.arr_len(dl_p.doc.root), 1)
+
+    # Formatting decoders + text edits encoder.
+    var fmt_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///a.mojo"},"options":{"tabSize":2,"insertSpaces":false,"trimTrailingWhitespace":true,"insertFinalNewline":true,"trimFinalNewlines":true}}}'
+        )
+    )
+    var fmt_p = decode_document_formatting_params(
+        fmt_msg.doc, fmt_msg.params_node
+    )
+    assert_true(Bool(fmt_p))
+    assert_equal(fmt_p.value().options.tab_size, 2)
+    assert_false(fmt_p.value().options.insert_spaces)
+    assert_true(fmt_p.value().options.trim_trailing_whitespace)
+    assert_true(fmt_p.value().options.insert_final_newline)
+    assert_true(fmt_p.value().options.trim_final_newlines)
+
+    var rfmt_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":1,"character":0},"end":{"line":3,"character":0}},"options":{"tabSize":4,"insertSpaces":true}}}'
+        )
+    )
+    assert_true(
+        Bool(
+            decode_document_range_formatting_params(
+                rfmt_msg.doc, rfmt_msg.params_node
+            )
+        )
+    )
+    var otf_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/onTypeFormatting","params":{"textDocument":{"uri":"file:///a.mojo"},"position":{"line":1,"character":0},"ch":"\\n","options":{"tabSize":4,"insertSpaces":true}}}'
+        )
+    )
+    var otf_p = decode_document_on_type_formatting_params(
+        otf_msg.doc, otf_msg.params_node
+    )
+    assert_true(Bool(otf_p))
+    assert_equal(otf_p.value().ch, String("\n"))
+
+    var edits = List[LspTextEdit]()
+    edits.append(LspTextEdit(_rng(0, 0, 0, 1), String("    ")))
+    assert_true(JsonDoc.parse(encode_text_edits(edits)).ok)
+
+    # LinkedEditingRanges.
+    assert_equal(encode_linked_editing_ranges(None), String("null"))
+    assert_equal(
+        encode_linked_editing_ranges(
+            Optional(LspLinkedEditingRanges(List[LspRange]()))
+        ),
+        String("null"),
+    )
+    var lr = List[LspRange]()
+    lr.append(_rng(1, 4, 1, 5))
+    lr.append(_rng(2, 11, 2, 12))
+    var ler_json = encode_linked_editing_ranges(
+        Optional(LspLinkedEditingRanges(lr, String("[A-Za-z_][A-Za-z0-9_]*")))
+    )
+    var ler_p = JsonDoc.parse(ler_json)
+    assert_true(ler_p.ok)
+    assert_equal(
+        ler_p.doc.arr_len(
+            ler_p.doc.obj_get_array(ler_p.doc.root, "ranges").value()
+        ),
+        2,
+    )
+
+    # WorkspaceFolders change event.
+    var wf_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"file:///ws2","name":"ws2"}],"removed":[{"uri":"file:///ws1","name":"ws1"}]}}}'
+        )
+    )
+    var wf_ev = decode_did_change_workspace_folders(
+        wf_msg.doc, wf_msg.params_node
+    )
+    assert_true(Bool(wf_ev))
+    assert_equal(len(wf_ev.value().added), 1)
+    assert_equal(wf_ev.value().added[0].name, String("ws2"))
+    assert_equal(len(wf_ev.value().removed), 1)
+    assert_equal(wf_ev.value().removed[0].uri, String("file:///ws1"))
+
+    # Multi-glob watcher + refresh requests.
+    var globs = List[String]()
+    globs.append(String("**/*.mojo"))
+    globs.append(String("**/mo-lsp.json"))
+    var reg_msg = encode_register_watched_files_multi_request(
+        JsonRpcId.from_int(10), String("mo-lsp-watch"), globs
+    )
+    assert_true(JsonDoc.parse(reg_msg).ok)
+    assert_true("**/*.mojo" in reg_msg)
+    assert_true("**/mo-lsp.json" in reg_msg)
+    assert_true(
+        "workspace/inlayHint/refresh"
+        in encode_inlay_hint_refresh_request(JsonRpcId.from_int(11))
+    )
+    assert_true(
+        "workspace/codeLens/refresh"
+        in encode_code_lens_refresh_request(JsonRpcId.from_int(12))
+    )
+    assert_true(
+        "workspace/semanticTokens/refresh"
+        in encode_semantic_tokens_refresh_request(JsonRpcId.from_int(13))
+    )
+
+    # publishDiagnostics default omits "code", include_code=True emits it.
+    var dtags = List[Int]()
+    dtags.append(LSP_DIAG_TAG_UNNECESSARY)
+    dtags.append(LSP_DIAG_TAG_DEPRECATED)
+    var diags = List[LspDiagnostic]()
+    diags.append(
+        LspDiagnostic(
+            String("/a.mojo"),
+            _rng(0, 0, 0, 3),
+            Severity.WARNING,
+            String("W001"),
+            String("unused"),
+            tags=dtags,
+        )
+    )
+    var pub_compat = encode_publish_diagnostics(String("file:///a.mojo"), diags)
+    assert_false('"code":"W001"' in pub_compat)
+    var pub_modern = encode_publish_diagnostics(
+        String("file:///a.mojo"), diags, include_code=True
+    )
+    assert_true('"code":"W001"' in pub_modern)
+    assert_true('"tags":[1,2]' in pub_modern)
+
+
+def test_m1_2_protocol_regressions() raises:
+    # P1: Signature help must NOT match parameter labels inside `: Type` or `= default`.
+    def _sh_json(sig_label: String, param_labels: List[String]) -> String:
+        var ps = List[LspParamInfo]()
+        for i in range(len(param_labels)):
+            ps.append(LspParamInfo(param_labels[i].copy(), String(""), False))
+        var ss = List[LspSignatureInfo]()
+        ss.append(LspSignatureInfo(sig_label.copy(), None, ps^, DeclId(1)))
+        return encode_signature_help(
+            LspSignatureHelp(ss^, 0, 0), label_offset_support=True
+        )
+
+    var p_ab = List[String]()
+    p_ab.append(String("a"))
+    p_ab.append(String("b"))
+    var r_type = _sh_json(String("def f(a: Int, b: a)"), p_ab)
+    assert_true('"label":[6,7]' in r_type, r_type)
+    assert_true('"label":[14,15]' in r_type, r_type)
+
+    var r_def = _sh_json(String("def f(a: Int, b: Int = a)"), p_ab)
+    assert_true('"label":[6,7]' in r_def, r_def)
+    assert_true('"label":[14,15]' in r_def, r_def)
+
+    var p_a = List[String]()
+    p_a.append(String("a"))
+    var r_def_sp = _sh_json(String("def f(a: Int, b: Int = a )"), p_a)
+    assert_true('"label":[6,7]' in r_def_sp, r_def_sp)
+
+    var p_int = List[String]()
+    p_int.append(String("Int"))
+    var r_tname = _sh_json(String("def f(x: Int, y: Float64)"), p_int)
+    assert_true('"label":"Int"' in r_tname, r_tname)
+
+    var p_zero = List[String]()
+    p_zero.append(String("0"))
+    var r_dval = _sh_json(String("def f(x: Int = 0, y: String)"), p_zero)
+    assert_true('"label":"0"' in r_dval, r_dval)
+
+    # Ownership keywords, ref[origin], *args/**kwargs, and duplicate fallback.
+    var p_own = List[String]()
+    p_own.append(String("x"))
+    p_own.append(String("y"))
+    p_own.append(String("z"))
+    p_own.append(String("args"))
+    p_own.append(String("kwargs"))
+    var sig_own = String(
+        "def f(read x: Int, mut y: Int, ref[o] z: Int, *args: Int, **kwargs:"
+        " Int)"
+    )
+    var r_own = _sh_json(sig_own, p_own)
+    assert_true('"label":[11,12]' in r_own, r_own)
+    assert_true('"label":[23,24]' in r_own, r_own)
+    assert_true('"label":[38,39]' in r_own, r_own)
+    assert_true('"label":[47,51]' in r_own, r_own)
+    assert_true('"label":[60,66]' in r_own, r_own)
+
+    var p_read = List[String]()
+    p_read.append(String("read"))
+    var r_kw = _sh_json(String("def f(read x: Int)"), p_read)
+    assert_true('"label":"read"' in r_kw, r_kw)
+
+    var p_mut_name = List[String]()
+    p_mut_name.append(String("mut"))
+    var r_mut_name = _sh_json(String("def f(mut: Int)"), p_mut_name)
+    assert_true('"label":[6,9]' in r_mut_name, r_mut_name)
+
+    var p_dup = List[String]()
+    p_dup.append(String("a"))
+    p_dup.append(String("a"))
+    var r_dup = _sh_json(String("def f(a: Int, mut a: Int)"), p_dup)
+    assert_true('"label":"a"' in r_dup, r_dup)
+    assert_false('"label":[6,7]' in r_dup, r_dup)
+
+    var p_xv = List[String]()
+    p_xv.append(String("x"))
+    p_xv.append(String("x_val"))
+    var r_xv = _sh_json(String("def f(x: Int, x_val: Int)"), p_xv)
+    assert_true('"label":[6,7]' in r_xv, r_xv)
+    assert_true('"label":[14,19]' in r_xv, r_xv)
+
+    var p_abc = List[String]()
+    p_abc.append(String("a"))
+    p_abc.append(String("b"))
+    p_abc.append(String("c"))
+    var r_nested = _sh_json(
+        String('def f(a: String = "),y", b: Int = foo(1, 2), c: Int)'), p_abc
+    )
+    assert_true('"label":[6,7]' in r_nested, r_nested)
+    assert_true('"label":[25,26]' in r_nested, r_nested)
+    assert_true('"label":[45,46]' in r_nested, r_nested)
+
+    var r_param = _sh_json(
+        String('def f[T: Intable, s: String = "("](a: T, b: Int)'), p_ab
+    )
+    assert_true('"label":[35,36]' in r_param, r_param)
+    assert_true('"label":[41,42]' in r_param, r_param)
+
+    # P2: Strict clientInfo & capability array checks.
+    var ci_empty = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{}}}'
+        )
+    )
+    assert_false(
+        decode_initialize_client_caps(
+            ci_empty.doc, ci_empty.params_node
+        ).has_client_info
+    )
+    var ci_blank = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":""}}}'
+        )
+    )
+    assert_false(
+        decode_initialize_client_caps(
+            ci_blank.doc, ci_blank.params_node
+        ).has_client_info
+    )
+    var empty_caps_msg = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{'
+            '"inlayHint":{"resolveSupport":{"properties":[]}},'
+            '"codeAction":{"resolveSupport":{"properties":[]}},'
+            '"completion":{"completionItem":{"tagSupport":{"valueSet":[2]}}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":[]}}'
+            "}}}}"
+        )
+    )
+    var ec = decode_initialize_client_caps(
+        empty_caps_msg.doc, empty_caps_msg.params_node
+    )
+    assert_false(ec.inlay_hint_resolve_support)
+    assert_false(ec.code_action_resolve_support)
+    assert_false(ec.completion_tag_support)
+    assert_false(ec.diag_tag_support)
+    assert_false(ec.has_any_modern_cap)
+
+    var tag_empty = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{'
+            '"completion":{"completionItem":{"tagSupport":{"valueSet":[]}}}'
+            "}}}}"
+        )
+    )
+    assert_false(
+        decode_initialize_client_caps(
+            tag_empty.doc, tag_empty.params_node
+        ).completion_tag_support
+    )
+    var tag_ok = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{'
+            '"completion":{"completionItem":{"tagSupport":{"valueSet":[2,1]}}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":[1]}}'
+            "}}}}"
+        )
+    )
+    var tc = decode_initialize_client_caps(tag_ok.doc, tag_ok.params_node)
+    assert_true(tc.completion_tag_support)
+    assert_true(tc.diag_tag_support)
+    assert_true(tc.has_any_modern_cap)
+
+    # P3: Non-object `"item"` must NOT fall back to outer params.
+    var bad_hi = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"callHierarchy/incomingCalls","params":{'
+            '"item":"bad","name":"outer","uri":"file:///a.mojo",'
+            '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
+            '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}'
+            "}}"
+        )
+    )
+    assert_false(
+        Bool(decode_call_hierarchy_item(bad_hi.doc, bad_hi.params_node))
+    )
+    assert_false(
+        Bool(decode_type_hierarchy_item(bad_hi.doc, bad_hi.params_node))
+    )
+    var null_hi = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"typeHierarchy/supertypes","params":{'
+            '"item":null,"name":"outer","uri":"file:///a.mojo",'
+            '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
+            '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}'
+            "}}"
+        )
+    )
+    assert_false(
+        Bool(decode_call_hierarchy_item(null_hi.doc, null_hi.params_node))
+    )
+    assert_false(
+        Bool(decode_type_hierarchy_item(null_hi.doc, null_hi.params_node))
+    )
+
+    # P4: null inlay data, tabSize clamp, legacy deprecated bool, empty folder uri.
+    var ih_null = JsonDoc.parse(
+        String('{"position":{"line":0,"character":1},"label":"x","data":null}')
+    )
+    assert_true(ih_null.ok)
+    var ihn = decode_inlay_hint_resolve(ih_null.doc, ih_null.doc.root)
+    assert_true(Bool(ihn))
+    assert_equal(ihn.value().data_json, String(""))
+
+    var fmt_huge = JsonDoc.parse(String('{"tabSize":999999999999}'))
+    assert_true(fmt_huge.ok)
+    assert_equal(
+        decode_formatting_options(fmt_huge.doc, fmt_huge.doc.root).tab_size, 64
+    )
+    var fmt_zero = JsonDoc.parse(String('{"tabSize":0}'))
+    assert_true(fmt_zero.ok)
+    assert_equal(
+        decode_formatting_options(fmt_zero.doc, fmt_zero.doc.root).tab_size, 4
+    )
+
+    var leg_dep = JsonDoc.parse(String('{"label":"old_fn","deprecated":true}'))
+    assert_true(leg_dep.ok)
+    assert_true(
+        decode_completion_item_resolve(leg_dep.doc, leg_dep.doc.root)
+        .value()
+        .deprecated
+    )
+    var leg_ndep = JsonDoc.parse(
+        String('{"label":"new_fn","deprecated":false}')
+    )
+    assert_true(leg_ndep.ok)
+    assert_false(
+        decode_completion_item_resolve(leg_ndep.doc, leg_ndep.doc.root)
+        .value()
+        .deprecated
+    )
+
+    var wf_empty = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":'
+            '{"event":{"added":[{"uri":"file:///ok","name":"ok"},{"uri":"","name":"bad"}]}}}'
+        )
+    )
+    var wfe = decode_did_change_workspace_folders(
+        wf_empty.doc, wf_empty.params_node
+    )
+    assert_true(Bool(wfe))
+    assert_equal(len(wfe.value().added), 1)
+    assert_equal(wfe.value().added[0].uri, String("file:///ok"))
+
+
+def test_m1_3_protocol_regressions() raises:
+    # F1: Whitespace-only clientInfo.name & invalid resolveSupport/tagSupport arrays.
+    for ws_name in [String("   "), String("\\t\\n")]:
+        var ci_ws = decode_jsonrpc_message(
+            String(
+                (
+                    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                    '{"clientInfo":{"name":"'
+                ),
+                ws_name,
+                '"}}}',
+            )
+        )
+        assert_false(
+            decode_initialize_client_caps(
+                ci_ws.doc, ci_ws.params_node
+            ).has_client_info,
+            ws_name,
+        )
+
+    var bad_props_and_tags = List[String]()
+    bad_props_and_tags.append(
+        String(
+            '{"inlayHint":{"resolveSupport":{"properties":[123]}},'
+            '"codeAction":{"resolveSupport":{"properties":[""]}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":["1"]}}}'
+        )
+    )
+    bad_props_and_tags.append(
+        String(
+            '{"inlayHint":{"resolveSupport":{"properties":[null]}},'
+            '"codeAction":{"resolveSupport":{"properties":["  "]}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":[99]}}}'
+        )
+    )
+    bad_props_and_tags.append(
+        String(
+            '{"inlayHint":{"resolveSupport":{"properties":[""]}},'
+            '"codeAction":{"resolveSupport":{"properties":[123]}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":[null]}}}'
+        )
+    )
+    bad_props_and_tags.append(
+        String(
+            '{"inlayHint":{"resolveSupport":{"properties":["  "]}},'
+            '"codeAction":{"resolveSupport":{"properties":[null]}},'
+            '"publishDiagnostics":{"tagSupport":{"valueSet":[]}}}'
+        )
+    )
+    for i in range(len(bad_props_and_tags)):
+        var msg = decode_jsonrpc_message(
+            String(
+                (
+                    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                    '{"capabilities":{"textDocument":'
+                ),
+                bad_props_and_tags[i],
+                "}}}",
+            )
+        )
+        var cc = decode_initialize_client_caps(msg.doc, msg.params_node)
+        assert_false(cc.inlay_hint_resolve_support, bad_props_and_tags[i])
+        assert_false(cc.code_action_resolve_support, bad_props_and_tags[i])
+        assert_false(cc.diag_tag_support, bad_props_and_tags[i])
+        assert_false(cc.has_any_modern_cap, bad_props_and_tags[i])
+
+    for valid_vs in [String("[1]"), String("[2]"), String("[1,2]")]:
+        var msg_ok = decode_jsonrpc_message(
+            String(
+                (
+                    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                    '{"capabilities":{"textDocument":'
+                    '{"publishDiagnostics":{"tagSupport":{"valueSet":'
+                ),
+                valid_vs,
+                "}}}}}}",
+            )
+        )
+        var cc_ok = decode_initialize_client_caps(
+            msg_ok.doc, msg_ok.params_node
+        )
+        assert_true(cc_ok.diag_tag_support, valid_vs)
+        assert_true(cc_ok.has_any_modern_cap, valid_vs)
+
+    # F2: Triple-quoted strings, `#` line comments, and unmatched delimiters in sigHelp.
+    def _sh_json_m13(sig_label: String, param_labels: List[String]) -> String:
+        var ps = List[LspParamInfo]()
+        for i in range(len(param_labels)):
+            ps.append(LspParamInfo(param_labels[i].copy(), String(""), False))
+        var ss = List[LspSignatureInfo]()
+        ss.append(LspSignatureInfo(sig_label.copy(), None, ps^, DeclId(1)))
+        return encode_signature_help(
+            LspSignatureHelp(ss^, 0, 0), label_offset_support=True
+        )
+
+    var p_xcy = List[String]()
+    p_xcy.append(String("x"))
+    p_xcy.append(String("c"))
+    p_xcy.append(String("y"))
+    var r_tq_dq = _sh_json_m13(
+        String('def f(x: String = """a"b, c: Int"d""", y: Int)'), p_xcy
+    )
+    assert_true('"label":[6,7]' in r_tq_dq, r_tq_dq)
+    assert_true('"label":"c"' in r_tq_dq, r_tq_dq)
+    assert_true('"label":[39,40]' in r_tq_dq, r_tq_dq)
+
+    var r_tq_sq = _sh_json_m13(
+        String("def f(x: String = '''a'b, c: Int'd''', y: Int)"), p_xcy
+    )
+    assert_true('"label":[6,7]' in r_tq_sq, r_tq_sq)
+    assert_true('"label":"c"' in r_tq_sq, r_tq_sq)
+    assert_true('"label":[39,40]' in r_tq_sq, r_tq_sq)
+
+    var p_abc = List[String]()
+    p_abc.append(String("a"))
+    p_abc.append(String("b"))
+    p_abc.append(String("c"))
+    var r_cmt = _sh_json_m13(
+        String("def f(a: Int # , b: Int\n, c: Int)"), p_abc
+    )
+    assert_true('"label":[6,7]' in r_cmt, r_cmt)
+    assert_true('"label":"b"' in r_cmt, r_cmt)
+    assert_true('"label":[26,27]' in r_cmt, r_cmt)
+
+    var p_xy = List[String]()
+    p_xy.append(String("x"))
+    p_xy.append(String("y"))
+    var r_tq_paren = _sh_json_m13(
+        String('def f(x: String = """a"b)c""", y: Int)'), p_xy
+    )
+    assert_true('"label":[6,7]' in r_tq_paren, r_tq_paren)
+    assert_true('"label":[31,32]' in r_tq_paren, r_tq_paren)
+
+    # Unclosed triple-quoted string fails closed to string labels.
+    var r_tq_open = _sh_json_m13(
+        String('def f(x: String = """a, y: Int)'), p_xy
+    )
+    assert_true('"label":"x"' in r_tq_open, r_tq_open)
+    assert_true('"label":"y"' in r_tq_open, r_tq_open)
+
+    # Mojo 1.3.0 treats `\` as an escape inside `'''...'''`: unclosed literal fails closed.
+    var r_tq_sq_unclosed = _sh_json_m13(
+        String("def f(x: String = '''a\\''', y: Int)"), p_xy
+    )
+    assert_true('"label":"x"' in r_tq_sq_unclosed, r_tq_sq_unclosed)
+    assert_true('"label":"y"' in r_tq_sq_unclosed, r_tq_sq_unclosed)
+
+    var r_tq_sq_2esc = _sh_json_m13(
+        String("def f(x: String = '''a\\'''b, c: Int\\'''d''', y: Int = 0)"),
+        p_xcy,
+    )
+    assert_true('"label":[6,7]' in r_tq_sq_2esc, r_tq_sq_2esc)
+    assert_true('"label":"c"' in r_tq_sq_2esc, r_tq_sq_2esc)
+    assert_true('"label":[45,46]' in r_tq_sq_2esc, r_tq_sq_2esc)
+
+    var r_tq_sq_concat = _sh_json_m13(
+        String(
+            "def f(x: String = '''a\\''', c: Int = ''' + '''b\\'''c''', y: Int"
+            " = 0)"
+        ),
+        p_xcy,
+    )
+    assert_true('"label":[6,7]' in r_tq_sq_concat, r_tq_sq_concat)
+    assert_true('"label":"c"' in r_tq_sq_concat, r_tq_sq_concat)
+    assert_true('"label":[57,58]' in r_tq_sq_concat, r_tq_sq_concat)
+
+    var r_tq_sq_even_bs = _sh_json_m13(
+        String("def f(x: String = '''a\\\\''', y: Int)"), p_xy
+    )
+    assert_true('"label":[6,7]' in r_tq_sq_even_bs, r_tq_sq_even_bs)
+    assert_true('"label":[29,30]' in r_tq_sq_even_bs, r_tq_sq_even_bs)
+
+    # Adjacent triple-quoted strings close strictly after 3 quotes (`"""` + `"""`), not 4-5.
+    var p_xdy = List[String]()
+    p_xdy.append(String("x"))
+    p_xdy.append(String("d"))
+    p_xdy.append(String("y"))
+    var r_tq_dq_6q = _sh_json_m13(
+        String('def f(x: String = """a""""""b"c, d: Int"e""", y: Int)'), p_xdy
+    )
+    assert_true('"label":[6,7]' in r_tq_dq_6q, r_tq_dq_6q)
+    assert_true('"label":"d"' in r_tq_dq_6q, r_tq_dq_6q)
+    assert_true('"label":[46,47]' in r_tq_dq_6q, r_tq_dq_6q)
+
+    var r_tq_sq_6q = _sh_json_m13(
+        String("def f(x: String = '''a''''''x'y, c: Int'z''', y: Int = 0)"),
+        p_xcy,
+    )
+    assert_true('"label":[6,7]' in r_tq_sq_6q, r_tq_sq_6q)
+    assert_true('"label":"c"' in r_tq_sq_6q, r_tq_sq_6q)
+    assert_true('"label":[46,47]' in r_tq_sq_6q, r_tq_sq_6q)
+
+    # 4-quote close leaves an unclosed single `"` (invalid Mojo) -> fails closed.
+    var r_tq_dq_4q = _sh_json_m13(
+        String('def f(x: String = """a"""" , y: Int)'), p_xy
+    )
+    assert_true('"label":"x"' in r_tq_dq_4q, r_tq_dq_4q)
+    assert_true('"label":"y"' in r_tq_dq_4q, r_tq_dq_4q)
+
+    # 5-quote close is valid Mojo (`"""a"""` + `""`).
+    var r_tq_dq_5q = _sh_json_m13(
+        String('def f(x: String = """a""""", y: Int)'), p_xy
+    )
+    assert_true('"label":[6,7]' in r_tq_dq_5q, r_tq_dq_5q)
+    assert_true('"label":[29,30]' in r_tq_dq_5q, r_tq_dq_5q)
+
+    var r_tq_sq_5q = _sh_json_m13(
+        String("def f(x: String = '''a''''', y: Int)"), p_xy
+    )
+    assert_true('"label":[6,7]' in r_tq_sq_5q, r_tq_sq_5q)
+    assert_true('"label":[29,30]' in r_tq_sq_5q, r_tq_sq_5q)
+
+    # Unmatched closing delimiter inside signature slot fails closed.
+    var p_a_b = List[String]()
+    p_a_b.append(String("a"))
+    p_a_b.append(String("b"))
+    var r_unmatched = _sh_json_m13(String("def f(a: Int], b: Int)"), p_a_b)
+    assert_true('"label":"a"' in r_unmatched, r_unmatched)
+    assert_true('"label":"b"' in r_unmatched, r_unmatched)
+
+    # F3: Skip null `"data"`, skip whitespace-only workspace folder URI, reject empty hierarchy name/uri.
+    var cmp_null = JsonDoc.parse(String('{"label":"foo","data":null}'))
+    assert_true(cmp_null.ok)
+    assert_equal(
+        decode_completion_item_resolve(cmp_null.doc, cmp_null.doc.root)
+        .value()
+        .data_json,
+        String(""),
+    )
+    var cl_null = JsonDoc.parse(
+        String(
+            '{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"data":null}'
+        )
+    )
+    assert_true(cl_null.ok)
+    assert_equal(
+        decode_code_lens_resolve(cl_null.doc, cl_null.doc.root)
+        .value()
+        .data_json,
+        String(""),
+    )
+    var hi_null = JsonDoc.parse(
+        String(
+            '{"item":{"name":"f","uri":"file:///a.mojo","data":null,'
+            '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
+            '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}}'
+        )
+    )
+    assert_true(hi_null.ok)
+    assert_equal(
+        decode_call_hierarchy_item(hi_null.doc, hi_null.doc.root)
+        .value()
+        .data_json,
+        String(""),
+    )
+    var hi_empty = JsonDoc.parse(
+        String(
+            '{"item":{"name":"  ","uri":"file:///a.mojo",'
+            '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
+            '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}}'
+        )
+    )
+    assert_true(hi_empty.ok)
+    assert_false(
+        Bool(decode_call_hierarchy_item(hi_empty.doc, hi_empty.doc.root))
+    )
+    var hi_empty_uri = JsonDoc.parse(
+        String(
+            '{"item":{"name":"f","uri":"\\t ",'
+            '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
+            '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}}'
+        )
+    )
+    assert_true(hi_empty_uri.ok)
+    assert_false(
+        Bool(
+            decode_type_hierarchy_item(hi_empty_uri.doc, hi_empty_uri.doc.root)
+        )
+    )
+    var wf_ws = decode_jsonrpc_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"'
+            '   ","name":"ws"},{"uri":"file:///ok","name":"ok"}]}}}'
+        )
+    )
+    var wf_res = decode_did_change_workspace_folders(
+        wf_ws.doc, wf_ws.params_node
+    )
+    assert_true(Bool(wf_res))
+    assert_equal(len(wf_res.value().added), 1)
+    assert_equal(wf_res.value().added[0].uri, String("file:///ok"))
+
+
 def main() raises:
     var args = argv()
     var filt = String("")
@@ -1549,4 +2655,15 @@ def main() raises:
     runner.run(
         "notebook_codecs_and_translation", test_notebook_codecs_and_translation
     )
+    runner.run(
+        "client_caps_and_modern_initialize",
+        test_client_caps_and_modern_initialize,
+    )
+    runner.run(
+        "completion_317_inlay_parts_and_sighelp_offsets",
+        test_completion_317_inlay_parts_and_sighelp_offsets,
+    )
+    runner.run("ws_c_and_b_protocol_codecs", test_ws_c_and_b_protocol_codecs)
+    runner.run("m1_2_protocol_regressions", test_m1_2_protocol_regressions)
+    runner.run("m1_3_protocol_regressions", test_m1_3_protocol_regressions)
     runner.finish()

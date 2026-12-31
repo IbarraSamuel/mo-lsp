@@ -45,6 +45,7 @@ from mo_v4.base import (
     FrozenArc,
     INVALID_RAW_ID,
     LspPosition,
+    LspRange,
     StringInterner,
     fnv1a_64_u64,
 )
@@ -63,10 +64,13 @@ from mo_v4.core_ir import (
 )
 from mo_v4.lsp.json import JsonDoc, JsonWriter
 from mo_v4.lsp.protocol import (
+    LSP_INSERT_TEXT_PLAIN,
+    LSP_INSERT_TEXT_SNIPPET,
     LspCompletionItem,
     LspCompletionKind,
     LspCompletionList,
     LspSemanticSnapshot,
+    LspTextEdit,
     fs_path_to_uri,
 )
 from mo_v4.lsp.syntax_features import (
@@ -74,16 +78,25 @@ from mo_v4.lsp.syntax_features import (
     _collect_multiline_string_spans,
     _is_byte_in_string_or_comment,
     build_ml_spans_index,
+    extract_cst_decorator_meta,
+    extract_leading_docstring_from_src,
+    format_cst_decorator_meta_md,
+    format_decl_meta_md,
     make_mojoc_virtual_uri,
 )
 from mo_v4.mojoc_base import FrozenBaseImage
 from mo_v4.resolve import (
     PRELUDE_MODULE_NAME,
     ResolverContext,
+    ResolvedSymbol,
     SYMBOL_ORIGIN_BASE,
+    SYMBOL_ORIGIN_MODULE,
     SYMBOL_ORIGIN_SOURCE,
+    ScopeKind,
     load_module_item_tree,
     module_scope,
+    parse_imports_from_cst,
+    resolve_module_spec,
     resolve_path,
 )
 from mo_v4.sig.builder import (
@@ -113,6 +126,8 @@ from mo_v4.vfs import OsFileSystem, VfsStore
 comptime DEFAULT_COMPLETION_LIMIT: Int = 200
 comptime MAX_ALIAS_UNWRAP_HOPS: Int = 8
 comptime MAX_IMPORTED_MEMBER_CACHE: Int = 128
+comptime DEFAULT_MAX_AUTO_IMPORT_ITEMS: Int = 25
+comptime MAX_AUTO_IMPORT_BUCKET_CAP: Int = 64
 
 
 def _log_completion_warn(ctx: String, err: Error):
@@ -122,6 +137,30 @@ def _log_completion_warn(ctx: String, err: Error):
 # ---------------------------------------------------------------------------
 # Public Hook & Context Types
 # ---------------------------------------------------------------------------
+
+
+struct AutoImportCandidate(Copyable, Movable):
+    """Pre-indexed workspace symbol eligible for bounded auto-import completion.
+    """
+
+    var name: String
+    var module_name: String
+    var kind: UInt8
+
+    def __init__(
+        out self,
+        name: String,
+        module_name: String,
+        kind: UInt8 = CoreDeclKind.FN.code,
+    ):
+        self.name = name.copy()
+        self.module_name = module_name.copy()
+        self.kind = kind
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.module_name = copy.module_name.copy()
+        self.kind = copy.kind
 
 
 enum CompletionContextKind(Equatable, Hashable, ImplicitlyCopyable, Writable):
@@ -178,18 +217,60 @@ struct CompletionHooks(Copyable, Movable):
     var receiver_type_override: String
     var expected_type_override: String
     var include_roots: List[String]
+    var snippet_support: Bool
+    var auto_import: Bool
+    var postfix: Bool
+    var fuzzy: Bool
+    var max_auto_import_items: Int
+    var label_details_support: Bool
+    var commit_chars_support: Bool
+    var tag_support: Bool
+    var ws_auto_import_candidates: List[AutoImportCandidate]
 
-    def __init__(out self):
+    def __init__(
+        out self,
+        snippet_support: Bool = False,
+        auto_import: Bool = True,
+        postfix: Bool = True,
+        fuzzy: Bool = True,
+        max_auto_import_items: Int = DEFAULT_MAX_AUTO_IMPORT_ITEMS,
+        label_details_support: Bool = False,
+        commit_chars_support: Bool = False,
+        tag_support: Bool = False,
+        ws_auto_import_candidates: List[AutoImportCandidate] = List[
+            AutoImportCandidate
+        ](),
+    ):
         self.local_types = List[CompletionLocalBinding]()
         self.receiver_type_override = String("")
         self.expected_type_override = String("")
         self.include_roots = List[String]()
+        self.snippet_support = snippet_support
+        self.auto_import = auto_import
+        self.postfix = postfix
+        self.fuzzy = fuzzy
+        self.max_auto_import_items = (
+            max_auto_import_items if max_auto_import_items >= 0 else 0
+        )
+        self.label_details_support = label_details_support
+        self.commit_chars_support = commit_chars_support
+        self.tag_support = tag_support
+        self.ws_auto_import_candidates = ws_auto_import_candidates.copy()
 
     def __init__(out self, *, copy: Self):
         self.local_types = copy.local_types.copy()
         self.receiver_type_override = copy.receiver_type_override.copy()
         self.expected_type_override = copy.expected_type_override.copy()
         self.include_roots = copy.include_roots.copy()
+        self.snippet_support = copy.snippet_support
+        self.auto_import = copy.auto_import
+        self.postfix = copy.postfix
+        self.fuzzy = copy.fuzzy
+        self.max_auto_import_items = copy.max_auto_import_items
+        self.label_details_support = copy.label_details_support
+        self.commit_chars_support = copy.commit_chars_support
+        self.tag_support = copy.tag_support
+        self.ws_auto_import_candidates = copy.ws_auto_import_candidates.copy()
 
 
 struct CompletionCursorContext(Copyable, Movable):
@@ -212,6 +293,7 @@ struct CompletionCursorContext(Copyable, Movable):
     var expected_type_hint: String
     var line_prefix: String
     var in_comment_or_string: Bool
+    var dot_byte_off: Int
 
     def __init__(out self):
         self.kind = CompletionContextKind.lexical_scope
@@ -230,6 +312,7 @@ struct CompletionCursorContext(Copyable, Movable):
         self.expected_type_hint = String("")
         self.line_prefix = String("")
         self.in_comment_or_string = False
+        self.dot_byte_off = -1
 
     def __init__(out self, *, copy: Self):
         self.kind = copy.kind
@@ -248,6 +331,7 @@ struct CompletionCursorContext(Copyable, Movable):
         self.expected_type_hint = copy.expected_type_hint.copy()
         self.line_prefix = copy.line_prefix.copy()
         self.in_comment_or_string = copy.in_comment_or_string
+        self.dot_byte_off = copy.dot_byte_off
 
 
 struct _ImportedMemberEntry(Copyable, Movable):
@@ -258,6 +342,9 @@ struct _ImportedMemberEntry(Copyable, Movable):
     var item_idx: Int
     var source_file_id: FileId
     var source_uri: String
+    var allow_private: Bool
+    var mod_qname: String
+    var base_decl_id: UInt32
 
     def __init__(
         out self,
@@ -268,6 +355,9 @@ struct _ImportedMemberEntry(Copyable, Movable):
         item_idx: Int = -1,
         source_file_id: FileId = FileId.INVALID,
         source_uri: String = "",
+        allow_private: Bool = True,
+        mod_qname: String = "",
+        base_decl_id: UInt32 = INVALID_RAW_ID,
     ):
         self.name = name.copy()
         self.kind = kind
@@ -276,6 +366,9 @@ struct _ImportedMemberEntry(Copyable, Movable):
         self.item_idx = item_idx
         self.source_file_id = source_file_id
         self.source_uri = source_uri.copy()
+        self.allow_private = allow_private
+        self.mod_qname = mod_qname.copy()
+        self.base_decl_id = base_decl_id
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name.copy()
@@ -285,6 +378,9 @@ struct _ImportedMemberEntry(Copyable, Movable):
         self.item_idx = copy.item_idx
         self.source_file_id = copy.source_file_id
         self.source_uri = copy.source_uri.copy()
+        self.allow_private = copy.allow_private
+        self.mod_qname = copy.mod_qname.copy()
+        self.base_decl_id = copy.base_decl_id
 
 
 struct _CachedImportedTypeMembers(Copyable, Movable):
@@ -323,6 +419,31 @@ struct _CachedImportedTypeMembers(Copyable, Movable):
         self.members = copy.members.copy()
 
 
+struct _BaseAutoImportEntry(Copyable, Movable):
+    var name: String
+    var module_name: String
+    var decl_id: UInt32
+    var kind: UInt8
+
+    def __init__(
+        out self,
+        name: String,
+        module_name: String,
+        decl_id: UInt32,
+        kind: UInt8,
+    ):
+        self.name = name.copy()
+        self.module_name = module_name.copy()
+        self.decl_id = decl_id
+        self.kind = kind
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name.copy()
+        self.module_name = copy.module_name.copy()
+        self.decl_id = copy.decl_id
+        self.kind = copy.kind
+
+
 struct CompletionCache(Copyable, Movable):
     """Lightweight reusable BaseImage & imported-member caches for sub-ms completion queries.
     """
@@ -338,6 +459,8 @@ struct CompletionCache(Copyable, Movable):
     var _decls_by_module: Dict[UInt32, List[UInt32]]
     var _imported_members: Dict[String, _CachedImportedTypeMembers]
     var _imported_order: List[String]
+    var _auto_import_ready: Bool
+    var _auto_import_buckets: Dict[String, List[_BaseAutoImportEntry]]
 
     def __init__(out self):
         self._indexed_checksum = UInt64(0)
@@ -351,6 +474,8 @@ struct CompletionCache(Copyable, Movable):
         self._decls_by_module = Dict[UInt32, List[UInt32]]()
         self._imported_members = Dict[String, _CachedImportedTypeMembers]()
         self._imported_order = List[String]()
+        self._auto_import_ready = False
+        self._auto_import_buckets = Dict[String, List[_BaseAutoImportEntry]]()
 
     def __init__(out self, *, copy: Self):
         self._indexed_checksum = copy._indexed_checksum
@@ -364,6 +489,8 @@ struct CompletionCache(Copyable, Movable):
         self._decls_by_module = copy._decls_by_module.copy()
         self._imported_members = copy._imported_members.copy()
         self._imported_order = copy._imported_order.copy()
+        self._auto_import_ready = copy._auto_import_ready
+        self._auto_import_buckets = copy._auto_import_buckets.copy()
 
     def clear_imported_members(mut self):
         self._imported_members.clear()
@@ -455,6 +582,8 @@ struct CompletionCache(Copyable, Movable):
         self._child_modules.clear()
         self._decls_by_parent.clear()
         self._decls_by_module.clear()
+        self._auto_import_ready = False
+        self._auto_import_buckets.clear()
 
         var mods = img.modules()
         for i in range(len(mods)):
@@ -600,6 +729,160 @@ struct CompletionCache(Copyable, Movable):
                         self._prelude_names.append(exp_nm.copy())
                         self._prelude_modules[exp_nm] = src_mod^
 
+    def ensure_auto_import_index(mut self, img: FrozenBaseImage):
+        """Lazily build bounded 2-char lowercase prefix buckets for non-prelude BaseImage symbols.
+        """
+        self.ensure_base_modules(img)
+        if self._auto_import_ready:
+            return
+        self._auto_import_ready = True
+        self._auto_import_buckets.clear()
+        for kv in self._decls_by_module.items():
+            var mid = kv.key
+            var mod_q = String("")
+            if case .some(mrec) = img.module_record(mid):
+                mod_q = String(img.get_str(mrec.qualified_name_sym))
+            if mod_q.byte_length() == 0:
+                continue
+            if mod_q.endswith(".__init__"):
+                var stripped_mod = String(
+                    mod_q[byte = 0 : mod_q.byte_length() - 9]
+                )
+                mod_q = stripped_mod^
+            if (
+                mod_q == "std.prelude"
+                or mod_q == "std.builtin"
+                or mod_q.startswith("std.builtin._")
+                or "._" in mod_q
+            ):
+                continue
+            ref dids = kv.value
+            for di in range(len(dids)):
+                if case .some(rec) = img.decl_record(dids[di]):
+                    if (
+                        rec.kind == CoreDeclKind.EXTENSION.code
+                        or rec.kind == CoreDeclKind.MODULE.code
+                        or rec.kind == CoreDeclKind.PACKAGE.code
+                        or rec.kind == CoreDeclKind.FIELD.code
+                    ):
+                        continue
+                    var nm = String(img.get_str(rec.name_sym))
+                    if nm.byte_length() < 2 or nm.as_bytes()[0] == UInt8(
+                        ord("_")
+                    ):
+                        continue
+                    if nm in self._prelude_modules:
+                        continue
+                    var bkey = _auto_import_bucket_key(nm)
+                    try:
+                        if bkey in self._auto_import_buckets:
+                            if (
+                                len(self._auto_import_buckets[bkey])
+                                >= MAX_AUTO_IMPORT_BUCKET_CAP
+                            ):
+                                continue
+                            var dup = False
+                            for j in range(
+                                len(self._auto_import_buckets[bkey])
+                            ):
+                                if (
+                                    self._auto_import_buckets[bkey][j].name
+                                    == nm
+                                    and self._auto_import_buckets[bkey][
+                                        j
+                                    ].module_name
+                                    == mod_q
+                                ):
+                                    dup = True
+                                    break
+                            if not dup:
+                                self._auto_import_buckets[bkey].append(
+                                    _BaseAutoImportEntry(
+                                        nm, mod_q, rec.decl_id, rec.kind
+                                    )
+                                )
+                        else:
+                            var fresh = List[_BaseAutoImportEntry]()
+                            fresh.append(
+                                _BaseAutoImportEntry(
+                                    nm, mod_q, rec.decl_id, rec.kind
+                                )
+                            )
+                            self._auto_import_buckets[bkey] = fresh^
+                    except err:
+                        _log_completion_warn(
+                            "CompletionCache.ensure_auto_import_index", err
+                        )
+
+    def auto_import_matches(
+        mut self, img: FrozenBaseImage, prefix: String, max_items: Int
+    ) -> List[_BaseAutoImportEntry]:
+        """Return bounded prefix-matching non-prelude BaseImage symbols (`prefix >= 2`).
+        """
+        var out = List[_BaseAutoImportEntry]()
+        if max_items <= 0 or prefix.byte_length() < 2:
+            return out^
+        self.ensure_auto_import_index(img)
+        var bkey = _auto_import_bucket_key(prefix)
+        if _utf8_codepoint_count(prefix) == 1:
+            for kv in self._auto_import_buckets.items():
+                if len(out) >= max_items:
+                    break
+                if kv.key.startswith(bkey):
+                    for i in range(len(kv.value)):
+                        if len(out) >= max_items:
+                            break
+                        if _matches_prefix(kv.value[i].name, prefix)[0]:
+                            out.append(kv.value[i].copy())
+            return out^
+        if case .some(bucket) = self._auto_import_buckets.find(bkey):
+            for i in range(len(bucket)):
+                if len(out) >= max_items:
+                    break
+                if _matches_prefix(bucket[i].name, prefix)[0]:
+                    out.append(bucket[i].copy())
+        return out^
+
+
+def _utf8_codepoint_count(s: String) -> Int:
+    var bs = s.as_bytes()
+    var count = 0
+    for i in range(len(bs)):
+        if (bs[i] & UInt8(0xC0)) != UInt8(0x80):
+            count += 1
+    return count
+
+
+def _auto_import_bucket_key(s: String) -> String:
+    """Build a bucket key from up to 2 full UTF-8 codepoints (ASCII-lowercased).
+    """
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var kbytes = List[UInt8](capacity=8)
+    var i = 0
+    var cps = 0
+    while i < n and cps < 2:
+        var b = bs[i]
+        if b < UInt8(0x80):
+            kbytes.append(_ascii_lower(b))
+            i += 1
+        else:
+            var clen = 1
+            if (b & UInt8(0xE0)) == UInt8(0xC0):
+                clen = 2
+            elif (b & UInt8(0xF0)) == UInt8(0xE0):
+                clen = 3
+            elif (b & UInt8(0xF8)) == UInt8(0xF0):
+                clen = 4
+            var end_i = i + clen
+            if end_i > n:
+                end_i = n
+            while i < end_i:
+                kbytes.append(bs[i])
+                i += 1
+        cps += 1
+    return String(from_utf8_lossy=kbytes)
+
 
 # ---------------------------------------------------------------------------
 # Fast Byte / String Utilities
@@ -668,6 +951,106 @@ def _matches_prefix(label: String, prefix: String) -> Tuple[Bool, Bool]:
     return (True, exact)
 
 
+def _is_fuzzy_boundary(lb: Span[UInt8, _], idx: Int) -> Bool:
+    if idx <= 0:
+        return True
+    var prev = lb[idx - 1]
+    var cur = lb[idx]
+    if prev == UInt8(ord("_")) or prev == UInt8(ord(".")):
+        return True
+    var prev_lower = prev >= UInt8(ord("a")) and prev <= UInt8(ord("z"))
+    var cur_upper = cur >= UInt8(ord("A")) and cur <= UInt8(ord("Z"))
+    if prev_lower and cur_upper:
+        return True
+    if idx + 1 < len(lb) and cur_upper:
+        var nxt = lb[idx + 1]
+        var prev_upper = prev >= UInt8(ord("A")) and prev <= UInt8(ord("Z"))
+        var nxt_lower = nxt >= UInt8(ord("a")) and nxt <= UInt8(ord("z"))
+        if prev_upper and nxt_lower:
+            return True
+    return False
+
+
+def _can_subseq_from(
+    lb: Span[UInt8, _], l_start: Int, pb: Span[UInt8, _], p_start: Int
+) -> Bool:
+    var ln = len(lb)
+    var pn = len(pb)
+    var li = l_start
+    var pi = p_start
+    while pi < pn:
+        var target = _ascii_lower(pb[pi])
+        var found = False
+        while li < ln:
+            if _ascii_lower(lb[li]) == target:
+                li += 1
+                found = True
+                break
+            li += 1
+        if not found:
+            return False
+        pi += 1
+    return True
+
+
+def _match_fuzzy_tier(
+    label: String, prefix: String, allow_fuzzy: Bool
+) -> Tuple[Bool, UInt8]:
+    """Return `(matched, sort_penalty)` where exact prefix < ci prefix < word-boundary < subsequence.
+    """
+    var pm = _matches_prefix(label, prefix)
+    if pm[0]:
+        return (True, UInt8(0) if pm[1] else UInt8(1))
+    if not allow_fuzzy or prefix.byte_length() < 2:
+        return (False, UInt8(0))
+    var lb = label.as_bytes()
+    var pb = prefix.as_bytes()
+    var ln = len(lb)
+    var pn = len(pb)
+    if pn > ln:
+        return (False, UInt8(0))
+    if not _can_subseq_from(lb, 0, pb, 0):
+        return (False, UInt8(0))
+
+    # Count word-boundary matches preferring boundary hits that keep remaining subsequence feasible.
+    var li = 0
+    var bound_hits = 0
+    var all_contiguous = True
+    var prev_pos = -2
+    for pi in range(pn):
+        var target = _ascii_lower(pb[pi])
+        var chosen = -1
+        var first_any = -1
+        var j = li
+        while j < ln:
+            if _ascii_lower(lb[j]) == target:
+                if first_any < 0:
+                    first_any = j
+                if _is_fuzzy_boundary(lb, j) and _can_subseq_from(
+                    lb, j + 1, pb, pi + 1
+                ):
+                    chosen = j
+                    bound_hits += 1
+                    break
+            j += 1
+        if chosen < 0:
+            chosen = first_any
+        if prev_pos >= 0 and chosen != prev_pos + 1:
+            all_contiguous = False
+        prev_pos = chosen
+        li = chosen + 1
+
+    if bound_hits >= 3:
+        return (True, UInt8(18))
+    if bound_hits == 2:
+        return (True, UInt8(22))
+    if bound_hits == 1 and all_contiguous:
+        return (True, UInt8(24))
+    if all_contiguous:
+        return (True, UInt8(30))
+    return (True, UInt8(40))
+
+
 def _is_private_name(name: String) -> Bool:
     if name.byte_length() == 0:
         return True
@@ -712,7 +1095,7 @@ def _strip_mojo_suffix(name: String) -> String:
     if name.endswith(".mojo"):
         return String(name[byte = 0 : name.byte_length() - 5])
     if name.endswith(".🔥"):
-        return String(name[byte = 0 : name.byte_length() - 4])
+        return String(name[byte = 0 : name.byte_length() - 5])
     return String("")
 
 
@@ -758,6 +1141,20 @@ def _is_blank_or_comment_line(
     return (
         p >= line_end or bs[p] == UInt8(ord("\r")) or bs[p] == UInt8(ord("#"))
     )
+
+
+@always_inline
+def _cm_bytes_startswith(
+    bs: Span[UInt8, _], start: Int, end: Int, lit: StaticString
+) -> Bool:
+    var lbs = lit.as_bytes()
+    var ln = len(lbs)
+    if start + ln > end:
+        return False
+    for i in range(ln):
+        if bs[start + i] != lbs[i]:
+            return False
+    return True
 
 
 def _extract_leading_keyword(
@@ -1485,20 +1882,74 @@ def extract_enclosing_block_slice(
                 min_indent = 9999
 
     var scan_end = cur_ls
+    var has_ml = len(ml_spans) > 0
     while scan_end > 0 and not found_type:
         var ls = scan_end - 1
         while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
             ls -= 1
         var le = scan_end - 1
         scan_end = ls
-        if _is_line_in_or_starts_multiline_string(bs, ls, le, ml_spans):
+        var ind = 0
+        var p = ls
+        var skip_ind = False
+        while p < le:
+            var b = bs[p]
+            if b == UInt8(ord(" ")):
+                ind += 1
+            elif b == UInt8(ord("\t")):
+                ind += 4
+            else:
+                break
+            if ind >= min_indent:
+                skip_ind = True
+                break
+            p += 1
+        if (
+            skip_ind
+            or p >= le
+            or bs[p] == UInt8(ord("\r"))
+            or bs[p] == UInt8(ord("#"))
+        ):
             continue
-        if _is_blank_or_comment_line(bs, ls, le):
+        if has_ml and _is_line_in_or_starts_multiline_string(
+            bs, ls, le, ml_spans
+        ):
             continue
-        var ind = _line_indent_cols(bs, ls, le)
-        if ind >= min_indent:
-            continue
-        var hdr = _classify_header_line(src, bs, ls, le)
+        var b0 = bs[p]
+        var maybe_hdr = (
+            (b0 == UInt8(ord("d")) and _cm_bytes_startswith(bs, p, le, "def "))
+            or (
+                b0 == UInt8(ord("f")) and _cm_bytes_startswith(bs, p, le, "fn ")
+            )
+            or (
+                b0 == UInt8(ord("a"))
+                and _cm_bytes_startswith(bs, p, le, "async ")
+            )
+            or (
+                b0 == UInt8(ord("s"))
+                and _cm_bytes_startswith(bs, p, le, "struct ")
+            )
+            or (
+                b0 == UInt8(ord("e"))
+                and _cm_bytes_startswith(bs, p, le, "enum ")
+            )
+            or (
+                b0 == UInt8(ord("u"))
+                and _cm_bytes_startswith(bs, p, le, "union ")
+            )
+            or (
+                b0 == UInt8(ord("t"))
+                and _cm_bytes_startswith(bs, p, le, "trait ")
+            )
+            or (
+                b0 == UInt8(ord("_"))
+                and _cm_bytes_startswith(bs, p, le, "__extension ")
+            )
+        )
+        var hdr = _classify_header_line(src, bs, ls, le) if maybe_hdr else (
+            0,
+            String(""),
+        )
         if hdr[0] == 1:
             if (
                 saw_col0_close_cont
@@ -1556,28 +2007,54 @@ def extract_enclosing_block_slice(
         var colon_le = _find_fn_header_colon_line_end(bs, block_start, n)
         if colon_le > body_scan_le:
             body_scan_le = colon_le
+    var use_cached_ml = Bool(ml_spans_opt)
     var triple_q: UInt8 = 0
     var triple_raw = False
     var is_single_cont = False
-    var state_pos = block_start
-    while state_pos < body_scan_le and state_pos < n:
-        var state_nl = state_pos
-        while state_nl < n and bs[state_nl] != UInt8(ord("\n")):
-            state_nl += 1
-        _advance_line_triple_state(
-            bs, state_pos, state_nl, triple_q, triple_raw, is_single_cont
-        )
-        if state_nl >= body_scan_le:
-            break
-        state_pos = state_nl + 1
+    if not use_cached_ml:
+        var state_pos = block_start
+        while state_pos < body_scan_le and state_pos < n:
+            var state_nl = state_pos
+            while state_nl < n and bs[state_nl] != UInt8(ord("\n")):
+                state_nl += 1
+            _advance_line_triple_state(
+                bs, state_pos, state_nl, triple_q, triple_raw, is_single_cont
+            )
+            if state_nl >= body_scan_le:
+                break
+            state_pos = state_nl + 1
     var pos = body_scan_le
     if pos < n and bs[pos] == UInt8(ord("\n")):
         pos += 1
     var header_indent = _line_indent_cols(bs, block_start, n)
+    var ml_fwd_i = 0
+    var n_ml_fwd = len(ml_spans)
     while pos < n:
         var nl = pos
         while nl < n and bs[nl] != UInt8(ord("\n")):
             nl += 1
+        if use_cached_ml:
+            var in_ml_fwd = False
+            if n_ml_fwd > 0:
+                while ml_fwd_i < n_ml_fwd and ml_spans[ml_fwd_i][1] <= pos:
+                    ml_fwd_i += 1
+                if ml_fwd_i < n_ml_fwd and ml_spans[ml_fwd_i][0] <= pos:
+                    in_ml_fwd = True
+                elif ml_fwd_i < n_ml_fwd and ml_spans[ml_fwd_i][0] < nl:
+                    var lp = pos
+                    while lp < nl and (
+                        bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
+                    ):
+                        lp += 1
+                    if ml_spans[ml_fwd_i][0] == lp:
+                        in_ml_fwd = True
+            if not in_ml_fwd and not _is_blank_or_comment_line(bs, pos, nl):
+                var ind = _line_indent_cols(bs, pos, nl)
+                if ind <= header_indent and pos > body_scan_le:
+                    block_end = pos
+                    break
+            pos = nl + 1
+            continue
         var started_in_triple = triple_q != 0
         _advance_line_triple_state(
             bs, pos, nl, triple_q, triple_raw, is_single_cont
@@ -1637,6 +2114,71 @@ def reparse_completion_block(
 # ---------------------------------------------------------------------------
 
 
+def _scan_back_matching_delim(
+    bs: Span[UInt8, _],
+    min_pos: Int,
+    mut pos: Int,
+    close_b: UInt8,
+    open_b: UInt8,
+):
+    """Walk `pos` backward past a matched `close_b`/`open_b` pair, skipping single- and triple-quoted strings.
+    """
+    var depth = 1
+    var q: UInt8 = 0
+    var q_is_triple = False
+    pos -= 1
+    while pos > min_pos and depth > 0:
+        pos -= 1
+        var cb = bs[pos]
+        if cb == UInt8(ord('"')) or cb == UInt8(ord("'")):
+            if q == 0:
+                var is_triple = (
+                    pos - min_pos >= 2
+                    and bs[pos - 1] == cb
+                    and bs[pos - 2] == cb
+                )
+                var bp = pos - 2 if is_triple else pos
+                var bs_cnt = 0
+                while bp > min_pos and bs[bp - 1] == UInt8(ord("\\")):
+                    bs_cnt += 1
+                    bp -= 1
+                if (bs_cnt & 1) == 0:
+                    q = cb
+                    q_is_triple = is_triple
+                    if is_triple:
+                        pos -= 2
+            elif q == cb:
+                if q_is_triple:
+                    if (
+                        pos - min_pos >= 2
+                        and bs[pos - 1] == cb
+                        and bs[pos - 2] == cb
+                    ):
+                        var bs_cnt = 0
+                        var bp = pos - 2
+                        while bp > min_pos and bs[bp - 1] == UInt8(ord("\\")):
+                            bs_cnt += 1
+                            bp -= 1
+                        if (bs_cnt & 1) == 0:
+                            q = 0
+                            q_is_triple = False
+                            pos -= 2
+                else:
+                    var bs_cnt = 0
+                    var bp = pos
+                    while bp > min_pos and bs[bp - 1] == UInt8(ord("\\")):
+                        bs_cnt += 1
+                        bp -= 1
+                    if (bs_cnt & 1) == 0:
+                        q = 0
+            continue
+        if q == 0:
+            if cb == close_b:
+                depth += 1
+            elif cb == open_b:
+                depth -= 1
+
+
 def _extract_dotted_receiver_before_dot(
     src: String, bs: Span[UInt8, _], dot_idx: Int
 ) -> List[String]:
@@ -1650,24 +2192,14 @@ def _extract_dotted_receiver_before_dot(
             bs[pos - 1] == UInt8(ord(" ")) or bs[pos - 1] == UInt8(ord("\t"))
         ):
             pos -= 1
-        if pos > 0 and bs[pos - 1] == UInt8(ord(")")):
-            var depth = 1
-            pos -= 1
-            while pos > 0 and depth > 0:
-                pos -= 1
-                if bs[pos] == UInt8(ord(")")):
-                    depth += 1
-                elif bs[pos] == UInt8(ord("(")):
-                    depth -= 1
-        if pos > 0 and bs[pos - 1] == UInt8(ord("]")):
-            var depth = 1
-            pos -= 1
-            while pos > 0 and depth > 0:
-                pos -= 1
-                if bs[pos] == UInt8(ord("]")):
-                    depth += 1
-                elif bs[pos] == UInt8(ord("[")):
-                    depth -= 1
+        while pos > 0 and (
+            bs[pos - 1] == UInt8(ord(")")) or bs[pos - 1] == UInt8(ord("]"))
+        ):
+            var close_b = bs[pos - 1]
+            var open_b = UInt8(ord("(")) if close_b == UInt8(
+                ord(")")
+            ) else UInt8(ord("["))
+            _scan_back_matching_delim(bs, 0, pos, close_b, open_b)
         var end = pos
         while pos > 0 and _is_ident_char(bs[pos - 1]):
             pos -= 1
@@ -1967,10 +2499,11 @@ def scan_block_locals(
     cursor: Int,
     enclosing_type_name: String,
     extra_locals: List[CompletionLocalBinding] = List[CompletionLocalBinding](),
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> List[CompletionLocalBinding]:
     """Scan enclosing block prefix up to `cursor` collecting params and locals.
     """
-    var out = List[CompletionLocalBinding]()
+    var out = List[CompletionLocalBinding](capacity=len(extra_locals) + 32)
     for i in range(len(extra_locals)):
         out.append(extra_locals[i].copy())
 
@@ -1982,6 +2515,13 @@ def scan_block_locals(
     if pos < 0:
         pos = 0
 
+    var has_ml = Bool(ml_spans_opt)
+    var ml_arc = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
+        MlSpansIndex
+    ](MlSpansIndex())
+    ref ml_spans = ml_arc.get().spans
+    var ml_i = 0
+    var n_ml = len(ml_spans)
     var saw_block_header = False
     var block_is_fn = False
     var block_indent = 0
@@ -1993,29 +2533,64 @@ def scan_block_locals(
         var nl = pos
         while nl < end and bs[nl] != UInt8(ord("\n")):
             nl += 1
-        if triple_q != 0:
+        if has_ml:
+            while ml_i < n_ml and ml_spans[ml_i][1] <= pos:
+                ml_i += 1
+            if ml_i < n_ml and ml_spans[ml_i][0] <= pos:
+                pos = nl + 1
+                continue
+        elif triple_q != 0:
             _advance_line_triple_state(
                 bs, pos, nl, triple_q, triple_raw, is_single_cont
             )
             pos = nl + 1
             continue
-        var line = String(src[byte=pos:nl])
-        var trimmed = _trim_ws(line)
-        if trimmed.byte_length() > 0 and not trimmed.startswith("#"):
-            var line_ind = _line_indent_cols(bs, pos, nl)
-            var line_hdr = _classify_header_line(src, bs, pos, nl)
+        var ws_p = pos
+        var line_ind = 0
+        while ws_p < nl:
+            var wb = bs[ws_p]
+            if wb == UInt8(ord(" ")):
+                line_ind += 1
+            elif wb == UInt8(ord("\t")):
+                line_ind += 4
+            else:
+                break
+            ws_p += 1
+        var ws_e = nl
+        while ws_e > ws_p and (
+            bs[ws_e - 1] == UInt8(ord(" "))
+            or bs[ws_e - 1] == UInt8(ord("\t"))
+            or bs[ws_e - 1] == UInt8(ord("\r"))
+        ):
+            ws_e -= 1
+        if ws_p < ws_e and bs[ws_p] != UInt8(ord("#")):
+            var b0 = bs[ws_p]
+            var is_fn_hdr = (
+                (
+                    b0 == UInt8(ord("d"))
+                    and _cm_bytes_startswith(bs, ws_p, ws_e, "def ")
+                )
+                or (
+                    b0 == UInt8(ord("f"))
+                    and _cm_bytes_startswith(bs, ws_p, ws_e, "fn ")
+                )
+                or (
+                    b0 == UInt8(ord("a"))
+                    and (
+                        _cm_bytes_startswith(bs, ws_p, ws_e, "async def ")
+                        or _cm_bytes_startswith(bs, ws_p, ws_e, "async fn ")
+                    )
+                )
+            )
             if not saw_block_header:
+                var first_hdr = _classify_header_line(src, bs, pos, nl)
                 saw_block_header = True
-                block_is_fn = line_hdr[0] == 1
+                block_is_fn = first_hdr[0] == 1
                 block_indent = line_ind
             # Function parameters: `def f(a: T, b: U):` (including multiline header)
-            if (
-                trimmed.startswith("def ")
-                or trimmed.startswith("fn ")
-                or trimmed.startswith("async def ")
-                or trimmed.startswith("async fn ")
-            ):
+            if is_fn_hdr:
                 if block_is_fn and line_ind > block_indent:
+                    var line_hdr = _classify_header_line(src, bs, pos, nl)
                     var nested_name = line_hdr[1].copy()
                     if nested_name.byte_length() > 0:
                         out.append(
@@ -2178,40 +2753,57 @@ def scan_block_locals(
                     pos = outer_colon_le + 1
                     continue
             elif (
-                trimmed.startswith("var ")
-                or trimmed.startswith("comptime ")
-                or trimmed.startswith("alias ")
-            ):
-                var is_comp = trimmed.startswith(
-                    "comptime "
-                ) or trimmed.startswith("alias ")
-                var kw_len = 4 if trimmed.startswith("var ") else (
-                    9 if trimmed.startswith("comptime ") else 6
+                (
+                    b0 == UInt8(ord("v"))
+                    and _cm_bytes_startswith(bs, ws_p, ws_e, "var ")
                 )
-                var rest = _trim_ws(String(trimmed[byte=kw_len:]))
-                var rbs = rest.as_bytes()
-                var nm_end = 0
-                while nm_end < len(rbs) and _is_ident_char(rbs[nm_end]):
+                or (
+                    b0 == UInt8(ord("c"))
+                    and _cm_bytes_startswith(bs, ws_p, ws_e, "comptime ")
+                )
+                or (
+                    b0 == UInt8(ord("a"))
+                    and _cm_bytes_startswith(bs, ws_p, ws_e, "alias ")
+                )
+            ):
+                var is_comp = b0 != UInt8(ord("v"))
+                var kw_len = 4 if b0 == UInt8(ord("v")) else (
+                    9 if b0 == UInt8(ord("c")) else 6
+                )
+                var rs = ws_p + kw_len
+                while rs < ws_e and (
+                    bs[rs] == UInt8(ord(" ")) or bs[rs] == UInt8(ord("\t"))
+                ):
+                    rs += 1
+                var nm_end = rs
+                while nm_end < ws_e and _is_ident_char(bs[nm_end]):
                     nm_end += 1
-                if nm_end > 0:
-                    var vname = String(rest[byte=0:nm_end])
+                if nm_end > rs:
+                    var vname = String(src[byte=rs:nm_end])
                     var vtype = String("")
-                    var after_nm = _trim_ws(String(rest[byte=nm_end:]))
-                    if after_nm.startswith(":"):
-                        vtype = _parse_type_expr_from_annotation(
-                            String(after_nm[byte=1:])
-                        )
-                    elif after_nm.startswith("="):
-                        vtype = _infer_expr_type_name(
-                            String(after_nm[byte=1:]), out
-                        )
+                    var ap = nm_end
+                    while ap < ws_e and (
+                        bs[ap] == UInt8(ord(" ")) or bs[ap] == UInt8(ord("\t"))
+                    ):
+                        ap += 1
+                    if ap < ws_e:
+                        if bs[ap] == UInt8(ord(":")):
+                            vtype = _parse_type_expr_from_annotation(
+                                String(src[byte = ap + 1 : ws_e])
+                            )
+                        elif bs[ap] == UInt8(ord("=")):
+                            vtype = _infer_expr_type_name(
+                                String(src[byte = ap + 1 : ws_e]), out
+                            )
                     out.append(
                         CompletionLocalBinding(
                             vname, vtype, False, is_comp, UInt32(pos)
                         )
                     )
-            elif trimmed.startswith("for "):
-                var rest = _trim_ws(String(trimmed[byte=4:]))
+            elif b0 == UInt8(ord("f")) and _cm_bytes_startswith(
+                bs, ws_p, ws_e, "for "
+            ):
+                var rest = _trim_ws(String(src[byte = ws_p + 4 : ws_e]))
                 if case .some(in_idx) = rest.find(" in "):
                     var target = _trim_ws(String(rest[byte=0:in_idx]))
                     var tbs = target.as_bytes()
@@ -2228,7 +2820,14 @@ def scan_block_locals(
                                 UInt32(pos),
                             )
                         )
-            elif trimmed.startswith("with ") or trimmed.startswith("except "):
+            elif (
+                b0 == UInt8(ord("w"))
+                and _cm_bytes_startswith(bs, ws_p, ws_e, "with ")
+            ) or (
+                b0 == UInt8(ord("e"))
+                and _cm_bytes_startswith(bs, ws_p, ws_e, "except ")
+            ):
+                var trimmed = String(src[byte=ws_p:ws_e])
                 if case .some(as_idx) = trimmed.find(" as "):
                     var rest = _trim_ws(String(trimmed[byte = as_idx + 4 :]))
                     var rbs = rest.as_bytes()
@@ -2245,9 +2844,10 @@ def scan_block_locals(
                                 UInt32(pos),
                             )
                         )
-        _advance_line_triple_state(
-            bs, pos, nl, triple_q, triple_raw, is_single_cont
-        )
+        if not has_ml:
+            _advance_line_triple_state(
+                bs, pos, nl, triple_q, triple_raw, is_single_cont
+            )
         pos = nl + 1
     return out^
 
@@ -2460,7 +3060,9 @@ def analyze_completion_cursor(
         MlSpansIndex
     ](build_ml_spans_index(bs, cur_le))
     var eff_ml_opt = Optional(eff_ml_spans)
-    var binfo = extract_enclosing_block_slice(src, cur, ml_spans_opt=eff_ml_opt)
+    var binfo = extract_enclosing_block_slice(
+        src, cur, ml_spans_opt=ml_spans_opt
+    )
     ctx.block_start_byte = UInt32(binfo[0])
     ctx.block_end_byte = UInt32(binfo[1])
     ctx.enclosing_fn_name = binfo[2].copy()
@@ -2557,6 +3159,7 @@ def analyze_completion_cursor(
                 ctx.kind = CompletionContextKind.member_access
                 ctx.receiver_name = chain[len(chain) - 1].copy()
                 ctx.receiver_chain = chain^
+                ctx.dot_byte_off = dot_idx
                 return ctx^
         # Bare `.` / `=.` / `(.` / `case .` -> Mode 2 contextual enum/union variant
         ctx.kind = CompletionContextKind.contextual_dot
@@ -2659,6 +3262,13 @@ def _add_candidate(
     data_json: String = "",
     allow_private: Bool = True,
     hide_dunder_unless_prefixed: Bool = False,
+    insert_text_format: Int = LSP_INSERT_TEXT_PLAIN,
+    label_detail: String = "",
+    label_description: String = "",
+    additional_text_edits: List[LspTextEdit] = List[LspTextEdit](),
+    deprecated: Bool = False,
+    commit_characters: List[String] = List[String](),
+    allow_fuzzy: Bool = False,
 ):
     if label.byte_length() == 0 or label == "_Self" or label in seen:
         return
@@ -2670,12 +3280,11 @@ def _add_candidate(
         and _is_dunder_name(label)
     ):
         return
-    var m = _matches_prefix(label, prefix)
+    var m = _match_fuzzy_tier(label, prefix, allow_fuzzy)
     if not m[0]:
         return
-    var eff_prio = priority if m[1] else (
-        priority + UInt8(1) if priority < UInt8(250) else priority
-    )
+    var raw_prio = Int(priority) + Int(m[1])
+    var eff_prio = UInt8(raw_prio) if raw_prio < 250 else UInt8(250)
     seen.add(label.copy())
     var ins = insert_text if insert_text.byte_length() > 0 else label
     out.append(
@@ -2688,6 +3297,12 @@ def _add_candidate(
             sort_priority=eff_prio,
             filter_text=label.copy(),
             data_json=data_json.copy(),
+            insert_text_format=insert_text_format,
+            label_detail=label_detail.copy(),
+            label_description=label_description.copy(),
+            additional_text_edits=additional_text_edits,
+            deprecated=deprecated,
+            commit_characters=commit_characters,
         )
     )
 
@@ -3000,6 +3615,8 @@ def _collect_local_type_members(
     mut seen: Set[String],
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
+    allow_fuzzy: Bool = False,
+    commit_chars_support: Bool = False,
 ):
     var inherited_traits = List[String]()
     for i in range(len(item_tree.items)):
@@ -3048,11 +3665,15 @@ def _collect_local_type_members(
                     == ItemKind.FUNC else String("member")
                 )
             )
+            var ckind = _item_kind_to_completion_kind(kit.kind, True)
+            var cchars = _default_commit_chars(
+                ckind
+            ) if commit_chars_support else List[String]()
             _add_candidate(
                 out,
                 seen,
                 kname,
-                _item_kind_to_completion_kind(kit.kind, True),
+                ckind,
                 detail,
                 prefix,
                 prio,
@@ -3061,6 +3682,8 @@ def _collect_local_type_members(
                 ),
                 allow_private=True,
                 hide_dunder_unless_prefixed=True,
+                commit_characters=cchars,
+                allow_fuzzy=allow_fuzzy,
             )
 
     # Inherited trait methods from local `ItemTree` or `FrozenBaseImage`.
@@ -3078,11 +3701,17 @@ def _collect_local_type_members(
                         var kidx = tkids[k]
                         ref kit = item_tree.items[kidx]
                         var kname = interner.resolve(kit.name)
+                        var tckind = _item_kind_to_completion_kind(
+                            kit.kind, True
+                        )
+                        var tcchars = _default_commit_chars(
+                            tckind
+                        ) if commit_chars_support else List[String]()
                         _add_candidate(
                             out,
                             seen,
                             kname,
-                            _item_kind_to_completion_kind(kit.kind, True),
+                            tckind,
                             String("trait method"),
                             prefix,
                             UInt8(2),
@@ -3091,6 +3720,8 @@ def _collect_local_type_members(
                             ),
                             allow_private=False,
                             hide_dunder_unless_prefixed=True,
+                            commit_characters=tcchars,
+                            allow_fuzzy=allow_fuzzy,
                         )
             if case .some(img) = base_image:
                 var tm = img.lookup_decls_by_name_global(tname)
@@ -3101,6 +3732,413 @@ def _collect_local_type_members(
                     )
 
 
+def _collect_ws_sym_list(
+    mut rctx: ResolverContext,
+    syms: List[ResolvedSymbol],
+    mod_qname: String,
+    prefix: String,
+    base_image: Optional[FrozenBaseImage],
+    owner_file_id: FileId,
+    open_doc_versions: Dict[FileId, Int64],
+    mut entry: _CachedImportedTypeMembers,
+    mut can_cache: Bool,
+    mut out: List[LspCompletionItem],
+    mut seen: Set[String],
+    allow_fuzzy: Bool,
+    commit_chars_support: Bool,
+):
+    for si in range(len(syms)):
+        ref sym = syms[si]
+        var sname = rctx.sym_name(sym.name)
+        if sname.byte_length() == 0 or _is_private_name(sname):
+            continue
+        if sym.source_kind == SYMBOL_ORIGIN_SOURCE and sym.item_index >= 0:
+            if sym.file_id == owner_file_id:
+                can_cache = False
+            var src_ver = rctx.state.vfs.version(sym.file_id)
+            var seen_fid = False
+            for fi in range(len(entry.source_file_ids)):
+                if entry.source_file_ids[fi] == sym.file_id:
+                    seen_fid = True
+                    break
+            if not seen_fid:
+                entry.source_file_ids.append(sym.file_id)
+                entry.source_file_vers.append(src_ver)
+            var ckind = _core_kind_to_completion_kind(sym.decl_kind, False)
+            var m_uri = String("")
+            var m_data = String("")
+            if case .some(src_path) = rctx.state.vfs.path_for_file_id(
+                sym.file_id
+            ):
+                m_uri = fs_path_to_uri(src_path)
+                var tver: Optional[Int64] = None
+                if sym.file_id in open_doc_versions:
+                    try:
+                        tver = Optional(open_doc_versions[sym.file_id])
+                    except err:
+                        _log_completion_warn("ws_mod open_doc_versions", err)
+                m_data = _make_cst_data_json(
+                    Int(sym.item_index), sname, m_uri, tver
+                )
+            entry.members.append(
+                _ImportedMemberEntry(
+                    sname,
+                    ckind,
+                    mod_qname,
+                    UInt8(1),
+                    Int(sym.item_index),
+                    sym.file_id,
+                    m_uri,
+                    allow_private=False,
+                )
+            )
+            var cchars = _default_commit_chars(
+                ckind
+            ) if commit_chars_support else List[String]()
+            _add_candidate(
+                out,
+                seen,
+                sname,
+                ckind,
+                mod_qname,
+                prefix,
+                UInt8(1),
+                data_json=m_data,
+                allow_private=False,
+                commit_characters=cchars,
+                allow_fuzzy=allow_fuzzy,
+            )
+        elif (
+            sym.source_kind == SYMBOL_ORIGIN_BASE
+            and sym.base_decl_idx != INVALID_RAW_ID
+        ):
+            if case .some(img) = base_image:
+                if case .some(rec) = img.decl_record(sym.base_decl_idx):
+                    var ckind = _core_kind_to_completion_kind(rec.kind, False)
+                    entry.members.append(
+                        _ImportedMemberEntry(
+                            sname,
+                            ckind,
+                            mod_qname,
+                            UInt8(1),
+                            allow_private=False,
+                            base_decl_id=rec.decl_id,
+                        )
+                    )
+                    var cchars = _default_commit_chars(
+                        ckind
+                    ) if commit_chars_support else List[String]()
+                    _add_candidate(
+                        out,
+                        seen,
+                        sname,
+                        ckind,
+                        mod_qname,
+                        prefix,
+                        UInt8(1),
+                        data_json=_make_base_data_json(rec.decl_id),
+                        allow_private=False,
+                        commit_characters=cchars,
+                        allow_fuzzy=allow_fuzzy,
+                    )
+        elif sym.source_kind == SYMBOL_ORIGIN_MODULE:
+            # Strip trailing '.' emitted by Layer-6 `.🔥` 4-byte suffix stripping
+            # (`resolver.mojo:295`, `module_loader.mojo:136`), both bare and backtick-wrapped.
+            var mod_label = sname.copy()
+            if (
+                mod_label.startswith("`")
+                and mod_label.endswith("`")
+                and mod_label.byte_length() > 3
+            ):
+                var inner_lbl = String(
+                    mod_label[byte = 1 : mod_label.byte_length() - 1]
+                )
+                if inner_lbl.endswith(".") and inner_lbl.byte_length() > 1:
+                    var trimmed_lbl = String(
+                        inner_lbl[byte = 0 : inner_lbl.byte_length() - 1]
+                    )
+                    mod_label = trimmed_lbl^ if not (
+                        "." in trimmed_lbl
+                    ) else String("`", trimmed_lbl, "`")
+            elif mod_label.endswith(".") and mod_label.byte_length() > 1:
+                var trimmed_lbl = String(
+                    mod_label[byte = 0 : mod_label.byte_length() - 1]
+                )
+                mod_label = trimmed_lbl^
+            var full_sub = (
+                sym.target_module if sym.target_module.byte_length()
+                > 0 else String(mod_qname, ".", mod_label)
+            )
+            if full_sub.endswith(".`"):
+                var fbs = full_sub.as_bytes()
+                var bt = len(fbs) - 3
+                while bt >= 0 and fbs[bt] != UInt8(ord("`")):
+                    bt -= 1
+                if bt >= 0 and (bt == 0 or fbs[bt - 1] == UInt8(ord("."))):
+                    var inner_seg = String(
+                        full_sub[byte = bt + 1 : len(fbs) - 2]
+                    )
+                    if inner_seg.byte_length() > 0:
+                        var clean_seg = inner_seg.copy() if not (
+                            "." in inner_seg
+                        ) else String("`", inner_seg, "`")
+                        var cleaned_sub = String(full_sub[byte=0:bt], clean_seg)
+                        full_sub = cleaned_sub^
+            elif full_sub.endswith(".") and full_sub.byte_length() > 1:
+                var trimmed_sub = String(
+                    full_sub[byte = 0 : full_sub.byte_length() - 1]
+                )
+                full_sub = trimmed_sub^
+            entry.members.append(
+                _ImportedMemberEntry(
+                    mod_label,
+                    LspCompletionKind.module,
+                    String("module"),
+                    UInt8(2),
+                    allow_private=False,
+                    mod_qname=full_sub,
+                )
+            )
+            var cchars = _default_commit_chars(
+                LspCompletionKind.module
+            ) if commit_chars_support else List[String]()
+            _add_candidate(
+                out,
+                seen,
+                mod_label,
+                LspCompletionKind.module,
+                String("module"),
+                prefix,
+                UInt8(2),
+                data_json=_make_mod_data_json(full_sub),
+                allow_private=False,
+                commit_characters=cchars,
+                allow_fuzzy=allow_fuzzy,
+            )
+
+
+def _collect_workspace_module_members(
+    mut rctx: ResolverContext,
+    mod_qname: String,
+    prefix: String,
+    include_roots: List[String],
+    base_image: Optional[FrozenBaseImage],
+    mut cache: CompletionCache,
+    owner_file_id: FileId,
+    open_doc_versions: Dict[FileId, Int64],
+    mut entry: _CachedImportedTypeMembers,
+    mut can_cache: Bool,
+    mut out: List[LspCompletionItem],
+    mut seen: Set[String],
+    allow_fuzzy: Bool = False,
+    commit_chars_support: Bool = False,
+):
+    """Populate completion candidates and cache entries from a workspace `ModuleScope` and its package directory.
+    """
+    if mod_qname.byte_length() == 0:
+        return
+    var mod_fid = FileId.INVALID
+    var initial_imports = List[String]()
+    var sc_res = module_scope(rctx, mod_qname)
+    if sc_res.is_known():
+        var sc = sc_res.value.value().copy()
+        if sc.file_id.is_valid():
+            mod_fid = sc.file_id
+        initial_imports = sc.imported_modules.copy()
+        for kv in sc.bindings.items():
+            _collect_ws_sym_list(
+                rctx,
+                kv.value,
+                mod_qname,
+                prefix,
+                base_image,
+                owner_file_id,
+                open_doc_versions,
+                entry,
+                can_cache,
+                out,
+                seen,
+                allow_fuzzy,
+                commit_chars_support,
+            )
+        for kv in sc.reexports.items():
+            _collect_ws_sym_list(
+                rctx,
+                kv.value,
+                mod_qname,
+                prefix,
+                base_image,
+                owner_file_id,
+                open_doc_versions,
+                entry,
+                can_cache,
+                out,
+                seen,
+                allow_fuzzy,
+                commit_chars_support,
+            )
+
+    # Also list child `.mojo` submodules / packages via `vfs` (zero raw disk walk).
+    var roots = (
+        include_roots.copy() if len(include_roots)
+        > 0 else rctx.state.include_roots.copy()
+    )
+    if len(roots) > 0:
+        if case .some(spec) = resolve_module_spec(
+            rctx.state.vfs,
+            mod_qname,
+            roots,
+            rctx.state.working_dir,
+            disable_prebuilt=True,
+        ):
+            var spec_is_dir = rctx.state.vfs.is_dir(spec.path)
+            if not mod_fid.is_valid() and not spec_is_dir:
+                if case .some(sfid) = rctx.state.vfs.lookup_file_id(spec.path):
+                    mod_fid = sfid
+            if spec_is_dir:
+                if not mod_fid.is_valid():
+                    if case .some(ifid) = rctx.state.vfs.lookup_file_id(
+                        join(spec.path, "__init__.mojo")
+                    ):
+                        mod_fid = ifid
+                    elif case .some(ifid2) = rctx.state.vfs.lookup_file_id(
+                        join(spec.path, "__init__.🔥")
+                    ):
+                        mod_fid = ifid2
+                try:
+                    var children = rctx.state.vfs.list_dir(spec.path)
+                    for ci in range(len(children)):
+                        var cname = children[ci]
+                        if (
+                            cname == "__init__.mojo"
+                            or cname == "__init__.🔥"
+                            or cname.startswith("__")
+                            or cname.startswith(".")
+                        ):
+                            continue
+                        var child_full = join(spec.path, cname)
+                        var stem = cname if rctx.state.vfs.is_dir(
+                            child_full
+                        ) else _strip_mojo_suffix(cname)
+                        if stem.byte_length() == 0 or _is_private_name(stem):
+                            continue
+                        var qsub = String(mod_qname, ".", stem)
+                        entry.members.append(
+                            _ImportedMemberEntry(
+                                stem,
+                                LspCompletionKind.module,
+                                String("module"),
+                                UInt8(2),
+                                allow_private=False,
+                                mod_qname=qsub,
+                            )
+                        )
+                        var cchars = _default_commit_chars(
+                            LspCompletionKind.module
+                        ) if commit_chars_support else List[String]()
+                        _add_candidate(
+                            out,
+                            seen,
+                            stem,
+                            LspCompletionKind.module,
+                            String("module"),
+                            prefix,
+                            UInt8(2),
+                            data_json=_make_mod_data_json(qsub),
+                            allow_private=False,
+                            commit_characters=cchars,
+                            allow_fuzzy=allow_fuzzy,
+                        )
+                except err:
+                    _log_completion_warn(
+                        String("list_dir workspace module ", spec.path), err
+                    )
+    # Track the workspace module's own `FileId` so pure `SYMBOL_ORIGIN_BASE` re-exports invalidate on edit.
+    if mod_fid.is_valid():
+        if mod_fid == owner_file_id:
+            can_cache = False
+        var seen_mod_fid = False
+        for fi in range(len(entry.source_file_ids)):
+            if entry.source_file_ids[fi] == mod_fid:
+                seen_mod_fid = True
+                break
+        if not seen_mod_fid:
+            entry.source_file_ids.append(mod_fid)
+            entry.source_file_vers.append(rctx.state.vfs.version(mod_fid))
+
+    # Bounded BFS over transitive workspace imports so chained pure `SYMBOL_ORIGIN_BASE` re-exports invalidate.
+    var bfs_visited = Set[String]()
+    bfs_visited.add(mod_qname)
+    var bfs_queue = List[String]()
+    for ii in range(len(initial_imports)):
+        ref imp_mod = initial_imports[ii]
+        if (
+            imp_mod.byte_length() > 0
+            and not (imp_mod in bfs_visited)
+            and len(bfs_queue) < 64
+        ):
+            bfs_visited.add(imp_mod)
+            bfs_queue.append(imp_mod.copy())
+    var bfs_head = 0
+    while bfs_head < len(bfs_queue) and bfs_head < 64:
+        var t_mod = bfs_queue[bfs_head].copy()
+        bfs_head += 1
+        var t_fid = FileId.INVALID
+        var t_is_base_only = False
+        var t_sc_res = module_scope(rctx, t_mod)
+        if t_sc_res.is_known():
+            var t_sc = t_sc_res.value.value().copy()
+            if t_sc.kind != ScopeKind.SOURCE_MODULE:
+                t_is_base_only = True
+            else:
+                if t_sc.file_id.is_valid():
+                    t_fid = t_sc.file_id
+                for ti in range(len(t_sc.imported_modules)):
+                    ref sub_mod = t_sc.imported_modules[ti]
+                    if (
+                        sub_mod.byte_length() > 0
+                        and not (sub_mod in bfs_visited)
+                        and len(bfs_queue) < 64
+                    ):
+                        bfs_visited.add(sub_mod)
+                        bfs_queue.append(sub_mod.copy())
+        if t_is_base_only:
+            continue
+        if not t_fid.is_valid() and len(roots) > 0:
+            if case .some(t_spec) = resolve_module_spec(
+                rctx.state.vfs,
+                t_mod,
+                roots,
+                rctx.state.working_dir,
+                disable_prebuilt=True,
+            ):
+                if rctx.state.vfs.is_dir(t_spec.path):
+                    if case .some(ifid) = rctx.state.vfs.lookup_file_id(
+                        join(t_spec.path, "__init__.mojo")
+                    ):
+                        t_fid = ifid
+                    elif case .some(ifid2) = rctx.state.vfs.lookup_file_id(
+                        join(t_spec.path, "__init__.🔥")
+                    ):
+                        t_fid = ifid2
+                else:
+                    if case .some(sfid) = rctx.state.vfs.lookup_file_id(
+                        t_spec.path
+                    ):
+                        t_fid = sfid
+        if t_fid.is_valid():
+            if t_fid == owner_file_id:
+                can_cache = False
+            var seen_tfid = False
+            for fi in range(len(entry.source_file_ids)):
+                if entry.source_file_ids[fi] == t_fid:
+                    seen_tfid = True
+                    break
+            if not seen_tfid:
+                entry.source_file_ids.append(t_fid)
+                entry.source_file_vers.append(rctx.state.vfs.version(t_fid))
+
+
 def _complete_module_members(
     mod_qname: String,
     prefix: String,
@@ -3108,6 +4146,14 @@ def _complete_module_members(
     mut cache: CompletionCache,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    rctx_opt: Optional[
+        MutPointer[ResolverContext, MutUnsafeUntrackedOrigin]
+    ] = None,
+    include_roots: List[String] = List[String](),
+    owner_file_id: FileId = FileId.INVALID,
+    open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
+    allow_fuzzy: Bool = False,
+    commit_chars_support: Bool = False,
 ):
     if case .some(img) = base_image:
         cache.ensure_base_modules(img)
@@ -3116,16 +4162,24 @@ def _complete_module_members(
                 for di in range(len(dids)):
                     if case .some(rec) = img.decl_record(dids[di]):
                         var nm = String(img.get_str(rec.name_sym))
+                        var ckind = _core_kind_to_completion_kind(
+                            rec.kind, False
+                        )
+                        var cchars = _default_commit_chars(
+                            ckind
+                        ) if commit_chars_support else List[String]()
                         _add_candidate(
                             out,
                             seen,
                             nm,
-                            _core_kind_to_completion_kind(rec.kind, False),
+                            ckind,
                             mod_qname,
                             prefix,
                             UInt8(1),
                             data_json=_make_base_data_json(rec.decl_id),
                             allow_private=False,
+                            commit_characters=cchars,
+                            allow_fuzzy=allow_fuzzy,
                         )
         if case .some(children) = cache._child_modules.find(mod_qname):
             for ci in range(len(children)):
@@ -3134,6 +4188,9 @@ def _complete_module_members(
                     String(mod_qname, ".", cname) if mod_qname.byte_length()
                     > 0 else cname
                 )
+                var cchars = _default_commit_chars(
+                    LspCompletionKind.module
+                ) if commit_chars_support else List[String]()
                 _add_candidate(
                     out,
                     seen,
@@ -3144,7 +4201,28 @@ def _complete_module_members(
                     UInt8(2),
                     data_json=_make_mod_data_json(full),
                     allow_private=False,
+                    commit_characters=cchars,
+                    allow_fuzzy=allow_fuzzy,
                 )
+    if case .some(rcp) = rctx_opt:
+        var dummy_entry = _CachedImportedTypeMembers()
+        var dummy_cache = False
+        _collect_workspace_module_members(
+            rcp[],
+            mod_qname,
+            prefix,
+            include_roots,
+            base_image,
+            cache,
+            owner_file_id,
+            open_doc_versions,
+            dummy_entry,
+            dummy_cache,
+            out,
+            seen,
+            allow_fuzzy=allow_fuzzy,
+            commit_chars_support=commit_chars_support,
+        )
 
 
 def _ident_token_in_text(haystack: String, needle: String) -> Bool:
@@ -3192,6 +4270,8 @@ def _complete_member_access(
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
     open_doc_versions: Dict[FileId, Int64] = Dict[FileId, Int64](),
+    src: String = "",
+    byte_off: Int = 0,
 ):
     """Mode 1: member completion (`foo.`) from struct/trait/extension/module/snapshot/BaseImage/rctx.
     """
@@ -3207,6 +4287,16 @@ def _complete_member_access(
     )
     if target_type.byte_length() == 0:
         return
+    var want_snip = (
+        hooks.snippet_support
+        and src.byte_length() > 0
+        and not _has_open_paren_after_cursor(src, byte_off)
+    )
+    var full_q = String("")
+    for ci in range(len(ctx.receiver_chain)):
+        if ci > 0:
+            full_q.write(".")
+        full_q.write(ctx.receiver_chain[ci])
 
     _collect_local_type_members(
         tree,
@@ -3221,6 +4311,8 @@ def _complete_member_access(
         seen,
         doc_uri,
         doc_version,
+        allow_fuzzy=hooks.fuzzy,
+        commit_chars_support=hooks.commit_chars_support,
     )
 
     if sem_snapshot.valid:
@@ -3238,6 +4330,9 @@ def _complete_member_access(
                     ms.type_name if ms.type_name.byte_length()
                     > 0 else String("field")
                 )
+                var cchars = _default_commit_chars(
+                    kind
+                ) if hooks.commit_chars_support else List[String]()
                 _add_candidate(
                     out,
                     seen,
@@ -3248,6 +4343,8 @@ def _complete_member_access(
                     prio,
                     allow_private=True,
                     hide_dunder_unless_prefixed=True,
+                    commit_characters=cchars,
+                    allow_fuzzy=hooks.fuzzy,
                 )
         if case .some(traits) = sem_snapshot.local_struct_traits.find(
             target_type
@@ -3268,6 +4365,8 @@ def _complete_member_access(
                         seen,
                         doc_uri,
                         doc_version,
+                        allow_fuzzy=hooks.fuzzy,
+                        commit_chars_support=hooks.commit_chars_support,
                     )
 
     if case .some(img) = base_image:
@@ -3285,7 +4384,18 @@ def _complete_member_access(
                                 img.get_str(mrec.qualified_name_sym)
                             )
                             _complete_module_members(
-                                mq, ctx.prefix, base_image, cache, out, seen
+                                mq,
+                                ctx.prefix,
+                                base_image,
+                                cache,
+                                out,
+                                seen,
+                                rctx_opt=rctx_opt,
+                                include_roots=hooks.include_roots,
+                                owner_file_id=item_tree.file_id,
+                                open_doc_versions=open_doc_versions,
+                                allow_fuzzy=hooks.fuzzy,
+                                commit_chars_support=hooks.commit_chars_support,
                             )
                         continue
                     _collect_base_type_members(
@@ -3303,22 +4413,26 @@ def _complete_member_access(
         else:
             # Check if receiver matches a module name (`collections.`, `std.collections.`).
             cache.ensure_base_modules(img)
-            var full_q = String("")
-            for ci in range(len(ctx.receiver_chain)):
-                if ci > 0:
-                    full_q.write(".")
-                full_q.write(ctx.receiver_chain[ci])
             if (
                 full_q in cache._module_ids_by_qname
                 or full_q in cache._child_modules
             ):
                 _complete_module_members(
-                    full_q, ctx.prefix, base_image, cache, out, seen
+                    full_q,
+                    ctx.prefix,
+                    base_image,
+                    cache,
+                    out,
+                    seen,
+                    rctx_opt=rctx_opt,
+                    include_roots=hooks.include_roots,
+                    owner_file_id=item_tree.file_id,
+                    open_doc_versions=open_doc_versions,
+                    allow_fuzzy=hooks.fuzzy,
+                    commit_chars_support=hooks.commit_chars_support,
                 )
 
-    # Cross-file fallback via `ResolverContext` for imported workspace types (e.g. `from pkg import Point`).
-    # Guard against calling `module_scope()` on `self` or unimported field names in large files,
-    # and reuse cached cross-file member summaries across body-only edits to the active file.
+    # Cross-file fallback via `ResolverContext` for imported workspace types AND modules (`P8`).
     if len(out) == 0 and target_type != "self":
         if case .some(rcp) = rctx_opt:
             var root_recv = (
@@ -3330,13 +4444,21 @@ def _complete_member_access(
                 base_checksum = img.header().payload_checksum
             var import_sig = fnv1a_64_u64(FNV1A_64_OFFSET_BASIS, base_checksum)
             var maybe_imported = False
+            var full_q_in_import = False
             for ii in range(len(item_tree.items)):
                 ref imp = item_tree.items[ii]
                 if imp.kind != ItemKind.IMPORT:
                     continue
                 import_sig = fnv1a_64_u64(import_sig, imp.header_hash)
+                var ihdr = tree.arena[].render(imp.node_handle)
+                if (
+                    len(ctx.receiver_chain) > 1
+                    and full_q.byte_length() > 0
+                    and full_q in ihdr
+                ):
+                    full_q_in_import = True
+                    maybe_imported = True
                 if not maybe_imported:
-                    var ihdr = tree.arena[].render(imp.node_handle)
                     if (
                         "*" in ihdr
                         or _ident_token_in_text(ihdr, target_type)
@@ -3352,7 +4474,77 @@ def _complete_member_access(
                 module_name if module_name.byte_length()
                 > 0 else String(PRELUDE_MODULE_NAME)
             )
-            var cache_key = String(mname, "\x00", target_type)
+            var direct_mod_q = String("")
+            if len(ctx.receiver_chain) > 0:
+                var eff_roots = (
+                    hooks.include_roots.copy() if len(hooks.include_roots)
+                    > 0 else rcp[].state.include_roots.copy()
+                )
+                var parsed_imps = parse_imports_from_cst(
+                    tree.arena[], tree.root
+                )
+                for pii in range(len(parsed_imps)):
+                    ref pimp = parsed_imps[pii]
+                    if pimp.module_path.relative_level > 0:
+                        continue
+                    var mq = pimp.module_path.to_dotted_string()
+                    if mq.byte_length() == 0:
+                        continue
+                    if not pimp.is_from and len(pimp.items) > 0:
+                        if (
+                            pimp.items[0].has_alias
+                            and ctx.receiver_chain[0]
+                            == pimp.items[0].alias_name
+                        ):
+                            var joined = mq.copy()
+                            for rci in range(1, len(ctx.receiver_chain)):
+                                joined.write(".")
+                                joined.write(ctx.receiver_chain[rci])
+                            direct_mod_q = joined^
+                            break
+                        if not pimp.items[0].has_alias and (
+                            mq == full_q or mq.startswith(String(full_q, "."))
+                        ):
+                            direct_mod_q = full_q.copy()
+                            break
+                    elif pimp.is_from and not pimp.is_wildcard:
+                        var matched_from = False
+                        for fiti in range(len(pimp.items)):
+                            ref fit = pimp.items[fiti]
+                            if fit.alias_name == ctx.receiver_chain[0]:
+                                var cand = String(mq, ".", fit.source_name)
+                                for rci in range(1, len(ctx.receiver_chain)):
+                                    cand.write(".")
+                                    cand.write(ctx.receiver_chain[rci])
+                                var is_mod = module_scope(
+                                    rcp[], cand
+                                ).is_known()
+                                if not is_mod and len(eff_roots) > 0:
+                                    if case .some(_) = resolve_module_spec(
+                                        rcp[].state.vfs,
+                                        cand,
+                                        eff_roots,
+                                        rcp[].state.working_dir,
+                                        disable_prebuilt=True,
+                                    ):
+                                        is_mod = True
+                                if not is_mod:
+                                    if case .some(img) = base_image:
+                                        cache.ensure_base_modules(img)
+                                        if cand in cache._module_ids_by_qname:
+                                            is_mod = True
+                                if is_mod:
+                                    direct_mod_q = cand^
+                                    matched_from = True
+                                    break
+                        if matched_from:
+                            break
+            var cache_target = String(
+                "mod:", direct_mod_q
+            ) if direct_mod_q.byte_length() > 0 else (
+                full_q if full_q_in_import else target_type
+            )
+            var cache_key = String(mname, "\x00", cache_target)
             if case .some(cached) = cache._imported_members.find(cache_key):
                 var fresh = (
                     cached.valid
@@ -3375,6 +4567,13 @@ def _complete_member_access(
                         ref ent = cached.members[mi]
                         var m_data = String("")
                         if (
+                            ent.detail == "module"
+                            and ent.mod_qname.byte_length() > 0
+                        ):
+                            m_data = _make_mod_data_json(ent.mod_qname)
+                        elif ent.base_decl_id != INVALID_RAW_ID:
+                            m_data = _make_base_data_json(ent.base_decl_id)
+                        elif (
                             ent.item_idx >= 0
                             and ent.source_uri.byte_length() > 0
                         ):
@@ -3394,6 +4593,9 @@ def _complete_member_access(
                                 ent.source_uri,
                                 tver,
                             )
+                        var cchars = _default_commit_chars(
+                            ent.kind
+                        ) if hooks.commit_chars_support else List[String]()
                         _add_candidate(
                             out,
                             seen,
@@ -3403,8 +4605,10 @@ def _complete_member_access(
                             ctx.prefix,
                             ent.prio,
                             data_json=m_data,
-                            allow_private=True,
+                            allow_private=ent.allow_private,
                             hide_dunder_unless_prefixed=True,
+                            commit_characters=cchars,
+                            allow_fuzzy=hooks.fuzzy,
                         )
                     if case .some(img) = base_image:
                         for bi in range(len(cached.base_decl_ids)):
@@ -3419,147 +4623,371 @@ def _complete_member_access(
                             )
                     return
 
-            var sc_res = module_scope(rcp[], mname)
-            if sc_res.is_known():
-                var rres = resolve_path(
-                    rcp[], sc_res.value.value(), target_type
-                )
-                if rres.is_known():
-                    var syms = rres.value.value().copy()
-                    var entry = _CachedImportedTypeMembers(
-                        item_tree.file_id, import_sig, base_checksum
+            var entry = _CachedImportedTypeMembers(
+                item_tree.file_id, import_sig, base_checksum
+            )
+            var can_cache = True
+            var handled_dotted_mod = False
+
+            # Direct/alias/parent module completion (works for namespace dirs & unsaved buffers).
+            if direct_mod_q.byte_length() > 0:
+                var used_base_mod = False
+                if case .some(img) = base_image:
+                    cache.ensure_base_modules(img)
+                    if direct_mod_q in cache._module_ids_by_qname:
+                        _complete_module_members(
+                            direct_mod_q,
+                            ctx.prefix,
+                            base_image,
+                            cache,
+                            out,
+                            seen,
+                            rctx_opt=rctx_opt,
+                            include_roots=hooks.include_roots,
+                            owner_file_id=item_tree.file_id,
+                            open_doc_versions=open_doc_versions,
+                            allow_fuzzy=hooks.fuzzy,
+                            commit_chars_support=hooks.commit_chars_support,
+                        )
+                        used_base_mod = True
+                        can_cache = False
+                if not used_base_mod:
+                    _collect_workspace_module_members(
+                        rcp[],
+                        direct_mod_q,
+                        ctx.prefix,
+                        hooks.include_roots,
+                        base_image,
+                        cache,
+                        item_tree.file_id,
+                        open_doc_versions,
+                        entry,
+                        can_cache,
+                        out,
+                        seen,
+                        allow_fuzzy=hooks.fuzzy,
+                        commit_chars_support=hooks.commit_chars_support,
                     )
-                    var can_cache = True
-                    for si in range(len(syms)):
-                        ref sym = syms[si]
-                        if (
-                            sym.source_kind == SYMBOL_ORIGIN_SOURCE
-                            and sym.item_index >= 0
-                        ):
-                            if sym.file_id == item_tree.file_id:
-                                can_cache = False
-                            var tres = load_module_item_tree(rcp[], sym.file_id)
-                            if tres.is_known():
-                                var src_ver = rcp[].state.vfs.version(
-                                    sym.file_id
+                handled_dotted_mod = len(out) > 0
+            # Direct dotted module chain (`import pkg.sub_a; pkg.sub_a.`).
+            elif full_q_in_import and len(ctx.receiver_chain) > 1:
+                var dmod_res = module_scope(rcp[], full_q)
+                if dmod_res.is_known():
+                    _collect_workspace_module_members(
+                        rcp[],
+                        full_q,
+                        ctx.prefix,
+                        hooks.include_roots,
+                        base_image,
+                        cache,
+                        item_tree.file_id,
+                        open_doc_versions,
+                        entry,
+                        can_cache,
+                        out,
+                        seen,
+                        allow_fuzzy=hooks.fuzzy,
+                        commit_chars_support=hooks.commit_chars_support,
+                    )
+                    handled_dotted_mod = len(out) > 0
+
+            if not handled_dotted_mod:
+                var sc_res = module_scope(rcp[], mname)
+                if sc_res.is_known():
+                    var rres = resolve_path(
+                        rcp[], sc_res.value.value(), target_type
+                    )
+                    if (
+                        not rres.is_known() or len(rres.value.value()) == 0
+                    ) and len(ctx.receiver_chain) > 1:
+                        rres = resolve_path(rcp[], sc_res.value.value(), full_q)
+                    if rres.is_known():
+                        var syms = rres.value.value().copy()
+                        for si in range(len(syms)):
+                            ref sym = syms[si]
+                            if (
+                                sym.source_kind == SYMBOL_ORIGIN_SOURCE
+                                and sym.item_index >= 0
+                            ):
+                                if sym.file_id == item_tree.file_id:
+                                    can_cache = False
+                                var tres = load_module_item_tree(
+                                    rcp[], sym.file_id
                                 )
-                                var seen_fid = False
-                                for fi in range(len(entry.source_file_ids)):
-                                    if entry.source_file_ids[fi] == sym.file_id:
-                                        seen_fid = True
-                                        break
-                                if not seen_fid:
-                                    entry.source_file_ids.append(sym.file_id)
-                                    entry.source_file_vers.append(src_ver)
-                                var tit = tres.value.value().copy()
-                                var idx = Int(sym.item_index)
-                                if idx < len(tit.items):
-                                    var kids = tit.children_of(idx)
-                                    for ki in range(len(kids)):
-                                        ref kit = tit.items[kids[ki]]
-                                        var kname = rcp[].sym_name(kit.name)
-                                        var prio: UInt8 = UInt8(0) if (
-                                            kit.kind == ItemKind.VAR
-                                            or kit.kind == ItemKind.VARIANT
-                                        ) else UInt8(1)
-                                        var detail = String(
-                                            "method"
-                                        ) if kit.kind == ItemKind.FUNC else (
-                                            String("field") if kit.kind
-                                            == ItemKind.VAR else String(
-                                                "member"
-                                            )
+                                if tres.is_known():
+                                    var src_ver = rcp[].state.vfs.version(
+                                        sym.file_id
+                                    )
+                                    var seen_fid = False
+                                    for fi in range(len(entry.source_file_ids)):
+                                        if (
+                                            entry.source_file_ids[fi]
+                                            == sym.file_id
+                                        ):
+                                            seen_fid = True
+                                            break
+                                    if not seen_fid:
+                                        entry.source_file_ids.append(
+                                            sym.file_id
                                         )
-                                        var ckind = (
-                                            _item_kind_to_completion_kind(
-                                                kit.kind, True
+                                        entry.source_file_vers.append(src_ver)
+                                    var tit = tres.value.value().copy()
+                                    var idx = Int(sym.item_index)
+                                    if idx < len(tit.items):
+                                        var kids = tit.children_of(idx)
+                                        for ki in range(len(kids)):
+                                            ref kit = tit.items[kids[ki]]
+                                            var kname = rcp[].sym_name(kit.name)
+                                            var prio: UInt8 = UInt8(0) if (
+                                                kit.kind == ItemKind.VAR
+                                                or kit.kind == ItemKind.VARIANT
+                                            ) else UInt8(1)
+                                            var detail = String(
+                                                "method"
+                                            ) if kit.kind == ItemKind.FUNC else (
+                                                String("field") if kit.kind
+                                                == ItemKind.VAR else String(
+                                                    "member"
+                                                )
                                             )
-                                        )
-                                        var m_uri = String("")
-                                        var m_data = String("")
-                                        var src_path_opt = (
-                                            rcp[].state.vfs.path_for_file_id(
+                                            var ckind = (
+                                                _item_kind_to_completion_kind(
+                                                    kit.kind, True
+                                                )
+                                            )
+                                            var m_uri = String("")
+                                            var m_data = String("")
+                                            var src_path_opt = rcp[].state.vfs.path_for_file_id(
                                                 sym.file_id
                                             )
-                                        )
-                                        if case .some(src_path) = src_path_opt:
-                                            m_uri = fs_path_to_uri(src_path)
-                                            var tver: Optional[Int64] = None
-                                            if sym.file_id in open_doc_versions:
-                                                try:
-                                                    tver = Optional(
-                                                        open_doc_versions[
-                                                            sym.file_id
-                                                        ]
-                                                    )
-                                                except err:
-                                                    _log_completion_warn(
-                                                        (
-                                                            "cache miss"
-                                                            " open_doc_versions"
-                                                        ),
-                                                        err,
-                                                    )
-                                            m_data = _make_cst_data_json(
-                                                kids[ki],
-                                                kname,
-                                                m_uri,
-                                                tver,
+                                            if case .some(
+                                                src_path
+                                            ) = src_path_opt:
+                                                m_uri = fs_path_to_uri(src_path)
+                                                var tver: Optional[Int64] = None
+                                                if (
+                                                    sym.file_id
+                                                    in open_doc_versions
+                                                ):
+                                                    try:
+                                                        tver = Optional(
+                                                            open_doc_versions[
+                                                                sym.file_id
+                                                            ]
+                                                        )
+                                                    except err:
+                                                        _log_completion_warn(
+                                                            (
+                                                                "cache miss"
+                                                                " open_doc_versions"
+                                                            ),
+                                                            err,
+                                                        )
+                                                m_data = _make_cst_data_json(
+                                                    kids[ki],
+                                                    kname,
+                                                    m_uri,
+                                                    tver,
+                                                )
+                                            entry.members.append(
+                                                _ImportedMemberEntry(
+                                                    kname,
+                                                    ckind,
+                                                    detail,
+                                                    prio,
+                                                    kids[ki],
+                                                    sym.file_id,
+                                                    m_uri,
+                                                )
                                             )
-                                        entry.members.append(
-                                            _ImportedMemberEntry(
+                                            var cchars = _default_commit_chars(
+                                                ckind
+                                            ) if hooks.commit_chars_support else List[
+                                                String
+                                            ]()
+                                            _add_candidate(
+                                                out,
+                                                seen,
                                                 kname,
                                                 ckind,
                                                 detail,
+                                                ctx.prefix,
                                                 prio,
-                                                kids[ki],
-                                                sym.file_id,
-                                                m_uri,
+                                                data_json=m_data,
+                                                allow_private=True,
+                                                hide_dunder_unless_prefixed=True,
+                                                commit_characters=cchars,
+                                                allow_fuzzy=hooks.fuzzy,
                                             )
-                                        )
-                                        _add_candidate(
-                                            out,
-                                            seen,
-                                            kname,
-                                            ckind,
-                                            detail,
-                                            ctx.prefix,
-                                            prio,
-                                            data_json=m_data,
-                                            allow_private=True,
-                                            hide_dunder_unless_prefixed=True,
-                                        )
-                            else:
-                                can_cache = False
-                        elif (
-                            sym.source_kind == SYMBOL_ORIGIN_BASE
-                            and sym.base_decl_idx != INVALID_RAW_ID
-                        ):
-                            if case .some(img) = base_image:
-                                var target = _follow_base_alias_chain(
-                                    img, sym.base_decl_idx
+                                else:
+                                    can_cache = False
+                            elif sym.source_kind == SYMBOL_ORIGIN_MODULE:
+                                # P8: workspace/stdlib module & alias imports (`import mod_a; mod_a.`, `import mod_a as ma; ma.`).
+                                var target_mod = (
+                                    sym.target_module if sym.target_module.byte_length()
+                                    > 0 else full_q
                                 )
-                                entry.base_decl_ids.append(target)
-                                _collect_base_type_members(
+                                if target_mod.byte_length() > 0:
+                                    if case .some(img) = base_image:
+                                        cache.ensure_base_modules(img)
+                                        if (
+                                            target_mod
+                                            in cache._module_ids_by_qname
+                                            or target_mod
+                                            in cache._child_modules
+                                        ):
+                                            _complete_module_members(
+                                                target_mod,
+                                                ctx.prefix,
+                                                base_image,
+                                                cache,
+                                                out,
+                                                seen,
+                                                allow_fuzzy=hooks.fuzzy,
+                                                commit_chars_support=hooks.commit_chars_support,
+                                            )
+                                    _collect_workspace_module_members(
+                                        rcp[],
+                                        target_mod,
+                                        ctx.prefix,
+                                        hooks.include_roots,
+                                        base_image,
+                                        cache,
+                                        item_tree.file_id,
+                                        open_doc_versions,
+                                        entry,
+                                        can_cache,
+                                        out,
+                                        seen,
+                                        allow_fuzzy=hooks.fuzzy,
+                                        commit_chars_support=hooks.commit_chars_support,
+                                    )
+                            elif (
+                                sym.source_kind == SYMBOL_ORIGIN_BASE
+                                and sym.base_decl_idx != INVALID_RAW_ID
+                            ):
+                                if case .some(img) = base_image:
+                                    var target = _follow_base_alias_chain(
+                                        img, sym.base_decl_idx
+                                    )
+                                    entry.base_decl_ids.append(target)
+                                    _collect_base_type_members(
+                                        img,
+                                        target,
+                                        ctx.prefix,
+                                        False,
+                                        cache,
+                                        out,
+                                        seen,
+                                    )
+            if can_cache and (
+                len(entry.members) > 0 or len(entry.base_decl_ids) > 0
+            ):
+                if (
+                    cache_key not in cache._imported_members
+                    and len(cache._imported_members)
+                    >= MAX_IMPORTED_MEMBER_CACHE
+                ):
+                    cache._evict_oldest_half_imported()
+                cache._imported_members[cache_key] = entry^
+                cache._touch_imported_key(cache_key)
+
+    # Enrich local/base callable member items with snippets / commit chars / tags / label details.
+    if (
+        want_snip
+        or hooks.commit_chars_support
+        or hooks.tag_support
+        or hooks.label_details_support
+    ):
+        for oi in range(len(out)):
+            if (
+                hooks.commit_chars_support
+                and len(out[oi].commit_characters) == 0
+            ):
+                out[oi].commit_characters = _default_commit_chars(out[oi].kind)
+            if (
+                (want_snip or hooks.tag_support or hooks.label_details_support)
+                and (
+                    out[oi].kind == LspCompletionKind.method
+                    or out[oi].kind == LspCompletionKind.function
+                )
+                and out[oi].data_json.byte_length() > 0
+            ):
+                var parsed_d = JsonDoc.parse(out[oi].data_json)
+                if parsed_d.ok:
+                    var ddoc = parsed_d.doc.copy()
+                    var stag = ddoc.obj_get_string(ddoc.root, "src").or_else(
+                        String("")
+                    )
+                    if stag == "base":
+                        if case .some(img) = base_image:
+                            if case .some(bid) = ddoc.obj_get_int(
+                                ddoc.root, "id"
+                            ):
+                                var binfo = _base_decl_snippet_and_deprecated(
                                     img,
-                                    target,
-                                    ctx.prefix,
-                                    False,
-                                    cache,
-                                    out,
-                                    seen,
+                                    UInt32(bid),
+                                    out[oi].label,
+                                    out[oi].kind,
+                                    want_snip,
                                 )
-                    if can_cache and (
-                        len(entry.members) > 0 or len(entry.base_decl_ids) > 0
-                    ):
+                                if (
+                                    want_snip
+                                    and out[oi].insert_text_format
+                                    == LSP_INSERT_TEXT_PLAIN
+                                    and binfo[0].byte_length() > 0
+                                ):
+                                    out[oi].insert_text = binfo[0].copy()
+                                    out[oi].insert_text_format = binfo[1]
+                                if binfo[2]:
+                                    out[oi].deprecated = True
+                    elif stag == "cst":
+                        var c_uri = ddoc.obj_get_string(
+                            ddoc.root, "uri"
+                        ).or_else(String(""))
                         if (
-                            cache_key not in cache._imported_members
-                            and len(cache._imported_members)
-                            >= MAX_IMPORTED_MEMBER_CACHE
-                        ):
-                            cache._evict_oldest_half_imported()
-                        cache._imported_members[cache_key] = entry^
-                        cache._touch_imported_key(cache_key)
+                            c_uri.byte_length() == 0 or c_uri == doc_uri
+                        ) and src.byte_length() > 0:
+                            if case .some(cidx_i64) = ddoc.obj_get_int(
+                                ddoc.root, "item"
+                            ):
+                                var cidx = Int(cidx_i64)
+                                if (
+                                    cidx >= 0
+                                    and cidx < len(item_tree.items)
+                                    and interner.resolve(
+                                        item_tree.items[cidx].name
+                                    )
+                                    == out[oi].label
+                                ):
+                                    var cinfo = _cst_item_snippet_and_meta(
+                                        src,
+                                        tree,
+                                        item_tree,
+                                        interner,
+                                        cidx,
+                                        out[oi].label,
+                                        want_snip,
+                                        check_deprecated=hooks.tag_support,
+                                        want_label_detail=hooks.label_details_support,
+                                    )
+                                    if (
+                                        want_snip
+                                        and out[oi].insert_text_format
+                                        == LSP_INSERT_TEXT_PLAIN
+                                        and cinfo[0].byte_length() > 0
+                                    ):
+                                        out[oi].insert_text = cinfo[0].copy()
+                                        out[oi].insert_text_format = cinfo[1]
+                                    if (
+                                        hooks.label_details_support
+                                        and cinfo[2].byte_length() > 0
+                                        and out[oi].label_detail.byte_length()
+                                        == 0
+                                    ):
+                                        out[oi].label_detail = cinfo[2].copy()
+                                    if cinfo[3]:
+                                        out[oi].deprecated = True
 
 
 # ---------------------------------------------------------------------------
@@ -4085,11 +5513,1453 @@ def _complete_kwargs(
 # ---------------------------------------------------------------------------
 
 
+def _has_open_paren_after_cursor(src: String, byte_off: Int) -> Bool:
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = byte_off if byte_off >= 0 else 0
+    while p < n and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+        p += 1
+    return p < n and bs[p] == UInt8(ord("("))
+
+
+def _default_commit_chars(kind: LspCompletionKind) -> List[String]:
+    var out = List[String]()
+    if kind == LspCompletionKind.function or kind == LspCompletionKind.method:
+        out.append(String("("))
+        out.append(String("."))
+    elif (
+        kind == LspCompletionKind.struct_type
+        or kind == LspCompletionKind.trait_type
+        or kind == LspCompletionKind.enum_type
+    ):
+        out.append(String("."))
+        out.append(String("("))
+    elif (
+        kind == LspCompletionKind.module
+        or kind == LspCompletionKind.field
+        or kind == LspCompletionKind.variable
+        or kind == LspCompletionKind.parameter
+    ):
+        out.append(String("."))
+    return out^
+
+
+def _format_callable_snippet(name: String, arg_names: List[String]) -> String:
+    var s = String(name, "(")
+    for i in range(len(arg_names)):
+        if i > 0:
+            s.write(", ")
+        var an = arg_names[i]
+        if an.byte_length() == 0:
+            an = String("arg", i + 1)
+        s.write("${")
+        s.write(i + 1)
+        s.write(":")
+        s.write(an)
+        s.write("}")
+    s.write(")$0")
+    return s^
+
+
+def _build_top_level_byte_offs(tree: GreenTree) -> Dict[UInt32, UInt32]:
+    """Single-pass O(top-level statements) map from `GreenHandle.raw` to byte offset.
+    """
+    var offs = Dict[UInt32, UInt32]()
+    if not tree.root.is_node():
+        return offs^
+    var nd = tree.arena[].node_data(tree.root)
+    var cl = Int(nd.children_len)
+    var off: UInt32 = 0
+    for i in range(cl):
+        var ch = tree.arena[].node_child_at(tree.root, i)
+        if ch.is_node() and ch.raw not in offs:
+            offs[ch.raw] = off
+        off += tree.arena[].child_text_len(ch)
+    return offs^
+
+
+def _find_direct_child_byte_off(
+    arena: GreenArena,
+    parent: GreenHandle,
+    target: GreenHandle,
+    base_off: UInt32,
+) -> Optional[UInt32]:
+    if not parent.is_node():
+        return None
+    var nd = arena.node_data(parent)
+    var cl = Int(nd.children_len)
+    var off = base_off
+    for i in range(cl):
+        var ch = arena.node_child_at(parent, i)
+        if ch == target:
+            return Optional(off)
+        off += arena.child_text_len(ch)
+    return None
+
+
+def _find_direct_child_kind_byte_off(
+    arena: GreenArena, parent: GreenHandle, kind: SyntaxKind, base_off: UInt32
+) -> Optional[Tuple[GreenHandle, UInt32]]:
+    if not parent.is_node():
+        return None
+    var nd = arena.node_data(parent)
+    var cl = Int(nd.children_len)
+    var off = base_off
+    for i in range(cl):
+        var ch = arena.node_child_at(parent, i)
+        if ch.is_node() and arena.child_kind(ch) == kind:
+            return Optional((ch, off))
+        off += arena.child_text_len(ch)
+    return None
+
+
+def _find_item_byte_off_opt(
+    arena: GreenArena,
+    root: GreenHandle,
+    item_tree: ItemTree,
+    item_idx: Int,
+) -> Optional[UInt32]:
+    if item_idx < 0 or item_idx >= len(item_tree.items):
+        return None
+    ref it = item_tree.items[item_idx]
+    if it.parent_idx < 0:
+        return _find_direct_child_byte_off(
+            arena, root, it.node_handle, UInt32(0)
+        )
+    var parent_idx = Int(it.parent_idx)
+    if parent_idx >= len(item_tree.items):
+        return None
+    var parent_off_opt = _find_item_byte_off_opt(
+        arena, root, item_tree, parent_idx
+    )
+    if not parent_off_opt:
+        return None
+    var parent_handle = item_tree.items[parent_idx].node_handle
+    var blk_opt = _find_direct_child_kind_byte_off(
+        arena, parent_handle, SyntaxKind.BLOCK, parent_off_opt.value()
+    )
+    if not blk_opt:
+        return None
+    var blk = blk_opt.value()
+    return _find_direct_child_byte_off(arena, blk[0], it.node_handle, blk[1])
+
+
+def _find_item_byte_off_fast(
+    arena: GreenArena,
+    root: GreenHandle,
+    item_tree: ItemTree,
+    item_idx: Int,
+) -> UInt32:
+    """Locate an `ItemTree` item's byte offset without descending into function bodies.
+    """
+    if item_idx < 0 or item_idx >= len(item_tree.items):
+        return UInt32(0)
+    if case .some(off) = _find_item_byte_off_opt(
+        arena, root, item_tree, item_idx
+    ):
+        return off
+    ref it = item_tree.items[item_idx]
+    return _find_node_byte_off(arena, root, it.node_handle, UInt32(0)).or_else(
+        UInt32(0)
+    )
+
+
+def _cst_item_snippet_and_meta(
+    src: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    item_idx: Int,
+    name: String,
+    want_snippet: Bool,
+    check_deprecated: Bool = True,
+    want_label_detail: Bool = True,
+    precomputed_byte_off: Optional[UInt32] = None,
+) -> Tuple[String, Int, String, Bool]:
+    """Return `(insert_text, insert_text_format, label_detail, is_deprecated)` for a CST item.
+    """
+    if item_idx < 0 or item_idx >= len(item_tree.items):
+        return (String(""), LSP_INSERT_TEXT_PLAIN, String(""), False)
+    if not want_snippet and not want_label_detail and not check_deprecated:
+        return (String(""), LSP_INSERT_TEXT_PLAIN, String(""), False)
+    ref it = item_tree.items[item_idx]
+    var is_dep = False
+    if check_deprecated:
+        var start_b: UInt32
+        if case .some(poff) = precomputed_byte_off:
+            start_b = poff
+        else:
+            start_b = _find_item_byte_off_fast(
+                tree.arena[], tree.root, item_tree, item_idx
+            )
+        var cst_dec = extract_cst_decorator_meta(src, Int(start_b))
+        is_dep = cst_dec.is_deprecated
+    var ins = String("")
+    var fmt = LSP_INSERT_TEXT_PLAIN
+    var ldetail = String("")
+    if it.kind == ItemKind.FUNC and (
+        want_snippet or want_label_detail or (check_deprecated and not is_dep)
+    ):
+        var owner = String("")
+        if it.parent_idx >= 0:
+            owner = interner.resolve(item_tree.items[Int(it.parent_idx)].name)
+        var sres = build_decl_signature_from_cst(
+            tree.arena[],
+            it,
+            interner,
+            DeclId(UInt32(item_idx)),
+            owner,
+            it.parent_idx >= 0,
+        )
+        if sres.is_known():
+            ref sig = sres.value.value()
+            if check_deprecated and sig.is_deprecated:
+                is_dep = True
+            if want_snippet or want_label_detail:
+                var arg_names = List[String]()
+                var detail_buf = String("(")
+                for ai in range(len(sig.args)):
+                    ref a = sig.args[ai]
+                    if (
+                        a.is_synthetic
+                        or a.passing_kind == PassingKind.IMPLICIT
+                        or a.is_self
+                        or (ai == 0 and a.name == "self" and it.parent_idx >= 0)
+                    ):
+                        continue
+                    if want_label_detail:
+                        if len(arg_names) > 0:
+                            detail_buf.write(", ")
+                        detail_buf.write(a.name)
+                        if a.type_name.byte_length() > 0:
+                            detail_buf.write(": ")
+                            detail_buf.write(a.type_name)
+                    arg_names.append(a.name.copy())
+                if want_label_detail:
+                    detail_buf.write(")")
+                    if sig.return_type.byte_length() > 0:
+                        detail_buf.write(" -> ")
+                        detail_buf.write(sig.return_type)
+                    ldetail = detail_buf^
+                if want_snippet:
+                    ins = _format_callable_snippet(name, arg_names)
+                    fmt = LSP_INSERT_TEXT_SNIPPET
+        elif want_snippet:
+            ins = String(name, "($1)$0")
+            fmt = LSP_INSERT_TEXT_SNIPPET
+    return (ins^, fmt, ldetail^, is_dep)
+
+
+def _base_decl_snippet_and_deprecated(
+    img: FrozenBaseImage,
+    decl_idx: UInt32,
+    name: String,
+    kind: LspCompletionKind,
+    want_snippet: Bool,
+) -> Tuple[String, Int, Bool]:
+    var is_dep = False
+    if case .some(dm) = img.decl_meta(decl_idx):
+        if dm.deprecated_sym != INVALID_RAW_ID:
+            is_dep = True
+    var ins = String("")
+    var fmt = LSP_INSERT_TEXT_PLAIN
+    if want_snippet and (
+        kind == LspCompletionKind.function or kind == LspCompletionKind.method
+    ):
+        var args = img.decl_args(decl_idx)
+        var arg_names = List[String]()
+        for ai in range(len(args)):
+            if (args[ai].flags & ARG_SPEC_SELF) != 0 or (
+                args[ai].flags & ARG_SPEC_IMPLICIT
+            ) != 0:
+                continue
+            arg_names.append(String(img.get_str(args[ai].name_sym)))
+        ins = _format_callable_snippet(name, arg_names)
+        fmt = LSP_INSERT_TEXT_SNIPPET
+    return (ins^, fmt, is_dep)
+
+
+def _is_word_keyword_before_expr(w: String) -> Bool:
+    return (
+        w == "return"
+        or w == "if"
+        or w == "elif"
+        or w == "while"
+        or w == "for"
+        or w == "match"
+        or w == "case"
+        or w == "not"
+        or w == "and"
+        or w == "or"
+        or w == "in"
+        or w == "is"
+        or w == "assert"
+        or w == "raise"
+        or w == "yield"
+        or w == "var"
+        or w == "comptime"
+        or w == "alias"
+        or w == "from"
+        or w == "import"
+    )
+
+
+def _find_postfix_receiver_range(src: String, dot_idx: Int) -> Tuple[Int, Int]:
+    """Return `(expr_start, expr_end)` immediately preceding `dot_idx` for postfix completions.
+    """
+    var bs = src.as_bytes()
+    var n = len(bs)
+    if dot_idx <= 0 or dot_idx >= n:
+        return (-1, -1)
+    var ls = dot_idx
+    while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
+        ls -= 1
+    var end = dot_idx
+    while end > ls and (
+        bs[end - 1] == UInt8(ord(" ")) or bs[end - 1] == UInt8(ord("\t"))
+    ):
+        end -= 1
+    if end <= ls:
+        return (-1, -1)
+    var p = end
+    while p > ls:
+        var ch = bs[p - 1]
+        if ch == UInt8(ord(")")):
+            _scan_back_matching_delim(
+                bs, ls, p, UInt8(ord(")")), UInt8(ord("("))
+            )
+            continue
+        if ch == UInt8(ord("]")):
+            _scan_back_matching_delim(
+                bs, ls, p, UInt8(ord("]")), UInt8(ord("["))
+            )
+            continue
+        var seg_e = p
+        while p > ls and _is_ident_char(bs[p - 1]):
+            p -= 1
+        if p == seg_e:
+            break
+        var word = String(src[byte=p:seg_e])
+        if _is_word_keyword_before_expr(word):
+            p = seg_e
+            break
+        if p > ls and bs[p - 1] == UInt8(ord(".")):
+            p -= 1
+            continue
+        break
+    while p < end and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+        p += 1
+    if p >= end:
+        return (-1, -1)
+    return (p, end)
+
+
+def _add_postfix_completions(
+    src: String,
+    line_index: FileLineIndex,
+    ctx: CompletionCursorContext,
+    hooks: CompletionHooks,
+    mut out: List[LspCompletionItem],
+    mut seen: Set[String],
+):
+    """Emit `.var`, `.print`, `.return`, `.not`, `.if`, `.len` postfix templates.
+    """
+    if not hooks.postfix or ctx.dot_byte_off <= 0:
+        return
+    var rng = _find_postfix_receiver_range(src, ctx.dot_byte_off)
+    if rng[0] < 0 or rng[1] <= rng[0]:
+        return
+    var expr = _trim_ws(String(src[byte = rng[0] : rng[1]]))
+    if expr.byte_length() == 0:
+        return
+    var del_range = line_index.utf16_range(
+        src, UInt32(rng[0]), UInt32(ctx.dot_byte_off + 1)
+    )
+    var del_edits = List[LspTextEdit]()
+    del_edits.append(LspTextEdit(del_range, String("")))
+
+    var names: List[StaticString] = [
+        "var",
+        "print",
+        "return",
+        "not",
+        "if",
+        "len",
+    ]
+    for i in range(len(names)):
+        var nm = String(names[i])
+        var m = _match_fuzzy_tier(nm, ctx.prefix, False)
+        if not m[0]:
+            continue
+        var ins: String
+        var fmt = LSP_INSERT_TEXT_PLAIN
+        var ldet: String
+        if nm == "var":
+            if hooks.snippet_support:
+                ins = String("var ${1:x} = ", expr)
+                fmt = LSP_INSERT_TEXT_SNIPPET
+            else:
+                ins = String("var x = ", expr)
+            ldet = String("var x = ", expr)
+        elif nm == "print":
+            ins = String("print(", expr, ")")
+            ldet = ins.copy()
+        elif nm == "return":
+            ins = String("return ", expr)
+            ldet = ins.copy()
+        elif nm == "not":
+            ins = String("not ", expr)
+            ldet = ins.copy()
+        elif nm == "if":
+            if hooks.snippet_support:
+                ins = String("if ", expr, ":\n    ${0:pass}")
+                fmt = LSP_INSERT_TEXT_SNIPPET
+            else:
+                ins = String("if ", expr, ":")
+            ldet = String("if ", expr, ":")
+        else:
+            ins = String("len(", expr, ")")
+            ldet = ins.copy()
+        var dedup_lbl = nm.copy()
+        if dedup_lbl in seen:
+            continue
+        seen.add(dedup_lbl.copy())
+        var eff_prio: UInt8 = UInt8(
+            6
+        ) if ctx.prefix.byte_length() > 0 else UInt8(18)
+        eff_prio = eff_prio + m[1] if eff_prio + m[1] < UInt8(250) else UInt8(
+            250
+        )
+        out.append(
+            LspCompletionItem(
+                label=nm.copy(),
+                kind=LspCompletionKind.keyword,
+                detail=String("postfix"),
+                insert_text=ins,
+                docstring=None,
+                sort_priority=eff_prio,
+                filter_text=nm.copy(),
+                data_json=String(""),
+                insert_text_format=fmt,
+                label_detail=ldet if hooks.label_details_support else String(
+                    ""
+                ),
+                label_description=String(
+                    "postfix"
+                ) if hooks.label_details_support else String(""),
+                additional_text_edits=del_edits,
+            )
+        )
+
+
+def _skip_leading_module_preamble(src: String) -> Tuple[Int, UInt32]:
+    """Return `(byte_off, line_no)` right after any leading shebang/comments/module docstring.
+    """
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = 0
+    var line_no: UInt32 = 0
+    var in_triple: UInt8 = 0
+    var saw_doc = False
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        var trimmed = _trim_ws(String(src[byte=p:nl]))
+        if in_triple != 0:
+            var qpat = String('"""') if in_triple == UInt8(
+                ord('"')
+            ) else String("'''")
+            if qpat in trimmed:
+                in_triple = 0
+                saw_doc = True
+            p = nl + 1 if nl < n else n
+            line_no += UInt32(1)
+            continue
+        if trimmed.byte_length() == 0 or trimmed.startswith("#"):
+            p = nl + 1 if nl < n else n
+            line_no += UInt32(1)
+            continue
+        if not saw_doc and (
+            trimmed.startswith('"""') or trimmed.startswith("'''")
+        ):
+            var qch = trimmed.as_bytes()[0]
+            var qpat = String('"""') if qch == UInt8(ord('"')) else String(
+                "'''"
+            )
+            var tail = String(trimmed[byte=3:])
+            if qpat in tail:
+                saw_doc = True
+            else:
+                in_triple = qch
+            p = nl + 1 if nl < n else n
+            line_no += UInt32(1)
+            continue
+        break
+    return (p, line_no)
+
+
+def _strip_import_line_comment(line: String) -> String:
+    var lb = line.as_bytes()
+    var n = len(lb)
+    var q: UInt8 = 0
+    var code_end = n
+    var i = 0
+    while i < n:
+        var b = lb[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            code_end = i
+            break
+        i += 1
+    while code_end > 0 and (
+        lb[code_end - 1] == UInt8(ord(" "))
+        or lb[code_end - 1] == UInt8(ord("\t"))
+        or lb[code_end - 1] == UInt8(ord("\r"))
+    ):
+        code_end -= 1
+    return String(line[byte=0:code_end])
+
+
+def _update_in_triple_line(line: String, cur_triple: UInt8) -> UInt8:
+    var lb = line.as_bytes()
+    var n = len(lb)
+    var tq = cur_triple
+    var sq: UInt8 = 0
+    var i = 0
+    while i < n:
+        var b = lb[i]
+        if tq != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == tq and i + 2 < n and lb[i + 1] == tq and lb[i + 2] == tq:
+                tq = 0
+                i += 3
+                continue
+            i += 1
+            continue
+        if sq != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if b == sq:
+                sq = 0
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            break
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            if i + 2 < n and lb[i + 1] == b and lb[i + 2] == b:
+                tq = b
+                i += 3
+                continue
+            sq = b
+        i += 1
+    return tq
+
+
+def _import_list_contains_symbol(rhs: String, sym_name: String) -> Bool:
+    var cleaned = rhs.copy()
+    if case .some(lp) = cleaned.find("("):
+        var after_lp = String(cleaned[byte = lp + 1 :])
+        cleaned = after_lp^
+    if case .some(rp) = cleaned.find(")"):
+        var before_rp = String(cleaned[byte=0:rp])
+        cleaned = before_rp^
+    var parts = cleaned.split(",")
+    for pi in range(len(parts)):
+        var pitem = _trim_ws(String(parts[pi]))
+        if pitem.byte_length() == 0:
+            continue
+        var bound_tok = pitem
+        var pbs = pitem.as_bytes()
+        var plen = len(pbs)
+        var i = 1
+        while i + 2 < plen:
+            var prev_b = pbs[i - 1]
+            var next_b = pbs[i + 2]
+            if (
+                pbs[i] == UInt8(ord("a"))
+                and pbs[i + 1] == UInt8(ord("s"))
+                and (
+                    prev_b == UInt8(ord(" "))
+                    or prev_b == UInt8(ord("\t"))
+                    or prev_b == UInt8(ord("\r"))
+                    or prev_b == UInt8(ord("\n"))
+                )
+                and (
+                    next_b == UInt8(ord(" "))
+                    or next_b == UInt8(ord("\t"))
+                    or next_b == UInt8(ord("\r"))
+                    or next_b == UInt8(ord("\n"))
+                )
+            ):
+                bound_tok = _trim_ws(String(pitem[byte = i + 2 :]))
+                break
+            i += 1
+        if bound_tok == sym_name:
+            return True
+    return False
+
+
+def build_auto_import_edit(
+    src: String, line_index: FileLineIndex, mod_name: String, sym_name: String
+) -> LspTextEdit:
+    """Build a minimal `LspTextEdit` importing `sym_name` from `mod_name`, merging into an existing single-line or multiline `from <mod_name> import ...` when possible.
+    """
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var target_prefix = String("from ", mod_name, " import ")
+    var last_imp_end_line: UInt32 = 0
+    var last_imp_end_b = 0
+    var saw_imp = False
+    var in_triple: UInt8 = 0
+    var p = 0
+    var line_no: UInt32 = 0
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        var line = String(src[byte=p:nl])
+        if in_triple != 0:
+            in_triple = _update_in_triple_line(line, in_triple)
+            p = nl + 1 if nl < n else n
+            line_no += UInt32(1)
+            continue
+        var starts_col0 = p < n and (
+            bs[p] != UInt8(ord(" ")) and bs[p] != UInt8(ord("\t"))
+        )
+        if starts_col0 and (
+            line.startswith("import ") or line.startswith("from ")
+        ):
+            var code_line = _strip_import_line_comment(line)
+            var stmt_end_line = line_no
+            var stmt_end_b = nl
+            if code_line.startswith(target_prefix) and "(" in code_line:
+                var acc = String(
+                    code_line[byte = target_prefix.byte_length() :]
+                )
+                var found_close = False
+                var close_line_start = p
+                var close_rp_b = -1
+                var entry_indent = String("    ")
+                var saw_entry = False
+                var last_entry_has_comma = False
+                var last_entry_code_end_b = -1
+                var same_line_close = ")" in code_line
+                if same_line_close:
+                    found_close = True
+                    if case .some(lp0) = acc.find("("):
+                        if case .some(rp0) = acc.find(")"):
+                            var inside0 = _trim_ws(
+                                String(acc[byte = lp0 + 1 : rp0])
+                            )
+                            if inside0.byte_length() > 0:
+                                saw_entry = True
+                                last_entry_has_comma = inside0.endswith(",")
+                            close_rp_b = p + target_prefix.byte_length() + rp0
+                else:
+                    if case .some(lp0) = acc.find("("):
+                        var after_lp = _trim_ws(String(acc[byte = lp0 + 1 :]))
+                        if after_lp.byte_length() > 0:
+                            saw_entry = True
+                            last_entry_has_comma = after_lp.endswith(",")
+                            last_entry_code_end_b = p + code_line.byte_length()
+                    var scan = nl + 1
+                    var sl = line_no + UInt32(1)
+                    var last_snl = nl
+                    var last_sl = line_no
+                    while scan < n:
+                        var snl = scan
+                        while snl < n and bs[snl] != UInt8(ord("\n")):
+                            snl += 1
+                        var sline_nc = _strip_import_line_comment(
+                            String(src[byte=scan:snl])
+                        )
+                        acc.write(" ")
+                        acc.write(sline_nc)
+                        stmt_end_line = sl
+                        stmt_end_b = snl
+                        last_snl = snl
+                        last_sl = sl
+                        if case .some(rp) = sline_nc.find(")"):
+                            found_close = True
+                            close_line_start = scan
+                            close_rp_b = scan + rp
+                            var before_rp = _trim_ws(
+                                String(sline_nc[byte=0:rp])
+                            )
+                            if before_rp.byte_length() > 0:
+                                same_line_close = True
+                                saw_entry = True
+                                last_entry_has_comma = before_rp.endswith(",")
+                            nl = snl
+                            line_no = sl
+                            break
+                        var trimmed_nc = _trim_ws(sline_nc)
+                        if trimmed_nc.byte_length() > 0:
+                            var s_bs = sline_nc.as_bytes()
+                            var ws_i = 0
+                            while ws_i < len(s_bs) and (
+                                s_bs[ws_i] == UInt8(ord(" "))
+                                or s_bs[ws_i] == UInt8(ord("\t"))
+                            ):
+                                ws_i += 1
+                            if not saw_entry and ws_i > 0:
+                                entry_indent = String(sline_nc[byte=0:ws_i])
+                            saw_entry = True
+                            last_entry_has_comma = trimmed_nc.endswith(",")
+                            var r_end = len(s_bs)
+                            while r_end > ws_i and (
+                                s_bs[r_end - 1] == UInt8(ord(" "))
+                                or s_bs[r_end - 1] == UInt8(ord("\t"))
+                                or s_bs[r_end - 1] == UInt8(ord("\r"))
+                            ):
+                                r_end -= 1
+                            last_entry_code_end_b = scan + r_end
+                        scan = snl + 1
+                        sl += UInt32(1)
+                    if not found_close:
+                        nl = last_snl
+                        line_no = last_sl
+                if _import_list_contains_symbol(acc, sym_name):
+                    var noop_pos = line_index.utf16_pos(src, UInt32(stmt_end_b))
+                    return LspTextEdit(LspRange(noop_pos, noop_pos), String(""))
+                if found_close:
+                    if same_line_close and close_rp_b >= 0:
+                        var ins_pos = line_index.utf16_pos(
+                            src, UInt32(close_rp_b)
+                        )
+                        var ins_txt = (
+                            String(
+                                " ", sym_name
+                            ) if last_entry_has_comma else String(
+                                ", ", sym_name
+                            )
+                        ) if saw_entry else sym_name.copy()
+                        if (
+                            saw_entry
+                            and last_entry_has_comma
+                            and close_rp_b > 0
+                            and bs[close_rp_b - 1] == UInt8(ord(" "))
+                        ):
+                            ins_txt = sym_name.copy()
+                        return LspTextEdit(LspRange(ins_pos, ins_pos), ins_txt^)
+                    if not saw_entry or last_entry_has_comma:
+                        var ins_pos = line_index.utf16_pos(
+                            src, UInt32(close_line_start)
+                        )
+                        var ins_txt = String(
+                            entry_indent, sym_name, ",\n"
+                        ) if last_entry_has_comma else String(
+                            entry_indent, sym_name, "\n"
+                        )
+                        return LspTextEdit(LspRange(ins_pos, ins_pos), ins_txt^)
+                    if last_entry_code_end_b >= 0:
+                        var rep_s = line_index.utf16_pos(
+                            src, UInt32(last_entry_code_end_b)
+                        )
+                        var rep_e = line_index.utf16_pos(
+                            src, UInt32(close_line_start)
+                        )
+                        var between = String(
+                            src[byte=last_entry_code_end_b:close_line_start]
+                        )
+                        var ins_txt = String(
+                            ",", between, entry_indent, sym_name, "\n"
+                        )
+                        return LspTextEdit(LspRange(rep_s, rep_e), ins_txt^)
+            elif "(" in code_line and not (")" in code_line):
+                var scan = nl + 1
+                var sl = line_no + UInt32(1)
+                while scan < n:
+                    var snl = scan
+                    while snl < n and bs[snl] != UInt8(ord("\n")):
+                        snl += 1
+                    var sline_nc = _strip_import_line_comment(
+                        String(src[byte=scan:snl])
+                    )
+                    stmt_end_line = sl
+                    stmt_end_b = snl
+                    if ")" in sline_nc:
+                        nl = snl
+                        line_no = sl
+                        break
+                    scan = snl + 1
+                    sl += UInt32(1)
+            elif code_line.startswith(target_prefix):
+                var code_end = p + code_line.byte_length()
+                var rhs = _trim_ws(
+                    String(code_line[byte = target_prefix.byte_length() :])
+                )
+                if (
+                    rhs.byte_length() > 0
+                    and rhs != "*"
+                    and not rhs.startswith("(")
+                    and not rhs.endswith("\\")
+                ):
+                    if _import_list_contains_symbol(rhs, sym_name):
+                        var noop_pos = line_index.utf16_pos(
+                            src, UInt32(code_end)
+                        )
+                        return LspTextEdit(
+                            LspRange(noop_pos, noop_pos), String("")
+                        )
+                    var ins_pos = line_index.utf16_pos(src, UInt32(code_end))
+                    var ins_txt = String(" ", sym_name) if rhs.endswith(
+                        ","
+                    ) else String(", ", sym_name)
+                    return LspTextEdit(LspRange(ins_pos, ins_pos), ins_txt^)
+            saw_imp = True
+            last_imp_end_line = stmt_end_line + UInt32(1)
+            last_imp_end_b = stmt_end_b
+        else:
+            in_triple = _update_in_triple_line(line, in_triple)
+        p = nl + 1 if nl < n else n
+        line_no += UInt32(1)
+
+    var new_line = String("from ", mod_name, " import ", sym_name, "\n")
+    if saw_imp:
+        if last_imp_end_b == n and n > 0 and bs[n - 1] != UInt8(ord("\n")):
+            var ins_pos = line_index.utf16_pos(src, UInt32(n))
+            return LspTextEdit(
+                LspRange(ins_pos, ins_pos),
+                String("\nfrom ", mod_name, " import ", sym_name, "\n"),
+            )
+        var ins_pos = LspPosition(last_imp_end_line, UInt32(0))
+        return LspTextEdit(LspRange(ins_pos, ins_pos), new_line^)
+    var preamble = _skip_leading_module_preamble(src)
+    var ins_pos = LspPosition(preamble[1], UInt32(0))
+    return LspTextEdit(LspRange(ins_pos, ins_pos), new_line^)
+
+
+def _collect_imported_names_in_src(src: String) -> Set[String]:
+    var imported = Set[String]()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = 0
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        if p < n and bs[p] != UInt8(ord(" ")) and bs[p] != UInt8(ord("\t")):
+            var line = String(src[byte=p:nl])
+            if line.startswith("from "):
+                var imp_idx = line.find(" import ")
+                if imp_idx:
+                    var body = String(line[byte = imp_idx.value() + 8 :])
+                    if case .some(hash_idx) = body.find("#"):
+                        var body_nc = String(body[byte=0:hash_idx])
+                        body = body_nc^
+                    if "(" in body and not (")" in body):
+                        var scan = nl + 1
+                        while scan < n:
+                            var snl = scan
+                            while snl < n and bs[snl] != UInt8(ord("\n")):
+                                snl += 1
+                            var sline = String(src[byte=scan:snl])
+                            if case .some(hi) = sline.find("#"):
+                                var sline_nc = String(sline[byte=0:hi])
+                                sline = sline_nc^
+                            body.write(" ")
+                            body.write(sline)
+                            if ")" in sline:
+                                nl = snl
+                                break
+                            scan = snl + 1
+                    body = body.replace("(", " ").replace(")", " ")
+                    var parts = body.split(",")
+                    for pi in range(len(parts)):
+                        var item = _trim_ws(String(parts[pi]))
+                        if item.byte_length() == 0 or item == "*":
+                            continue
+                        if case .some(as_idx) = item.find(" as "):
+                            imported.add(
+                                _trim_ws(String(item[byte = as_idx + 4 :]))
+                            )
+                        else:
+                            imported.add(item^)
+            elif line.startswith("import "):
+                var body = String(line[byte=7:])
+                if case .some(hash_idx) = body.find("#"):
+                    var body_nc = String(body[byte=0:hash_idx])
+                    body = body_nc^
+                var parts = body.split(",")
+                for pi in range(len(parts)):
+                    var item = _trim_ws(String(parts[pi]))
+                    if case .some(as_idx) = item.find(" as "):
+                        imported.add(
+                            _trim_ws(String(item[byte = as_idx + 4 :]))
+                        )
+                    else:
+                        if case .some(dot_idx) = item.find("."):
+                            imported.add(_trim_ws(String(item[byte=0:dot_idx])))
+                        elif item.byte_length() > 0:
+                            imported.add(item^)
+        p = nl + 1 if nl < n else n
+    return imported^
+
+
+struct _FromImportSlot(Copyable, Movable):
+    var acc: String
+    var found_close: Bool
+    var same_line_close: Bool
+    var saw_entry: Bool
+    var last_entry_has_comma: Bool
+    var close_rp_b: Int
+    var close_line_start: Int
+    var last_entry_code_end_b: Int
+    var entry_indent: String
+    var is_multiline: Bool
+    var code_end_b: Int
+    var rhs: String
+    var stmt_end_b: Int
+
+    def __init__(out self):
+        self.acc = String("")
+        self.found_close = False
+        self.same_line_close = False
+        self.saw_entry = False
+        self.last_entry_has_comma = False
+        self.close_rp_b = -1
+        self.close_line_start = 0
+        self.last_entry_code_end_b = -1
+        self.entry_indent = String("    ")
+        self.is_multiline = False
+        self.code_end_b = 0
+        self.rhs = String("")
+        self.stmt_end_b = 0
+
+    def __init__(out self, *, copy: Self):
+        self.acc = copy.acc.copy()
+        self.found_close = copy.found_close
+        self.same_line_close = copy.same_line_close
+        self.saw_entry = copy.saw_entry
+        self.last_entry_has_comma = copy.last_entry_has_comma
+        self.close_rp_b = copy.close_rp_b
+        self.close_line_start = copy.close_line_start
+        self.last_entry_code_end_b = copy.last_entry_code_end_b
+        self.entry_indent = copy.entry_indent.copy()
+        self.is_multiline = copy.is_multiline
+        self.code_end_b = copy.code_end_b
+        self.rhs = copy.rhs.copy()
+        self.stmt_end_b = copy.stmt_end_b
+
+
+struct _AutoImportPlan(Copyable, Movable):
+    var imported_names: Set[String]
+    var from_slots: Dict[String, _FromImportSlot]
+    var saw_imp: Bool
+    var last_imp_end_line: UInt32
+    var last_imp_end_b: Int
+    var preamble_line: UInt32
+
+    def __init__(out self):
+        self.imported_names = Set[String]()
+        self.from_slots = Dict[String, _FromImportSlot]()
+        self.saw_imp = False
+        self.last_imp_end_line = UInt32(0)
+        self.last_imp_end_b = 0
+        self.preamble_line = UInt32(0)
+
+    def __init__(out self, *, copy: Self):
+        self.imported_names = copy.imported_names.copy()
+        self.from_slots = copy.from_slots.copy()
+        self.saw_imp = copy.saw_imp
+        self.last_imp_end_line = copy.last_imp_end_line
+        self.last_imp_end_b = copy.last_imp_end_b
+        self.preamble_line = copy.preamble_line
+
+
+def _build_auto_import_plan(
+    src: String,
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
+) -> _AutoImportPlan:
+    var plan = _AutoImportPlan()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var has_ml = Bool(ml_spans_opt)
+    var ml_arc = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
+        MlSpansIndex
+    ](MlSpansIndex())
+    ref ml_spans = ml_arc.get().spans
+    var ml_i = 0
+    var n_ml = len(ml_spans)
+    var triple_q: UInt8 = 0
+    var triple_raw = False
+    var is_single_cont = False
+    var p = 0
+    var line_no: UInt32 = 0
+    while p < n:
+        var nl = p
+        while nl < n and bs[nl] != UInt8(ord("\n")):
+            nl += 1
+        if has_ml:
+            while ml_i < n_ml and ml_spans[ml_i][1] <= p:
+                ml_i += 1
+            if ml_i < n_ml and ml_spans[ml_i][0] <= p:
+                p = nl + 1 if nl < n else n
+                line_no += UInt32(1)
+                continue
+        elif triple_q != 0:
+            _advance_line_triple_state(
+                bs, p, nl, triple_q, triple_raw, is_single_cont
+            )
+            p = nl + 1 if nl < n else n
+            line_no += UInt32(1)
+            continue
+        var b0 = bs[p] if p < nl else UInt8(0)
+        var is_from = b0 == UInt8(ord("f")) and _cm_bytes_startswith(
+            bs, p, nl, "from "
+        )
+        var is_imp = b0 == UInt8(ord("i")) and _cm_bytes_startswith(
+            bs, p, nl, "import "
+        )
+        if is_from or is_imp:
+            var line = String(src[byte=p:nl])
+            var code_line = _strip_import_line_comment(line)
+            var stmt_end_line = line_no
+            var stmt_end_b = nl
+            if is_from:
+                if case .some(imp_idx) = code_line.find(" import "):
+                    var mod_nm = _trim_ws(String(code_line[byte=5:imp_idx]))
+                    var rhs_raw = String(code_line[byte = imp_idx + 8 :])
+                    var body = rhs_raw.copy()
+                    var slot = _FromImportSlot()
+                    slot.code_end_b = p + code_line.byte_length()
+                    if "(" in code_line:
+                        slot.is_multiline = True
+                        slot.acc = rhs_raw.copy()
+                        slot.close_line_start = p
+                        var same_line_close = ")" in code_line
+                        if same_line_close:
+                            slot.found_close = True
+                            slot.same_line_close = True
+                            if case .some(lp0) = slot.acc.find("("):
+                                if case .some(rp0) = slot.acc.find(")"):
+                                    var inside0 = _trim_ws(
+                                        String(slot.acc[byte = lp0 + 1 : rp0])
+                                    )
+                                    if inside0.byte_length() > 0:
+                                        slot.saw_entry = True
+                                        slot.last_entry_has_comma = (
+                                            inside0.endswith(",")
+                                        )
+                                    slot.close_rp_b = p + imp_idx + 8 + rp0
+                        else:
+                            if case .some(lp0) = slot.acc.find("("):
+                                var after_lp = _trim_ws(
+                                    String(slot.acc[byte = lp0 + 1 :])
+                                )
+                                if after_lp.byte_length() > 0:
+                                    slot.saw_entry = True
+                                    slot.last_entry_has_comma = (
+                                        after_lp.endswith(",")
+                                    )
+                                    slot.last_entry_code_end_b = (
+                                        p + code_line.byte_length()
+                                    )
+                            var scan = nl + 1
+                            var sl = line_no + UInt32(1)
+                            var last_snl = nl
+                            var last_sl = line_no
+                            while scan < n:
+                                var snl = scan
+                                while snl < n and bs[snl] != UInt8(ord("\n")):
+                                    snl += 1
+                                var sline_nc = _strip_import_line_comment(
+                                    String(src[byte=scan:snl])
+                                )
+                                slot.acc.write(" ")
+                                slot.acc.write(sline_nc)
+                                body.write(" ")
+                                body.write(sline_nc)
+                                stmt_end_line = sl
+                                stmt_end_b = snl
+                                last_snl = snl
+                                last_sl = sl
+                                if case .some(rp) = sline_nc.find(")"):
+                                    slot.found_close = True
+                                    slot.close_line_start = scan
+                                    slot.close_rp_b = scan + rp
+                                    var before_rp = _trim_ws(
+                                        String(sline_nc[byte=0:rp])
+                                    )
+                                    if before_rp.byte_length() > 0:
+                                        slot.same_line_close = True
+                                        slot.saw_entry = True
+                                        slot.last_entry_has_comma = (
+                                            before_rp.endswith(",")
+                                        )
+                                    nl = snl
+                                    line_no = sl
+                                    break
+                                var trimmed_nc = _trim_ws(sline_nc)
+                                if trimmed_nc.byte_length() > 0:
+                                    var s_bs = sline_nc.as_bytes()
+                                    var ws_i = 0
+                                    while ws_i < len(s_bs) and (
+                                        s_bs[ws_i] == UInt8(ord(" "))
+                                        or s_bs[ws_i] == UInt8(ord("\t"))
+                                    ):
+                                        ws_i += 1
+                                    if not slot.saw_entry and ws_i > 0:
+                                        slot.entry_indent = String(
+                                            sline_nc[byte=0:ws_i]
+                                        )
+                                    slot.saw_entry = True
+                                    slot.last_entry_has_comma = (
+                                        trimmed_nc.endswith(",")
+                                    )
+                                    var r_end = len(s_bs)
+                                    while r_end > ws_i and (
+                                        s_bs[r_end - 1] == UInt8(ord(" "))
+                                        or s_bs[r_end - 1] == UInt8(ord("\t"))
+                                        or s_bs[r_end - 1] == UInt8(ord("\r"))
+                                    ):
+                                        r_end -= 1
+                                    slot.last_entry_code_end_b = scan + r_end
+                                scan = snl + 1
+                                sl += UInt32(1)
+                            if not slot.found_close:
+                                nl = last_snl
+                                line_no = last_sl
+                        slot.stmt_end_b = stmt_end_b
+                        if (
+                            mod_nm.byte_length() > 0
+                            and mod_nm not in plan.from_slots
+                        ):
+                            plan.from_slots[mod_nm.copy()] = slot^
+                    else:
+                        slot.rhs = _trim_ws(rhs_raw)
+                        slot.stmt_end_b = stmt_end_b
+                        if (
+                            mod_nm.byte_length() > 0
+                            and mod_nm not in plan.from_slots
+                        ):
+                            plan.from_slots[mod_nm.copy()] = slot^
+                    var cleaned = body.replace("(", " ").replace(")", " ")
+                    var parts = cleaned.split(",")
+                    for pi in range(len(parts)):
+                        var item = _trim_ws(String(parts[pi]))
+                        if item.byte_length() == 0 or item == "*":
+                            continue
+                        if case .some(as_idx) = item.find(" as "):
+                            plan.imported_names.add(
+                                _trim_ws(String(item[byte = as_idx + 4 :]))
+                            )
+                        else:
+                            plan.imported_names.add(item^)
+            else:
+                if "(" in code_line and not (")" in code_line):
+                    var scan = nl + 1
+                    var sl = line_no + UInt32(1)
+                    while scan < n:
+                        var snl = scan
+                        while snl < n and bs[snl] != UInt8(ord("\n")):
+                            snl += 1
+                        var sline_nc = _strip_import_line_comment(
+                            String(src[byte=scan:snl])
+                        )
+                        stmt_end_line = sl
+                        stmt_end_b = snl
+                        if ")" in sline_nc:
+                            nl = snl
+                            line_no = sl
+                            break
+                        scan = snl + 1
+                        sl += UInt32(1)
+                var body = String(code_line[byte=7:])
+                var parts = body.split(",")
+                for pi in range(len(parts)):
+                    var item = _trim_ws(String(parts[pi]))
+                    if case .some(as_idx) = item.find(" as "):
+                        plan.imported_names.add(
+                            _trim_ws(String(item[byte = as_idx + 4 :]))
+                        )
+                    else:
+                        if case .some(dot_idx) = item.find("."):
+                            plan.imported_names.add(
+                                _trim_ws(String(item[byte=0:dot_idx]))
+                            )
+                        elif item.byte_length() > 0:
+                            plan.imported_names.add(item^)
+            plan.saw_imp = True
+            plan.last_imp_end_line = stmt_end_line + UInt32(1)
+            plan.last_imp_end_b = stmt_end_b
+        elif not has_ml:
+            _advance_line_triple_state(
+                bs, p, nl, triple_q, triple_raw, is_single_cont
+            )
+        p = nl + 1 if nl < n else n
+        line_no += UInt32(1)
+    if not plan.saw_imp:
+        plan.preamble_line = _skip_leading_module_preamble(src)[1]
+    return plan^
+
+
+def _build_auto_import_edit_from_plan(
+    src: String,
+    line_index: FileLineIndex,
+    plan: _AutoImportPlan,
+    mod_name: String,
+    sym_name: String,
+) -> LspTextEdit:
+    var bs = src.as_bytes()
+    var n = len(bs)
+    if case .some(ref slot) = plan.from_slots.find(mod_name):
+        if slot.is_multiline:
+            if _import_list_contains_symbol(slot.acc, sym_name):
+                var noop_pos = line_index.utf16_pos(
+                    src, UInt32(slot.stmt_end_b)
+                )
+                return LspTextEdit(LspRange(noop_pos, noop_pos), String(""))
+            if slot.found_close:
+                if slot.same_line_close and slot.close_rp_b >= 0:
+                    var ins_pos = line_index.utf16_pos(
+                        src, UInt32(slot.close_rp_b)
+                    )
+                    var ins_txt = (
+                        String(
+                            " ", sym_name
+                        ) if slot.last_entry_has_comma else String(
+                            ", ", sym_name
+                        )
+                    ) if slot.saw_entry else sym_name.copy()
+                    if (
+                        slot.saw_entry
+                        and slot.last_entry_has_comma
+                        and slot.close_rp_b > 0
+                        and bs[slot.close_rp_b - 1] == UInt8(ord(" "))
+                    ):
+                        ins_txt = sym_name.copy()
+                    return LspTextEdit(LspRange(ins_pos, ins_pos), ins_txt^)
+                if not slot.saw_entry or slot.last_entry_has_comma:
+                    var ins_pos = line_index.utf16_pos(
+                        src, UInt32(slot.close_line_start)
+                    )
+                    var ins_txt = String(
+                        slot.entry_indent, sym_name, ",\n"
+                    ) if slot.last_entry_has_comma else String(
+                        slot.entry_indent, sym_name, "\n"
+                    )
+                    return LspTextEdit(LspRange(ins_pos, ins_pos), ins_txt^)
+                if slot.last_entry_code_end_b >= 0:
+                    var rep_s = line_index.utf16_pos(
+                        src, UInt32(slot.last_entry_code_end_b)
+                    )
+                    var rep_e = line_index.utf16_pos(
+                        src, UInt32(slot.close_line_start)
+                    )
+                    var between = String(
+                        src[
+                            byte = slot.last_entry_code_end_b : slot.close_line_start
+                        ]
+                    )
+                    var ins_txt = String(
+                        ",", between, slot.entry_indent, sym_name, "\n"
+                    )
+                    return LspTextEdit(LspRange(rep_s, rep_e), ins_txt^)
+        elif (
+            slot.rhs.byte_length() > 0
+            and slot.rhs != "*"
+            and not slot.rhs.startswith("(")
+            and not slot.rhs.endswith("\\")
+        ):
+            if _import_list_contains_symbol(slot.rhs, sym_name):
+                var noop_pos = line_index.utf16_pos(
+                    src, UInt32(slot.code_end_b)
+                )
+                return LspTextEdit(LspRange(noop_pos, noop_pos), String(""))
+            var ins_pos = line_index.utf16_pos(src, UInt32(slot.code_end_b))
+            var ins_txt = String(" ", sym_name) if slot.rhs.endswith(
+                ","
+            ) else String(", ", sym_name)
+            return LspTextEdit(LspRange(ins_pos, ins_pos), ins_txt^)
+
+    var new_line = String("from ", mod_name, " import ", sym_name, "\n")
+    if plan.saw_imp:
+        if plan.last_imp_end_b == n and n > 0 and bs[n - 1] != UInt8(ord("\n")):
+            var ins_pos = line_index.utf16_pos(src, UInt32(n))
+            return LspTextEdit(
+                LspRange(ins_pos, ins_pos),
+                String("\nfrom ", mod_name, " import ", sym_name, "\n"),
+            )
+        var ins_pos = LspPosition(plan.last_imp_end_line, UInt32(0))
+        return LspTextEdit(LspRange(ins_pos, ins_pos), new_line^)
+    var ins_pos = LspPosition(plan.preamble_line, UInt32(0))
+    return LspTextEdit(LspRange(ins_pos, ins_pos), new_line^)
+
+
+def _add_auto_import_completions(
+    src: String,
+    line_index: FileLineIndex,
+    prefix: String,
+    module_name: String,
+    base_image: Optional[FrozenBaseImage],
+    mut cache: CompletionCache,
+    hooks: CompletionHooks,
+    priority_base: UInt8,
+    mut out: List[LspCompletionItem],
+    mut seen: Set[String],
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
+):
+    """Suggest bounded unimported symbols (`prefix >= 2`, zero disk walks)."""
+    if (
+        not hooks.auto_import
+        or hooks.max_auto_import_items <= 0
+        or prefix.byte_length() < 2
+    ):
+        return
+    var plan = _build_auto_import_plan(src, ml_spans_opt)
+    ref imported_names = plan.imported_names
+    var added = 0
+    var max_items = hooks.max_auto_import_items
+    var ai_prio = (
+        priority_base + UInt8(8) if priority_base
+        < UInt8(240) else priority_base
+    )
+
+    # 1. Pre-indexed workspace candidates supplied by server (`_ws_sym_cache`).
+    for i in range(len(hooks.ws_auto_import_candidates)):
+        if added >= max_items:
+            break
+        ref cand = hooks.ws_auto_import_candidates[i]
+        if cand.name.byte_length() == 0 or cand.module_name.byte_length() == 0:
+            continue
+        if module_name.byte_length() > 0 and cand.module_name == module_name:
+            continue
+        if cand.name in seen or cand.name in imported_names:
+            continue
+        if _is_private_name(cand.name):
+            continue
+        var m = _matches_prefix(cand.name, prefix)
+        if not m[0]:
+            continue
+        var edit = _build_auto_import_edit_from_plan(
+            src, line_index, plan, cand.module_name, cand.name
+        )
+        if edit.new_text.byte_length() == 0:
+            continue
+        var add_edits = List[LspTextEdit]()
+        add_edits.append(edit^)
+        seen.add(cand.name.copy())
+        var ckind = _core_kind_to_completion_kind(cand.kind, False)
+        var eff_prio = ai_prio if m[1] else ai_prio + UInt8(1)
+        out.append(
+            LspCompletionItem(
+                label=cand.name.copy(),
+                kind=ckind,
+                detail=String("auto-import from ", cand.module_name),
+                insert_text=cand.name.copy(),
+                docstring=None,
+                sort_priority=eff_prio,
+                filter_text=cand.name.copy(),
+                data_json=String(""),
+                insert_text_format=LSP_INSERT_TEXT_PLAIN,
+                label_detail=String(""),
+                label_description=String("from ", cand.module_name),
+                additional_text_edits=add_edits,
+                deprecated=False,
+                commit_characters=_default_commit_chars(
+                    ckind
+                ) if hooks.commit_chars_support else List[String](),
+            )
+        )
+        added += 1
+
+    # 2. Cached `FrozenBaseImage` 2-char prefix bucket index (O(1) bucket lookup).
+    if added < max_items:
+        if case .some(img) = base_image:
+            var bmatches = cache.auto_import_matches(
+                img, prefix, max_items - added + 8
+            )
+            for i in range(len(bmatches)):
+                if added >= max_items:
+                    break
+                ref ent = bmatches[i]
+                if ent.name in seen or ent.name in imported_names:
+                    continue
+                if (
+                    module_name.byte_length() > 0
+                    and ent.module_name == module_name
+                ):
+                    continue
+                var m = _matches_prefix(ent.name, prefix)
+                if not m[0]:
+                    continue
+                var edit = _build_auto_import_edit_from_plan(
+                    src, line_index, plan, ent.module_name, ent.name
+                )
+                if edit.new_text.byte_length() == 0:
+                    continue
+                var add_edits = List[LspTextEdit]()
+                add_edits.append(edit^)
+                seen.add(ent.name.copy())
+                var ckind = _core_kind_to_completion_kind(ent.kind, False)
+                var eff_prio = (
+                    ai_prio + UInt8(1) if m[1] else ai_prio + UInt8(2)
+                )
+                out.append(
+                    LspCompletionItem(
+                        label=ent.name.copy(),
+                        kind=ckind,
+                        detail=String("auto-import from ", ent.module_name),
+                        insert_text=ent.name.copy(),
+                        docstring=None,
+                        sort_priority=eff_prio,
+                        filter_text=ent.name.copy(),
+                        data_json=_make_base_data_json(ent.decl_id),
+                        insert_text_format=LSP_INSERT_TEXT_PLAIN,
+                        label_detail=String(""),
+                        label_description=String("from ", ent.module_name),
+                        additional_text_edits=add_edits,
+                        deprecated=False,
+                        commit_characters=_default_commit_chars(
+                            ckind
+                        ) if hooks.commit_chars_support else List[String](),
+                    )
+                )
+                added += 1
+
+
+def _keyword_snippet_for(kw: String) -> String:
+    if kw == "def":
+        return String("def ${1:name}(${2:}) -> ${3:None}:\n    ${0:pass}")
+    if kw == "struct":
+        return String("struct ${1:Name}:\n    ${0:pass}")
+    if kw == "trait":
+        return String("trait ${1:Name}:\n    ${0:pass}")
+    if kw == "match":
+        return String(
+            "match ${1:expr}:\n    case ${2:pattern}:\n        ${0:pass}"
+        )
+    if kw == "for":
+        return String("for ${1:item} in ${2:iterable}:\n    ${0:pass}")
+    if kw == "if":
+        return String("if ${1:cond}:\n    ${0:pass}")
+    return String("")
+
+
 def _add_mojo_keywords(
     prefix: String,
     priority: UInt8,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    snippet_support: Bool = False,
+    allow_fuzzy: Bool = False,
 ):
     var keywords: List[StaticString] = [
         "def",
@@ -4150,16 +7020,33 @@ def _add_mojo_keywords(
     ]
     for i in range(len(keywords)):
         var kw = String(keywords[i])
-        _add_candidate(
-            out,
-            seen,
-            kw,
-            LspCompletionKind.keyword,
-            String("keyword"),
-            prefix,
-            priority,
-            allow_private=True,
-        )
+        var snip = _keyword_snippet_for(kw) if snippet_support else String("")
+        if snip.byte_length() > 0:
+            _add_candidate(
+                out,
+                seen,
+                kw,
+                LspCompletionKind.keyword,
+                String("snippet"),
+                prefix,
+                priority,
+                insert_text=snip,
+                allow_private=True,
+                insert_text_format=LSP_INSERT_TEXT_SNIPPET,
+                allow_fuzzy=allow_fuzzy,
+            )
+        else:
+            _add_candidate(
+                out,
+                seen,
+                kw,
+                LspCompletionKind.keyword,
+                String("keyword"),
+                prefix,
+                priority,
+                allow_private=True,
+                allow_fuzzy=allow_fuzzy,
+            )
 
 
 def _complete_lexical_scope(
@@ -4172,10 +7059,18 @@ def _complete_lexical_scope(
     priority_base: UInt8,
     mut out: List[LspCompletionItem],
     mut seen: Set[String],
+    line_index: FileLineIndex,
+    tree_ref: GreenTree,
     doc_uri: String = "",
     doc_version: Optional[Int64] = None,
+    src: String = "",
+    byte_off: Int = 0,
+    hooks: CompletionHooks = CompletionHooks(),
+    module_name: String = "",
+    ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ):
-    """Mode 5: locals -> module decls -> prelude -> Mojo keywords."""
+    """Mode 5: locals -> module decls -> prelude -> Mojo keywords -> bounded auto-imports.
+    """
     if case .some(img) = base_image:
         cache.ensure_base_modules(img)
     # 1. Locals & params (innermost / latest first wins dedup).
@@ -4191,6 +7086,9 @@ def _complete_lexical_scope(
             b.type_name if b.type_name.byte_length()
             > 0 else (String("parameter") if b.is_param else String("local"))
         )
+        var cchars = _default_commit_chars(
+            kind
+        ) if hooks.commit_chars_support else List[String]()
         _add_candidate(
             out,
             seen,
@@ -4200,45 +7098,63 @@ def _complete_lexical_scope(
             ctx.prefix,
             priority_base,
             allow_private=True,
+            commit_characters=cchars,
+            allow_fuzzy=hooks.fuzzy,
         )
         li -= 1
 
     # 2. Module top-level declarations from `ItemTree`.
+    # Snippets, labelDetails, and deprecation tags are populated lazily AFTER
+    # sorting & truncation to `limit` in `_enrich_lexical_completion_items`.
     var mod_prio = priority_base + UInt8(1)
     for i in range(len(item_tree.items)):
         ref it = item_tree.items[i]
         if it.parent_idx >= 0 or it.kind == ItemKind.IMPORT:
             continue
         var nm = interner.resolve(it.name)
+        var mcheck = _match_fuzzy_tier(nm, ctx.prefix, hooks.fuzzy)
+        if not mcheck[0]:
+            continue
+        var ckind = _item_kind_to_completion_kind(it.kind, False)
+        var cchars = _default_commit_chars(
+            ckind
+        ) if hooks.commit_chars_support else List[String]()
         _add_candidate(
             out,
             seen,
             nm,
-            _item_kind_to_completion_kind(it.kind, False),
+            ckind,
             String("module decl"),
             ctx.prefix,
             mod_prio,
             data_json=_make_cst_data_json(i, nm, doc_uri, doc_version),
             allow_private=True,
+            commit_characters=cchars,
+            allow_fuzzy=hooks.fuzzy,
         )
 
     # 3. Prelude symbols (fast manifest lookup; lazy BaseImage resolve).
     var prel_prio = priority_base + UInt8(2)
     for i in range(len(cache._prelude_names)):
         var nm = cache._prelude_names[i]
-        var mcheck = _matches_prefix(nm, ctx.prefix)
+        var mcheck = _match_fuzzy_tier(nm, ctx.prefix, hooks.fuzzy)
         if not mcheck[0]:
             continue
         var data = String("")
-        if case .some(img) = base_image:
-            var matches = img.lookup_decls_by_name_global(nm)
-            if len(matches) > 0:
-                data = _make_base_data_json(matches[0].raw)
         var kind = LspCompletionKind.function
         if nm.byte_length() > 0:
             var b0 = nm.as_bytes()[0]
             if b0 >= UInt8(ord("A")) and b0 <= UInt8(ord("Z")):
                 kind = LspCompletionKind.struct_type
+        if case .some(img) = base_image:
+            var matches = img.lookup_decls_by_name_global(nm)
+            if len(matches) > 0:
+                data = _make_base_data_json(matches[0].raw)
+                if case .some(rec) = img.decl_record(matches[0].raw):
+                    kind = _core_kind_to_completion_kind(rec.kind, False)
+        var cchars = _default_commit_chars(
+            kind
+        ) if hooks.commit_chars_support else List[String]()
         _add_candidate(
             out,
             seen,
@@ -4249,10 +7165,143 @@ def _complete_lexical_scope(
             prel_prio,
             data_json=data,
             allow_private=False,
+            commit_characters=cchars,
+            allow_fuzzy=hooks.fuzzy,
         )
 
-    # 4. Mojo 1.3.0 keywords.
-    _add_mojo_keywords(ctx.prefix, priority_base + UInt8(3), out, seen)
+    # 4. Mojo 1.3.0 keywords (with block snippets when `snippet_support` is enabled).
+    _add_mojo_keywords(
+        ctx.prefix,
+        priority_base + UInt8(3),
+        out,
+        seen,
+        snippet_support=hooks.snippet_support,
+        allow_fuzzy=hooks.fuzzy,
+    )
+
+    # 5. Bounded auto-import completions (`prefix >= 2`, zero disk walks).
+    _add_auto_import_completions(
+        src,
+        line_index,
+        ctx.prefix,
+        module_name,
+        base_image,
+        cache,
+        hooks,
+        priority_base,
+        out,
+        seen,
+        ml_spans_opt=ml_spans_opt,
+    )
+
+
+def _enrich_lexical_completion_items(
+    mut items: List[LspCompletionItem],
+    src: String,
+    byte_off: Int,
+    doc_uri: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    base_image: Optional[FrozenBaseImage],
+    hooks: CompletionHooks,
+):
+    """Lazily populate snippets, labelDetails, and deprecation tags only on truncated top-K items.
+    """
+    var want_snip = (
+        hooks.snippet_support
+        and src.byte_length() > 0
+        and not _has_open_paren_after_cursor(src, byte_off)
+    )
+    if (
+        not want_snip
+        and not hooks.label_details_support
+        and not hooks.tag_support
+    ):
+        return
+    var top_offs_ready = False
+    var top_offs = Dict[UInt32, UInt32]()
+    for oi in range(len(items)):
+        if items[oi].data_json.byte_length() == 0:
+            continue
+        var parsed_d = JsonDoc.parse(items[oi].data_json)
+        if not parsed_d.ok:
+            continue
+        var ddoc = parsed_d.doc.copy()
+        var stag = ddoc.obj_get_string(ddoc.root, "src").or_else(String(""))
+        if stag == "cst":
+            if src.byte_length() == 0:
+                continue
+            var c_uri = ddoc.obj_get_string(ddoc.root, "uri").or_else(
+                String("")
+            )
+            if c_uri.byte_length() > 0 and c_uri != doc_uri:
+                continue
+            if case .some(cidx_i64) = ddoc.obj_get_int(ddoc.root, "item"):
+                var cidx = Int(cidx_i64)
+                if (
+                    cidx < 0
+                    or cidx >= len(item_tree.items)
+                    or interner.resolve(item_tree.items[cidx].name)
+                    != items[oi].label
+                ):
+                    continue
+                var pre_off: Optional[UInt32] = None
+                if item_tree.items[cidx].parent_idx < 0:
+                    if not top_offs_ready:
+                        top_offs = _build_top_level_byte_offs(tree)
+                        top_offs_ready = True
+                    if case .some(found_off) = top_offs.find(
+                        item_tree.items[cidx].node_handle.raw
+                    ):
+                        pre_off = Optional(found_off)
+                var cinfo = _cst_item_snippet_and_meta(
+                    src,
+                    tree,
+                    item_tree,
+                    interner,
+                    cidx,
+                    items[oi].label,
+                    want_snip,
+                    check_deprecated=hooks.tag_support,
+                    want_label_detail=hooks.label_details_support,
+                    precomputed_byte_off=pre_off,
+                )
+                if (
+                    want_snip
+                    and items[oi].insert_text_format == LSP_INSERT_TEXT_PLAIN
+                    and cinfo[0].byte_length() > 0
+                ):
+                    items[oi].insert_text = cinfo[0].copy()
+                    items[oi].insert_text_format = cinfo[1]
+                if (
+                    hooks.label_details_support
+                    and cinfo[2].byte_length() > 0
+                    and items[oi].label_detail.byte_length() == 0
+                ):
+                    items[oi].label_detail = cinfo[2].copy()
+                if hooks.tag_support and cinfo[3]:
+                    items[oi].deprecated = True
+        elif stag == "base" and (want_snip or hooks.tag_support):
+            if case .some(img) = base_image:
+                if case .some(bid) = ddoc.obj_get_int(ddoc.root, "id"):
+                    var binfo = _base_decl_snippet_and_deprecated(
+                        img,
+                        UInt32(bid),
+                        items[oi].label,
+                        items[oi].kind,
+                        want_snip,
+                    )
+                    if (
+                        want_snip
+                        and items[oi].insert_text_format
+                        == LSP_INSERT_TEXT_PLAIN
+                        and binfo[0].byte_length() > 0
+                    ):
+                        items[oi].insert_text = binfo[0].copy()
+                        items[oi].insert_text_format = binfo[1]
+                    if hooks.tag_support and binfo[2]:
+                        items[oi].deprecated = True
 
 
 # ---------------------------------------------------------------------------
@@ -4312,6 +7361,7 @@ def _compute_completions_impl(
             byte_off,
             ctx.enclosing_type_name,
             hooks.local_types,
+            ml_spans_opt=ml_spans_opt,
         )
 
     if ctx.kind == CompletionContextKind.member_access:
@@ -4332,7 +7382,10 @@ def _compute_completions_impl(
             doc_uri,
             doc_version,
             open_doc_versions,
+            src,
+            byte_off,
         )
+        _add_postfix_completions(src, line_index, ctx, hooks, out, seen)
     elif ctx.kind == CompletionContextKind.contextual_dot:
         _complete_contextual_dot(
             ctx,
@@ -4377,8 +7430,15 @@ def _compute_completions_impl(
             lex_prio,
             out,
             seen,
+            line_index,
+            tree,
             doc_uri,
             doc_version,
+            src=src,
+            byte_off=byte_off,
+            hooks=hooks,
+            module_name=module_name,
+            ml_spans_opt=ml_spans_opt,
         )
     else:
         _complete_lexical_scope(
@@ -4391,18 +7451,53 @@ def _compute_completions_impl(
             UInt8(1),
             out,
             seen,
+            line_index,
+            tree,
             doc_uri,
             doc_version,
+            src=src,
+            byte_off=byte_off,
+            hooks=hooks,
+            module_name=module_name,
+            ml_spans_opt=ml_spans_opt,
         )
 
     _sort_items(out)
     var cap = limit if limit > 0 else DEFAULT_COMPLETION_LIMIT
     var incomplete = len(out) > cap
+    var needs_lex_enrich = (
+        ctx.kind == CompletionContextKind.lexical_scope
+        or ctx.kind == CompletionContextKind.keyword_arg
+    )
     if incomplete:
         var trimmed = List[LspCompletionItem](capacity=cap)
         for i in range(cap):
             trimmed.append(out[i].copy())
+        if needs_lex_enrich:
+            _enrich_lexical_completion_items(
+                trimmed,
+                src,
+                byte_off,
+                doc_uri,
+                tree,
+                item_tree,
+                interner,
+                base_image,
+                hooks,
+            )
         return LspCompletionList(True, trimmed^)
+    if needs_lex_enrich:
+        _enrich_lexical_completion_items(
+            out,
+            src,
+            byte_off,
+            doc_uri,
+            tree,
+            item_tree,
+            interner,
+            base_image,
+            hooks,
+        )
     return LspCompletionList(False, out^)
 
 
@@ -4617,66 +7712,6 @@ def compute_completions_fast_block(
 # ---------------------------------------------------------------------------
 
 
-def _extract_leading_docstring_from_src(
-    src: String, arena: GreenArena, node: GreenHandle, item_start_byte: UInt32
-) -> Optional[String]:
-    # 1. Check triple-quoted docstring right inside a `BLOCK` child.
-    var n = arena.node_child_count(node)
-    for i in range(n):
-        var ch = arena.node_child_at(node, i)
-        if arena.child_kind(ch) == SyntaxKind.BLOCK:
-            var bn = arena.node_child_count(ch)
-            for bi in range(bn):
-                var bch = arena.node_child_at(ch, bi)
-                var bk = arena.child_kind(bch)
-                if bk == SyntaxKind.TOK_WS or bk == SyntaxKind.TOK_NEWLINE:
-                    continue
-                var txt = _trim_ws(arena.render(bch))
-                if (
-                    txt.startswith('"""')
-                    and txt.endswith('"""')
-                    and txt.byte_length() >= 6
-                ):
-                    var inner = _trim_ws(
-                        String(txt[byte = 3 : txt.byte_length() - 3])
-                    )
-                    if inner.byte_length() > 0:
-                        return Optional(inner^)
-                break
-            break
-
-    # 2. Fall back to contiguous `#` comment lines immediately preceding `item_start_byte`.
-    var bs = src.as_bytes()
-    var end = Int(item_start_byte)
-    if end <= 0 or end > len(bs):
-        return None
-    var lines = List[String]()
-    var p = end
-    while p > 0:
-        if bs[p - 1] == UInt8(ord("\n")):
-            p -= 1
-        var ls = p
-        while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
-            ls -= 1
-        var trimmed = _trim_ws(String(src[byte=ls:p]))
-        if trimmed.startswith("#"):
-            var body = _trim_ws(String(trimmed[byte=1:]))
-            lines.append(body^)
-            p = ls
-        else:
-            break
-    if len(lines) == 0:
-        return None
-    var doc = String("")
-    var i = len(lines) - 1
-    while i >= 0:
-        if doc.byte_length() > 0:
-            doc.write("\n")
-        doc.write(lines[i])
-        i -= 1
-    return Optional(doc^)
-
-
 def _find_node_byte_off(
     arena: GreenArena, cur: GreenHandle, target: GreenHandle, base_off: UInt32
 ) -> Optional[UInt32]:
@@ -4720,6 +7755,8 @@ def _resolve_non_cst_completion_item(
                 var rendered = print_decl_signature(sig)
                 if rendered.byte_length() > 0:
                     out.detail = rendered.copy()
+                if sig.is_deprecated:
+                    out.deprecated = True
                 var mod_q = String("std")
                 if case .some(rec) = img.decl_record(decl_idx):
                     if case .some(mrec) = img.module_record(rec.module_id):
@@ -4728,19 +7765,9 @@ def _resolve_non_cst_completion_item(
                             mod_q = mq^
                 var vuri = make_mojoc_virtual_uri(mod_q, sig.name)
                 var md = String("Module: `", mod_q, "` (`", vuri, "`)")
-                if sig.is_deprecated:
-                    md.write("\n\n**Deprecated**")
-                    if sig.deprecated_message.byte_length() > 0:
-                        md.write(": ")
-                        md.write(sig.deprecated_message)
-                if sig.is_unavailable:
-                    md.write("\n\n**Unavailable**")
-                    if sig.unavailable_reason.byte_length() > 0:
-                        md.write(": ")
-                        md.write(sig.unavailable_reason)
-                if sig.since_version.byte_length() > 0:
-                    md.write("\n\nSince: ")
-                    md.write(sig.since_version)
+                var meta_md = format_decl_meta_md(sig)
+                if meta_md.byte_length() > 0:
+                    md.write(meta_md)
                 out.docstring = Optional(md^)
         return True
 
@@ -4849,31 +7876,28 @@ def resolve_completion_item(
             owner,
             it.parent_idx >= 0 and it.kind == ItemKind.FUNC,
         )
+        var start_b = _find_item_byte_off_fast(
+            tree.arena[], tree.root, item_tree, idx
+        )
+        var cst_dec = extract_cst_decorator_meta(src, Int(start_b))
         var cst_meta = String("")
+        if cst_dec.is_deprecated:
+            out.deprecated = True
         if sres.is_known():
             ref sig = sres.value.value()
             var rendered = print_decl_signature(sig)
             if rendered.byte_length() > 0:
                 out.detail = rendered^
             if sig.is_deprecated:
-                cst_meta.write("\n\n**Deprecated**")
-                if sig.deprecated_message.byte_length() > 0:
-                    cst_meta.write(": ")
-                    cst_meta.write(sig.deprecated_message)
-            if sig.is_unavailable:
-                cst_meta.write("\n\n**Unavailable**")
-                if sig.unavailable_reason.byte_length() > 0:
-                    cst_meta.write(": ")
-                    cst_meta.write(sig.unavailable_reason)
-            if sig.since_version.byte_length() > 0:
-                cst_meta.write("\n\nSince: ")
-                cst_meta.write(sig.since_version)
-        var start_b: UInt32 = 0
-        if case .some(off) = _find_node_byte_off(
-            tree.arena[], tree.root, it.node_handle, UInt32(0)
+                out.deprecated = True
+            cst_meta = format_decl_meta_md(sig, Optional(cst_dec^))
+        elif (
+            cst_dec.is_deprecated
+            or cst_dec.is_unavailable
+            or cst_dec.since_version.byte_length() > 0
         ):
-            start_b = off
-        var ds = _extract_leading_docstring_from_src(
+            cst_meta = format_cst_decorator_meta_md(cst_dec)
+        var ds = extract_leading_docstring_from_src(
             src, tree.arena[], it.node_handle, start_b
         )
         if ds:

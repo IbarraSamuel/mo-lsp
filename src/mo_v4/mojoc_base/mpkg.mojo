@@ -2,8 +2,8 @@
 
 from std.collections import ImmSpan, List, Optional, Span
 from std.ffi import OwnedDLHandle, c_char, c_size_t, c_uint
-from std.os import getenv
-from std.os.path import isfile, join
+from std.os import getenv, listdir
+from std.os.path import isdir, isfile, join
 from std.sys.info import CompilationTarget
 
 from mo_v4.base import (
@@ -230,7 +230,8 @@ struct MPKGHeader(Copyable, Movable):
 
 @fieldwise_init
 struct FrozenMPKGBuffer(Copyable, Movable):
-    """Immutable ref-counted MPKG header + decompressed MLIR bytecode payload."""
+    """Immutable ref-counted MPKG header + decompressed MLIR bytecode payload.
+    """
 
     var header: MPKGHeader
     var payload: FrozenArc[List[UInt8]]
@@ -278,7 +279,8 @@ def _read_cstr(
 def parse_mpkg_header(
     raw: ImmSpan[UInt8, _], path: String = ""
 ) raises -> MPKGHeader:
-    """Parse an MPKG v1/v2 container header without decompressing the payload."""
+    """Parse an MPKG v1/v2 container header without decompressing the payload.
+    """
     if len(raw) < 4 or (
         raw[0] != UInt8(ord("M"))
         or raw[1] != UInt8(ord("P"))
@@ -344,7 +346,8 @@ def validate_mpkg_compatibility(
     expected_mlir_checksum: String,
     ignore_incompatible_errors: Bool = False,
 ) raises:
-    """Apply checksum-first compatibility check matching MojoPrecompiledFile.cpp."""
+    """Apply checksum-first compatibility check matching MojoPrecompiledFile.cpp.
+    """
     var skip_validate = (
         ignore_incompatible_errors
         or getenv("MOJO_NO_VALIDATE_MOJOPKG").byte_length() > 0
@@ -424,7 +427,8 @@ def _open_zstd_handle() raises -> OwnedDLHandle:
 def _read_zstd_error_name(
     var zstd: OwnedDLHandle, res: c_size_t
 ) raises -> String:
-    """Copy ZSTD_getErrorName C-string while keeping libzstd dlopen handle alive."""
+    """Copy ZSTD_getErrorName C-string while keeping libzstd dlopen handle alive.
+    """
     var zstd_err_name = zstd.get_function[UInt]("ZSTD_getErrorName")
     var err_addr = zstd_err_name(res)
     var msg = String("")
@@ -459,7 +463,8 @@ def _decompress_zstd_streamed(
     path: String,
     cancel: CancelToken = CancelToken.none(),
 ) raises -> List[UInt8]:
-    """Stream-decompress zstd payload in bounded chunks with cooperative cancellation."""
+    """Stream-decompress zstd payload in bounded chunks with cooperative cancellation.
+    """
     var zstd_create = zstd.get_function[UInt]("ZSTD_createDStream")
     var zstd_init = zstd.get_function[c_size_t]("ZSTD_initDStream")
     var zstd_step = zstd.get_function[c_size_t]("ZSTD_decompressStream")
@@ -745,7 +750,8 @@ def reload_mpkg_mlir_buffer(
     expected_uncompressed_size: UInt64 = 0,
     cancel: CancelToken = CancelToken.none(),
 ) raises -> List[UInt8]:
-    """Re-decompress an already-validated MPKG v1/v2 `.mojoc` archive on cold reload."""
+    """Re-decompress an already-validated MPKG v1/v2 `.mojoc` archive on cold reload.
+    """
     if cancel.is_cancelled():
         raise Error("MPKG reload cancelled")
     var raw: List[UInt8]
@@ -767,8 +773,76 @@ def reload_mpkg_mlir_buffer(
     return decompress_mpkg_payload(header, payload, path, cancel)
 
 
+def safe_normpath(path: String) -> String:
+    """Byte-level POSIX normpath avoiding Mojo 1.3.0 UTF-8 `StringSpan` slice crashes.
+    """
+    var bs = path.as_bytes()
+    var n = len(bs)
+    if n == 0:
+        return String(".")
+    comptime _SLASH: UInt8 = UInt8(ord("/"))
+    comptime _DOT: UInt8 = UInt8(ord("."))
+    var slash_count = 0
+    while slash_count < n and bs[slash_count] == _SLASH:
+        slash_count += 1
+    var initial_slashes = 2 if slash_count == 2 else (
+        1 if slash_count > 0 else 0
+    )
+    var seg_starts = List[Int]()
+    var seg_ends = List[Int]()
+    var i = slash_count
+    while i < n:
+        while i < n and bs[i] == _SLASH:
+            i += 1
+        var s = i
+        while i < n and bs[i] != _SLASH:
+            i += 1
+        var seg_len = i - s
+        if seg_len == 0:
+            continue
+        if seg_len == 1 and bs[s] == _DOT:
+            continue
+        if seg_len == 2 and bs[s] == _DOT and bs[s + 1] == _DOT:
+            var m = len(seg_starts)
+            if m > 0:
+                var ps = seg_starts[m - 1]
+                var pe = seg_ends[m - 1]
+                var prev_is_dd = (
+                    pe - ps == 2 and bs[ps] == _DOT and bs[ps + 1] == _DOT
+                )
+                if not prev_is_dd:
+                    _ = seg_starts.pop()
+                    _ = seg_ends.pop()
+                    continue
+            if initial_slashes == 0:
+                seg_starts.append(s)
+                seg_ends.append(i)
+            continue
+        seg_starts.append(s)
+        seg_ends.append(i)
+    if initial_slashes == 0 and len(seg_starts) == 0:
+        return String(".")
+    var total_cap = initial_slashes
+    for k in range(len(seg_starts)):
+        if k > 0:
+            total_cap += 1
+        total_cap += seg_ends[k] - seg_starts[k]
+    var out = List[UInt8](capacity=total_cap)
+    for _ in range(initial_slashes):
+        out.append(_SLASH)
+    for k in range(len(seg_starts)):
+        if k > 0:
+            out.append(_SLASH)
+        var s = seg_starts[k]
+        var e = seg_ends[k]
+        for j in range(s, e):
+            out.append(bs[j])
+    return String(StringSpan(unsafe_from_utf8=ImmSpan(out)))
+
+
 def find_default_std_mojoc_path() -> Optional[String]:
-    """Locate active environment std.mojoc via CONDA_PREFIX or local pixi env."""
+    """Locate active environment std.mojoc via CONDA_PREFIX or local pixi env.
+    """
     var conda_prefix = getenv("CONDA_PREFIX")
     if conda_prefix.byte_length() > 0:
         var candidate = join(conda_prefix, "lib", "mojo", "std.mojoc")
@@ -780,8 +854,56 @@ def find_default_std_mojoc_path() -> Optional[String]:
     return None
 
 
+def find_std_mojoc_in_roots(roots: List[String]) -> Optional[String]:
+    """Locate `std.mojoc` inside workspace `.pixi`/`.magic` environments deterministically.
+    """
+    for i in range(len(roots)):
+        var raw = roots[i]
+        if raw.byte_length() == 0:
+            continue
+        var root = safe_normpath(raw)
+        if root.byte_length() == 0:
+            continue
+        var pixi_envs = join(root, ".pixi", "envs")
+        var pixi_default = join(pixi_envs, "default", "lib")
+        pixi_default = join(pixi_default, "mojo", "std.mojoc")
+        if isfile(pixi_default):
+            return pixi_default^
+        if isdir(pixi_envs):
+            try:
+                var envs = listdir(pixi_envs)
+                sort(envs)
+                for j in range(len(envs)):
+                    var env_name = envs[j]
+                    if env_name == "default" or env_name.byte_length() == 0:
+                        continue
+                    var cand = join(pixi_envs, env_name, "lib")
+                    cand = join(cand, "mojo", "std.mojoc")
+                    if isfile(cand):
+                        return cand^
+            except err:
+                _ = err
+        var magic_envs = join(root, ".magic", "envs")
+        if isdir(magic_envs):
+            try:
+                var envs = listdir(magic_envs)
+                sort(envs)
+                for j in range(len(envs)):
+                    var env_name = envs[j]
+                    if env_name.byte_length() == 0:
+                        continue
+                    var cand = join(magic_envs, env_name, "lib")
+                    cand = join(cand, "mojo", "std.mojoc")
+                    if isfile(cand):
+                        return cand^
+            except err:
+                _ = err
+    return None
+
+
 def detect_active_std_mojoc_header() -> Optional[MPKGHeader]:
-    """Read MPKG header of active environment std.mojoc without full decompression."""
+    """Read MPKG header of active environment std.mojoc without full decompression.
+    """
     var path_opt = find_default_std_mojoc_path()
     if not path_opt:
         return None

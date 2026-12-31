@@ -59,18 +59,41 @@ from mo_v4.lsp.semantic_features import (
     compute_workspace_references,
     prepare_rename,
 )
+from mo_v4.base import CancelToken
+from mo_v4.lsp.json import JsonKind
+from mo_v4.lsp.scheduler import CANCEL_REQUESTED
+from mo_v4.lsp.formatting import compute_on_type_formatting
+from mo_v4.lsp.protocol import (
+    LSP_DIAG_TAG_DEPRECATED,
+    LspCallHierarchyItem,
+    LspFormattingOptions,
+    LspLocation,
+    LspTypeHierarchyItem,
+    fs_path_to_uri,
+)
+from mo_v4.lsp.semantic_features import classify_diag_tags
 from mo_v4.lsp.server import (
+    LOG_LEVEL_DEBUG,
+    LOG_LEVEL_WARN,
+    WORK_PROGRESS_THRESHOLD_NS,
     LspServerV4,
     LspV4CliConfig,
+    _AsyncDiagWorker,
+    _LazyWorkProgress,
+    _LspDispatchWorker,
+    lsp_v4_usage_text,
     parse_lsp_v4_cli_args,
 )
+from mo_v4.lsp.workspace_config import run_doctor
 from mo_v4.lsp.syntax_features import (
     compute_document_symbols,
     compute_hover_local,
+    extract_declared_traits_from_cst_header,
 )
 from mo_v4.mojoc_base import FrozenBaseImage
+from mo_v4.resolve import list_module_files_impl
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
-from mo_v4.vfs import InMemoryFileSystem, VfsStore
+from mo_v4.vfs import InMemoryFileSystem, OsFileSystem, VfsStore
 from perno.sys.thread import Thread
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
@@ -1169,7 +1192,8 @@ def test_code_actions_and_match_quickfix() raises:
     assert_true(_has_action_title_substr(actions, String(".copy()")))
     assert_true(_has_action_title_substr(actions, String("^")))
 
-    # `only_kinds: ["refactor"]` returns only the match refactor (excludes all quickfixes).
+    # `only_kinds: ["refactor"]` is an LSP prefix filter: returns the match refactor
+    # and M3's `refactor.rewrite` explicit type annotation for `var temp = 123` (excludes all quickfixes).
     var only_ref = List[String]()
     only_ref.append(String("refactor"))
     var ref_actions = compute_code_actions(
@@ -1184,10 +1208,32 @@ def test_code_actions_and_match_quickfix() raises:
         only_ref,
     )
     assert_equal(
-        len(ref_actions), 1, "refactor filter must return only match refactor"
+        len(ref_actions),
+        2,
+        (
+            "refactor prefix filter must return match refactor and type"
+            " annotation rewrite"
+        ),
     )
-    assert_equal(ref_actions[0].title, String("Add missing cases"))
-    assert_equal(ref_actions[0].kind, String("refactor"))
+    var saw_ref_match = False
+    var saw_ref_rewrite = False
+    for ri in range(len(ref_actions)):
+        assert_false(
+            ref_actions[ri].kind.startswith("quickfix"),
+            "refactor filter must exclude quickfix actions",
+        )
+        if (
+            ref_actions[ri].title == "Add missing cases"
+            and ref_actions[ri].kind == "refactor"
+        ):
+            saw_ref_match = True
+        elif (
+            ref_actions[ri].title == "Add explicit type annotation ': Int'"
+            and ref_actions[ri].kind == "refactor.rewrite"
+        ):
+            saw_ref_rewrite = True
+    assert_true(saw_ref_match, "missing match refactor action")
+    assert_true(saw_ref_rewrite, "missing refactor.rewrite type annotation")
 
 
 def test_upstream_initialize_and_diagnostics() raises:
@@ -6904,6 +6950,1779 @@ def test_wave4_r5_regressions() raises:
                 )
 
 
+def _m4_write_file(path: String, content: String) raises:
+    with open(path, "w") as f:
+        f.write(content)
+
+
+def _m4_rm_file(path: String):
+    try:
+        remove(path)
+    except err:
+        _ = String(err)
+
+
+def _m4_rm_dir(path: String):
+    try:
+        rmdir(path)
+    except err:
+        _ = String(err)
+
+
+def _m4_count_cap_keys(resp_json: String) raises -> Int:
+    var p = JsonDoc.parse(resp_json)
+    assert_true(p.ok, String("invalid JSON response: ", resp_json))
+    var res_opt = p.doc.obj_get_object(p.doc.root, "result")
+    assert_true(Bool(res_opt), String("missing result: ", resp_json))
+    var caps_opt = p.doc.obj_get_object(res_opt.value(), "capabilities")
+    assert_true(Bool(caps_opt), String("missing capabilities: ", resp_json))
+    return len(p.doc.nodes[caps_opt.value()].obj_keys)
+
+
+def _m4_has_method(frames: List[String], method: String) -> Bool:
+    var needle = String('"method":"', method, '"')
+    for i in range(len(frames)):
+        if needle in frames[i]:
+            return True
+    return False
+
+
+def _m4_extract_result_json(resp_json: String) raises -> String:
+    var p = JsonDoc.parse(resp_json)
+    assert_true(p.ok, String("invalid JSON: ", resp_json))
+    assert_false(
+        Bool(p.doc.obj_get(p.doc.root, "error")),
+        String("unexpected RPC error: ", resp_json),
+    )
+    var r_opt = p.doc.obj_get(p.doc.root, "result")
+    assert_true(Bool(r_opt), String("missing result: ", resp_json))
+    return p.doc.serialize_node(r_opt.value())
+
+
+def test_sota_cli_flags_and_doctor() raises:
+    var usage = lsp_v4_usage_text()
+    var saw_aligned_disable = False
+    for line in usage.splitlines():
+        if line.startswith("  --disable-prebuilt-packages"):
+            saw_aligned_disable = True
+            break
+    assert_true(saw_aligned_disable, usage)
+    assert_true("--stdio" in usage, usage)
+    assert_true("--compat-upstream" in usage, usage)
+    assert_true("--log-level" in usage, usage)
+    assert_true("--doctor" in usage, usage)
+    assert_true("--json" in usage, usage)
+
+    var args_ok = List[String]()
+    args_ok.append(String("--stdio"))
+    args_ok.append(String("--compat-upstream"))
+    args_ok.append(String("--log-level"))
+    args_ok.append(String("debug"))
+    args_ok.append(String("--max-workspace-files"))
+    args_ok.append(String("42"))
+    args_ok.append(String("--doctor"))
+    args_ok.append(String("/tmp/m4_doc_ws"))
+    args_ok.append(String("--json"))
+    var parsed = parse_lsp_v4_cli_args(args_ok)
+    assert_true(parsed.ok, parsed.error_message)
+    assert_true(parsed.config.compat_upstream)
+    assert_equal(parsed.config.log_level, LOG_LEVEL_DEBUG)
+    assert_equal(parsed.config.max_workspace_files, 42)
+    assert_true(parsed.config.has_max_workspace_files)
+    assert_true(parsed.config.doctor_mode)
+    assert_equal(parsed.config.doctor_dir, String("/tmp/m4_doc_ws"))
+    assert_true(parsed.config.doctor_json)
+
+    var args_eq = List[String]()
+    args_eq.append(String("--log-level=warn"))
+    args_eq.append(String("--doctor=/tmp/m4_eq"))
+    var peq = parse_lsp_v4_cli_args(args_eq)
+    assert_true(peq.ok, peq.error_message)
+    assert_equal(peq.config.log_level, LOG_LEVEL_WARN)
+    assert_equal(peq.config.doctor_dir, String("/tmp/m4_eq"))
+    assert_false(peq.config.has_max_workspace_files)
+
+    var args_bad = List[String]()
+    args_bad.append(String("--log-level"))
+    args_bad.append(String("bogus"))
+    var pbad = parse_lsp_v4_cli_args(args_bad)
+    assert_false(pbad.ok)
+    assert_equal(pbad.exit_code, 2)
+
+    var args_miss = List[String]()
+    args_miss.append(String("--log-level"))
+    var pmiss = parse_lsp_v4_cli_args(args_miss)
+    assert_false(pmiss.ok)
+    assert_equal(pmiss.exit_code, 2)
+
+    var ws = String("/tmp/mo_lsp_m4_doctor_", perf_counter_ns())
+    mkdir(ws)
+    var dj = run_doctor(workspace_dir=ws, json_output=True)
+    var dt = run_doctor(workspace_dir=ws, json_output=False)
+    assert_true("mo-lsp doctor" in dt[1], dt[1])
+    var dp = JsonDoc.parse(dj[1])
+    assert_true(dp.ok, dj[1])
+    var req_keys = List[String]()
+    req_keys.append(String("capabilityProfile"))
+    req_keys.append(String("configFile"))
+    req_keys.append(String("healthy"))
+    req_keys.append(String("includeRoots"))
+    req_keys.append(String("moimgCachePath"))
+    req_keys.append(String("moimgCacheState"))
+    req_keys.append(String("moimgMmapUs"))
+    req_keys.append(String("mojoPath"))
+    req_keys.append(String("stdMojoc"))
+    req_keys.append(String("version"))
+    req_keys.append(String("workspace"))
+    for i in range(len(req_keys)):
+        assert_true(
+            Bool(dp.doc.obj_get(dp.doc.root, req_keys[i])),
+            String("missing doctor key: ", req_keys[i], " in ", dj[1]),
+        )
+    var dmiss = run_doctor(
+        workspace_dir=String(ws, "_missing_dir"), json_output=True
+    )
+    assert_equal(dmiss[0], 1)
+    _m4_rm_dir(ws)
+
+
+def test_sota_capability_negotiation() raises:
+    var bimg = _load_cached_base_image()
+
+    # Bare init -> 18 legacy keys.
+    var cfg1 = LspV4CliConfig()
+    cfg1.disable_prebuilt_packages = True
+    var s1 = LspServerV4(cfg1^, bimg)
+    var o1 = s1.handle_message(
+        String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+    )
+    assert_equal(_m4_count_cap_keys(o1[0]), 18)
+    assert_false('"callHierarchyProvider"' in o1[0], o1[0])
+    assert_false('"typeDefinitionProvider"' in o1[0], o1[0])
+
+    # Empty capabilities -> 18 legacy keys.
+    var cfg2 = LspV4CliConfig()
+    cfg2.disable_prebuilt_packages = True
+    var s2 = LspServerV4(cfg2^, bimg)
+    var o2 = s2.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+        )
+    )
+    assert_equal(_m4_count_cap_keys(o2[0]), 18)
+
+    # All-false modern bool caps -> 18 legacy keys.
+    var cfg3 = LspV4CliConfig()
+    cfg3.disable_prebuilt_packages = True
+    var s3 = LspServerV4(cfg3^, bimg)
+    var o3 = s3.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"window":{"workDoneProgress":false},"workspace":{"workspaceFolders":false}}}}'
+        )
+    )
+    assert_equal(_m4_count_cap_keys(o3[0]), 18)
+
+    # clientInfo present -> 29 modern keys.
+    var cfg4 = LspV4CliConfig()
+    cfg4.disable_prebuilt_packages = True
+    var s4 = LspServerV4(cfg4^, bimg)
+    var o4 = s4.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"neovim"}}}'
+        )
+    )
+    assert_equal(_m4_count_cap_keys(o4[0]), 29)
+    assert_true('"callHierarchyProvider":true' in o4[0], o4[0])
+    assert_true('"codeActionKinds"' in o4[0], o4[0])
+    assert_true('"retriggerCharacters":[",",")"]' in o4[0], o4[0])
+    assert_true('"workspaceFolders"' in o4[0], o4[0])
+
+    # Single modern cap without clientInfo -> 29 modern keys.
+    var cfg5 = LspV4CliConfig()
+    cfg5.disable_prebuilt_packages = True
+    var s5 = LspServerV4(cfg5^, bimg)
+    var o5 = s5.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{"callHierarchy":{}}}}}'
+        )
+    )
+    assert_equal(_m4_count_cap_keys(o5[0]), 29)
+
+    # --compat-upstream overrides clientInfo AND --extended-capabilities -> 18 legacy keys & no "code".
+    var cfg6 = LspV4CliConfig()
+    cfg6.disable_prebuilt_packages = True
+    cfg6.extended_capabilities = True
+    cfg6.compat_upstream = True
+    var s6 = LspServerV4(cfg6^, bimg)
+    var o6 = s6.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"vscode"},"capabilities":{"window":{"workDoneProgress":true}}}}'
+        )
+    )
+    assert_equal(_m4_count_cap_keys(o6[0]), 18)
+    var d6 = s6.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"test:///c6.mojo","languageId":"mojo","version":1,"text":"def'
+            ' f() -> Int:\\n    var x = 1\\n"}}}'
+        )
+    )
+    assert_equal(len(d6), 1)
+    assert_false('"code":' in d6[0], d6[0])
+
+
+def test_sota_deferred_roots_config_and_folders() raises:
+    var bimg = _load_cached_base_image()
+    var base = String("/tmp/mo_lsp_m4_roots_", perf_counter_ns())
+    var ws1 = String(base, "_ws1")
+    var ws1_src = String(ws1, "/src")
+    var ws1_pkgs = String(ws1, "/packages")
+    var ws2 = String(base, "_ws2")
+    var ws2_src = String(ws2, "/src")
+    var cfg_path = String(ws1, "/mo-lsp.json")
+    mkdir(ws1)
+    mkdir(ws1_src)
+    mkdir(ws1_pkgs)
+    mkdir(ws2)
+    mkdir(ws2_src)
+    _m4_write_file(
+        cfg_path,
+        String(
+            '{"codeLens":{"enabled":false},"inlayHints":{"ownershipHints":false},"diagnostics":{"unusedWarnings":false},"maxWorkspaceFiles":50}'
+        ),
+    )
+
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    var init_msg = String(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"},"rootUri":"',
+        fs_path_to_uri(ws1),
+        '","initializationOptions":{"codeLens":{"enabled":true}}}}',
+    )
+    _ = srv.handle_message(init_msg)
+    assert_true(srv.runtime_settings.code_lens.enabled)
+    assert_false(srv.runtime_settings.inlay_hints.ownership_hints)
+    assert_false(srv.runtime_settings.diagnostics.unused_warnings)
+    assert_equal(srv.max_workspace_files, 50)
+    var saw_ws1 = False
+    var saw_src = False
+    var saw_pkgs = False
+    for i in range(len(srv.include_roots)):
+        if srv.include_roots[i] == ws1:
+            saw_ws1 = True
+        elif srv.include_roots[i] == ws1_src:
+            saw_src = True
+        elif srv.include_roots[i] == ws1_pkgs:
+            saw_pkgs = True
+    assert_true(saw_ws1 and saw_src and saw_pkgs)
+
+    # Open doc must survive workspace folder removal / rctx rebuild.
+    var doc_uri = fs_path_to_uri(String(ws1_src, "/keep.mojo"))
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            doc_uri,
+            (
+                '","languageId":"mojo","version":1,"text":"def'
+                ' keep_fn() -> Int:\\n    return 7\\n"}}}'
+            ),
+        )
+    )
+
+    # Add ws2 then remove ws2.
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"',
+            fs_path_to_uri(ws2),
+            '","name":"ws2"}],"removed":[]}}}',
+        )
+    )
+    assert_equal(len(srv.workspace_folders), 2)
+    var saw_ws2_src = False
+    for i in range(len(srv.include_roots)):
+        if srv.include_roots[i] == ws2_src:
+            saw_ws2_src = True
+    assert_true(saw_ws2_src)
+
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[],"removed":[{"uri":"',
+            fs_path_to_uri(ws2),
+            '","name":"ws2"}]}}}',
+        )
+    )
+    assert_equal(len(srv.workspace_folders), 1)
+    assert_true(doc_uri in srv.docs)
+    var saw_ws2_after = False
+    for i in range(len(srv.include_roots)):
+        if srv.include_roots[i] == ws2_src:
+            saw_ws2_after = True
+    assert_false(saw_ws2_after)
+
+    # Explicit CLI --max-workspace-files beats config file.
+    var cargs = List[String]()
+    cargs.append(String("--disable-prebuilt-packages"))
+    cargs.append(String("--max-workspace-files"))
+    cargs.append(String("7"))
+    var pc = parse_lsp_v4_cli_args(cargs)
+    assert_true(pc.ok)
+    var srv_cli = LspServerV4(pc.config.copy(), bimg)
+    _ = srv_cli.handle_message(init_msg)
+    assert_equal(srv_cli.max_workspace_files, 7)
+
+    _m4_rm_file(cfg_path)
+    _m4_rm_dir(ws1_src)
+    _m4_rm_dir(ws1_pkgs)
+    _m4_rm_dir(ws1)
+    _m4_rm_dir(ws2_src)
+    _m4_rm_dir(ws2)
+
+
+def test_sota_progress_watchers_and_live_config() raises:
+    var bimg = _load_cached_base_image()
+    var ws = String("/tmp/mo_lsp_m4_wsb_", perf_counter_ns())
+    var cfg_path = String(ws, "/mo-lsp.json")
+    mkdir(ws)
+    _m4_write_file(cfg_path, String('{"codeLens":{"enabled":false}}'))
+
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '","capabilities":{"window":{"workDoneProgress":true},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true},"inlayHint":{"refreshSupport":true},"codeLens":{"refreshSupport":true},"diagnostics":{"refreshSupport":true},"semanticTokens":{"refreshSupport":true}}}}}',
+        )
+    )
+    assert_false(srv.runtime_settings.code_lens.enabled)
+    var initd = srv.handle_message(
+        String('{"jsonrpc":"2.0","method":"initialized","params":{}}')
+    )
+    assert_true(_m4_has_method(initd, String("client/registerCapability")))
+    assert_true("**/*.mojo" in initd[0], initd[0])
+    assert_true("**/*.🔥" in initd[0], initd[0])
+    assert_true("**/mo-lsp.json" in initd[0], initd[0])
+    assert_true("**/.mo-lsp.json" in initd[0], initd[0])
+    assert_true("**/pixi.toml" in initd[0], initd[0])
+    assert_true("**/mojoproject.toml" in initd[0], initd[0])
+
+    var cfg_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"inlayHints":{"ownershipHints":false},"diagnostics":{"unusedWarnings":false}}}}'
+        )
+    )
+    assert_false(srv.runtime_settings.inlay_hints.ownership_hints)
+    assert_false(srv.runtime_settings.diagnostics.unused_warnings)
+    assert_true(_m4_has_method(cfg_out, String("workspace/inlayHint/refresh")))
+    assert_true(_m4_has_method(cfg_out, String("workspace/codeLens/refresh")))
+    assert_true(_m4_has_method(cfg_out, String("workspace/diagnostic/refresh")))
+    assert_true(
+        _m4_has_method(cfg_out, String("workspace/semanticTokens/refresh"))
+    )
+
+    # Modify then delete mo-lsp.json via watched files.
+    _m4_write_file(cfg_path, String('{"codeLens":{"enabled":true}}'))
+    var w_mod = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"',
+            fs_path_to_uri(cfg_path),
+            '","type":2}]}}',
+        )
+    )
+    assert_true(srv.runtime_settings.code_lens.enabled)
+    assert_true(_m4_has_method(w_mod, String("workspace/codeLens/refresh")))
+    _m4_rm_file(cfg_path)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"',
+            fs_path_to_uri(cfg_path),
+            '","type":3}]}}',
+        )
+    )
+    assert_true(srv.runtime_settings.code_lens.enabled)
+
+    # Negative capability gating: zero registration/refresh frames.
+    var cfg_neg = LspV4CliConfig()
+    cfg_neg.disable_prebuilt_packages = True
+    var srv_neg = LspServerV4(cfg_neg^, bimg)
+    _ = srv_neg.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"minimal"},"capabilities":{"window":{"workDoneProgress":false},"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false},"inlayHint":{"refreshSupport":false},"codeLens":{"refreshSupport":false},"diagnostics":{"refreshSupport":false},"semanticTokens":{"refreshSupport":false}}}}}'
+        )
+    )
+    var neg_initd = srv_neg.handle_message(
+        String('{"jsonrpc":"2.0","method":"initialized","params":{}}')
+    )
+    assert_equal(len(neg_initd), 0)
+    var neg_cfg = srv_neg.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"inlayHints":{"ownershipHints":false}}}}'
+        )
+    )
+    assert_equal(len(neg_cfg), 0)
+    _m4_rm_dir(ws)
+
+
+def test_sota_exit_cancel_and_notebook_hygiene() raises:
+    var bimg = _load_cached_base_image()
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}'
+        )
+    )
+    var reg = srv.scheduler.begin_request(
+        String("i:99"), String("file:///x.mojo"), String("workspace/symbol")
+    )
+    var tok = reg[0].copy()
+    assert_false(tok.is_cancelled())
+    var cancelled = srv.scheduler.cancel_all(CANCEL_REQUESTED)
+    assert_true(cancelled >= 1)
+    assert_true(tok.is_cancelled())
+    _ = srv.scheduler.finish_request(String("i:99"))
+
+    # Directly exercise `_LspDispatchWorker.enqueue_exit` (urgent drop vs graceful FIFO).
+    var diag_w = _AsyncDiagWorker(List[String](), True, bimg)
+    var srv_p = Pointer(to=srv).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var diag_p = Pointer(to=diag_w).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
+    var dw_urgent = _LspDispatchWorker(srv_p, diag_p)
+    dw_urgent.enqueue(
+        String(
+            '{"jsonrpc":"2.0","id":50,"method":"workspace/symbol","params":{"query":"a"}}'
+        )
+    )
+    assert_equal(len(dw_urgent._queue), 1)
+    var was_graceful_1 = dw_urgent.enqueue_exit(
+        String('{"jsonrpc":"2.0","method":"exit","params":null}')
+    )
+    assert_false(was_graceful_1)
+    assert_equal(len(dw_urgent._queue), 1)
+    assert_true('"exit"' in dw_urgent._queue[0])
+
+    var dw_grace = _LspDispatchWorker(srv_p, diag_p)
+    dw_grace.enqueue(
+        String('{"jsonrpc":"2.0","id":51,"method":"shutdown","params":null}')
+    )
+    assert_equal(len(dw_grace._queue), 1)
+    var was_graceful_2 = dw_grace.enqueue_exit(
+        String('{"jsonrpc":"2.0","method":"exit","params":null}')
+    )
+    assert_true(was_graceful_2)
+    assert_equal(len(dw_grace._queue), 2)
+    assert_true('"shutdown"' in dw_grace._queue[0])
+    assert_true('"exit"' in dw_grace._queue[1])
+
+    # 0-Mojo-cell notebook emits zero mo-notebook:// publishDiagnostics.
+    var nb_uri = String("file:///tmp/m4_empty.ipynb")
+    var md_uri = String("vscode-notebook-cell://m4/md0")
+    var o_empty = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"',
+            nb_uri,
+            '","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":1,"document":"',
+            md_uri,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            md_uri,
+            '","languageId":"markdown","version":1,"text":"# hello"}]}}',
+        )
+    )
+    for i in range(len(o_empty)):
+        assert_false("mo-notebook://" in o_empty[i], o_empty[i])
+
+    # Open 1-Mojo-cell notebook, remove cell, ensure cell cleared and zero mo-notebook://.
+    var nb2_uri = String("file:///tmp/m4_one.ipynb")
+    var c0_uri = String("vscode-notebook-cell://m4/c0")
+    var o_one = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"',
+            nb2_uri,
+            '","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":2,"document":"',
+            c0_uri,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            c0_uri,
+            (
+                '","languageId":"mojo","version":1,"text":"def'
+                ' f() -> Int:\\n    return 1\\n"}]}}'
+            ),
+        )
+    )
+    for i in range(len(o_one)):
+        assert_false("mo-notebook://" in o_one[i], o_one[i])
+
+    var ch_rm = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{"notebookDocument":{"uri":"',
+            nb2_uri,
+            '","version":2},"change":{"cells":{"structure":{"array":{"start":0,"deleteCount":1,"cells":[]}}}}}}',
+        )
+    )
+    var saw_c0_clear = False
+    for i in range(len(ch_rm)):
+        assert_false("mo-notebook://" in ch_rm[i], ch_rm[i])
+        if c0_uri in ch_rm[i] and '"diagnostics":[]' in ch_rm[i]:
+            saw_c0_clear = True
+    assert_true(saw_c0_clear)
+
+    # Re-open and close notebook: zero mo-notebook://, cell cleared.
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"',
+            nb2_uri,
+            '","notebookType":"jupyter-notebook","version":3,"cells":[{"kind":2,"document":"',
+            c0_uri,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            c0_uri,
+            (
+                '","languageId":"mojo","version":1,"text":"def'
+                ' f() -> Int:\\n    return 1\\n"}]}}'
+            ),
+        )
+    )
+    var closed = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{"notebookDocument":{"uri":"',
+            nb2_uri,
+            '","cells":[{"document":"',
+            c0_uri,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            c0_uri,
+            '"}]}}',
+        )
+    )
+    var saw_close_clear = False
+    for i in range(len(closed)):
+        assert_false("mo-notebook://" in closed[i], closed[i])
+        if c0_uri in closed[i] and '"diagnostics":[]' in closed[i]:
+            saw_close_clear = True
+    assert_true(saw_close_clear)
+
+
+def test_sota_ws_c_dispatch_and_notebooks() raises:
+    var bimg = _load_cached_base_image()
+    var ws = String("/tmp/mo_lsp_m4_wsc_", perf_counter_ns())
+    mkdir(ws)
+    var mod_path = String(ws, "/mod.mojo")
+    var mod_uri = fs_path_to_uri(mod_path)
+    var mod_src = String(
+        "trait Animal:\n"
+        "    def speak(self) -> Int: ...\n\n"
+        "struct Dog(Animal):\n"
+        "    var age: Int\n"
+        "    def speak(self) -> Int:\n"
+        "        return self.age\n\n"
+        "def helper(x: Int) -> Int:\n"
+        "    return x + 1\n\n"
+        "def caller() -> Int:\n"
+        "    var val = 10\n"
+        "    return helper(val)\n\n"
+        "def main():\n"
+        "    _ = caller()\n\n"
+        "def test_dog():\n"
+        "    _ = helper(1)\n"
+    )
+    _m4_write_file(mod_path, mod_src)
+
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '"}}',
+        )
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            mod_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+
+    # Call hierarchy prepare -> incoming -> outgoing.
+    var pch = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":8,"character":5}}}',
+        )
+    )
+    var pch_res = _m4_extract_result_json(pch[0])
+    assert_true('"helper"' in pch_res, pch_res)
+    var pch_doc = JsonDoc.parse(pch_res)
+    var helper_item = pch_doc.doc.serialize_node(
+        pch_doc.doc.arr_get(pch_doc.doc.root, 0)
+    )
+    var inc = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"callHierarchy/incomingCalls","params":{"item":',
+            helper_item,
+            "}}",
+        )
+    )
+    var inc_res = _m4_extract_result_json(inc[0])
+    assert_true('"caller"' in inc_res, inc_res)
+
+    var pch_c = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":11,"character":5}}}',
+        )
+    )
+    var caller_doc = JsonDoc.parse(_m4_extract_result_json(pch_c[0]))
+    var caller_item = caller_doc.doc.serialize_node(
+        caller_doc.doc.arr_get(caller_doc.doc.root, 0)
+    )
+    var outc = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"callHierarchy/outgoingCalls","params":{"item":',
+            caller_item,
+            "}}",
+        )
+    )
+    var outc_res = _m4_extract_result_json(outc[0])
+    assert_true('"helper"' in outc_res, outc_res)
+
+    # Type hierarchy prepare -> supertypes & subtypes.
+    var pth = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"textDocument/prepareTypeHierarchy","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":3,"character":8}}}',
+        )
+    )
+    var pth_doc = JsonDoc.parse(_m4_extract_result_json(pth[0]))
+    var dog_item = pth_doc.doc.serialize_node(
+        pth_doc.doc.arr_get(pth_doc.doc.root, 0)
+    )
+    var sup = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"typeHierarchy/supertypes","params":{"item":',
+            dog_item,
+            "}}",
+        )
+    )
+    var sup_res = _m4_extract_result_json(sup[0])
+    assert_true('"Animal"' in sup_res, sup_res)
+    var sup_doc = JsonDoc.parse(sup_res)
+    var animal_item = sup_doc.doc.serialize_node(
+        sup_doc.doc.arr_get(sup_doc.doc.root, 0)
+    )
+    var sub = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"typeHierarchy/subtypes","params":{"item":',
+            animal_item,
+            "}}",
+        )
+    )
+    assert_true('"Dog"' in _m4_extract_result_json(sub[0]), sub[0])
+
+    # Code Lens + resolve + Document Links.
+    var cl = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":9,"method":"textDocument/codeLens","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"}}}',
+        )
+    )
+    var cl_res = _m4_extract_result_json(cl[0])
+    assert_true('"mo-lsp.run"' in cl_res, cl_res)
+    assert_true('"mo-lsp.test"' in cl_res, cl_res)
+    var cl_doc = JsonDoc.parse(cl_res)
+    var unresolved_lens = String("")
+    for li in range(cl_doc.doc.arr_len(cl_doc.doc.root)):
+        var elem = cl_doc.doc.arr_get(cl_doc.doc.root, li)
+        if not cl_doc.doc.obj_get(elem, "command"):
+            unresolved_lens = cl_doc.doc.serialize_node(elem)
+            break
+    assert_true(unresolved_lens.byte_length() > 0)
+    var clr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":10,"method":"codeLens/resolve","params":',
+            unresolved_lens,
+            "}",
+        )
+    )
+    assert_true('"command"' in _m4_extract_result_json(clr[0]), clr[0])
+
+    var dl = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":11,"method":"textDocument/documentLink","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"}}}',
+        )
+    )
+    _ = _m4_extract_result_json(dl[0])
+
+    # Formatting, rangeFormatting, onTypeFormatting, linkedEditingRange.
+    var fmt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":12,"method":"textDocument/formatting","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    _ = _m4_extract_result_json(fmt[0])
+    var rfmt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":13,"method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"range":{"start":{"line":0,"character":0},"end":{"line":3,"character":0}},"options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    _ = _m4_extract_result_json(rfmt[0])
+    var otf = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":14,"method":"textDocument/onTypeFormatting","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":1,"character":0},"ch":"\\n","options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    var otf_res = _m4_extract_result_json(otf[0])
+    assert_equal(otf_res, String("[]"))
+    var otf_uri = fs_path_to_uri(String(ws, "/otf.mojo"))
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            otf_uri,
+            (
+                '","languageId":"mojo","version":1,"text":"def'
+                ' block_hdr():\\n\\n"}}}'
+            ),
+        )
+    )
+    var otf_indent = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":27,"method":"textDocument/onTypeFormatting","params":{"textDocument":{"uri":"',
+            otf_uri,
+            '"},"position":{"line":1,"character":0},"ch":"\\n","options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    var otf_indent_res = _m4_extract_result_json(otf_indent[0])
+    assert_true('"newText":"    "' in otf_indent_res, otf_indent_res)
+    var ler = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":15,"method":"textDocument/linkedEditingRange","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":12,"character":9}}}',
+        )
+    )
+    var ler_res = _m4_extract_result_json(ler[0])
+    assert_true('"ranges"' in ler_res, ler_res)
+
+    # Boundary safety: negative / EOF positions must never emit -32603.
+    var neg = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":16,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":-1,"character":-1}}}',
+        )
+    )
+    assert_false("-32603" in neg[0], neg[0])
+    var eof = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":17,"method":"textDocument/linkedEditingRange","params":{"textDocument":{"uri":"',
+            mod_uri,
+            '"},"position":{"line":999,"character":999}}}',
+        )
+    )
+    assert_false("-32603" in eof[0], eof[0])
+
+    # mojoc:// read-only safety.
+    var mfmt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":18,"method":"textDocument/formatting","params":{"textDocument":{"uri":"mojoc://std/builtin.mojo"},"options":{"tabSize":4,"insertSpaces":true}}}'
+        )
+    )
+    assert_equal(_m4_extract_result_json(mfmt[0]), String("[]"))
+    var mler = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":19,"method":"textDocument/linkedEditingRange","params":{"textDocument":{"uri":"mojoc://std/builtin.mojo"},"position":{"line":0,"character":0}}}'
+        )
+    )
+    assert_equal(_m4_extract_result_json(mler[0]), String("null"))
+    var mcl = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":20,"method":"textDocument/codeLens","params":{"textDocument":{"uri":"mojoc://std/builtin.mojo"}}}'
+        )
+    )
+    assert_equal(_m4_extract_result_json(mcl[0]), String("[]"))
+
+    # Notebook WS C: cell-relative lines and ZERO mo-notebook:// leakage.
+    var nb_uri = fs_path_to_uri(String(ws, "/demo.ipynb"))
+    var c0 = String("vscode-notebook-cell://m4c/c0")
+    var c1 = String("vscode-notebook-cell://m4c/c1")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"',
+            nb_uri,
+            '","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":2,"document":"',
+            c0,
+            '"},{"kind":2,"document":"',
+            c1,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            c0,
+            (
+                '","languageId":"mojo","version":1,"text":"def'
+                ' nb_base() -> Int:\\n    return 1\\n"},{"uri":"'
+            ),
+            c1,
+            (
+                '","languageId":"mojo","version":1,"text":"def nb_call() ->'
+                ' Int:\\n    var v = nb_base()\\n    return v\\n"}]}}'
+            ),
+        )
+    )
+    var nb_pch = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":21,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":"',
+            c1,
+            '"},"position":{"line":0,"character":5}}}',
+        )
+    )
+    assert_false("mo-notebook://" in nb_pch[0], nb_pch[0])
+    assert_true(c1 in nb_pch[0], nb_pch[0])
+    var nb_pch_doc = JsonDoc.parse(_m4_extract_result_json(nb_pch[0]))
+    var nb_item = nb_pch_doc.doc.serialize_node(
+        nb_pch_doc.doc.arr_get(nb_pch_doc.doc.root, 0)
+    )
+    var nb_out = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":22,"method":"callHierarchy/outgoingCalls","params":{"item":',
+            nb_item,
+            "}}",
+        )
+    )
+    var nb_out_res = _m4_extract_result_json(nb_out[0])
+    assert_false("mo-notebook://" in nb_out_res, nb_out_res)
+    assert_true(c0 in nb_out_res, nb_out_res)
+    var nb_cl = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":23,"method":"textDocument/codeLens","params":{"textDocument":{"uri":"',
+            c1,
+            '"}}}',
+        )
+    )
+    var nb_cl_res = _m4_extract_result_json(nb_cl[0])
+    assert_false("mo-notebook://" in nb_cl_res, nb_cl_res)
+    var nb_cl_doc = JsonDoc.parse(nb_cl_res)
+    var nb_lens = nb_cl_doc.doc.serialize_node(
+        nb_cl_doc.doc.arr_get(nb_cl_doc.doc.root, 0)
+    )
+    var nb_clr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":24,"method":"codeLens/resolve","params":',
+            nb_lens,
+            "}",
+        )
+    )
+    var nb_clr_res = _m4_extract_result_json(nb_clr[0])
+    assert_false("mo-notebook://" in nb_clr_res, nb_clr_res)
+    var nb_fmt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":25,"method":"textDocument/formatting","params":{"textDocument":{"uri":"',
+            c1,
+            '"},"options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    var nb_fmt_res = _m4_extract_result_json(nb_fmt[0])
+    assert_false("mo-notebook://" in nb_fmt_res, nb_fmt_res)
+    var nb_ler = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":26,"method":"textDocument/linkedEditingRange","params":{"textDocument":{"uri":"',
+            c1,
+            '"},"position":{"line":1,"character":8}}}',
+        )
+    )
+    var nb_ler_res = _m4_extract_result_json(nb_ler[0])
+    assert_false("mo-notebook://" in nb_ler_res, nb_ler_res)
+
+    _m4_rm_file(mod_path)
+    _m4_rm_dir(ws)
+
+
+def test_sota_ws_d_dispatch_and_notebooks() raises:
+    var bimg = _load_cached_base_image()
+    var ws = String("/tmp/mo_lsp_m4_wsd_", perf_counter_ns())
+    mkdir(ws)
+    var auto_path = String(ws, "/auto_src.mojo")
+    var magic_path = String(ws, "/magic_lib.mojo")
+    var app_path = String(ws, "/app.mojo")
+    _m4_write_file(
+        auto_path, String("def UniqueClosedFn() -> Int:\n    return 1\n")
+    )
+    _m4_write_file(
+        magic_path, String("def MagicExportedSym() -> Int:\n    return 2\n")
+    )
+    var app_src = String(
+        "def helper(alpha: Int, beta: Int) -> Int:\n"
+        "    return alpha + beta\n\n"
+        "def main():\n"
+        "    var unused_local = 42\n"
+        "    var res = helper(1, 2)\n"
+        "    _ = res\n"
+    )
+    _m4_write_file(app_path, app_src)
+    var app_uri = fs_path_to_uri(app_path)
+
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"vscode"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '","capabilities":{"textDocument":{"completion":{"completionItem":{"snippetSupport":true,"labelDetailsSupport":true,"commitCharactersSupport":true,"tagSupport":{"valueSet":[1]}}},"signatureHelp":{"signatureInformation":{"parameterInformation":{"labelOffsetSupport":true}}},"inlayHint":{"resolveSupport":{"properties":["tooltip","location"]}},"publishDiagnostics":{"tagSupport":{"valueSet":[1,2]}}}}}}',
+        )
+    )
+    var open_app = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            app_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            app_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+    assert_true(len(open_app) >= 1)
+    assert_true('"tags":[1]' in open_app[0], open_app[0])
+    assert_true('"code":' in open_app[0], open_app[0])
+
+    # Closed-file auto-import completion + snippetSupport.
+    var comp_uri = fs_path_to_uri(String(ws, "/comp.mojo"))
+    var comp_src = String("def use_it():\n    Un\n")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            comp_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            comp_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+    var comp = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"',
+            comp_uri,
+            '"},"position":{"line":1,"character":6}}}',
+        )
+    )
+    var comp_res = _m4_extract_result_json(comp[0])
+    assert_true('"UniqueClosedFn"' in comp_res, comp_res)
+    assert_true('"additionalTextEdits"' in comp_res, comp_res)
+    assert_true('"labelDetails"' in comp_res, comp_res)
+
+    var snip_uri = fs_path_to_uri(String(ws, "/snip.mojo"))
+    var snip_src = String(
+        "def local_snip(alpha: Int, beta: Int) -> Int:\n"
+        "    return alpha + beta\n"
+        "def call_snip():\n"
+        "    _ = local_sn\n"
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            snip_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            snip_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+    var snip_comp = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":11,"method":"textDocument/completion","params":{"textDocument":{"uri":"',
+            snip_uri,
+            '"},"position":{"line":3,"character":16}}}',
+        )
+    )
+    var snip_res = _m4_extract_result_json(snip_comp[0])
+    assert_true('"local_snip"' in snip_res, snip_res)
+    assert_true('"insertTextFormat":2' in snip_res, snip_res)
+    assert_true("${1:alpha}" in snip_res, snip_res)
+    assert_true("$0" in snip_res, snip_res)
+
+    # SignatureHelp labelOffsetSupport=true emits [start, end] array offsets.
+    var sig_uri = fs_path_to_uri(String(ws, "/sig.mojo"))
+    var sig_src = String(
+        "def add_xy(alpha: Int, beta: Int) -> Int:\n"
+        "    return alpha + beta\n"
+        "def use_sig():\n"
+        "    _ = add_xy(1, )\n"
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            sig_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            sig_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+    var sh = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"',
+            sig_uri,
+            '"},"position":{"line":3,"character":18}}}',
+        )
+    )
+    assert_true('"label":[' in sh[0], sh[0])
+
+    # InlayHint + inlayHint/resolve.
+    var ih = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"',
+            app_uri,
+            '"},"range":{"start":{"line":0,"character":0},"end":{"line":7,"character":0}}}}',
+        )
+    )
+    var ih_res = _m4_extract_result_json(ih[0])
+    var ih_doc = JsonDoc.parse(ih_res)
+    assert_true(ih_doc.doc.arr_len(ih_doc.doc.root) > 0, ih_res)
+    var first_hint = ih_doc.doc.serialize_node(
+        ih_doc.doc.arr_get(ih_doc.doc.root, 0)
+    )
+    var ihr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"inlayHint/resolve","params":',
+            first_hint,
+            "}",
+        )
+    )
+    var ihr_res = _m4_extract_result_json(ihr[0])
+    assert_true(('"tooltip"' in ihr_res) or ('"location"' in ihr_res), ihr_res)
+
+    # CodeAction quickfix for closed-file MagicExportedSym + only filtering.
+    var ca_uri = fs_path_to_uri(String(ws, "/ca.mojo"))
+    var ca_src = String("def use_magic():\n    _ = MagicExportedSym()\n")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            ca_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            ca_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+    var ca = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"',
+            ca_uri,
+            (
+                '"},"range":{"start":{"line":1,"character":8},"end":{"line":1,"character":24}},"context":{"diagnostics":[{"range":{"start":{"line":1,"character":8},"end":{"line":1,"character":24}},"severity":1,"message":"use'
+                " of undefined value 'MagicExportedSym'\"}]}}}"
+            ),
+        )
+    )
+    assert_true("MagicExportedSym" in ca[0], ca[0])
+    var ca_only = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"',
+            ca_uri,
+            (
+                '"},"range":{"start":{"line":1,"character":8},"end":{"line":1,"character":24}},"context":{"only":["refactor.rewrite"],"diagnostics":[{"range":{"start":{"line":1,"character":8},"end":{"line":1,"character":24}},"severity":1,"message":"use'
+                " of undefined value 'MagicExportedSym'\"}]}}}"
+            ),
+        )
+    )
+    assert_false("Import 'MagicExportedSym'" in ca_only[0], ca_only[0])
+
+    # Toggling diagnostics.unusedWarnings=false suppresses unused tag [1] warnings.
+    var off_u = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"diagnostics":{"unusedWarnings":false}}}}'
+        )
+    )
+    var saw_app_repub = False
+    for i in range(len(off_u)):
+        if app_uri in off_u[i] and "publishDiagnostics" in off_u[i]:
+            saw_app_repub = True
+            assert_false('"tags":[1]' in off_u[i], off_u[i])
+    assert_true(saw_app_repub)
+
+    # Notebook WS D: zero mo-notebook:// leak in inlayHint/completion/codeAction.
+    var nb_uri = fs_path_to_uri(String(ws, "/d.ipynb"))
+    var c0 = String("vscode-notebook-cell://m4d/c0")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"',
+            nb_uri,
+            '","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":2,"document":"',
+            c0,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            c0,
+            (
+                '","languageId":"mojo","version":1,"text":"def f_nb(x: Int) ->'
+                " Int:\\n    return x\\ndef g_nb():\\n    var z = f_nb(1)\\n   "
+                ' Un\\n"}]}}'
+            ),
+        )
+    )
+    var nb_ih = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"',
+            c0,
+            '"},"range":{"start":{"line":0,"character":0},"end":{"line":4,"character":0}}}}',
+        )
+    )
+    var nb_ih_res = _m4_extract_result_json(nb_ih[0])
+    assert_false("mo-notebook://" in nb_ih_res, nb_ih_res)
+    var nb_ih_doc = JsonDoc.parse(nb_ih_res)
+    assert_true(nb_ih_doc.doc.arr_len(nb_ih_doc.doc.root) > 0, nb_ih_res)
+    var nb_h0 = nb_ih_doc.doc.serialize_node(
+        nb_ih_doc.doc.arr_get(nb_ih_doc.doc.root, 0)
+    )
+    var nb_ihr = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":9,"method":"inlayHint/resolve","params":',
+            nb_h0,
+            "}",
+        )
+    )
+    var nb_ihr_res = _m4_extract_result_json(nb_ihr[0])
+    assert_false("mo-notebook://" in nb_ihr_res, nb_ihr_res)
+    var nb_cmp = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":10,"method":"textDocument/completion","params":{"textDocument":{"uri":"',
+            c0,
+            '"},"position":{"line":4,"character":6}}}',
+        )
+    )
+    var nb_cmp_res = _m4_extract_result_json(nb_cmp[0])
+    assert_false("mo-notebook://" in nb_cmp_res, nb_cmp_res)
+
+    # D5 list_module_files_impl max_files and cancel checks.
+    var vfs = VfsStore(OsFileSystem())
+    var limited = list_module_files_impl(
+        vfs, ws, max_files=1, skip_third_party=False
+    )
+    assert_equal(len(limited), 1)
+    var pre_cancel = CancelToken.new()
+    pre_cancel.cancel()
+    var cancelled_list = list_module_files_impl(
+        vfs, ws, max_files=10, skip_third_party=False, cancel=pre_cancel
+    )
+    assert_equal(len(cancelled_list), 0)
+
+    _m4_rm_file(auto_path)
+    _m4_rm_file(magic_path)
+    _m4_rm_file(app_path)
+    _m4_rm_dir(ws)
+
+
+def test_sota_wave3_regressions() raises:
+    # 1. CLI `--doctor --json <dir>` order works.
+    var cli_args = List[String]()
+    cli_args.append(String("--doctor"))
+    cli_args.append(String("--json"))
+    cli_args.append(String("/tmp/m4_cli_ws"))
+    var parsed_cli = parse_lsp_v4_cli_args(cli_args)
+    assert_true(parsed_cli.ok, parsed_cli.error_message)
+    assert_true(parsed_cli.config.doctor_mode)
+    assert_true(parsed_cli.config.doctor_json)
+    assert_equal(parsed_cli.config.doctor_dir, String("/tmp/m4_cli_ws"))
+
+    # 2. `extract_declared_traits_from_cst_header` skips leading `@stable(...)`.
+    var dec_src = String(
+        '@stable(since="2.1")\n'
+        "struct WithConf(Copyable):\n"
+        "    var a: Int\n\n"
+        '@stable(since="2.1")\n'
+        "struct NoConf:\n"
+        "    var b: Int\n"
+    )
+    var dec_tree = parse_source(dec_src, PARSE_FULL)
+    var dec_intern = StringInterner()
+    var dec_it = extract_item_tree_from_tree(
+        FileId(UInt32(0)), dec_tree, dec_intern
+    )
+    var saw_with = False
+    var saw_no = False
+    for i in range(len(dec_it.items)):
+        var nm = dec_intern.resolve(dec_it.items[i].name)
+        if nm == "WithConf":
+            var trs = extract_declared_traits_from_cst_header(
+                dec_tree.arena[], dec_it.items[i].node_handle
+            )
+            assert_equal(len(trs), 1)
+            assert_equal(trs[0], String("Copyable"))
+            saw_with = True
+        elif nm == "NoConf":
+            var trs = extract_declared_traits_from_cst_header(
+                dec_tree.arena[], dec_it.items[i].node_handle
+            )
+            assert_equal(len(trs), 0)
+            saw_no = True
+    assert_true(saw_with and saw_no)
+
+    # 3. `classify_diag_tags` excludes `E_*` parse errors from deprecated tag [2].
+    var err_tags = classify_diag_tags(
+        String("E_DECORATOR"),
+        String("@deprecated accepts either a reason message or use=..."),
+    )
+    assert_equal(len(err_tags), 0)
+    var warn_tags = classify_diag_tags(
+        String("W_DEPRECATED"), String("old_fn is deprecated")
+    )
+    assert_equal(len(warn_tags), 1)
+    assert_equal(warn_tags[0], LSP_DIAG_TAG_DEPRECATED)
+
+    # 4. `onTypeFormatting` does not extra-indent inside an unclosed triple-quoted string.
+    var ot_src = String('def f():\n    var s = """if True:\n')
+    var ot_edits = compute_on_type_formatting(
+        ot_src,
+        FileLineIndex(ot_src),
+        LspPosition(UInt32(2), UInt32(0)),
+        String("\n"),
+        LspFormattingOptions(4, True),
+    )
+    assert_equal(len(ot_edits), 0)
+
+    # 5. Chained `-> Self` builder method return type inlay hints.
+    var chain_src = String(
+        "struct Chain:\n"
+        "    var v: Int\n"
+        "    def __init__(out self, v: Int):\n"
+        "        self.v = v\n"
+        "    def step(self) -> Self:\n"
+        "        return self\n"
+        "    def value(self) -> Int:\n"
+        "        return self.v\n"
+        "def run_chain():\n"
+        "    var c = Chain(1)\n"
+        "    var x = c.step().value()\n"
+        "    var y = c.step().step().value()\n"
+        "    _ = x + y\n"
+    )
+    var chain_tree = parse_source(chain_src, PARSE_FULL)
+    var chain_intern = StringInterner()
+    var chain_it = extract_item_tree_from_tree(
+        FileId(UInt32(0)), chain_tree, chain_intern
+    )
+    var ch_hints = compute_inlay_hints(
+        chain_src,
+        FileLineIndex(chain_src),
+        LspRange(
+            LspPosition(UInt32(8), UInt32(0)),
+            LspPosition(UInt32(13), UInt32(0)),
+        ),
+        chain_tree,
+        chain_it,
+        chain_intern,
+        None,
+        chained_types=True,
+    )
+    var saw_x = False
+    var saw_y = False
+    for hi in range(len(ch_hints)):
+        if (
+            ch_hints[hi].position.line == UInt32(10)
+            and "Int" in ch_hints[hi].label
+        ):
+            saw_x = True
+        elif (
+            ch_hints[hi].position.line == UInt32(11)
+            and "Int" in ch_hints[hi].label
+        ):
+            saw_y = True
+    assert_true(saw_x, String("missing -> Self chained hint on x"))
+    assert_true(saw_y, String("missing -> Self chained hint on y"))
+
+    # 6. `F1` `_AsyncDiagWorker` coalescing preserves `add_include_root` after `set_include_roots`.
+    var bimg = _load_cached_base_image()
+    var dw = _AsyncDiagWorker(List[String](), True, bimg)
+    var rr = List[String]()
+    rr.append(String("/tmp/r_a"))
+    rr.append(String("/tmp/r_b"))
+    dw.set_include_roots(rr)
+    dw.add_include_root(String("/tmp/r_c"))
+    dw.start()
+    dw.wait_all_idle()
+    dw.stop_and_join()
+    assert_equal(len(dw._sessions.include_roots), 3)
+    assert_equal(dw._sessions.include_roots[2], String("/tmp/r_c"))
+
+    # 7. Server-level Wave 3 checks: notebook hover/completion zero leaks,
+    #    Markdown cell formatting guard, F3 unmappable drop, valid @deprecated,
+    #    debounceMs sync, formatting.enabled=false onType guard, codeLens upper
+    #    bound, post-shutdown -32600.
+    var ws = String("/tmp/mo_lsp_m4_w3_", perf_counter_ns())
+    mkdir(ws)
+    var cfg = LspV4CliConfig()
+    cfg.disable_prebuilt_packages = True
+    var srv = LspServerV4(cfg^, bimg)
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"vscode"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '","capabilities":{"textDocument":{"completion":{"completionItem":{"snippetSupport":true}},"publishDiagnostics":{"tagSupport":{"valueSet":[1,2]}}}}}}',
+        )
+    )
+    var nb_uri = fs_path_to_uri(String(ws, "/w3.ipynb"))
+    var c0 = String("vscode-notebook-cell://m4w3/c0")
+    var c1 = String("vscode-notebook-cell://m4w3/c1")
+    var md0 = String("vscode-notebook-cell://m4w3/md0")
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"',
+            nb_uri,
+            '","notebookType":"jupyter-notebook","version":1,"cells":[{"kind":1,"document":"',
+            md0,
+            '"},{"kind":2,"document":"',
+            c0,
+            '"},{"kind":2,"document":"',
+            c1,
+            '"}]},"cellTextDocuments":[{"uri":"',
+            md0,
+            (
+                '","languageId":"markdown","version":1,"text":"def'
+                ' bad(x:Int)->Int:\\n  return x\\n"},{"uri":"'
+            ),
+            c0,
+            (
+                '","languageId":"mojo","version":1,"text":"struct NbBox:\\n   '
+                " var val: Int\\n\\ndef nb_leak_fn(b: NbBox) -> Int:\\n   "
+                ' return b.val\\n"},{"uri":"'
+            ),
+            c1,
+            (
+                '","languageId":"mojo","version":1,"text":"def use_nb(b: NbBox)'
+                ' -> Int:\\n    return nb_leak_fn(b)\\n"}]}}'
+            ),
+        )
+    )
+    # Notebook hover zero mo-notebook:// leak.
+    var nb_hov = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"',
+            c0,
+            '"},"position":{"line":3,"character":6}}}',
+        )
+    )
+    var nb_hov_res = _m4_extract_result_json(nb_hov[0])
+    assert_false("mo-notebook://" in nb_hov_res, nb_hov_res)
+    assert_true("nb_leak_fn" in nb_hov_res, nb_hov_res)
+
+    # Notebook completion + resolve zero mo-notebook:// leak and data.uri == cell_uri.
+    var nb_cmp = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"',
+            c1,
+            '"},"position":{"line":1,"character":15}}}',
+        )
+    )
+    var nb_cmp_res = _m4_extract_result_json(nb_cmp[0])
+    assert_false("mo-notebook://" in nb_cmp_res, nb_cmp_res)
+    var nb_cmp_doc = JsonDoc.parse(nb_cmp_res)
+    var items_node = nb_cmp_doc.doc.obj_get_array(
+        nb_cmp_doc.doc.root, "items"
+    ).value()
+    var picked_item = String("")
+    for ii in range(nb_cmp_doc.doc.arr_len(items_node)):
+        var it_n = nb_cmp_doc.doc.arr_get(items_node, ii)
+        if (
+            nb_cmp_doc.doc.obj_get_string(it_n, "label").or_else(String(""))
+            == "nb_leak_fn"
+        ):
+            picked_item = nb_cmp_doc.doc.serialize_node(it_n)
+            break
+    assert_true(picked_item.byte_length() > 0, nb_cmp_res)
+    assert_true(c1 in picked_item, picked_item)
+    var nb_resv = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":4,"method":"completionItem/resolve","params":',
+            picked_item,
+            "}",
+        )
+    )
+    var nb_resv_res = _m4_extract_result_json(nb_resv[0])
+    assert_false("mo-notebook://" in nb_resv_res, nb_resv_res)
+    assert_true(c1 in nb_resv_res, nb_resv_res)
+
+    # Markdown cell formatting returns [].
+    var md_fmt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{"textDocument":{"uri":"',
+            md0,
+            '"},"options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    assert_equal(_m4_extract_result_json(md_fmt[0]), String("[]"))
+    var md_rfmt = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":6,"method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"',
+            md0,
+            '"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":5}},"options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    assert_equal(_m4_extract_result_json(md_rfmt[0]), String("[]"))
+    var md_otf = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":7,"method":"textDocument/onTypeFormatting","params":{"textDocument":{"uri":"',
+            md0,
+            '"},"position":{"line":1,"character":0},"ch":"\\n","options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    assert_equal(_m4_extract_result_json(md_otf[0]), String("[]"))
+
+    # F3 unmappable virtual notebook range returns None (never mo-notebook://).
+    var nb_vuri = srv.notebooks[nb_uri].virtual_uri.copy()
+    var oob_rng = LspRange(
+        LspPosition(UInt32(999), UInt32(0)),
+        LspPosition(UInt32(999), UInt32(5)),
+    )
+    assert_false(
+        Bool(srv._translate_out_location(LspLocation(nb_vuri, oob_rng)))
+    )
+    assert_false(
+        Bool(
+            srv._translate_out_call_item(
+                LspCallHierarchyItem(
+                    name=String("bad"),
+                    kind=12,
+                    uri=nb_vuri,
+                    range=oob_rng,
+                    selection_range=oob_rng,
+                )
+            )
+        )
+    )
+    assert_false(
+        Bool(
+            srv._translate_out_type_item(
+                LspTypeHierarchyItem(
+                    name=String("Bad"),
+                    kind=23,
+                    uri=nb_vuri,
+                    range=oob_rng,
+                    selection_range=oob_rng,
+                )
+            )
+        )
+    )
+
+    # Valid @deprecated emits W_DEPRECATED with tags:[2], E_DECORATOR does NOT get tags:[2].
+    var dep_uri = fs_path_to_uri(String(ws, "/dep.mojo"))
+    var dep_src = String(
+        "def new_fn() -> Int:\n"
+        "    return 1\n"
+        '@deprecated("bad", use=new_fn)\n'
+        "def bad_dep() -> Int:\n"
+        "    return 2\n"
+        "@deprecated(use=new_fn)\n"
+        "def old_fn_diag() -> Int:\n"
+        "    return 3\n"
+        "def caller() -> Int:\n"
+        "    return old_fn_diag()\n"
+    )
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            dep_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            dep_src.replace("\n", "\\n").replace('"', '\\"'),
+            '"}}}',
+        )
+    )
+    var dep_pull = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":8,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":"',
+            dep_uri,
+            '"}}}',
+        )
+    )
+    var dep_doc = JsonDoc.parse(_m4_extract_result_json(dep_pull[0]))
+    var dep_items = dep_doc.doc.obj_get_array(dep_doc.doc.root, "items").value()
+    var saw_w_dep_tag = False
+    for di in range(dep_doc.doc.arr_len(dep_items)):
+        var dn = dep_doc.doc.arr_get(dep_items, di)
+        var dcode = dep_doc.doc.obj_get_string(dn, "code").or_else(String(""))
+        var dstr = dep_doc.doc.serialize_node(dn)
+        if dcode == "E_DECORATOR":
+            assert_false('"tags":[2]' in dstr, dstr)
+        elif dcode == "W_DEPRECATED" and '"tags":[2]' in dstr:
+            saw_w_dep_tag = True
+    assert_true(saw_w_dep_tag, dep_pull[0])
+
+    # debounceMs sync + formatting.enabled=false suppresses onTypeFormatting.
+    _ = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"diagnostics":{"debounceMs":120},"formatting":{"enabled":false,"onType":true}}}}'
+        )
+    )
+    assert_equal(srv.scheduler.debouncer.min_ms, 120)
+    assert_equal(srv.scheduler.debouncer.current_ms, 120)
+    var ot_off = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":9,"method":"textDocument/onTypeFormatting","params":{"textDocument":{"uri":"',
+            dep_uri,
+            '"},"position":{"line":1,"character":0},"ch":"\\n","options":{"tabSize":4,"insertSpaces":true}}}',
+        )
+    )
+    assert_equal(_m4_extract_result_json(ot_off[0]), String("[]"))
+
+    # codeLens/resolve upper bound rejects line > UInt32.MAX cleanly.
+    var cl_big = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":10,"method":"codeLens/resolve","params":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"data":{"kind":"refs","uri":"',
+            dep_uri,
+            '","line":4294967296,"char":0,"name":"new_fn","version":1}}}',
+        )
+    )
+    var cl_big_res = _m4_extract_result_json(cl_big[0])
+    assert_false("-32603" in cl_big_res, cl_big_res)
+    assert_false('"command"' in cl_big_res, cl_big_res)
+
+    # Full rebuild clears stale sem_snapshot/cached_extra_locals.
+    var other_ws = String("/tmp/mo_lsp_m4_w3b_", perf_counter_ns())
+    mkdir(other_ws)
+    srv.docs[dep_uri].sem_snapshot.valid = True
+    var repl_roots = List[String]()
+    repl_roots.append(other_ws)
+    assert_true(srv._apply_include_roots(repl_roots))
+    assert_false(srv.docs[dep_uri].sem_snapshot.valid)
+    _m4_rm_dir(other_ws)
+
+    # Post-shutdown requests return -32600 (InvalidRequest), including double shutdown.
+    var sd1 = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":11,"method":"shutdown","params":null}')
+    )
+    assert_equal(_m4_extract_result_json(sd1[0]), String("null"))
+    var post_sym = srv.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":12,"method":"workspace/symbol","params":{"query":"x"}}'
+        )
+    )
+    assert_true(
+        '"-32600"' in post_sym[0] or "-32600" in post_sym[0], post_sym[0]
+    )
+    var sd2 = srv.handle_message(
+        String('{"jsonrpc":"2.0","id":13,"method":"shutdown","params":null}')
+    )
+    assert_true("-32600" in sd2[0], sd2[0])
+
+    _m4_rm_dir(ws)
+
+
+def _assert_valid_progress_frames(frames: List[String]) raises:
+    var created = Dict[String, Bool]()
+    var state = Dict[String, Int]()
+    var req_ids = Dict[Int64, Bool]()
+    var create_count = 0
+    var begin_count = 0
+    var end_count = 0
+    for fi in range(len(frames)):
+        var parsed = JsonDoc.parse(frames[fi])
+        assert_true(parsed.ok, frames[fi])
+        var d = parsed.doc.copy()
+        var method = d.obj_get_string(d.root, "method").or_else(String(""))
+        if method == "window/workDoneProgress/create":
+            create_count += 1
+            var rid_opt = d.obj_get_int(d.root, "id")
+            assert_true(Bool(rid_opt), frames[fi])
+            var rid = rid_opt.value()
+            assert_true(rid > Int64(0), frames[fi])
+            assert_false(rid in req_ids, frames[fi])
+            req_ids[rid] = True
+            var pnode = d.obj_get_object(d.root, "params").value()
+            var tok = d.obj_get_string(pnode, "token").or_else(String(""))
+            assert_true(tok.byte_length() > 0, frames[fi])
+            assert_false(tok in created, frames[fi])
+            created[tok] = True
+        elif method == "$/progress":
+            var pnode = d.obj_get_object(d.root, "params").value()
+            var tok = d.obj_get_string(pnode, "token").or_else(String(""))
+            assert_true(tok.byte_length() > 0, frames[fi])
+            assert_true(tok in created, frames[fi])
+            var vnode = d.obj_get_object(pnode, "value").value()
+            var kind = d.obj_get_string(vnode, "kind").or_else(String(""))
+            if case .some(pct_node) = d.obj_get(vnode, "percentage"):
+                var raw_pct = d.serialize_node(pct_node)
+                assert_false("." in raw_pct, raw_pct)
+                assert_false("e" in raw_pct, raw_pct)
+                assert_false("E" in raw_pct, raw_pct)
+                var pct_opt = d.as_int(pct_node)
+                assert_true(Bool(pct_opt), raw_pct)
+                var pct = pct_opt.value()
+                assert_true(pct >= Int64(0) and pct <= Int64(100), raw_pct)
+            if kind == "begin":
+                begin_count += 1
+                var title = d.obj_get_string(vnode, "title").or_else(String(""))
+                assert_true(title.byte_length() > 0, frames[fi])
+                assert_false(tok in state, frames[fi])
+                state[tok] = 1
+            elif kind == "report":
+                assert_true(tok in state and state[tok] == 1, frames[fi])
+            elif kind == "end":
+                end_count += 1
+                assert_true(tok in state and state[tok] == 1, frames[fi])
+                state[tok] = 2
+            else:
+                assert_true(False, frames[fi])
+    assert_true(create_count > 0)
+    assert_equal(begin_count, create_count)
+    assert_equal(end_count, create_count)
+
+
+def test_sota_slow_pass_progress_gating() raises:
+    var bimg = _load_cached_base_image()
+    var ws = String("/tmp/mo_lsp_m4_prog_", perf_counter_ns())
+    mkdir(ws)
+    var big_path = String(ws, "/big.mojo")
+    var big_uri = fs_path_to_uri(big_path)
+    var big_buf = String("")
+    for i in range(2050):
+        big_buf.write("comptime C_")
+        big_buf.write(i)
+        big_buf.write(": Int = ")
+        big_buf.write(i)
+        big_buf.write("\n")
+    _m4_write_file(big_path, big_buf)
+    var big_esc = big_buf.replace("\n", "\\n")
+
+    var small_path = String(ws, "/small.mojo")
+    var small_uri = fs_path_to_uri(small_path)
+    var small_src = String("def hello() -> Int:\n    return 1\n")
+    _m4_write_file(small_path, small_src)
+
+    # (a) workDoneProgress=true on >2000-line file emits valid create + begin + end.
+    var cfg_on = LspV4CliConfig()
+    cfg_on.disable_prebuilt_packages = True
+    var srv_on = LspServerV4(cfg_on^, bimg)
+    _ = srv_on.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"vscode"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '","capabilities":{"window":{"workDoneProgress":true}}}}',
+        )
+    )
+    var big_out = srv_on.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            big_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            big_esc,
+            '"}}}',
+        )
+    )
+    _assert_valid_progress_frames(big_out)
+    assert_true(
+        _m4_has_method(big_out, String("textDocument/publishDiagnostics"))
+    )
+
+    # (b) Fast small file (< 50ms) emits zero progress frames on didOpen and workspace/symbol.
+    var small_out = srv_on.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            small_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            small_src.replace("\n", "\\n"),
+            '"}}}',
+        )
+    )
+    assert_false(
+        _m4_has_method(small_out, String("window/workDoneProgress/create"))
+    )
+    assert_false(_m4_has_method(small_out, String("$/progress")))
+    var sym_out = srv_on.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"hello"}}'
+        )
+    )
+    assert_false(
+        _m4_has_method(sym_out, String("window/workDoneProgress/create"))
+    )
+    assert_false(_m4_has_method(sym_out, String("$/progress")))
+
+    # (b2) _LazyWorkProgress suppresses < 50ms and emits valid create/begin/report/end >= 50ms.
+    var fast_prog = _LazyWorkProgress(True, String("Fast op"))
+    var fast_frames = List[String]()
+    srv_on._ws_progress_tick(fast_prog, 1, 2, String("half"), fast_frames)
+    srv_on._ws_progress_end(fast_prog, String("Done"), fast_frames)
+    assert_equal(len(fast_frames), 0)
+
+    var slow_prog = _LazyWorkProgress(True, String("Slow workspace scan"))
+    slow_prog.start_ns = (
+        slow_prog.start_ns - WORK_PROGRESS_THRESHOLD_NS - UInt64(1_000_000)
+    )
+    var slow_frames = List[String]()
+    srv_on._ws_progress_tick(
+        slow_prog, 1, 3, String("file_1.mojo"), slow_frames
+    )
+    slow_prog.last_report_ns = (
+        slow_prog.last_report_ns
+        - WORK_PROGRESS_THRESHOLD_NS
+        - UInt64(1_000_000)
+    )
+    srv_on._ws_progress_tick(
+        slow_prog, 3, 3, String("file_3.mojo"), slow_frames
+    )
+    srv_on._ws_progress_end(slow_prog, String("Done"), slow_frames)
+    srv_on._ws_progress_end(slow_prog, String("Duplicate"), slow_frames)
+    _assert_valid_progress_frames(slow_frames)
+
+    # (c1) workDoneProgress=false emits zero progress frames even on >2000-line file.
+    var cfg_off = LspV4CliConfig()
+    cfg_off.disable_prebuilt_packages = True
+    var srv_off = LspServerV4(cfg_off^, bimg)
+    _ = srv_off.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"vscode"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '","capabilities":{"window":{"workDoneProgress":false}}}}',
+        )
+    )
+    var off_out = srv_off.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            big_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            big_esc,
+            '"}}}',
+        )
+    )
+    assert_false(
+        _m4_has_method(off_out, String("window/workDoneProgress/create"))
+    )
+    assert_false(_m4_has_method(off_out, String("$/progress")))
+
+    # (c2) --compat-upstream emits zero progress frames even if client declares workDoneProgress=true.
+    var cfg_cu = LspV4CliConfig()
+    cfg_cu.disable_prebuilt_packages = True
+    cfg_cu.compat_upstream = True
+    var srv_cu = LspServerV4(cfg_cu^, bimg)
+    _ = srv_cu.handle_message(
+        String(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"vscode"},"rootUri":"',
+            fs_path_to_uri(ws),
+            '","capabilities":{"window":{"workDoneProgress":true}}}}',
+        )
+    )
+    var cu_out = srv_cu.handle_message(
+        String(
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"',
+            big_uri,
+            '","languageId":"mojo","version":1,"text":"',
+            big_esc,
+            '"}}}',
+        )
+    )
+    assert_false(
+        _m4_has_method(cu_out, String("window/workDoneProgress/create"))
+    )
+    assert_false(_m4_has_method(cu_out, String("$/progress")))
+
+    _m4_rm_dir(ws)
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -6981,4 +8800,28 @@ def main() raises:
     r.run("wave4_r3_regressions", test_wave4_r3_regressions)
     r.run("wave4_r4_regressions", test_wave4_r4_regressions)
     r.run("wave4_r5_regressions", test_wave4_r5_regressions)
+    r.run("sota_cli_flags_and_doctor", test_sota_cli_flags_and_doctor)
+    r.run("sota_capability_negotiation", test_sota_capability_negotiation)
+    r.run(
+        "sota_deferred_roots_config_and_folders",
+        test_sota_deferred_roots_config_and_folders,
+    )
+    r.run(
+        "sota_progress_watchers_and_live_config",
+        test_sota_progress_watchers_and_live_config,
+    )
+    r.run(
+        "sota_exit_cancel_and_notebook_hygiene",
+        test_sota_exit_cancel_and_notebook_hygiene,
+    )
+    r.run(
+        "sota_ws_c_dispatch_and_notebooks",
+        test_sota_ws_c_dispatch_and_notebooks,
+    )
+    r.run(
+        "sota_ws_d_dispatch_and_notebooks",
+        test_sota_ws_d_dispatch_and_notebooks,
+    )
+    r.run("sota_wave3_regressions", test_sota_wave3_regressions)
+    r.run("sota_slow_pass_progress_gating", test_sota_slow_pass_progress_gating)
     r.finish()

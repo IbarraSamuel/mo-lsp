@@ -116,7 +116,13 @@ comptime SEM_MOD_DEFAULT_LIBRARY: UInt32 = 1 << 9
 
 comptime CODE_ACTION_QUICKFIX: StaticString = "quickfix"
 comptime CODE_ACTION_REFACTOR: StaticString = "refactor"
+comptime CODE_ACTION_REFACTOR_REWRITE: StaticString = "refactor.rewrite"
+comptime CODE_ACTION_REFACTOR_EXTRACT: StaticString = "refactor.extract"
+comptime CODE_ACTION_FIX_ALL: StaticString = "source.fixAll"
 comptime CODE_ACTION_ORGANIZE_IMPORTS: StaticString = "source.organizeImports"
+
+comptime LSP_INSERT_TEXT_PLAIN: Int = 1
+comptime LSP_INSERT_TEXT_SNIPPET: Int = 2
 
 
 # ---------------------------------------------------------------------------- #
@@ -308,6 +314,12 @@ struct LspCompletionItem(Copyable, Equatable, Movable):
     var sort_priority: UInt8
     var filter_text: String
     var data_json: String
+    var insert_text_format: Int
+    var label_detail: String
+    var label_description: String
+    var additional_text_edits: List[LspTextEdit]
+    var deprecated: Bool
+    var commit_characters: List[String]
 
     def __init__(
         out self,
@@ -319,6 +331,12 @@ struct LspCompletionItem(Copyable, Equatable, Movable):
         sort_priority: UInt8 = UInt8(5),
         filter_text: String = "",
         data_json: String = "",
+        insert_text_format: Int = LSP_INSERT_TEXT_PLAIN,
+        label_detail: String = "",
+        label_description: String = "",
+        additional_text_edits: List[LspTextEdit] = List[LspTextEdit](),
+        deprecated: Bool = False,
+        commit_characters: List[String] = List[String](),
     ):
         self.label = label.copy()
         self.kind = kind
@@ -328,18 +346,38 @@ struct LspCompletionItem(Copyable, Equatable, Movable):
         self.sort_priority = sort_priority
         self.filter_text = filter_text.copy()
         self.data_json = data_json.copy()
+        self.insert_text_format = insert_text_format
+        self.label_detail = label_detail.copy()
+        self.label_description = label_description.copy()
+        self.additional_text_edits = additional_text_edits.copy()
+        self.deprecated = deprecated
+        self.commit_characters = commit_characters.copy()
 
     def __eq__(self, rhs: Self) -> Bool:
-        return (
-            self.label == rhs.label
-            and self.kind == rhs.kind
-            and self.detail == rhs.detail
-            and self.insert_text == rhs.insert_text
-            and self.docstring == rhs.docstring
-            and self.sort_priority == rhs.sort_priority
-            and self.filter_text == rhs.filter_text
-            and self.data_json == rhs.data_json
-        )
+        if (
+            self.label != rhs.label
+            or self.kind != rhs.kind
+            or self.detail != rhs.detail
+            or self.insert_text != rhs.insert_text
+            or self.docstring != rhs.docstring
+            or self.sort_priority != rhs.sort_priority
+            or self.filter_text != rhs.filter_text
+            or self.data_json != rhs.data_json
+            or self.insert_text_format != rhs.insert_text_format
+            or self.label_detail != rhs.label_detail
+            or self.label_description != rhs.label_description
+            or self.deprecated != rhs.deprecated
+            or len(self.additional_text_edits) != len(rhs.additional_text_edits)
+            or len(self.commit_characters) != len(rhs.commit_characters)
+        ):
+            return False
+        for i in range(len(self.additional_text_edits)):
+            if self.additional_text_edits[i] != rhs.additional_text_edits[i]:
+                return False
+        for i in range(len(self.commit_characters)):
+            if self.commit_characters[i] != rhs.commit_characters[i]:
+                return False
+        return True
 
 
 @fieldwise_init
@@ -676,7 +714,32 @@ struct LspWorkspaceSymbol(Copyable, Movable):
     var container_name: String
 
 
-@fieldwise_init
+struct LspInlayHintLabelPart(Copyable, Equatable, Movable):
+    """Single clickable/tooltip segment inside an LSP 3.17 `InlayHint.label` array.
+    """
+
+    var value: String
+    var tooltip: Optional[String]
+    var location: Optional[LspLocation]
+
+    def __init__(
+        out self,
+        value: String,
+        tooltip: Optional[String] = None,
+        location: Optional[LspLocation] = None,
+    ):
+        self.value = value.copy()
+        self.tooltip = tooltip.copy()
+        self.location = location.copy()
+
+    def __eq__(self, rhs: Self) -> Bool:
+        return (
+            self.value == rhs.value
+            and self.tooltip == rhs.tooltip
+            and self.location == rhs.location
+        )
+
+
 struct LspInlayHint(Copyable, Movable):
     """LSP 3.17 `InlayHint` entry."""
 
@@ -686,6 +749,30 @@ struct LspInlayHint(Copyable, Movable):
     var padding_left: Bool
     var padding_right: Bool
     var tooltip: Optional[String]
+    var label_parts: List[LspInlayHintLabelPart]
+    var data_json: String
+
+    def __init__(
+        out self,
+        position: LspPosition,
+        label: String,
+        kind: Int,
+        padding_left: Bool = False,
+        padding_right: Bool = False,
+        tooltip: Optional[String] = None,
+        label_parts: List[LspInlayHintLabelPart] = List[
+            LspInlayHintLabelPart
+        ](),
+        data_json: String = "",
+    ):
+        self.position = position
+        self.label = label.copy()
+        self.kind = kind
+        self.padding_left = padding_left
+        self.padding_right = padding_right
+        self.tooltip = tooltip.copy()
+        self.label_parts = label_parts.copy()
+        self.data_json = data_json.copy()
 
 
 @fieldwise_init
@@ -744,6 +831,263 @@ struct LspCodeAction(Copyable, Movable):
         self.command_title = command_title.copy()
         self.command_name = command_name.copy()
         self.diagnostics = diagnostics.copy()
+
+
+struct LspCallHierarchyItem(Copyable, Equatable, Movable):
+    """LSP 3.17 `CallHierarchyItem`."""
+
+    var name: String
+    var kind: Int
+    var tags: List[Int]
+    var detail: String
+    var uri: String
+    var range: LspRange
+    var selection_range: LspRange
+    var data_json: String
+
+    def __init__(
+        out self,
+        name: String,
+        kind: Int,
+        uri: String,
+        range: LspRange,
+        selection_range: LspRange,
+        detail: String = "",
+        tags: List[Int] = List[Int](),
+        data_json: String = "",
+    ):
+        self.name = name.copy()
+        self.kind = kind
+        self.tags = tags.copy()
+        self.detail = detail.copy()
+        self.uri = uri.copy()
+        self.range = range
+        self.selection_range = selection_range
+        self.data_json = data_json.copy()
+
+    def __eq__(self, rhs: Self) -> Bool:
+        if (
+            self.name != rhs.name
+            or self.kind != rhs.kind
+            or self.detail != rhs.detail
+            or self.uri != rhs.uri
+            or self.range != rhs.range
+            or self.selection_range != rhs.selection_range
+            or self.data_json != rhs.data_json
+            or len(self.tags) != len(rhs.tags)
+        ):
+            return False
+        for i in range(len(self.tags)):
+            if self.tags[i] != rhs.tags[i]:
+                return False
+        return True
+
+
+@fieldwise_init
+struct LspCallHierarchyIncomingCall(Copyable, Movable):
+    """LSP 3.17 `CallHierarchyIncomingCall`."""
+
+    var from_item: LspCallHierarchyItem
+    var from_ranges: List[LspRange]
+
+
+@fieldwise_init
+struct LspCallHierarchyOutgoingCall(Copyable, Movable):
+    """LSP 3.17 `CallHierarchyOutgoingCall`."""
+
+    var to_item: LspCallHierarchyItem
+    var from_ranges: List[LspRange]
+
+
+struct LspTypeHierarchyItem(Copyable, Equatable, Movable):
+    """LSP 3.17 `TypeHierarchyItem`."""
+
+    var name: String
+    var kind: Int
+    var tags: List[Int]
+    var detail: String
+    var uri: String
+    var range: LspRange
+    var selection_range: LspRange
+    var data_json: String
+
+    def __init__(
+        out self,
+        name: String,
+        kind: Int,
+        uri: String,
+        range: LspRange,
+        selection_range: LspRange,
+        detail: String = "",
+        tags: List[Int] = List[Int](),
+        data_json: String = "",
+    ):
+        self.name = name.copy()
+        self.kind = kind
+        self.tags = tags.copy()
+        self.detail = detail.copy()
+        self.uri = uri.copy()
+        self.range = range
+        self.selection_range = selection_range
+        self.data_json = data_json.copy()
+
+    def __eq__(self, rhs: Self) -> Bool:
+        if (
+            self.name != rhs.name
+            or self.kind != rhs.kind
+            or self.detail != rhs.detail
+            or self.uri != rhs.uri
+            or self.range != rhs.range
+            or self.selection_range != rhs.selection_range
+            or self.data_json != rhs.data_json
+            or len(self.tags) != len(rhs.tags)
+        ):
+            return False
+        for i in range(len(self.tags)):
+            if self.tags[i] != rhs.tags[i]:
+                return False
+        return True
+
+
+struct LspCommand(Copyable, Equatable, Movable):
+    """LSP 3.17 `Command` descriptor (`arguments_json` is a raw JSON array or empty).
+    """
+
+    var title: String
+    var command: String
+    var arguments_json: String
+
+    def __init__(
+        out self,
+        title: String,
+        command: String,
+        arguments_json: String = "",
+    ):
+        self.title = title.copy()
+        self.command = command.copy()
+        self.arguments_json = arguments_json.copy()
+
+
+struct LspCodeLens(Copyable, Equatable, Movable):
+    """LSP 3.17 `CodeLens` entry (supports lazy `codeLens/resolve` via `data_json`).
+    """
+
+    var range: LspRange
+    var command: Optional[LspCommand]
+    var data_json: String
+
+    def __init__(
+        out self,
+        range: LspRange,
+        command: Optional[LspCommand] = None,
+        data_json: String = "",
+    ):
+        self.range = range
+        self.command = command.copy()
+        self.data_json = data_json.copy()
+
+
+struct LspDocumentLink(Copyable, Equatable, Movable):
+    """LSP 3.17 `DocumentLink` entry."""
+
+    var range: LspRange
+    var target: String
+    var tooltip: String
+    var data_json: String
+
+    def __init__(
+        out self,
+        range: LspRange,
+        target: String = "",
+        tooltip: String = "",
+        data_json: String = "",
+    ):
+        self.range = range
+        self.target = target.copy()
+        self.tooltip = tooltip.copy()
+        self.data_json = data_json.copy()
+
+
+struct LspFormattingOptions(Copyable, Equatable, Movable):
+    """LSP 3.17 `FormattingOptions`."""
+
+    var tab_size: Int
+    var insert_spaces: Bool
+    var trim_trailing_whitespace: Bool
+    var insert_final_newline: Bool
+    var trim_final_newlines: Bool
+
+    def __init__(
+        out self,
+        tab_size: Int = 4,
+        insert_spaces: Bool = True,
+        trim_trailing_whitespace: Bool = False,
+        insert_final_newline: Bool = False,
+        trim_final_newlines: Bool = False,
+    ):
+        self.tab_size = tab_size if tab_size > 0 else 4
+        self.insert_spaces = insert_spaces
+        self.trim_trailing_whitespace = trim_trailing_whitespace
+        self.insert_final_newline = insert_final_newline
+        self.trim_final_newlines = trim_final_newlines
+
+
+@fieldwise_init
+struct DocumentFormattingParams(Copyable, Movable):
+    """Decoded `textDocument/formatting` parameters."""
+
+    var uri: String
+    var options: LspFormattingOptions
+
+
+@fieldwise_init
+struct DocumentRangeFormattingParams(Copyable, Movable):
+    """Decoded `textDocument/rangeFormatting` parameters."""
+
+    var uri: String
+    var range: LspRange
+    var options: LspFormattingOptions
+
+
+@fieldwise_init
+struct DocumentOnTypeFormattingParams(Copyable, Movable):
+    """Decoded `textDocument/onTypeFormatting` parameters."""
+
+    var uri: String
+    var position: LspPosition
+    var ch: String
+    var options: LspFormattingOptions
+
+
+struct LspLinkedEditingRanges(Copyable, Movable):
+    """LSP 3.17 `LinkedEditingRanges` payload."""
+
+    var ranges: List[LspRange]
+    var word_pattern: String
+
+    def __init__(
+        out self,
+        ranges: List[LspRange],
+        word_pattern: String = "",
+    ):
+        self.ranges = ranges.copy()
+        self.word_pattern = word_pattern.copy()
+
+
+@fieldwise_init
+struct LspWorkspaceFolder(Copyable, Equatable, Movable):
+    """LSP 3.17 `WorkspaceFolder` descriptor."""
+
+    var uri: String
+    var name: String
+
+
+@fieldwise_init
+struct WorkspaceFoldersChangeEvent(Copyable, Movable):
+    """Decoded `workspace/didChangeWorkspaceFolders` event."""
+
+    var added: List[LspWorkspaceFolder]
+    var removed: List[LspWorkspaceFolder]
 
 
 # ---------------------------------------------------------------------------- #
@@ -877,7 +1221,6 @@ struct CodeActionParams(Copyable, Movable):
     var trigger_kind: Int
 
 
-@fieldwise_init
 struct InitializeClientCaps(Copyable, Movable):
     """Relevant client capabilities extracted from `initialize`."""
 
@@ -886,6 +1229,135 @@ struct InitializeClientCaps(Copyable, Movable):
     var work_done_progress: Bool
     var dynamic_watched_files: Bool
     var semantic_tokens_delta: Bool
+    var has_client_info: Bool
+    var has_any_modern_cap: Bool
+    var td_type_definition: Bool
+    var td_call_hierarchy: Bool
+    var td_type_hierarchy: Bool
+    var td_code_lens: Bool
+    var td_document_link: Bool
+    var td_linked_editing_range: Bool
+    var td_formatting: Bool
+    var td_range_formatting: Bool
+    var td_on_type_formatting: Bool
+    var inlay_hint_resolve_support: Bool
+    var code_action_resolve_support: Bool
+    var completion_snippet_support: Bool
+    var completion_label_details_support: Bool
+    var completion_tag_support: Bool
+    var completion_commit_chars_support: Bool
+    var sig_help_label_offset_support: Bool
+    var diag_tag_support: Bool
+    var ws_symbol: Bool
+    var ws_folders: Bool
+    var ws_configuration: Bool
+    var ws_inlay_hint_refresh: Bool
+    var ws_code_lens_refresh: Bool
+    var ws_semantic_tokens_refresh: Bool
+    var ws_diagnostics_refresh: Bool
+    var init_options_node: Int
+
+    def __init__(
+        out self,
+        position_encoding: String = "utf-16",
+        pull_diagnostics: Bool = False,
+        work_done_progress: Bool = False,
+        dynamic_watched_files: Bool = False,
+        semantic_tokens_delta: Bool = False,
+        has_client_info: Bool = False,
+        has_any_modern_cap: Bool = False,
+        td_type_definition: Bool = False,
+        td_call_hierarchy: Bool = False,
+        td_type_hierarchy: Bool = False,
+        td_code_lens: Bool = False,
+        td_document_link: Bool = False,
+        td_linked_editing_range: Bool = False,
+        td_formatting: Bool = False,
+        td_range_formatting: Bool = False,
+        td_on_type_formatting: Bool = False,
+        inlay_hint_resolve_support: Bool = False,
+        code_action_resolve_support: Bool = False,
+        completion_snippet_support: Bool = False,
+        completion_label_details_support: Bool = False,
+        completion_tag_support: Bool = False,
+        completion_commit_chars_support: Bool = False,
+        sig_help_label_offset_support: Bool = False,
+        diag_tag_support: Bool = False,
+        ws_symbol: Bool = False,
+        ws_folders: Bool = False,
+        ws_configuration: Bool = False,
+        ws_inlay_hint_refresh: Bool = False,
+        ws_code_lens_refresh: Bool = False,
+        ws_semantic_tokens_refresh: Bool = False,
+        ws_diagnostics_refresh: Bool = False,
+        init_options_node: Int = -1,
+    ):
+        self.position_encoding = position_encoding.copy()
+        self.pull_diagnostics = pull_diagnostics
+        self.work_done_progress = work_done_progress
+        self.dynamic_watched_files = dynamic_watched_files
+        self.semantic_tokens_delta = semantic_tokens_delta
+        self.has_client_info = has_client_info
+        self.has_any_modern_cap = has_any_modern_cap
+        self.td_type_definition = td_type_definition
+        self.td_call_hierarchy = td_call_hierarchy
+        self.td_type_hierarchy = td_type_hierarchy
+        self.td_code_lens = td_code_lens
+        self.td_document_link = td_document_link
+        self.td_linked_editing_range = td_linked_editing_range
+        self.td_formatting = td_formatting
+        self.td_range_formatting = td_range_formatting
+        self.td_on_type_formatting = td_on_type_formatting
+        self.inlay_hint_resolve_support = inlay_hint_resolve_support
+        self.code_action_resolve_support = code_action_resolve_support
+        self.completion_snippet_support = completion_snippet_support
+        self.completion_label_details_support = completion_label_details_support
+        self.completion_tag_support = completion_tag_support
+        self.completion_commit_chars_support = completion_commit_chars_support
+        self.sig_help_label_offset_support = sig_help_label_offset_support
+        self.diag_tag_support = diag_tag_support
+        self.ws_symbol = ws_symbol
+        self.ws_folders = ws_folders
+        self.ws_configuration = ws_configuration
+        self.ws_inlay_hint_refresh = ws_inlay_hint_refresh
+        self.ws_code_lens_refresh = ws_code_lens_refresh
+        self.ws_semantic_tokens_refresh = ws_semantic_tokens_refresh
+        self.ws_diagnostics_refresh = ws_diagnostics_refresh
+        self.init_options_node = init_options_node
+
+
+def compute_has_any_modern_cap(cc: InitializeClientCaps) -> Bool:
+    """Return True if the client declared any modern LSP capability."""
+    return (
+        cc.pull_diagnostics
+        or cc.work_done_progress
+        or cc.dynamic_watched_files
+        or cc.semantic_tokens_delta
+        or cc.td_type_definition
+        or cc.td_call_hierarchy
+        or cc.td_type_hierarchy
+        or cc.td_code_lens
+        or cc.td_document_link
+        or cc.td_linked_editing_range
+        or cc.td_formatting
+        or cc.td_range_formatting
+        or cc.td_on_type_formatting
+        or cc.inlay_hint_resolve_support
+        or cc.code_action_resolve_support
+        or cc.completion_snippet_support
+        or cc.completion_label_details_support
+        or cc.completion_tag_support
+        or cc.completion_commit_chars_support
+        or cc.sig_help_label_offset_support
+        or cc.diag_tag_support
+        or cc.ws_symbol
+        or cc.ws_folders
+        or cc.ws_configuration
+        or cc.ws_inlay_hint_refresh
+        or cc.ws_code_lens_refresh
+        or cc.ws_semantic_tokens_refresh
+        or cc.ws_diagnostics_refresh
+    )
 
 
 # ---------------------------------------------------------------------------- #
@@ -1818,16 +2290,33 @@ def decode_initialize_roots(doc: JsonDoc, params_id: Int) -> List[String]:
     return roots^
 
 
+def _has_non_ws(s: String) -> Bool:
+    var bs = s.as_bytes()
+    for i in range(len(bs)):
+        var b = bs[i]
+        if (
+            b != UInt8(ord(" "))
+            and b != UInt8(ord("\t"))
+            and b != UInt8(ord("\r"))
+            and b != UInt8(ord("\n"))
+        ):
+            return True
+    return False
+
+
 def decode_initialize_client_caps(
     doc: JsonDoc, params_id: Int
 ) -> InitializeClientCaps:
-    var pos_enc = String("utf-16")
-    var pull_diags = False
-    var wdp = False
-    var dyn_watch = False
-    var sem_delta = False
+    var cc = InitializeClientCaps()
 
     if doc.kind_of(params_id) == JsonKind.object:
+        if case .some(cinfo) = doc.obj_get_object(params_id, "clientInfo"):
+            if case .some(cname) = doc.obj_get_string(cinfo, "name"):
+                if _has_non_ws(cname):
+                    cc.has_client_info = True
+        cc.init_options_node = doc.obj_get(
+            params_id, "initializationOptions"
+        ).or_else(-1)
         if case .some(caps) = doc.obj_get_object(params_id, "capabilities"):
             if case .some(gen) = doc.obj_get_object(caps, "general"):
                 if case .some(encs) = doc.obj_get_array(
@@ -1836,28 +2325,153 @@ def decode_initialize_client_caps(
                     for i in range(doc.arr_len(encs)):
                         if case .some(s) = doc.as_string(doc.arr_get(encs, i)):
                             if s == "utf-16":
-                                pos_enc = String("utf-16")
+                                cc.position_encoding = String("utf-16")
                                 break
             if case .some(td) = doc.obj_get_object(caps, "textDocument"):
                 if Bool(doc.obj_get_object(td, "diagnostic")):
-                    pull_diags = True
+                    cc.pull_diagnostics = True
                 if case .some(st) = doc.obj_get_object(td, "semanticTokens"):
                     if case .some(reqs) = doc.obj_get_object(st, "requests"):
                         if case .some(full) = doc.obj_get_object(reqs, "full"):
-                            sem_delta = doc.obj_get_bool(full, "delta").or_else(
-                                False
-                            )
+                            cc.semantic_tokens_delta = doc.obj_get_bool(
+                                full, "delta"
+                            ).or_else(False)
+                if Bool(doc.obj_get_object(td, "typeDefinition")):
+                    cc.td_type_definition = True
+                if Bool(doc.obj_get_object(td, "callHierarchy")):
+                    cc.td_call_hierarchy = True
+                if Bool(doc.obj_get_object(td, "typeHierarchy")):
+                    cc.td_type_hierarchy = True
+                if Bool(doc.obj_get_object(td, "codeLens")):
+                    cc.td_code_lens = True
+                if Bool(doc.obj_get_object(td, "documentLink")):
+                    cc.td_document_link = True
+                if Bool(doc.obj_get_object(td, "linkedEditingRange")):
+                    cc.td_linked_editing_range = True
+                if Bool(doc.obj_get_object(td, "formatting")):
+                    cc.td_formatting = True
+                if Bool(doc.obj_get_object(td, "rangeFormatting")):
+                    cc.td_range_formatting = True
+                if Bool(doc.obj_get_object(td, "onTypeFormatting")):
+                    cc.td_on_type_formatting = True
+                if case .some(ih) = doc.obj_get_object(td, "inlayHint"):
+                    if case .some(rs) = doc.obj_get_object(
+                        ih, "resolveSupport"
+                    ):
+                        if case .some(props) = doc.obj_get_array(
+                            rs, "properties"
+                        ):
+                            for pi in range(doc.arr_len(props)):
+                                var pe = doc.arr_get(props, pi)
+                                if doc.kind_of(pe) == JsonKind.string:
+                                    if case .some(ps) = doc.as_string(pe):
+                                        if _has_non_ws(ps):
+                                            cc.inlay_hint_resolve_support = True
+                                            break
+                if case .some(ca) = doc.obj_get_object(td, "codeAction"):
+                    if case .some(rs) = doc.obj_get_object(
+                        ca, "resolveSupport"
+                    ):
+                        if case .some(props) = doc.obj_get_array(
+                            rs, "properties"
+                        ):
+                            for pi in range(doc.arr_len(props)):
+                                var pe = doc.arr_get(props, pi)
+                                if doc.kind_of(pe) == JsonKind.string:
+                                    if case .some(ps) = doc.as_string(pe):
+                                        if _has_non_ws(ps):
+                                            cc.code_action_resolve_support = (
+                                                True
+                                            )
+                                            break
+                if case .some(cmp) = doc.obj_get_object(td, "completion"):
+                    if case .some(ci) = doc.obj_get_object(
+                        cmp, "completionItem"
+                    ):
+                        cc.completion_snippet_support = doc.obj_get_bool(
+                            ci, "snippetSupport"
+                        ).or_else(False)
+                        cc.completion_label_details_support = doc.obj_get_bool(
+                            ci, "labelDetailsSupport"
+                        ).or_else(False)
+                        if case .some(ts) = doc.obj_get_object(
+                            ci, "tagSupport"
+                        ):
+                            if case .some(vs) = doc.obj_get_array(
+                                ts, "valueSet"
+                            ):
+                                for vi in range(doc.arr_len(vs)):
+                                    if (
+                                        doc.as_int(doc.arr_get(vs, vi)).or_else(
+                                            0
+                                        )
+                                        == 1
+                                    ):
+                                        cc.completion_tag_support = True
+                                        break
+                        cc.completion_commit_chars_support = doc.obj_get_bool(
+                            ci, "commitCharactersSupport"
+                        ).or_else(False)
+                if case .some(sh) = doc.obj_get_object(td, "signatureHelp"):
+                    if case .some(si) = doc.obj_get_object(
+                        sh, "signatureInformation"
+                    ):
+                        if case .some(pi) = doc.obj_get_object(
+                            si, "parameterInformation"
+                        ):
+                            cc.sig_help_label_offset_support = doc.obj_get_bool(
+                                pi, "labelOffsetSupport"
+                            ).or_else(False)
+                if case .some(pd) = doc.obj_get_object(
+                    td, "publishDiagnostics"
+                ):
+                    if case .some(ts) = doc.obj_get_object(pd, "tagSupport"):
+                        if case .some(vs) = doc.obj_get_array(ts, "valueSet"):
+                            for vi in range(doc.arr_len(vs)):
+                                var ve = doc.arr_get(vs, vi)
+                                if doc.kind_of(ve) == JsonKind.integer:
+                                    if case .some(tv) = doc.as_int(ve):
+                                        if tv == 1 or tv == 2:
+                                            cc.diag_tag_support = True
+                                            break
             if case .some(win) = doc.obj_get_object(caps, "window"):
-                wdp = doc.obj_get_bool(win, "workDoneProgress").or_else(False)
+                cc.work_done_progress = doc.obj_get_bool(
+                    win, "workDoneProgress"
+                ).or_else(False)
             if case .some(ws) = doc.obj_get_object(caps, "workspace"):
+                if Bool(doc.obj_get_object(ws, "symbol")):
+                    cc.ws_symbol = True
+                cc.ws_folders = doc.obj_get_bool(
+                    ws, "workspaceFolders"
+                ).or_else(False)
+                cc.ws_configuration = doc.obj_get_bool(
+                    ws, "configuration"
+                ).or_else(False)
                 if case .some(dw) = doc.obj_get_object(
                     ws, "didChangeWatchedFiles"
                 ):
-                    dyn_watch = doc.obj_get_bool(
+                    cc.dynamic_watched_files = doc.obj_get_bool(
                         dw, "dynamicRegistration"
                     ).or_else(False)
+                if case .some(wih) = doc.obj_get_object(ws, "inlayHint"):
+                    cc.ws_inlay_hint_refresh = doc.obj_get_bool(
+                        wih, "refreshSupport"
+                    ).or_else(False)
+                if case .some(wcl) = doc.obj_get_object(ws, "codeLens"):
+                    cc.ws_code_lens_refresh = doc.obj_get_bool(
+                        wcl, "refreshSupport"
+                    ).or_else(False)
+                if case .some(wst) = doc.obj_get_object(ws, "semanticTokens"):
+                    cc.ws_semantic_tokens_refresh = doc.obj_get_bool(
+                        wst, "refreshSupport"
+                    ).or_else(False)
+                if case .some(wdg) = doc.obj_get_object(ws, "diagnostics"):
+                    cc.ws_diagnostics_refresh = doc.obj_get_bool(
+                        wdg, "refreshSupport"
+                    ).or_else(False)
 
-    return InitializeClientCaps(pos_enc^, pull_diags, wdp, dyn_watch, sem_delta)
+    cc.has_any_modern_cap = compute_has_any_modern_cap(cc)
+    return cc^
 
 
 def decode_reference_params(
@@ -1914,6 +2528,38 @@ def _completion_kind_from_lsp_code(code: Int64) -> LspCompletionKind:
     return LspCompletionKind.variable
 
 
+def _decode_location(doc: JsonDoc, node_id: Int) -> Optional[LspLocation]:
+    if doc.kind_of(node_id) != JsonKind.object:
+        return None
+    var uri_opt = doc.obj_get_string(node_id, "uri")
+    var rng_opt = doc.obj_get(node_id, "range")
+    if not uri_opt or not rng_opt:
+        return None
+    var rng = decode_range(doc, rng_opt.value())
+    if not rng:
+        return None
+    return LspLocation(uri_opt.take(), rng.value())
+
+
+def _decode_text_edits(doc: JsonDoc, arr_id: Int) -> List[LspTextEdit]:
+    var out = List[LspTextEdit]()
+    if doc.kind_of(arr_id) != JsonKind.array:
+        return out^
+    var n = doc.arr_len(arr_id)
+    out.reserve(n)
+    for i in range(n):
+        var elem = doc.arr_get(arr_id, i)
+        if doc.kind_of(elem) != JsonKind.object:
+            continue
+        var nt = doc.obj_get_string(elem, "newText")
+        var rn = doc.obj_get(elem, "range")
+        if not nt or not rn:
+            continue
+        if case .some(rng) = decode_range(doc, rn.value()):
+            out.append(LspTextEdit(rng, nt.take()))
+    return out^
+
+
 def decode_completion_item_resolve(
     doc: JsonDoc, params_id: Int
 ) -> Optional[LspCompletionItem]:
@@ -1929,6 +2575,11 @@ def decode_completion_item_resolve(
     var insert_text = doc.obj_get_string(params_id, "insertText").or_else(
         String("")
     )
+    var insert_text_format = Int(
+        doc.obj_get_int(params_id, "insertTextFormat").or_else(
+            Int64(LSP_INSERT_TEXT_PLAIN)
+        )
+    )
     var filter_text = doc.obj_get_string(params_id, "filterText").or_else(
         String("")
     )
@@ -1938,9 +2589,33 @@ def decode_completion_item_resolve(
             ds = doc.as_string(dnode)
         elif doc.kind_of(dnode) == JsonKind.object:
             ds = doc.obj_get_string(dnode, "value")
+    var label_detail = String("")
+    var label_description = String("")
+    if case .some(ld) = doc.obj_get_object(params_id, "labelDetails"):
+        label_detail = doc.obj_get_string(ld, "detail").or_else(String(""))
+        label_description = doc.obj_get_string(ld, "description").or_else(
+            String("")
+        )
+    var add_edits = List[LspTextEdit]()
+    if case .some(ae) = doc.obj_get_array(params_id, "additionalTextEdits"):
+        add_edits = _decode_text_edits(doc, ae)
+    var deprecated = False
+    if case .some(tags_arr) = doc.obj_get_array(params_id, "tags"):
+        for ti in range(doc.arr_len(tags_arr)):
+            if doc.as_int(doc.arr_get(tags_arr, ti)).or_else(0) == 1:
+                deprecated = True
+                break
+    if not deprecated:
+        deprecated = doc.obj_get_bool(params_id, "deprecated").or_else(False)
+    var commit_chars = List[String]()
+    if case .some(cc_arr) = doc.obj_get_array(params_id, "commitCharacters"):
+        for ci in range(doc.arr_len(cc_arr)):
+            if case .some(cs) = doc.as_string(doc.arr_get(cc_arr, ci)):
+                commit_chars.append(cs.copy())
     var data_json = String("")
     if case .some(dn) = doc.obj_get(params_id, "data"):
-        data_json = doc.serialize_node(dn)
+        if doc.kind_of(dn) != JsonKind.null:
+            data_json = doc.serialize_node(dn)
     return LspCompletionItem(
         label=lbl_opt.take(),
         kind=kind,
@@ -1950,6 +2625,12 @@ def decode_completion_item_resolve(
         sort_priority=UInt8(5),
         filter_text=filter_text,
         data_json=data_json,
+        insert_text_format=insert_text_format,
+        label_detail=label_detail,
+        label_description=label_description,
+        additional_text_edits=add_edits,
+        deprecated=deprecated,
+        commit_characters=commit_chars,
     )
 
 
@@ -2089,6 +2770,315 @@ def decode_selection_range_params(
         if case .some(p) = decode_position(doc, doc.arr_get(arr_id, i)):
             out.append(p)
     return (uri_opt.take(), out^)
+
+
+def _decode_int_list(doc: JsonDoc, arr_id: Int) -> List[Int]:
+    var out = List[Int]()
+    if doc.kind_of(arr_id) != JsonKind.array:
+        return out^
+    for i in range(doc.arr_len(arr_id)):
+        if case .some(v) = doc.as_int(doc.arr_get(arr_id, i)):
+            out.append(Int(v))
+    return out^
+
+
+def _decode_hierarchy_item_node(
+    doc: JsonDoc, node_id: Int
+) -> Optional[
+    Tuple[String, Int, List[Int], String, String, LspRange, LspRange, String]
+]:
+    if doc.kind_of(node_id) != JsonKind.object:
+        return None
+    var name_opt = doc.obj_get_string(node_id, "name")
+    var uri_opt = doc.obj_get_string(node_id, "uri")
+    var rng_node = doc.obj_get(node_id, "range")
+    var sel_node = doc.obj_get(node_id, "selectionRange")
+    if (
+        not name_opt
+        or not uri_opt
+        or not rng_node
+        or not sel_node
+        or not _has_non_ws(name_opt.value())
+        or not _has_non_ws(uri_opt.value())
+    ):
+        return None
+    var rng = decode_range(doc, rng_node.value())
+    var sel = decode_range(doc, sel_node.value())
+    if not rng or not sel:
+        return None
+    var kind = Int(
+        doc.obj_get_int(node_id, "kind").or_else(Int64(LSP_SYM_FUNCTION))
+    )
+    var detail = doc.obj_get_string(node_id, "detail").or_else(String(""))
+    var tags = List[Int]()
+    if case .some(ta) = doc.obj_get_array(node_id, "tags"):
+        tags = _decode_int_list(doc, ta)
+    var data_json = String("")
+    if case .some(dn) = doc.obj_get(node_id, "data"):
+        if doc.kind_of(dn) != JsonKind.null:
+            data_json = doc.serialize_node(dn)
+    return (
+        name_opt.take(),
+        kind,
+        tags^,
+        detail^,
+        uri_opt.take(),
+        rng.value(),
+        sel.value(),
+        data_json^,
+    )
+
+
+def decode_call_hierarchy_item(
+    doc: JsonDoc, params_id: Int
+) -> Optional[LspCallHierarchyItem]:
+    """Decode a `CallHierarchyItem` from `{"item": ...}` params or a raw item object.
+    """
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var target = params_id
+    if case .some(raw_it) = doc.obj_get(params_id, "item"):
+        if doc.kind_of(raw_it) != JsonKind.object:
+            return None
+        target = raw_it
+    if case .some(t) = _decode_hierarchy_item_node(doc, target):
+        return LspCallHierarchyItem(
+            name=t[0].copy(),
+            kind=t[1],
+            uri=t[4].copy(),
+            range=t[5],
+            selection_range=t[6],
+            detail=t[3].copy(),
+            tags=t[2].copy(),
+            data_json=t[7].copy(),
+        )
+    return None
+
+
+def decode_type_hierarchy_item(
+    doc: JsonDoc, params_id: Int
+) -> Optional[LspTypeHierarchyItem]:
+    """Decode a `TypeHierarchyItem` from `{"item": ...}` params or a raw item object.
+    """
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var target = params_id
+    if case .some(raw_it) = doc.obj_get(params_id, "item"):
+        if doc.kind_of(raw_it) != JsonKind.object:
+            return None
+        target = raw_it
+    if case .some(t) = _decode_hierarchy_item_node(doc, target):
+        return LspTypeHierarchyItem(
+            name=t[0].copy(),
+            kind=t[1],
+            uri=t[4].copy(),
+            range=t[5],
+            selection_range=t[6],
+            detail=t[3].copy(),
+            tags=t[2].copy(),
+            data_json=t[7].copy(),
+        )
+    return None
+
+
+def decode_code_lens_resolve(
+    doc: JsonDoc, params_id: Int
+) -> Optional[LspCodeLens]:
+    """Decode `codeLens/resolve` params."""
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var rng_node = doc.obj_get(params_id, "range")
+    if not rng_node:
+        return None
+    var rng = decode_range(doc, rng_node.value())
+    if not rng:
+        return None
+    var cmd: Optional[LspCommand] = None
+    if case .some(cn) = doc.obj_get_object(params_id, "command"):
+        var title = doc.obj_get_string(cn, "title").or_else(String(""))
+        var cname = doc.obj_get_string(cn, "command").or_else(String(""))
+        var args_json = String("")
+        if case .some(an) = doc.obj_get_array(cn, "arguments"):
+            args_json = doc.serialize_node(an)
+        cmd = Optional(LspCommand(title, cname, args_json))
+    var data_json = String("")
+    if case .some(dn) = doc.obj_get(params_id, "data"):
+        if doc.kind_of(dn) != JsonKind.null:
+            data_json = doc.serialize_node(dn)
+    return LspCodeLens(rng.value(), cmd, data_json)
+
+
+def decode_inlay_hint_resolve(
+    doc: JsonDoc, params_id: Int
+) -> Optional[LspInlayHint]:
+    """Decode `inlayHint/resolve` params."""
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var pos_node = doc.obj_get(params_id, "position")
+    if not pos_node:
+        return None
+    var pos = decode_position(doc, pos_node.value())
+    if not pos:
+        return None
+    var label = String("")
+    var parts = List[LspInlayHintLabelPart]()
+    if case .some(ln) = doc.obj_get(params_id, "label"):
+        if doc.kind_of(ln) == JsonKind.string:
+            label = doc.as_string(ln).or_else(String(""))
+        elif doc.kind_of(ln) == JsonKind.array:
+            var n = doc.arr_len(ln)
+            parts.reserve(n)
+            for i in range(n):
+                var item = doc.arr_get(ln, i)
+                if doc.kind_of(item) != JsonKind.object:
+                    continue
+                var val = doc.obj_get_string(item, "value").or_else(String(""))
+                var ptip: Optional[String] = None
+                if case .some(tn) = doc.obj_get(item, "tooltip"):
+                    if doc.kind_of(tn) == JsonKind.string:
+                        ptip = doc.as_string(tn)
+                    elif doc.kind_of(tn) == JsonKind.object:
+                        ptip = doc.obj_get_string(tn, "value")
+                var ploc: Optional[LspLocation] = None
+                if case .some(locn) = doc.obj_get_object(item, "location"):
+                    ploc = _decode_location(doc, locn)
+                label.write(val)
+                parts.append(LspInlayHintLabelPart(val, ptip, ploc))
+    var kind = Int(
+        doc.obj_get_int(params_id, "kind").or_else(Int64(LSP_INLAY_TYPE))
+    )
+    var pad_left = doc.obj_get_bool(params_id, "paddingLeft").or_else(False)
+    var pad_right = doc.obj_get_bool(params_id, "paddingRight").or_else(False)
+    var tip: Optional[String] = None
+    if case .some(tn) = doc.obj_get(params_id, "tooltip"):
+        if doc.kind_of(tn) == JsonKind.string:
+            tip = doc.as_string(tn)
+        elif doc.kind_of(tn) == JsonKind.object:
+            tip = doc.obj_get_string(tn, "value")
+    var data_json = String("")
+    if case .some(dn) = doc.obj_get(params_id, "data"):
+        if doc.kind_of(dn) != JsonKind.null:
+            data_json = doc.serialize_node(dn)
+    return LspInlayHint(
+        pos.value(),
+        label,
+        kind,
+        pad_left,
+        pad_right,
+        tip,
+        parts,
+        data_json,
+    )
+
+
+def decode_formatting_options(
+    doc: JsonDoc, node_id: Int
+) -> LspFormattingOptions:
+    """Decode LSP `FormattingOptions` with sensible defaults on missing fields.
+    """
+    if doc.kind_of(node_id) != JsonKind.object:
+        return LspFormattingOptions()
+    var tab_size_i64 = doc.obj_get_int(node_id, "tabSize").or_else(Int64(4))
+    var tab_size = 4
+    if tab_size_i64 > Int64(64):
+        tab_size = 64
+    elif tab_size_i64 > Int64(0):
+        tab_size = Int(tab_size_i64)
+    var insert_spaces = doc.obj_get_bool(node_id, "insertSpaces").or_else(True)
+    var trim_ws = doc.obj_get_bool(node_id, "trimTrailingWhitespace").or_else(
+        False
+    )
+    var ins_nl = doc.obj_get_bool(node_id, "insertFinalNewline").or_else(False)
+    var trim_nl = doc.obj_get_bool(node_id, "trimFinalNewlines").or_else(False)
+    return LspFormattingOptions(
+        tab_size, insert_spaces, trim_ws, ins_nl, trim_nl
+    )
+
+
+def decode_document_formatting_params(
+    doc: JsonDoc, params_id: Int
+) -> Optional[DocumentFormattingParams]:
+    """Decode `textDocument/formatting` parameters."""
+    var uri_opt = decode_text_doc_uri(doc, params_id)
+    if not uri_opt:
+        return None
+    var opts = LspFormattingOptions()
+    if case .some(onode) = doc.obj_get_object(params_id, "options"):
+        opts = decode_formatting_options(doc, onode)
+    return DocumentFormattingParams(uri_opt.take(), opts^)
+
+
+def decode_document_range_formatting_params(
+    doc: JsonDoc, params_id: Int
+) -> Optional[DocumentRangeFormattingParams]:
+    """Decode `textDocument/rangeFormatting` parameters."""
+    var uri_opt = decode_text_doc_uri(doc, params_id)
+    var rng_node = doc.obj_get(params_id, "range")
+    if not uri_opt or not rng_node:
+        return None
+    var rng = decode_range(doc, rng_node.value())
+    if not rng:
+        return None
+    var opts = LspFormattingOptions()
+    if case .some(onode) = doc.obj_get_object(params_id, "options"):
+        opts = decode_formatting_options(doc, onode)
+    return DocumentRangeFormattingParams(uri_opt.take(), rng.value(), opts^)
+
+
+def decode_document_on_type_formatting_params(
+    doc: JsonDoc, params_id: Int
+) -> Optional[DocumentOnTypeFormattingParams]:
+    """Decode `textDocument/onTypeFormatting` parameters."""
+    var base = decode_text_doc_position(doc, params_id)
+    var ch_opt = doc.obj_get_string(params_id, "ch")
+    if not base or not ch_opt:
+        return None
+    var opts = LspFormattingOptions()
+    if case .some(onode) = doc.obj_get_object(params_id, "options"):
+        opts = decode_formatting_options(doc, onode)
+    var pair = base.take()
+    return DocumentOnTypeFormattingParams(
+        pair[0].copy(), pair[1], ch_opt.take(), opts^
+    )
+
+
+def _decode_workspace_folder_array(
+    doc: JsonDoc, arr_id: Int
+) -> List[LspWorkspaceFolder]:
+    var out = List[LspWorkspaceFolder]()
+    if doc.kind_of(arr_id) != JsonKind.array:
+        return out^
+    var n = doc.arr_len(arr_id)
+    out.reserve(n)
+    for i in range(n):
+        var elem = doc.arr_get(arr_id, i)
+        if doc.kind_of(elem) != JsonKind.object:
+            continue
+        if case .some(u) = doc.obj_get_string(elem, "uri"):
+            if not _has_non_ws(u):
+                continue
+            var nm = doc.obj_get_string(elem, "name").or_else(String(""))
+            out.append(LspWorkspaceFolder(u.copy(), nm^))
+    return out^
+
+
+def decode_did_change_workspace_folders(
+    doc: JsonDoc, params_id: Int
+) -> Optional[WorkspaceFoldersChangeEvent]:
+    """Decode `workspace/didChangeWorkspaceFolders` parameters."""
+    if doc.kind_of(params_id) != JsonKind.object:
+        return None
+    var ev_opt = doc.obj_get_object(params_id, "event")
+    if not ev_opt:
+        return None
+    var ev_id = ev_opt.value()
+    var added = List[LspWorkspaceFolder]()
+    var removed = List[LspWorkspaceFolder]()
+    if case .some(aa) = doc.obj_get_array(ev_id, "added"):
+        added = _decode_workspace_folder_array(doc, aa)
+    if case .some(ra) = doc.obj_get_array(ev_id, "removed"):
+        removed = _decode_workspace_folder_array(doc, ra)
+    return WorkspaceFoldersChangeEvent(added^, removed^)
 
 
 # ---------------------------------------------------------------------------- #
@@ -2243,41 +3233,99 @@ def encode_initialize_result(
     server_version: String = "0.4.0",
     legend: SemanticTokensLegend = default_semantic_tokens_legend(),
     include_extended_caps: Bool = False,
+    modern_caps: Bool = False,
+    client_caps: Optional[InitializeClientCaps] = None,
 ) -> String:
-    var w = JsonWriter(capacity=1280)
+    _ = client_caps
+    var w = JsonWriter(capacity=1920 if modern_caps else 1280)
     w.write_raw_lit('{"capabilities":{')
-    w.write_raw_lit('"codeActionProvider":true,')
-    w.write_raw_lit(
-        '"completionProvider":{"resolveProvider":true,"triggerCharacters":[".","("]},'
-    )
-    w.write_raw_lit('"definitionProvider":true,')
-    w.write_raw_lit(
-        '"diagnosticProvider":{"identifier":"mo-lsp","interFileDependencies":true,"workspaceDiagnostics":true},'
-    )
-    w.write_raw_lit('"documentHighlightProvider":true,')
-    w.write_raw_lit('"documentSymbolProvider":true,')
-    w.write_raw_lit('"foldingRangeProvider":true,')
-    w.write_raw_lit('"hoverProvider":true,')
-    w.write_raw_lit('"implementationProvider":true,')
-    w.write_raw_lit('"inlayHintProvider":true,')
-    w.write_raw_lit(
-        '"notebookDocumentSync":{"notebookSelector":[{"cells":[{"language":"mojo"}],"notebook":{"notebookType":"jupyter-notebook","scheme":"file"}}]},'
-    )
-    w.write_raw_lit('"positionEncoding":"utf-16",')
-    w.write_raw_lit('"referencesProvider":true,')
-    w.write_raw_lit('"renameProvider":{"prepareProvider":true},')
-    w.write_raw_lit('"selectionRangeProvider":true,')
-    w.write_raw_lit('"semanticTokensProvider":{"full":{"delta":true},"legend":')
-    w.write_raw(encode_semantic_tokens_legend(legend))
-    w.write_raw_lit(',"range":true},')
-    w.write_raw_lit('"signatureHelpProvider":{"triggerCharacters":["(",","]},')
-    w.write_raw_lit(
-        '"textDocumentSync":{"change":2,"openClose":true,"save":true}'
-    )
-    if include_extended_caps:
+    if modern_caps:
+        w.write_raw_lit('"callHierarchyProvider":true,')
         w.write_raw_lit(
-            ',"typeDefinitionProvider":true,"workspaceSymbolProvider":true'
+            '"codeActionProvider":{"codeActionKinds":["quickfix","refactor","refactor.extract","refactor.rewrite","source.fixAll","source.organizeImports"]},'
         )
+        w.write_raw_lit('"codeLensProvider":{"resolveProvider":true},')
+        w.write_raw_lit(
+            '"completionProvider":{"resolveProvider":true,"triggerCharacters":[".","("]},'
+        )
+        w.write_raw_lit('"definitionProvider":true,')
+        w.write_raw_lit(
+            '"diagnosticProvider":{"identifier":"mo-lsp","interFileDependencies":true,"workspaceDiagnostics":true},'
+        )
+        w.write_raw_lit('"documentFormattingProvider":true,')
+        w.write_raw_lit('"documentHighlightProvider":true,')
+        w.write_raw_lit('"documentLinkProvider":true,')
+        w.write_raw_lit(
+            '"documentOnTypeFormattingProvider":{"firstTriggerCharacter":"\\n","moreTriggerCharacter":[":"]},'
+        )
+        w.write_raw_lit('"documentRangeFormattingProvider":true,')
+        w.write_raw_lit('"documentSymbolProvider":true,')
+        w.write_raw_lit('"foldingRangeProvider":true,')
+        w.write_raw_lit('"hoverProvider":true,')
+        w.write_raw_lit('"implementationProvider":true,')
+        w.write_raw_lit('"inlayHintProvider":{"resolveProvider":true},')
+        w.write_raw_lit('"linkedEditingRangeProvider":true,')
+        w.write_raw_lit(
+            '"notebookDocumentSync":{"notebookSelector":[{"cells":[{"language":"mojo"}],"notebook":{"notebookType":"jupyter-notebook","scheme":"file"}}]},'
+        )
+        w.write_raw_lit('"positionEncoding":"utf-16",')
+        w.write_raw_lit('"referencesProvider":true,')
+        w.write_raw_lit('"renameProvider":{"prepareProvider":true},')
+        w.write_raw_lit('"selectionRangeProvider":true,')
+        w.write_raw_lit(
+            '"semanticTokensProvider":{"full":{"delta":true},"legend":'
+        )
+        w.write_raw(encode_semantic_tokens_legend(legend))
+        w.write_raw_lit(',"range":true},')
+        w.write_raw_lit(
+            '"signatureHelpProvider":{"retriggerCharacters":[",",")"],"triggerCharacters":["(",","]},'
+        )
+        w.write_raw_lit(
+            '"textDocumentSync":{"change":2,"openClose":true,"save":true},'
+        )
+        w.write_raw_lit('"typeDefinitionProvider":true,')
+        w.write_raw_lit('"typeHierarchyProvider":true,')
+        w.write_raw_lit(
+            '"workspace":{"workspaceFolders":{"changeNotifications":true,"supported":true}},'
+        )
+        w.write_raw_lit('"workspaceSymbolProvider":true')
+    else:
+        w.write_raw_lit('"codeActionProvider":true,')
+        w.write_raw_lit(
+            '"completionProvider":{"resolveProvider":true,"triggerCharacters":[".","("]},'
+        )
+        w.write_raw_lit('"definitionProvider":true,')
+        w.write_raw_lit(
+            '"diagnosticProvider":{"identifier":"mo-lsp","interFileDependencies":true,"workspaceDiagnostics":true},'
+        )
+        w.write_raw_lit('"documentHighlightProvider":true,')
+        w.write_raw_lit('"documentSymbolProvider":true,')
+        w.write_raw_lit('"foldingRangeProvider":true,')
+        w.write_raw_lit('"hoverProvider":true,')
+        w.write_raw_lit('"implementationProvider":true,')
+        w.write_raw_lit('"inlayHintProvider":true,')
+        w.write_raw_lit(
+            '"notebookDocumentSync":{"notebookSelector":[{"cells":[{"language":"mojo"}],"notebook":{"notebookType":"jupyter-notebook","scheme":"file"}}]},'
+        )
+        w.write_raw_lit('"positionEncoding":"utf-16",')
+        w.write_raw_lit('"referencesProvider":true,')
+        w.write_raw_lit('"renameProvider":{"prepareProvider":true},')
+        w.write_raw_lit('"selectionRangeProvider":true,')
+        w.write_raw_lit(
+            '"semanticTokensProvider":{"full":{"delta":true},"legend":'
+        )
+        w.write_raw(encode_semantic_tokens_legend(legend))
+        w.write_raw_lit(',"range":true},')
+        w.write_raw_lit(
+            '"signatureHelpProvider":{"triggerCharacters":["(",","]},'
+        )
+        w.write_raw_lit(
+            '"textDocumentSync":{"change":2,"openClose":true,"save":true}'
+        )
+        if include_extended_caps:
+            w.write_raw_lit(
+                ',"typeDefinitionProvider":true,"workspaceSymbolProvider":true'
+            )
     w.write_raw_lit('},"serverInfo":{"name":')
     w.write_str(server_name)
     w.write_raw_lit(',"version":')
@@ -2384,16 +3432,49 @@ def _write_completion_item(mut w: JsonWriter, it: LspCompletionItem):
     if it.insert_text.byte_length() > 0:
         w.write_raw_lit(',"insertText":')
         w.write_str(it.insert_text)
+    if it.insert_text_format != LSP_INSERT_TEXT_PLAIN:
+        w.write_raw_lit(',"insertTextFormat":')
+        w.write_int_val(it.insert_text_format)
     if it.filter_text.byte_length() > 0:
         w.write_raw_lit(',"filterText":')
         w.write_str(it.filter_text)
     w.write_raw_lit(',"sortText":')
     _write_sort_text_str(w, it.sort_priority, it.label)
+    if (
+        it.label_detail.byte_length() > 0
+        or it.label_description.byte_length() > 0
+    ):
+        w.write_raw_lit(',"labelDetails":{')
+        var lfirst = True
+        if it.label_description.byte_length() > 0:
+            w.write_key("description", first=lfirst)
+            lfirst = False
+            w.write_str(it.label_description)
+        if it.label_detail.byte_length() > 0:
+            w.write_key("detail", first=lfirst)
+            w.write_str(it.label_detail)
+        w.write_raw_lit("}")
     if case .some(doc) = it.docstring:
         if doc.byte_length() > 0:
             w.write_raw_lit(',"documentation":{"kind":"markdown","value":')
             w.write_str(doc)
             w.write_raw_lit("}")
+    if len(it.commit_characters) > 0:
+        w.write_raw_lit(',"commitCharacters":[')
+        for ci in range(len(it.commit_characters)):
+            if ci > 0:
+                w.write_raw_lit(",")
+            w.write_str(it.commit_characters[ci])
+        w.write_raw_lit("]")
+    if len(it.additional_text_edits) > 0:
+        w.write_raw_lit(',"additionalTextEdits":[')
+        for ei in range(len(it.additional_text_edits)):
+            if ei > 0:
+                w.write_raw_lit(",")
+            _write_text_edit(w, it.additional_text_edits[ei])
+        w.write_raw_lit("]")
+    if it.deprecated:
+        w.write_raw_lit(',"tags":[1]')
     if it.data_json.byte_length() > 0:
         w.write_raw_lit(',"data":')
         w.write_raw(it.data_json)
@@ -2430,7 +3511,384 @@ def encode_completion_list(lst: LspCompletionList) -> String:
     return w^.take()
 
 
-def encode_signature_help(sh: LspSignatureHelp) -> String:
+def _utf16_unit_len(bytes: ImmSpan[UInt8, _]) -> Int:
+    var total = 0
+    var i = 0
+    var n = len(bytes)
+    while i < n:
+        var b = bytes[i]
+        if b < UInt8(0x80):
+            total += 1
+            i += 1
+        elif (b & UInt8(0xE0)) == UInt8(0xC0) and i + 1 < n:
+            total += 1
+            i += 2
+        elif (b & UInt8(0xF0)) == UInt8(0xE0) and i + 2 < n:
+            total += 1
+            i += 3
+        elif (b & UInt8(0xF8)) == UInt8(0xF0) and i + 3 < n:
+            total += 2
+            i += 4
+        else:
+            total += 1
+            i += 1
+    return total
+
+
+def _advance_sig_trivia(
+    bs: ImmSpan[UInt8, _],
+    mut i: Int,
+    end: Int,
+    mut quote: UInt8,
+    mut is_triple: Bool,
+) -> Bool:
+    """Consume active string content, string openers, or `# ...\\n` line comments.
+    """
+    var b = bs[i]
+    if quote != 0:
+        if b == UInt8(ord("\\")) and i + 1 < end:
+            i += 2
+            return True
+        if is_triple:
+            if (
+                b == quote
+                and i + 2 < end
+                and bs[i + 1] == quote
+                and bs[i + 2] == quote
+            ):
+                i += 3
+                quote = 0
+                is_triple = False
+                return True
+        elif b == quote:
+            quote = 0
+        i += 1
+        return True
+    if b == UInt8(ord("#")):
+        while i < end and bs[i] != UInt8(ord("\n")):
+            i += 1
+        if i < end:
+            i += 1
+        return True
+    if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+        if i + 2 < end and bs[i + 1] == b and bs[i + 2] == b:
+            quote = b
+            is_triple = True
+            i += 3
+        else:
+            quote = b
+            is_triple = False
+            i += 1
+        return True
+    return False
+
+
+def _find_sig_param_parens(bytes: ImmSpan[UInt8, _]) -> Tuple[Int, Int]:
+    var n = len(bytes)
+    var bracket_depth = 0
+    var brace_depth = 0
+    var open_idx = -1
+    var paren_depth = 0
+    var quote: UInt8 = 0
+    var is_triple = False
+    var i = 0
+    while i < n:
+        if _advance_sig_trivia(bytes, i, n, quote, is_triple):
+            continue
+        var b = bytes[i]
+        if b == UInt8(ord("[")):
+            bracket_depth += 1
+        elif b == UInt8(ord("]")) and bracket_depth > 0:
+            bracket_depth -= 1
+        elif b == UInt8(ord("{")):
+            brace_depth += 1
+        elif b == UInt8(ord("}")) and brace_depth > 0:
+            brace_depth -= 1
+        elif b == UInt8(ord("(")):
+            if open_idx < 0 and bracket_depth == 0 and brace_depth == 0:
+                open_idx = i
+                paren_depth = 1
+            elif open_idx >= 0:
+                paren_depth += 1
+        elif b == UInt8(ord(")")) and open_idx >= 0:
+            paren_depth -= 1
+            if paren_depth == 0:
+                return (open_idx, i)
+        i += 1
+    return (-1, -1)
+
+
+def _is_param_ws(b: UInt8) -> Bool:
+    return (
+        b == UInt8(ord(" "))
+        or b == UInt8(ord("\t"))
+        or b == UInt8(ord("\n"))
+        or b == UInt8(ord("\r"))
+    )
+
+
+def _is_param_boundary_after(b: UInt8) -> Bool:
+    return (
+        b == UInt8(ord(")"))
+        or b == UInt8(ord(","))
+        or b == UInt8(ord(":"))
+        or b == UInt8(ord("="))
+        or b == UInt8(ord(" "))
+        or b == UInt8(ord("\t"))
+        or b == UInt8(ord("\n"))
+        or b == UInt8(ord("\r"))
+    )
+
+
+def _split_sig_param_slots(
+    sig_bytes: ImmSpan[UInt8, _], open_paren: Int, close_paren: Int
+) -> List[Tuple[Int, Int]]:
+    """Split top-level comma-separated parameter slots `[start, end)` inside `(...)`.
+    """
+    var slots = List[Tuple[Int, Int]]()
+    if open_paren < 0 or close_paren <= open_paren + 1:
+        return slots^
+    var slot_s = open_paren + 1
+    var paren_depth = 0
+    var bracket_depth = 0
+    var brace_depth = 0
+    var quote: UInt8 = 0
+    var is_triple = False
+    var i = open_paren + 1
+    while i < close_paren:
+        if _advance_sig_trivia(sig_bytes, i, close_paren, quote, is_triple):
+            continue
+        var b = sig_bytes[i]
+        if b == UInt8(ord("(")):
+            paren_depth += 1
+        elif b == UInt8(ord(")")):
+            if paren_depth == 0:
+                return List[Tuple[Int, Int]]()
+            paren_depth -= 1
+        elif b == UInt8(ord("[")):
+            bracket_depth += 1
+        elif b == UInt8(ord("]")):
+            if bracket_depth == 0:
+                return List[Tuple[Int, Int]]()
+            bracket_depth -= 1
+        elif b == UInt8(ord("{")):
+            brace_depth += 1
+        elif b == UInt8(ord("}")):
+            if brace_depth == 0:
+                return List[Tuple[Int, Int]]()
+            brace_depth -= 1
+        elif (
+            b == UInt8(ord(","))
+            and paren_depth == 0
+            and bracket_depth == 0
+            and brace_depth == 0
+        ):
+            var ts = slot_s
+            var te = i
+            while ts < te and _is_param_ws(sig_bytes[ts]):
+                ts += 1
+            while te > ts and _is_param_ws(sig_bytes[te - 1]):
+                te -= 1
+            if ts < te:
+                slots.append((ts, te))
+            slot_s = i + 1
+        i += 1
+    if quote != 0 or paren_depth != 0 or bracket_depth != 0 or brace_depth != 0:
+        return List[Tuple[Int, Int]]()
+    var ts = slot_s
+    var te = close_paren
+    while ts < te and _is_param_ws(sig_bytes[ts]):
+        ts += 1
+    while te > ts and _is_param_ws(sig_bytes[te - 1]):
+        te -= 1
+    if ts < te:
+        slots.append((ts, te))
+    return slots^
+
+
+def _skip_param_keyword_at(
+    sig_bytes: ImmSpan[UInt8, _], pos: Int, slot_e: Int, kw: StaticString
+) -> Int:
+    var kbs = kw.as_bytes()
+    var klen = len(kbs)
+    if pos + klen >= slot_e:
+        return pos
+    for i in range(klen):
+        if sig_bytes[pos + i] != kbs[i]:
+            return pos
+    if not _is_param_ws(sig_bytes[pos + klen]):
+        return pos
+    var p = pos + klen
+    while p < slot_e and _is_param_ws(sig_bytes[p]):
+        p += 1
+    return p
+
+
+def _skip_ref_keyword_at(
+    sig_bytes: ImmSpan[UInt8, _], pos: Int, slot_e: Int
+) -> Int:
+    if pos + 3 >= slot_e:
+        return pos
+    if (
+        sig_bytes[pos] != UInt8(ord("r"))
+        or sig_bytes[pos + 1] != UInt8(ord("e"))
+        or sig_bytes[pos + 2] != UInt8(ord("f"))
+    ):
+        return pos
+    var p = pos + 3
+    var saw_ws = False
+    while p < slot_e and _is_param_ws(sig_bytes[p]):
+        saw_ws = True
+        p += 1
+    if p < slot_e and sig_bytes[p] == UInt8(ord("[")):
+        var depth = 0
+        var quote: UInt8 = 0
+        var is_triple = False
+        while p < slot_e:
+            if _advance_sig_trivia(sig_bytes, p, slot_e, quote, is_triple):
+                continue
+            var b = sig_bytes[p]
+            if b == UInt8(ord("[")):
+                depth += 1
+            elif b == UInt8(ord("]")):
+                depth -= 1
+                if depth == 0:
+                    p += 1
+                    break
+            p += 1
+        if depth != 0 or quote != 0:
+            return pos
+        while p < slot_e and _is_param_ws(sig_bytes[p]):
+            p += 1
+        return p if p < slot_e else pos
+    if not saw_ws or p >= slot_e:
+        return pos
+    return p
+
+
+def _skip_ownership_keywords(
+    sig_bytes: ImmSpan[UInt8, _], pos: Int, slot_e: Int
+) -> Int:
+    var p = pos
+    while p < slot_e:
+        var np = _skip_param_keyword_at(sig_bytes, p, slot_e, "read")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "mut")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "var")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "out")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "owned")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "deinit")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "borrowed")
+        if np == p:
+            np = _skip_param_keyword_at(sig_bytes, p, slot_e, "inout")
+        if np == p:
+            np = _skip_ref_keyword_at(sig_bytes, p, slot_e)
+        if np == p:
+            break
+        p = np
+    return p
+
+
+def _match_slot_prefix(
+    sig_bytes: ImmSpan[UInt8, _],
+    cand_s: Int,
+    slot_e: Int,
+    param_bytes: ImmSpan[UInt8, _],
+) -> Bool:
+    var plen = len(param_bytes)
+    if plen == 0 or cand_s < 0 or cand_s + plen > slot_e:
+        return False
+    for k in range(plen):
+        if sig_bytes[cand_s + k] != param_bytes[k]:
+            return False
+    var after = cand_s + plen
+    while after < slot_e and _is_param_ws(sig_bytes[after]):
+        after += 1
+    if after == slot_e:
+        return True
+    return _is_param_boundary_after(sig_bytes[after])
+
+
+def _match_param_in_slot(
+    sig_bytes: ImmSpan[UInt8, _],
+    slot_s: Int,
+    slot_e: Int,
+    param_bytes: ImmSpan[UInt8, _],
+) -> Tuple[Bool, Int, Int]:
+    """Match `param_bytes` only against the parameter slot header, never `: Type` or `= default`.
+    """
+    var plen = len(param_bytes)
+    if plen == 0 or slot_e <= slot_s:
+        return (False, -1, -1)
+    # Exact trimmed full-slot match (covers full `name: Type = default`, `*`, `/`, etc.).
+    if slot_e - slot_s == plen:
+        var full_eq = True
+        for k in range(plen):
+            if sig_bytes[slot_s + k] != param_bytes[k]:
+                full_eq = False
+                break
+        if full_eq:
+            return (True, slot_s, slot_e)
+    # Parameter-name prefix right at slot start (covers `a` in `a: Int`, `*args` in `*args: Int`, etc.).
+    if _match_slot_prefix(sig_bytes, slot_s, slot_e, param_bytes):
+        return (True, slot_s, slot_s + plen)
+    # After optional `*`/`**`.
+    var star_s = slot_s
+    while star_s < slot_e and sig_bytes[star_s] == UInt8(ord("*")):
+        star_s += 1
+    if star_s != slot_s and _match_slot_prefix(
+        sig_bytes, star_s, slot_e, param_bytes
+    ):
+        return (True, star_s, star_s + plen)
+    # After optional Mojo ownership keywords (`read`, `mut`, `var`, `out`, `owned`, `deinit`, `borrowed`, `inout`, `ref[...]`).
+    var name_s = _skip_ownership_keywords(sig_bytes, star_s, slot_e)
+    if (
+        name_s != slot_s
+        and name_s != star_s
+        and _match_slot_prefix(sig_bytes, name_s, slot_e, param_bytes)
+    ):
+        return (True, name_s, name_s + plen)
+    return (False, -1, -1)
+
+
+def _locate_param_utf16_range_in_slots(
+    sig_bytes: ImmSpan[UInt8, _],
+    slots: List[Tuple[Int, Int]],
+    start_slot: Int,
+    param_bytes: ImmSpan[UInt8, _],
+) -> Tuple[Bool, Int, Int, Int]:
+    """Return `(found_unique, utf16_start, utf16_end, next_slot_idx)`."""
+    if len(param_bytes) == 0 or start_slot < 0 or start_slot >= len(slots):
+        return (False, 0, 0, start_slot)
+    var matches = 0
+    var hit_b0 = -1
+    var hit_b1 = -1
+    var hit_slot = -1
+    for si in range(start_slot, len(slots)):
+        var m = _match_param_in_slot(
+            sig_bytes, slots[si][0], slots[si][1], param_bytes
+        )
+        if m[0]:
+            matches += 1
+            if matches == 1:
+                hit_b0 = m[1]
+                hit_b1 = m[2]
+                hit_slot = si
+    if matches != 1 or hit_b0 < 0:
+        return (False, 0, 0, start_slot)
+    var s_u16 = _utf16_unit_len(sig_bytes[0:hit_b0])
+    var e_u16 = s_u16 + _utf16_unit_len(sig_bytes[hit_b0:hit_b1])
+    return (True, s_u16, e_u16, hit_slot + 1)
+
+
+def encode_signature_help(
+    sh: LspSignatureHelp, label_offset_support: Bool = False
+) -> String:
     var w = JsonWriter(capacity=len(sh.signatures) * 128 + 64)
     w.write_raw_lit('{"signatures":[')
     for i in range(len(sh.signatures)):
@@ -2445,11 +3903,32 @@ def encode_signature_help(sh: LspSignatureHelp) -> String:
                 w.write_str(doc)
                 w.write_raw_lit("}")
         w.write_raw_lit(',"parameters":[')
+        var sig_bytes = sig.label.as_bytes()
+        var parens = _find_sig_param_parens(sig_bytes)
+        var slots = _split_sig_param_slots(sig_bytes, parens[0], parens[1])
+        var slot_pos = 0
         for pi in range(len(sig.parameters)):
             if pi > 0:
                 w.write_raw_lit(",")
             w.write_raw_lit('{"label":')
-            w.write_str(sig.parameters[pi].label)
+            var emitted_offset = False
+            if label_offset_support and len(slots) > 0:
+                var loc = _locate_param_utf16_range_in_slots(
+                    sig_bytes,
+                    slots,
+                    slot_pos,
+                    sig.parameters[pi].label.as_bytes(),
+                )
+                if loc[0]:
+                    w.write_raw_lit("[")
+                    w.write_int_val(loc[1])
+                    w.write_raw_lit(",")
+                    w.write_int_val(loc[2])
+                    w.write_raw_lit("]")
+                    slot_pos = loc[3]
+                    emitted_offset = True
+            if not emitted_offset:
+                w.write_str(sig.parameters[pi].label)
             w.write_raw_lit("}")
         w.write_raw_lit("]}")
     w.write_raw_lit('],"activeSignature":')
@@ -2712,27 +4191,56 @@ def encode_workspace_symbols(syms: List[LspWorkspaceSymbol]) -> String:
     return w^.take()
 
 
+def _write_inlay_hint(mut w: JsonWriter, h: LspInlayHint):
+    w.write_raw_lit('{"position":')
+    _write_position(w, h.position)
+    w.write_raw_lit(',"label":')
+    if len(h.label_parts) > 0:
+        w.write_raw_lit("[")
+        for pi in range(len(h.label_parts)):
+            if pi > 0:
+                w.write_raw_lit(",")
+            ref part = h.label_parts[pi]
+            w.write_raw_lit('{"value":')
+            w.write_str(part.value)
+            if case .some(ref loc) = part.location:
+                w.write_raw_lit(',"location":')
+                _write_location(w, loc)
+            if case .some(ref ptip) = part.tooltip:
+                w.write_raw_lit(',"tooltip":')
+                w.write_str(ptip)
+            w.write_raw_lit("}")
+        w.write_raw_lit("]")
+    else:
+        w.write_str(h.label)
+    w.write_raw_lit(',"kind":')
+    w.write_int_val(h.kind)
+    if h.padding_left:
+        w.write_raw_lit(',"paddingLeft":true')
+    if h.padding_right:
+        w.write_raw_lit(',"paddingRight":true')
+    if case .some(ref tip) = h.tooltip:
+        w.write_raw_lit(',"tooltip":')
+        w.write_str(tip)
+    if h.data_json.byte_length() > 0:
+        w.write_raw_lit(',"data":')
+        w.write_raw(h.data_json)
+    w.write_raw_lit("}")
+
+
+def encode_inlay_hint(hint: LspInlayHint) -> String:
+    var w = JsonWriter(capacity=160)
+    _write_inlay_hint(w, hint)
+    return w^.take()
+
+
 def encode_inlay_hints(hints: List[LspInlayHint]) -> String:
     var w = JsonWriter(capacity=len(hints) * 96 + 8)
     w.write_raw_lit("[")
     for i in range(len(hints)):
         if i > 0:
             w.write_raw_lit(",")
-        ref h = hints[i]
-        w.write_raw_lit('{"position":')
-        _write_position(w, h.position)
-        w.write_raw_lit(',"label":')
-        w.write_str(h.label)
-        w.write_raw_lit(',"kind":')
-        w.write_int_val(h.kind)
-        if h.padding_left:
-            w.write_raw_lit(',"paddingLeft":true')
-        if h.padding_right:
-            w.write_raw_lit(',"paddingRight":true')
-        if case .some(tip) = h.tooltip:
-            w.write_raw_lit(',"tooltip":')
-            w.write_str(tip)
-        w.write_raw_lit("}")
+        _write_inlay_hint(w, hints[i])
     w.write_raw_lit("]")
     return w^.take()
 
@@ -2856,6 +4364,263 @@ def encode_code_actions(actions: List[LspCodeAction]) -> String:
     return w^.take()
 
 
+def _write_hierarchy_item(
+    mut w: JsonWriter,
+    name: String,
+    kind: Int,
+    tags: List[Int],
+    detail: String,
+    uri: String,
+    item_range: LspRange,
+    selection_range: LspRange,
+    data_json: String,
+):
+    w.write_raw_lit("{")
+    var first = True
+    if data_json.byte_length() > 0:
+        w.write_key("data", first=first)
+        first = False
+        w.write_raw(data_json)
+    if detail.byte_length() > 0:
+        w.write_key("detail", first=first)
+        first = False
+        w.write_str(detail)
+    w.write_key("kind", first=first)
+    w.write_int_val(kind)
+    w.write_raw_lit(',"name":')
+    w.write_str(name)
+    w.write_raw_lit(',"range":')
+    _write_range(w, item_range)
+    w.write_raw_lit(',"selectionRange":')
+    _write_range(w, selection_range)
+    if len(tags) > 0:
+        w.write_raw_lit(',"tags":[')
+        for ti in range(len(tags)):
+            if ti > 0:
+                w.write_raw_lit(",")
+            w.write_int_val(tags[ti])
+        w.write_raw_lit("]")
+    w.write_raw_lit(',"uri":')
+    w.write_str(fs_path_to_uri(uri))
+    w.write_raw_lit("}")
+
+
+def _write_range_array(mut w: JsonWriter, ranges: List[LspRange]):
+    w.write_raw_lit("[")
+    for i in range(len(ranges)):
+        if i > 0:
+            w.write_raw_lit(",")
+        _write_range(w, ranges[i])
+    w.write_raw_lit("]")
+
+
+def encode_call_hierarchy_items(items: List[LspCallHierarchyItem]) -> String:
+    """Encode `CallHierarchyItem[]`."""
+    var w = JsonWriter(capacity=len(items) * 160 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(items)):
+        if i > 0:
+            w.write_raw_lit(",")
+        ref it = items[i]
+        _write_hierarchy_item(
+            w,
+            it.name,
+            it.kind,
+            it.tags,
+            it.detail,
+            it.uri,
+            it.range,
+            it.selection_range,
+            it.data_json,
+        )
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def encode_call_hierarchy_incoming_calls(
+    calls: List[LspCallHierarchyIncomingCall],
+) -> String:
+    """Encode `CallHierarchyIncomingCall[]`."""
+    var w = JsonWriter(capacity=len(calls) * 200 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(calls)):
+        if i > 0:
+            w.write_raw_lit(",")
+        ref c = calls[i]
+        w.write_raw_lit('{"from":')
+        _write_hierarchy_item(
+            w,
+            c.from_item.name,
+            c.from_item.kind,
+            c.from_item.tags,
+            c.from_item.detail,
+            c.from_item.uri,
+            c.from_item.range,
+            c.from_item.selection_range,
+            c.from_item.data_json,
+        )
+        w.write_raw_lit(',"fromRanges":')
+        _write_range_array(w, c.from_ranges)
+        w.write_raw_lit("}")
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def encode_call_hierarchy_outgoing_calls(
+    calls: List[LspCallHierarchyOutgoingCall],
+) -> String:
+    """Encode `CallHierarchyOutgoingCall[]`."""
+    var w = JsonWriter(capacity=len(calls) * 200 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(calls)):
+        if i > 0:
+            w.write_raw_lit(",")
+        ref c = calls[i]
+        w.write_raw_lit('{"fromRanges":')
+        _write_range_array(w, c.from_ranges)
+        w.write_raw_lit(',"to":')
+        _write_hierarchy_item(
+            w,
+            c.to_item.name,
+            c.to_item.kind,
+            c.to_item.tags,
+            c.to_item.detail,
+            c.to_item.uri,
+            c.to_item.range,
+            c.to_item.selection_range,
+            c.to_item.data_json,
+        )
+        w.write_raw_lit("}")
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def encode_type_hierarchy_items(items: List[LspTypeHierarchyItem]) -> String:
+    """Encode `TypeHierarchyItem[]`."""
+    var w = JsonWriter(capacity=len(items) * 160 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(items)):
+        if i > 0:
+            w.write_raw_lit(",")
+        ref it = items[i]
+        _write_hierarchy_item(
+            w,
+            it.name,
+            it.kind,
+            it.tags,
+            it.detail,
+            it.uri,
+            it.range,
+            it.selection_range,
+            it.data_json,
+        )
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def _write_code_lens(mut w: JsonWriter, lens: LspCodeLens):
+    w.write_raw_lit("{")
+    var first = True
+    if case .some(ref cmd) = lens.command:
+        w.write_key("command", first=first)
+        first = False
+        w.write_raw_lit("{")
+        var cfirst = True
+        if cmd.arguments_json.byte_length() > 0:
+            w.write_key("arguments", first=cfirst)
+            cfirst = False
+            w.write_raw(cmd.arguments_json)
+        w.write_key("command", first=cfirst)
+        w.write_str(cmd.command)
+        w.write_raw_lit(',"title":')
+        w.write_str(cmd.title)
+        w.write_raw_lit("}")
+    if lens.data_json.byte_length() > 0:
+        w.write_key("data", first=first)
+        first = False
+        w.write_raw(lens.data_json)
+    w.write_key("range", first=first)
+    _write_range(w, lens.range)
+    w.write_raw_lit("}")
+
+
+def encode_code_lens(lens: LspCodeLens) -> String:
+    """Encode a single `CodeLens`."""
+    var w = JsonWriter(capacity=160)
+    _write_code_lens(w, lens)
+    return w^.take()
+
+
+def encode_code_lenses(lenses: List[LspCodeLens]) -> String:
+    """Encode `CodeLens[]`."""
+    var w = JsonWriter(capacity=len(lenses) * 128 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(lenses)):
+        if i > 0:
+            w.write_raw_lit(",")
+        _write_code_lens(w, lenses[i])
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def encode_document_links(links: List[LspDocumentLink]) -> String:
+    """Encode `DocumentLink[]`."""
+    var w = JsonWriter(capacity=len(links) * 128 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(links)):
+        if i > 0:
+            w.write_raw_lit(",")
+        ref l = links[i]
+        w.write_raw_lit("{")
+        var first = True
+        if l.data_json.byte_length() > 0:
+            w.write_key("data", first=first)
+            first = False
+            w.write_raw(l.data_json)
+        w.write_key("range", first=first)
+        _write_range(w, l.range)
+        if l.target.byte_length() > 0:
+            w.write_raw_lit(',"target":')
+            w.write_str(l.target)
+        if l.tooltip.byte_length() > 0:
+            w.write_raw_lit(',"tooltip":')
+            w.write_str(l.tooltip)
+        w.write_raw_lit("}")
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def encode_text_edits(edits: List[LspTextEdit]) -> String:
+    """Encode `TextEdit[]`."""
+    var w = JsonWriter(capacity=len(edits) * 96 + 8)
+    w.write_raw_lit("[")
+    for i in range(len(edits)):
+        if i > 0:
+            w.write_raw_lit(",")
+        _write_text_edit(w, edits[i])
+    w.write_raw_lit("]")
+    return w^.take()
+
+
+def encode_linked_editing_ranges(
+    res: Optional[LspLinkedEditingRanges],
+) -> String:
+    """Encode `LinkedEditingRanges` (or `null` when absent/empty)."""
+    if not res:
+        return String("null")
+    ref val = res.value()
+    if len(val.ranges) == 0:
+        return String("null")
+    var w = JsonWriter(capacity=len(val.ranges) * 64 + 32)
+    w.write_raw_lit('{"ranges":')
+    _write_range_array(w, val.ranges)
+    if val.word_pattern.byte_length() > 0:
+        w.write_raw_lit(',"wordPattern":')
+        w.write_str(val.word_pattern)
+    w.write_raw_lit("}")
+    return w^.take()
+
+
 def encode_register_watched_files_request(
     id: JsonRpcId,
     registration_id: String = "mo-lsp-watch-mojo",
@@ -2872,6 +4637,47 @@ def encode_register_watched_files_request(
     w.write_str(glob_pattern)
     w.write_raw_lit(',"kind":7}]}}]}')
     return encode_server_request(id, "client/registerCapability", w^.take())
+
+
+def encode_register_watched_files_multi_request(
+    id: JsonRpcId,
+    registration_id: String,
+    globs: List[String],
+) -> String:
+    """Encode dynamic `client/registerCapability` watching multiple glob patterns.
+    """
+    var w = JsonWriter(capacity=128 + len(globs) * 48)
+    w.write_raw_lit('{"registrations":[{"id":')
+    w.write_str(registration_id)
+    w.write_raw_lit(
+        ',"method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":['
+    )
+    for i in range(len(globs)):
+        if i > 0:
+            w.write_raw_lit(",")
+        w.write_raw_lit('{"globPattern":')
+        w.write_str(globs[i])
+        w.write_raw_lit(',"kind":7}')
+    w.write_raw_lit("]}}]}")
+    return encode_server_request(id, "client/registerCapability", w^.take())
+
+
+def encode_inlay_hint_refresh_request(id: JsonRpcId) -> String:
+    return encode_server_request(
+        id, "workspace/inlayHint/refresh", String("null")
+    )
+
+
+def encode_code_lens_refresh_request(id: JsonRpcId) -> String:
+    return encode_server_request(
+        id, "workspace/codeLens/refresh", String("null")
+    )
+
+
+def encode_semantic_tokens_refresh_request(id: JsonRpcId) -> String:
+    return encode_server_request(
+        id, "workspace/semanticTokens/refresh", String("null")
+    )
 
 
 def encode_unregister_capability_request(

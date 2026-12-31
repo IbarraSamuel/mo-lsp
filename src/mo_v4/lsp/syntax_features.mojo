@@ -19,6 +19,7 @@ from std.collections import Dict, List, Optional
 from std.sys import stderr
 
 from mo_v4.base import (
+    CancelToken,
     DeclId,
     FNV1A_64_OFFSET_BASIS,
     FileId,
@@ -294,12 +295,18 @@ def _fill_ml_spans(
     mut spans: List[Tuple[Int, Int]],
     mut closed: List[Bool],
     record_closed: Bool,
+    cancel: CancelToken = CancelToken.none(),
 ):
     """Collect `[open_start, close_end)` spans (and optional closed flags) in `bs[0:limit]`.
     """
     var end = min(limit, len(bs))
     var i = 0
+    var next_cancel_check = 4096
     while i < end:
+        if i >= next_cancel_check:
+            if cancel.is_cancelled():
+                return
+            next_cancel_check = i + 4096
         var b = bs[i]
         if (
             b != UInt8(ord('"'))
@@ -332,6 +339,10 @@ def _fill_ml_spans(
         var saw_nl = False
         var is_closed = False
         while i < end:
+            if i >= next_cancel_check:
+                if cancel.is_cancelled():
+                    return
+                next_cancel_check = i + 4096
             var c = bs[i]
             if c == UInt8(ord("\\")):
                 if is_raw:
@@ -377,11 +388,15 @@ def _fill_ml_spans(
                 closed.append(is_closed)
 
 
-def build_ml_spans_index(bs: Span[UInt8, _], limit: Int) -> MlSpansIndex:
+def build_ml_spans_index(
+    bs: Span[UInt8, _],
+    limit: Int,
+    cancel: CancelToken = CancelToken.none(),
+) -> MlSpansIndex:
     """Collect `[open_start, close_end)` spans and closed flags of multiline strings in `bs[0:limit]`.
     """
     var out = MlSpansIndex()
-    _fill_ml_spans(bs, limit, out.spans, out.closed, True)
+    _fill_ml_spans(bs, limit, out.spans, out.closed, True, cancel)
     return out^
 
 
@@ -901,30 +916,1187 @@ def _base_decl_module_qname(
     return String("std")
 
 
-def _append_decl_meta_md(mut md: String, sig: DeclSignature):
+struct CstDecoratorMeta(Copyable, Movable):
+    """Parsed multi-argument metadata from `@deprecated`, `@unavailable`, and `@stable`.
+    """
+
+    var is_deprecated: Bool
+    var deprecated_message: String
+    var deprecated_replacement: String
+    var is_unavailable: Bool
+    var unavailable_reason: String
+    var unavailable_replacement: String
+    var since_version: String
+
+    def __init__(out self):
+        self.is_deprecated = False
+        self.deprecated_message = String("")
+        self.deprecated_replacement = String("")
+        self.is_unavailable = False
+        self.unavailable_reason = String("")
+        self.unavailable_replacement = String("")
+        self.since_version = String("")
+
+    def __init__(out self, *, copy: Self):
+        self.is_deprecated = copy.is_deprecated
+        self.deprecated_message = copy.deprecated_message.copy()
+        self.deprecated_replacement = copy.deprecated_replacement.copy()
+        self.is_unavailable = copy.is_unavailable
+        self.unavailable_reason = copy.unavailable_reason.copy()
+        self.unavailable_replacement = copy.unavailable_replacement.copy()
+        self.since_version = copy.since_version.copy()
+
+
+def _unquote_dec_value(raw: String) -> String:
+    var s = _trim_ascii_ws(raw)
+    var n = s.byte_length()
+    if n < 2:
+        return s^
+    var bs = s.as_bytes()
+    # Handle triple-quoted strings first.
+    if n >= 6 and (
+        (
+            bs[0] == UInt8(ord('"'))
+            and bs[1] == UInt8(ord('"'))
+            and bs[2] == UInt8(ord('"'))
+            and bs[n - 1] == UInt8(ord('"'))
+            and bs[n - 2] == UInt8(ord('"'))
+            and bs[n - 3] == UInt8(ord('"'))
+        )
+        or (
+            bs[0] == UInt8(ord("'"))
+            and bs[1] == UInt8(ord("'"))
+            and bs[2] == UInt8(ord("'"))
+            and bs[n - 1] == UInt8(ord("'"))
+            and bs[n - 2] == UInt8(ord("'"))
+            and bs[n - 3] == UInt8(ord("'"))
+        )
+    ):
+        return _unescape_dec_str(String(s[byte = 3 : n - 3]))
+    var q = bs[0]
+    if (q == UInt8(ord('"')) or q == UInt8(ord("'"))) and bs[n - 1] == q:
+        return _unescape_dec_str(String(s[byte = 1 : n - 1]))
+    return s^
+
+
+def _unescape_dec_str(inner: String) -> String:
+    var bs = inner.as_bytes()
+    var n = len(bs)
+    var out = List[UInt8](capacity=n)
+    var i = 0
+    while i < n:
+        if bs[i] == UInt8(ord("\\")) and i + 1 < n:
+            var nxt = bs[i + 1]
+            if nxt == UInt8(ord("n")):
+                out.append(UInt8(ord("\n")))
+            elif nxt == UInt8(ord("t")):
+                out.append(UInt8(ord("\t")))
+            elif nxt == UInt8(ord("r")):
+                out.append(UInt8(ord("\r")))
+            else:
+                out.append(nxt)
+            i += 2
+            continue
+        out.append(bs[i])
+        i += 1
+    var s = String()
+    s.write(StringSpan(unsafe_from_utf8=Span(out)))
+    return s^
+
+
+def _parse_decorator_call_args(
+    src: String, open_paren: Int, close_paren: Int
+) -> List[Tuple[String, String]]:
+    """Split top-level decorator args into `(kw_name, unquoted_value)` pairs."""
+    var out = List[Tuple[String, String]]()
+    var bs = src.as_bytes()
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    var q: UInt8 = 0
+    var triple = False
+    var seg_s = open_paren + 1
+    var i = open_paren + 1
+    while i <= close_paren:
+        var at_end = i == close_paren
+        var b: UInt8 = UInt8(ord(",")) if at_end else bs[i]
+        if not at_end:
+            if q != 0:
+                if b == UInt8(ord("\\")) and i + 1 < close_paren:
+                    i += 2
+                    continue
+                if triple:
+                    if (
+                        b == q
+                        and i + 2 < close_paren
+                        and bs[i + 1] == q
+                        and bs[i + 2] == q
+                    ):
+                        q = 0
+                        triple = False
+                        i += 3
+                        continue
+                elif b == q:
+                    q = 0
+                i += 1
+                continue
+            if b == UInt8(ord("#")):
+                while i < close_paren and bs[i] != UInt8(ord("\n")):
+                    i += 1
+                continue
+            if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+                q = b
+                triple = (
+                    i + 2 < close_paren and bs[i + 1] == b and bs[i + 2] == b
+                )
+                i += 3 if triple else 1
+                continue
+            if b == UInt8(ord("(")):
+                pd += 1
+            elif b == UInt8(ord(")")) and pd > 0:
+                pd -= 1
+            elif b == UInt8(ord("[")):
+                bd += 1
+            elif b == UInt8(ord("]")) and bd > 0:
+                bd -= 1
+            elif b == UInt8(ord("{")):
+                cd += 1
+            elif b == UInt8(ord("}")) and cd > 0:
+                cd -= 1
+        if pd == 0 and bd == 0 and cd == 0 and b == UInt8(ord(",")):
+            var seg = _trim_ascii_ws(
+                _strip_dec_seg_comments(String(src[byte=seg_s:i]))
+            )
+            if seg.byte_length() > 0:
+                # Find top-level `=` outside quotes (including triple-quoted strings).
+                var sb = seg.as_bytes()
+                var eq_idx = -1
+                var sq: UInt8 = 0
+                var sq_triple = False
+                var si = 0
+                while si < len(sb):
+                    if sq != 0:
+                        if sb[si] == UInt8(ord("\\")) and si + 1 < len(sb):
+                            si += 2
+                            continue
+                        if sq_triple:
+                            if (
+                                sb[si] == sq
+                                and si + 2 < len(sb)
+                                and sb[si + 1] == sq
+                                and sb[si + 2] == sq
+                            ):
+                                sq = 0
+                                sq_triple = False
+                                si += 3
+                                continue
+                        elif sb[si] == sq:
+                            sq = 0
+                        si += 1
+                        continue
+                    if sb[si] == UInt8(ord('"')) or sb[si] == UInt8(ord("'")):
+                        sq = sb[si]
+                        sq_triple = (
+                            si + 2 < len(sb)
+                            and sb[si + 1] == sq
+                            and sb[si + 2] == sq
+                        )
+                        si += 3 if sq_triple else 1
+                        continue
+                    if sb[si] == UInt8(ord("=")):
+                        eq_idx = si
+                        break
+                    si += 1
+                if eq_idx > 0:
+                    var kw = _trim_ascii_ws(String(seg[byte=0:eq_idx]))
+                    var val = _unquote_dec_value(
+                        String(seg[byte = eq_idx + 1 :])
+                    )
+                    out.append((kw^, val^))
+                else:
+                    out.append((String(""), _unquote_dec_value(seg)))
+            seg_s = i + 1
+        i += 1
+    return out^
+
+
+def _strip_dec_seg_comments(seg: String) -> String:
+    """Strip `# ...` comments outside single- and triple-quoted strings in a decorator arg segment.
+    """
+    var sb = seg.as_bytes()
+    var n = len(sb)
+    if n == 0:
+        return String("")
+    var has_hash = False
+    for hi in range(n):
+        if sb[hi] == UInt8(ord("#")):
+            has_hash = True
+            break
+    if not has_hash:
+        return seg.copy()
+    var out = String("")
+    var q: UInt8 = 0
+    var triple = False
+    var i = 0
+    while i < n:
+        var b = sb[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                out.write(seg[byte = i : i + 2])
+                i += 2
+                continue
+            if (
+                triple
+                and b == q
+                and i + 2 < n
+                and sb[i + 1] == q
+                and sb[i + 2] == q
+            ):
+                out.write(seg[byte = i : i + 3])
+                q = 0
+                triple = False
+                i += 3
+                continue
+            if not triple and b == q:
+                q = 0
+            out.write(seg[byte = i : i + 1])
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            while i < n and sb[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            triple = i + 2 < n and sb[i + 1] == b and sb[i + 2] == b
+            var step = 3 if triple else 1
+            out.write(seg[byte = i : i + step])
+            i += step
+            continue
+        out.write(seg[byte = i : i + 1])
+        i += 1
+    return out^
+
+
+def _find_matching_dec_paren(bs: Span[UInt8, _], open_paren: Int) -> Int:
+    var n = len(bs)
+    var depth = 0
+    var q: UInt8 = 0
+    var triple = False
+    var i = open_paren
+    while i < n:
+        var b = bs[i]
+        if q != 0:
+            if b == UInt8(ord("\\")) and i + 1 < n:
+                i += 2
+                continue
+            if triple:
+                if b == q and i + 2 < n and bs[i + 1] == q and bs[i + 2] == q:
+                    q = 0
+                    triple = False
+                    i += 3
+                    continue
+            elif b == q:
+                q = 0
+            i += 1
+            continue
+        if b == UInt8(ord("#")):
+            while i < n and bs[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+            q = b
+            triple = i + 2 < n and bs[i + 1] == b and bs[i + 2] == b
+            i += 3 if triple else 1
+            continue
+        if b == UInt8(ord("(")):
+            depth += 1
+        elif b == UInt8(ord(")")):
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _apply_parsed_decorator(
+    src: String, at_pos: Int, mut meta: CstDecoratorMeta
+) -> Int:
+    """Parse decorator starting at `@` (`at_pos`), updating `meta`, returning byte offset past decorator.
+    """
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = at_pos + 1
+    while p < n and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+        p += 1
+    var ns = p
+    while p < n and (
+        (bs[p] >= UInt8(ord("a")) and bs[p] <= UInt8(ord("z")))
+        or (bs[p] >= UInt8(ord("A")) and bs[p] <= UInt8(ord("Z")))
+        or (bs[p] >= UInt8(ord("0")) and bs[p] <= UInt8(ord("9")))
+        or bs[p] == UInt8(ord("_"))
+        or bs[p] == UInt8(ord("."))
+    ):
+        p += 1
+    var dname = String(src[byte=ns:p])
+    while p < n and (bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))):
+        p += 1
+    var end_pos = p
+    var args = List[Tuple[String, String]]()
+    if p < n and bs[p] == UInt8(ord("(")):
+        var cp = _find_matching_dec_paren(bs, p)
+        if cp > p:
+            args = _parse_decorator_call_args(src, p, cp)
+            end_pos = cp + 1
+    while end_pos < n and bs[end_pos] != UInt8(ord("\n")):
+        end_pos += 1
+
+    if dname == "deprecated":
+        meta.is_deprecated = True
+        var pos_idx = 0
+        for ai in range(len(args)):
+            var kw = args[ai][0]
+            var val = args[ai][1]
+            if kw == "reason" or kw == "message" or (kw == "" and pos_idx == 0):
+                if val.byte_length() > 0:
+                    meta.deprecated_message = val.copy()
+                if kw == "":
+                    pos_idx += 1
+            elif kw == "use":
+                if val.byte_length() > 0:
+                    meta.deprecated_replacement = val.copy()
+            elif kw == "since":
+                if val.byte_length() > 0:
+                    meta.since_version = val.copy()
+            elif kw == "":
+                pos_idx += 1
+    elif dname == "unavailable":
+        meta.is_unavailable = True
+        var pos_idx = 0
+        for ai in range(len(args)):
+            var kw = args[ai][0]
+            var val = args[ai][1]
+            if kw == "reason" or kw == "message" or (kw == "" and pos_idx == 0):
+                if val.byte_length() > 0:
+                    meta.unavailable_reason = val.copy()
+                if kw == "":
+                    pos_idx += 1
+            elif kw == "use":
+                if val.byte_length() > 0:
+                    meta.unavailable_replacement = val.copy()
+            elif kw == "":
+                pos_idx += 1
+    elif dname == "stable":
+        for ai in range(len(args)):
+            var kw = args[ai][0]
+            var val = args[ai][1]
+            if kw == "since" or kw == "":
+                if val.byte_length() > 0:
+                    meta.since_version = val.copy()
+                    break
+    return end_pos
+
+
+def _sf_code_paren_delta(bs: Span[UInt8, _], seg_s: Int, seg_e: Int) -> Int:
+    """Return net `)` minus `(` delta in `bs[seg_s:seg_e]`, ignoring comments and strings.
+    """
+    var paren_delta = 0
+    var tq_scan: UInt8 = 0
+    var q_scan: UInt8 = 0
+    var is_raw = False
+    var i = seg_s
+    while i < seg_e:
+        var ch = bs[i]
+        if tq_scan != 0:
+            if ch == UInt8(ord("\\")):
+                if is_raw:
+                    if i + 1 < seg_e and (
+                        bs[i + 1] == tq_scan or bs[i + 1] == UInt8(ord("\\"))
+                    ):
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 2 if i + 1 < seg_e else 1
+                continue
+            if _sf_is_triple_at(bs, i, seg_e, tq_scan):
+                tq_scan = 0
+                is_raw = False
+                i += 3
+                continue
+            i += 1
+            continue
+        if q_scan != 0:
+            if ch == UInt8(ord("\\")):
+                if is_raw:
+                    if i + 1 < seg_e and (
+                        bs[i + 1] == q_scan or bs[i + 1] == UInt8(ord("\\"))
+                    ):
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 2 if i + 1 < seg_e else 1
+                continue
+            if ch == q_scan:
+                q_scan = 0
+                is_raw = False
+            i += 1
+            continue
+        if ch == UInt8(ord("#")):
+            break
+        if _sf_is_quote(ch):
+            var mp = _sf_match_str_prefix_at_quote(bs, i, seg_e, seg_s)
+            is_raw = mp[2]
+            if mp[3]:
+                tq_scan = ch
+                i += 3
+            else:
+                q_scan = ch
+                i += 1
+            continue
+        if ch == UInt8(ord(")")):
+            paren_delta += 1
+        elif ch == UInt8(ord("(")):
+            paren_delta -= 1
+        i += 1
+    return paren_delta
+
+
+def extract_cst_decorator_meta(
+    src: String, decl_byte_off: Int
+) -> CstDecoratorMeta:
+    """Parse multi-argument `@deprecated`, `@unavailable`, and `@stable` decorators around `decl_byte_off`.
+
+    Scans both backward (when `decl_byte_off` points to `def`/`struct`/etc.) and
+    forward (when the CST node starts at the leading `@decorator` token).
+    """
+    var meta = CstDecoratorMeta()
+    var bs = src.as_bytes()
+    var n = len(bs)
+    if n == 0 or decl_byte_off < 0:
+        return meta^
+    var off = decl_byte_off if decl_byte_off <= n else n
+
+    # Find start of line containing `off`.
+    var line_s = off
+    while line_s > 0 and bs[line_s - 1] != UInt8(ord("\n")):
+        line_s -= 1
+
+    # 1. Walk backward to find the start of any contiguous decorator block above `line_s`.
+    # Lazily index real multiline strings forward with `build_ml_spans_index` so closing-line
+    # prose (apostrophes, quotes, `#`) and `# comment inside """` are jumped accurately.
+    var scan_s = line_s
+    var depth_back = 0
+    var ml_built = False
+    var ml_spans = MlSpansIndex()
+    var ml_idx = -1
+    var p = line_s
+    while p > 0:
+        var prev_e = p - 1  # points to `\n`
+        var prev_s = prev_e
+        while prev_s > 0 and bs[prev_s - 1] != UInt8(ord("\n")):
+            prev_s -= 1
+        var trimmed = _trim_ascii_ws(String(src[byte=prev_s:prev_e]))
+        var has_tq = '"""' in trimmed or "'''" in trimmed
+        if has_tq and not ml_built:
+            ml_spans = build_ml_spans_index(bs, line_s)
+            ml_idx = len(ml_spans.spans) - 1
+            ml_built = True
+        var cur_line_s = prev_s
+        var cur_end = prev_e
+        var line_delta = 0
+        var hit_ml = False
+        if ml_built:
+            while ml_idx >= 0 and ml_spans.spans[ml_idx][0] >= cur_end:
+                ml_idx -= 1
+            while ml_idx >= 0 and ml_spans.spans[ml_idx][1] > cur_line_s:
+                hit_ml = True
+                var sp_s = ml_spans.spans[ml_idx][0]
+                var sp_e = ml_spans.spans[ml_idx][1]
+                if sp_e < cur_end:
+                    line_delta += _sf_code_paren_delta(bs, sp_e, cur_end)
+                if depth_back == 0 and line_delta <= 0:
+                    break
+                cur_end = sp_s
+                cur_line_s = sp_s
+                while cur_line_s > 0 and bs[cur_line_s - 1] != UInt8(ord("\n")):
+                    cur_line_s -= 1
+                ml_idx -= 1
+                while ml_idx >= 0 and ml_spans.spans[ml_idx][0] >= cur_end:
+                    ml_idx -= 1
+            if hit_ml and depth_back == 0 and line_delta <= 0:
+                break
+        if not hit_ml and (
+            trimmed.byte_length() == 0 or trimmed.startswith("#")
+        ):
+            p = prev_s
+            continue
+        var starts_with_at: Bool
+        if hit_ml:
+            var as_p = cur_line_s
+            while as_p < cur_end and (
+                bs[as_p] == UInt8(ord(" "))
+                or bs[as_p] == UInt8(ord("\t"))
+                or bs[as_p] == UInt8(ord("\r"))
+            ):
+                as_p += 1
+            starts_with_at = as_p < cur_end and bs[as_p] == UInt8(ord("@"))
+        else:
+            starts_with_at = trimmed.startswith("@")
+        if not hit_ml and starts_with_at and depth_back == 0:
+            scan_s = prev_s
+            p = prev_s
+            continue
+        line_delta += _sf_code_paren_delta(bs, cur_line_s, cur_end)
+        if depth_back > 0 or line_delta > 0 or (hit_ml and starts_with_at):
+            depth_back += line_delta
+            if depth_back < 0:
+                depth_back = 0
+            if starts_with_at:
+                scan_s = cur_line_s
+                if depth_back == 0:
+                    p = cur_line_s
+                    continue
+            if depth_back == 0 and not starts_with_at:
+                break
+            p = cur_line_s
+            continue
+        break
+
+    # 2. Scan forward from `scan_s` across contiguous `@decorator` / comment / blank lines.
+    var cur = scan_s
+    while cur < n:
+        var ws_p = cur
+        while ws_p < n and (
+            bs[ws_p] == UInt8(ord(" "))
+            or bs[ws_p] == UInt8(ord("\t"))
+            or bs[ws_p] == UInt8(ord("\r"))
+        ):
+            ws_p += 1
+        if ws_p >= n:
+            break
+        if bs[ws_p] == UInt8(ord("\n")):
+            cur = ws_p + 1
+            continue
+        if bs[ws_p] == UInt8(ord("#")):
+            while ws_p < n and bs[ws_p] != UInt8(ord("\n")):
+                ws_p += 1
+            cur = ws_p + 1 if ws_p < n else n
+            continue
+        if bs[ws_p] == UInt8(ord("@")):
+            var after_dec = _apply_parsed_decorator(src, ws_p, meta)
+            cur = after_dec + 1 if after_dec < n else n
+            continue
+        break
+    return meta^
+
+
+def _find_declaration_body_start(src: String, item_start_byte: Int) -> Int:
+    """If `item_start_byte` starts at a leading `@decorator`, advance to the line above the first `@`.
+    """
+    var bs = src.as_bytes()
+    var n = len(bs)
+    var p = item_start_byte if item_start_byte <= n else n
+    while p > 0 and bs[p - 1] != UInt8(ord("\n")):
+        p -= 1
+    var cur = p
+    while cur > 0:
+        var prev_e = cur - 1
+        var prev_s = prev_e
+        while prev_s > 0 and bs[prev_s - 1] != UInt8(ord("\n")):
+            prev_s -= 1
+        var trimmed = _trim_ascii_ws(String(src[byte=prev_s:prev_e]))
+        if trimmed.startswith("@"):
+            cur = prev_s
+        else:
+            break
+    return cur
+
+
+def extract_leading_docstring_from_src(
+    src: String, arena: GreenArena, node: GreenHandle, item_start_byte: UInt32
+) -> Optional[String]:
+    """Extract leading triple-quoted body docstring or contiguous `#` comments above declaration.
+    """
+    # 1. Check triple-quoted docstring right inside a `BLOCK` child.
+    if node.is_node():
+        var n = arena.node_child_count(node)
+        for i in range(n):
+            var ch = arena.node_child_at(node, i)
+            if arena.child_kind(ch) == SyntaxKind.BLOCK:
+                var bn = arena.node_child_count(ch)
+                for bi in range(bn):
+                    var bch = arena.node_child_at(ch, bi)
+                    var bk = arena.child_kind(bch)
+                    if bk == SyntaxKind.TOK_WS or bk == SyntaxKind.TOK_NEWLINE:
+                        continue
+                    var txt = _trim_ascii_ws(arena.render(bch))
+                    if (
+                        txt.startswith('"""')
+                        and txt.endswith('"""')
+                        and txt.byte_length() >= 6
+                    ) or (
+                        txt.startswith("'''")
+                        and txt.endswith("'''")
+                        and txt.byte_length() >= 6
+                    ):
+                        var inner = _trim_ascii_ws(
+                            String(txt[byte = 3 : txt.byte_length() - 3])
+                        )
+                        if inner.byte_length() > 0:
+                            return Optional(inner^)
+                    break
+                break
+
+    # 2. Fall back to contiguous `#` comment lines immediately preceding declaration/decorators.
+    var bs = src.as_bytes()
+    var end = _find_declaration_body_start(src, Int(item_start_byte))
+    if end <= 0 or end > len(bs):
+        return None
+    var lines = List[String]()
+    var p = end
+    while p > 0:
+        if bs[p - 1] == UInt8(ord("\n")):
+            p -= 1
+        var ls = p
+        while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
+            ls -= 1
+        var trimmed = _trim_ascii_ws(String(src[byte=ls:p]))
+        if trimmed.startswith("#"):
+            var body = _trim_ascii_ws(String(trimmed[byte=1:]))
+            lines.append(body^)
+            p = ls
+        else:
+            break
+    if len(lines) == 0:
+        return None
+    var doc = String("")
+    var i = len(lines) - 1
+    while i >= 0:
+        if doc.byte_length() > 0:
+            doc.write("\n")
+        doc.write(lines[i])
+        i -= 1
+    return Optional(doc^)
+
+
+def extract_declared_traits_from_cst_header(
+    arena: GreenArena, node: GreenHandle
+) -> List[String]:
+    """Extract declared parent trait names from a struct/trait/enum/union CST `HEADER`.
+    """
+    var traits = List[String]()
+    if not node.is_node():
+        return traits^
+    var n = arena.node_child_count(node)
+    for i in range(n):
+        var ch = arena.node_child_at(node, i)
+        if arena.child_kind(ch) == SyntaxKind.HEADER:
+            var hdr_txt = arena.render(ch)
+            var hb = hdr_txt.as_bytes()
+            var hlen = len(hb)
+            var scan_start = 0
+            # Skip leading whitespace, comments, and decorators (`@name(...)`).
+            while scan_start < hlen:
+                var b0 = hb[scan_start]
+                if (
+                    b0 == UInt8(ord(" "))
+                    or b0 == UInt8(ord("\t"))
+                    or b0 == UInt8(ord("\r"))
+                    or b0 == UInt8(ord("\n"))
+                ):
+                    scan_start += 1
+                    continue
+                if b0 == UInt8(ord("#")):
+                    scan_start += 1
+                    while scan_start < hlen and not _sf_is_eol(hb[scan_start]):
+                        scan_start += 1
+                    continue
+                if b0 == UInt8(ord("@")):
+                    scan_start += 1
+                    while scan_start < hlen and (
+                        _is_ident_char(hb[scan_start])
+                        or hb[scan_start] == UInt8(ord("."))
+                    ):
+                        scan_start += 1
+                    while scan_start < hlen and (
+                        hb[scan_start] == UInt8(ord(" "))
+                        or hb[scan_start] == UInt8(ord("\t"))
+                    ):
+                        scan_start += 1
+                    if scan_start < hlen and hb[scan_start] == UInt8(ord("(")):
+                        var d_pd = 1
+                        scan_start += 1
+                        var d_q: UInt8 = 0
+                        while scan_start < hlen and d_pd > 0:
+                            var db = hb[scan_start]
+                            if d_q != 0:
+                                if (
+                                    db == UInt8(ord("\\"))
+                                    and scan_start + 1 < hlen
+                                ):
+                                    scan_start += 2
+                                    continue
+                                if db == d_q:
+                                    d_q = 0
+                                scan_start += 1
+                                continue
+                            if db == UInt8(ord('"')) or db == UInt8(ord("'")):
+                                d_q = db
+                            elif db == UInt8(ord("#")):
+                                while scan_start < hlen and not _sf_is_eol(
+                                    hb[scan_start]
+                                ):
+                                    scan_start += 1
+                                continue
+                            elif db == UInt8(ord("(")):
+                                d_pd += 1
+                            elif db == UInt8(ord(")")):
+                                d_pd -= 1
+                            scan_start += 1
+                    continue
+                break
+            # Advance past `struct` / `trait` / `enum` / `union` keyword and type name.
+            var kw_pos = scan_start
+            while kw_pos < hlen:
+                var kb = hb[kw_pos]
+                if (
+                    kb == UInt8(ord(" "))
+                    or kb == UInt8(ord("\t"))
+                    or kb == UInt8(ord("\r"))
+                    or kb == UInt8(ord("\n"))
+                ):
+                    kw_pos += 1
+                    continue
+                if _is_ident_start_byte(kb):
+                    var ke = kw_pos + 1
+                    while ke < hlen and _is_ident_char(hb[ke]):
+                        ke += 1
+                    var kw = String(hdr_txt[byte=kw_pos:ke])
+                    if (
+                        kw == "struct"
+                        or kw == "trait"
+                        or kw == "enum"
+                        or kw == "union"
+                    ):
+                        scan_start = ke
+                        while scan_start < hlen and (
+                            hb[scan_start] == UInt8(ord(" "))
+                            or hb[scan_start] == UInt8(ord("\t"))
+                            or hb[scan_start] == UInt8(ord("\r"))
+                            or hb[scan_start] == UInt8(ord("\n"))
+                        ):
+                            scan_start += 1
+                        while scan_start < hlen and _is_ident_char(
+                            hb[scan_start]
+                        ):
+                            scan_start += 1
+                        break
+                    kw_pos = ke
+                    continue
+                break
+            var bd = 0
+            var pd = 0
+            var lp = -1
+            var rp = -1
+            for j in range(scan_start, hlen):
+                var bj = hb[j]
+                if bj == UInt8(ord("#")) and bd == 0 and pd == 0:
+                    break
+                if bj == UInt8(ord(":")) and bd == 0 and pd == 0:
+                    break
+                if bj == UInt8(ord("[")):
+                    bd += 1
+                elif bj == UInt8(ord("]")) and bd > 0:
+                    bd -= 1
+                elif bd == 0 and bj == UInt8(ord("(")):
+                    if lp < 0:
+                        lp = j
+                    pd += 1
+                elif bd == 0 and bj == UInt8(ord(")")) and lp >= 0:
+                    pd -= 1
+                    if pd == 0:
+                        rp = j
+                        break
+            if lp >= 0 and rp > lp + 1:
+                var inner = String(hdr_txt[byte = lp + 1 : rp])
+                var ib = inner.as_bytes()
+                var p_bd = 0
+                var p_pd = 0
+                var p_cd = 0
+                var part_s = 0
+                for pi in range(len(ib) + 1):
+                    var at_end = pi == len(ib)
+                    var ch_b: UInt8 = UInt8(ord(",")) if at_end else ib[pi]
+                    if not at_end:
+                        if ch_b == UInt8(ord("[")):
+                            p_bd += 1
+                        elif ch_b == UInt8(ord("]")) and p_bd > 0:
+                            p_bd -= 1
+                        elif ch_b == UInt8(ord("(")):
+                            p_pd += 1
+                        elif ch_b == UInt8(ord(")")) and p_pd > 0:
+                            p_pd -= 1
+                        elif ch_b == UInt8(ord("{")):
+                            p_cd += 1
+                        elif ch_b == UInt8(ord("}")) and p_cd > 0:
+                            p_cd -= 1
+                    if (
+                        p_bd == 0
+                        and p_pd == 0
+                        and p_cd == 0
+                        and ch_b == UInt8(ord(","))
+                    ):
+                        var t = _strip_generic_type_args(
+                            _trim_ascii_ws(String(inner[byte=part_s:pi]))
+                        )
+                        if t.byte_length() > 0:
+                            traits.append(t^)
+                        part_s = pi + 1
+            break
+    return traits^
+
+
+def _extract_module_breadcrumb(uri_or_path: String) -> String:
+    if uri_or_path.byte_length() == 0:
+        return String("")
+    var p = uri_or_path.copy()
+    if p.startswith("file://"):
+        var tail_p = String(p[byte=7:])
+        p = tail_p^
+    var n = p.byte_length()
+    while n > 1 and p.as_bytes()[n - 1] == UInt8(ord("/")):
+        n -= 1
+    var trimmed_p = String(p[byte=0:n])
+    p = trimmed_p^
+    var base = p.copy()
+    var dir_part = String("")
+    if case .some(slash) = p.rfind("/"):
+        base = String(p[byte = slash + 1 :])
+        dir_part = String(p[byte=0:slash])
+    if base == "__init__.mojo" or base == "__init__.🔥":
+        if case .some(dslash) = dir_part.rfind("/"):
+            return String(dir_part[byte = dslash + 1 :])
+        return dir_part^
+    if base.endswith(".mojo"):
+        return String(base[byte = 0 : base.byte_length() - 5])
+    if base.endswith(".🔥"):
+        return String(base[byte = 0 : base.byte_length() - 5])
+    return base^
+
+
+def _msg_mentions_replacement(msg: String, repl: String) -> Bool:
+    if msg.byte_length() == 0 or repl.byte_length() == 0:
+        return False
+    var mb = msg.as_bytes()
+    var rb = repl.as_bytes()
+    var mn = len(mb)
+    var rn = len(rb)
+    if rn > mn:
+        return False
+    var i = 0
+    while i + 3 + rn <= mn:
+        if (
+            _ascii_lower(mb[i]) == UInt8(ord("u"))
+            and _ascii_lower(mb[i + 1]) == UInt8(ord("s"))
+            and _ascii_lower(mb[i + 2]) == UInt8(ord("e"))
+            and mb[i + 3] == UInt8(ord(" "))
+        ):
+            var p = i + 4
+            while p < mn and (
+                mb[p] == UInt8(ord(" "))
+                or mb[p] == UInt8(ord("`"))
+                or mb[p] == UInt8(ord("'"))
+                or mb[p] == UInt8(ord('"'))
+            ):
+                p += 1
+            if p + rn <= mn:
+                var eq = True
+                for k in range(rn):
+                    if mb[p + k] != rb[k]:
+                        eq = False
+                        break
+                if eq:
+                    var after = p + rn
+                    if after >= mn or not _is_ident_char(mb[after]):
+                        return True
+        i += 1
+    return False
+
+
+def _format_meta_fields_md(
+    is_dep: Bool,
+    dep_msg: String,
+    dep_repl: String,
+    is_unavail: Bool,
+    unavail_reason: String,
+    unavail_repl: String,
+    since_ver: String,
+) -> String:
+    var md = String("")
+    if is_dep:
+        md.write("\n\n**Deprecated**")
+        if dep_msg.byte_length() > 0:
+            md.write(": ")
+            md.write(dep_msg)
+        if dep_repl.byte_length() > 0 and not _msg_mentions_replacement(
+            dep_msg, dep_repl
+        ):
+            md.write(" (use `")
+            md.write(dep_repl)
+            md.write("`)")
+    if is_unavail:
+        md.write("\n\n**Unavailable**")
+        if unavail_reason.byte_length() > 0:
+            md.write(": ")
+            md.write(unavail_reason)
+        if unavail_repl.byte_length() > 0 and not _msg_mentions_replacement(
+            unavail_reason, unavail_repl
+        ):
+            md.write(" (use `")
+            md.write(unavail_repl)
+            md.write("`)")
+    if since_ver.byte_length() > 0:
+        md.write("\n\nSince: ")
+        md.write(since_ver)
+    return md^
+
+
+def format_decl_meta_md(
+    sig: DeclSignature, cst_meta: Optional[CstDecoratorMeta] = None
+) -> String:
+    """Format deprecation, unavailability, and since-version badges merging CST multi-arg meta.
+    """
+    var is_dep = sig.is_deprecated
+    var dep_msg = sig.deprecated_message.copy()
+    var dep_repl = sig.deprecated_replacement.copy()
+    var is_unavail = sig.is_unavailable
+    var unavail_reason = sig.unavailable_reason.copy()
+    var unavail_repl = sig.unavailable_replacement.copy()
+    var since_ver = sig.since_version.copy()
+    if case .some(ref cm) = cst_meta:
+        if cm.is_deprecated:
+            is_dep = True
+        if (
+            dep_msg.byte_length() == 0
+            and cm.deprecated_message.byte_length() > 0
+        ):
+            dep_msg = cm.deprecated_message.copy()
+        if (
+            dep_repl.byte_length() == 0
+            and cm.deprecated_replacement.byte_length() > 0
+        ):
+            dep_repl = cm.deprecated_replacement.copy()
+        if cm.is_unavailable:
+            is_unavail = True
+        if (
+            unavail_reason.byte_length() == 0
+            and cm.unavailable_reason.byte_length() > 0
+        ):
+            unavail_reason = cm.unavailable_reason.copy()
+        if (
+            unavail_repl.byte_length() == 0
+            and cm.unavailable_replacement.byte_length() > 0
+        ):
+            unavail_repl = cm.unavailable_replacement.copy()
+        if since_ver.byte_length() == 0 and cm.since_version.byte_length() > 0:
+            since_ver = cm.since_version.copy()
+    return _format_meta_fields_md(
+        is_dep,
+        dep_msg,
+        dep_repl,
+        is_unavail,
+        unavail_reason,
+        unavail_repl,
+        since_ver,
+    )
+
+
+def format_cst_decorator_meta_md(cst_meta: CstDecoratorMeta) -> String:
+    """Format deprecation, unavailability, and since-version badges from CST metadata alone.
+    """
+    return _format_meta_fields_md(
+        cst_meta.is_deprecated,
+        cst_meta.deprecated_message,
+        cst_meta.deprecated_replacement,
+        cst_meta.is_unavailable,
+        cst_meta.unavailable_reason,
+        cst_meta.unavailable_replacement,
+        cst_meta.since_version,
+    )
+
+
+def _append_decl_meta_md(
+    mut md: String,
+    sig: DeclSignature,
+    cst_meta: Optional[CstDecoratorMeta] = None,
+):
     """Append deprecation, unavailability, and since-version metadata after module/location line.
     """
-    if sig.is_deprecated:
-        md.write("\n\n**Deprecated**")
-        if sig.deprecated_message.byte_length() > 0:
-            md.write(": ")
-            md.write(sig.deprecated_message)
-        if sig.deprecated_replacement.byte_length() > 0:
-            md.write(" (use `")
-            md.write(sig.deprecated_replacement)
-            md.write("`)")
-    if sig.is_unavailable:
-        md.write("\n\n**Unavailable**")
-        if sig.unavailable_reason.byte_length() > 0:
-            md.write(": ")
-            md.write(sig.unavailable_reason)
-        if sig.unavailable_replacement.byte_length() > 0:
-            md.write(" (use `")
-            md.write(sig.unavailable_replacement)
-            md.write("`)")
-    if sig.since_version.byte_length() > 0:
-        md.write("\n\nSince: ")
-        md.write(sig.since_version)
+    var meta_md = format_decl_meta_md(sig, cst_meta)
+    if meta_md.byte_length() > 0:
+        md.write(meta_md)
+
+
+def _append_cst_type_summary_md(
+    mut md: String,
+    arena: GreenArena,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    item_idx: Int,
+):
+    """Append conformances and fields/variants summary for CST structs, traits, enums, and unions.
+    """
+    if item_idx < 0 or item_idx >= len(item_tree.items):
+        return
+    ref it = item_tree.items[item_idx]
+    if (
+        it.kind != ItemKind.STRUCT
+        and it.kind != ItemKind.TRAIT
+        and it.kind != ItemKind.ENUM
+        and it.kind != ItemKind.UNION
+    ):
+        return
+    var traits = extract_declared_traits_from_cst_header(arena, it.node_handle)
+    if len(traits) > 0:
+        md.write("\n\nConformances: ")
+        for ti in range(len(traits)):
+            if ti > 0:
+                md.write(", ")
+            md.write("`")
+            md.write(traits[ti])
+            md.write("`")
+    var kids = item_tree.children_of(item_idx)
+    var fields = List[String]()
+    var variants = List[String]()
+    for ki in range(len(kids)):
+        ref kit = item_tree.items[kids[ki]]
+        if kit.kind == ItemKind.VAR and len(fields) < 8:
+            var hdr = _node_header_summary(arena, kit.node_handle)
+            if hdr.startswith("var "):
+                var tail_hdr = String(hdr[byte=4:])
+                hdr = tail_hdr^
+            if hdr.byte_length() == 0:
+                hdr = interner.resolve(kit.name)
+            if hdr.byte_length() > 0:
+                fields.append(hdr^)
+        elif kit.kind == ItemKind.VARIANT and len(variants) < 8:
+            var vn = interner.resolve(kit.name)
+            if vn.byte_length() > 0:
+                variants.append(vn^)
+    if len(fields) > 0:
+        md.write("\n\nFields: ")
+        for fi in range(len(fields)):
+            if fi > 0:
+                md.write(", ")
+            md.write("`")
+            md.write(fields[fi])
+            md.write("`")
+    if len(variants) > 0:
+        md.write("\n\nVariants: ")
+        for vi in range(len(variants)):
+            if vi > 0:
+                md.write(", ")
+            md.write("`")
+            md.write(variants[vi])
+            md.write("`")
+
+
+def _append_base_type_summary_md(
+    mut md: String, img: FrozenBaseImage, decl_idx: UInt32
+):
+    """Append conformances and fields summary for `FrozenBaseImage` types."""
+    if case .some(rec) = img.decl_record(decl_idx):
+        if (
+            rec.kind != CoreDeclKind.STRUCT.code
+            and rec.kind != CoreDeclKind.TRAIT.code
+            and rec.kind != CoreDeclKind.ENUM.code
+            and rec.kind != CoreDeclKind.UNION.code
+        ):
+            return
+        var confs = img.conformances_for_subject(decl_idx)
+        var c_names = List[String]()
+        for ci in range(min(len(confs), 8)):
+            var tdecl = confs[ci].trait_decl
+            if tdecl != INVALID_RAW_ID:
+                if case .some(trec) = img.decl_record(tdecl):
+                    var tn = String(img.get_str(trec.name_sym))
+                    if tn.byte_length() > 0:
+                        c_names.append(tn^)
+        if len(c_names) > 0:
+            md.write("\n\nConformances: ")
+            for ci in range(len(c_names)):
+                if ci > 0:
+                    md.write(", ")
+                md.write("`")
+                md.write(c_names[ci])
+                md.write("`")
+        var flds = img.decl_fields(decl_idx)
+        var f_lim = min(len(flds), 8)
+        if f_lim > 0:
+            md.write("\n\nFields: ")
+            for fi in range(f_lim):
+                if fi > 0:
+                    md.write(", ")
+                md.write("`")
+                md.write(String(img.get_str(flds[fi].name_sym)))
+                var ft = img.format_type(flds[fi].type_id)
+                if ft.byte_length() > 0:
+                    md.write(": ")
+                    md.write(ft)
+                md.write("`")
+
+
+def _format_cst_item_hover_md(
+    uri_or_path: String,
+    label_prefix: String,
+    sig_txt: String,
+    sig_opt: Optional[DeclSignature],
+    src: String,
+    tree: GreenTree,
+    item_tree: ItemTree,
+    interner: StringInterner,
+    item_idx: Int,
+) -> String:
+    var crumb = _extract_module_breadcrumb(uri_or_path)
+    var md = String(
+        "```mojo\n", sig_txt, "\n```\n", label_prefix, " `", uri_or_path, "`"
+    )
+    if crumb.byte_length() > 0:
+        md.write(" (module `")
+        md.write(crumb)
+        md.write("`)")
+    if item_idx >= 0 and item_idx < len(item_tree.items):
+        var start_b = find_item_byte_offset(tree, item_tree, item_idx)
+        var ds = extract_leading_docstring_from_src(
+            src, tree.arena[], item_tree.items[item_idx].node_handle, start_b
+        )
+        if case .some(ref doc_txt) = ds:
+            if doc_txt.byte_length() > 0:
+                md.write("\n\n")
+                md.write(doc_txt)
+        _append_cst_type_summary_md(
+            md, tree.arena[], item_tree, interner, item_idx
+        )
+        var cst_meta = extract_cst_decorator_meta(src, Int(start_b))
+        if case .some(ref dsig) = sig_opt:
+            _append_decl_meta_md(md, dsig, Optional(cst_meta^))
+        else:
+            var meta_md = _format_meta_fields_md(
+                cst_meta.is_deprecated,
+                cst_meta.deprecated_message,
+                cst_meta.deprecated_replacement,
+                cst_meta.is_unavailable,
+                cst_meta.unavailable_reason,
+                cst_meta.unavailable_replacement,
+                cst_meta.since_version,
+            )
+            if meta_md.byte_length() > 0:
+                md.write(meta_md)
+    elif case .some(ref dsig) = sig_opt:
+        _append_decl_meta_md(md, dsig)
+    return md^
 
 
 def _print_base_decl_signature_with_sig(
@@ -1511,6 +2683,9 @@ def _collect_semantic_tokens(
     src: String,
     line_index: FileLineIndex,
     mut out: List[_RawSemToken],
+    has_range: Bool = False,
+    range_start_b: UInt32 = UInt32(0),
+    range_end_b: UInt32 = UInt32(0),
 ):
     if node.is_token():
         var td = arena.token_data(node)
@@ -1528,6 +2703,10 @@ def _collect_semantic_tokens(
         ):
             return
         var end_byte = start_byte + td.text_len
+        if has_range and (
+            end_byte <= range_start_b or start_byte >= range_end_b
+        ):
+            return
         var tok_type: Optional[UInt32] = None
         var tok_mods: UInt32 = 0
 
@@ -1633,26 +2812,32 @@ def _collect_semantic_tokens(
     var saw_async = is_async_decl
     for i in range(cl):
         var ch = arena.node_child_at(node, i)
+        var ch_len = arena.child_text_len(ch)
+        var ch_end = off + ch_len
         var ck = arena.child_kind(ch)
-        _collect_semantic_tokens(
-            arena,
-            ch,
-            off,
-            nk,
-            last_sig,
-            next_in_type,
-            next_in_dec,
-            next_in_param,
-            saw_async,
-            src,
-            line_index,
-            out,
-        )
+        if not has_range or (ch_end > range_start_b and off < range_end_b):
+            _collect_semantic_tokens(
+                arena,
+                ch,
+                off,
+                nk,
+                last_sig,
+                next_in_type,
+                next_in_dec,
+                next_in_param,
+                saw_async,
+                src,
+                line_index,
+                out,
+                has_range,
+                range_start_b,
+                range_end_b,
+            )
         if not ck.is_trivia():
             if ck == SyntaxKind.KW_ASYNC:
                 saw_async = True
             last_sig = ck
-        off += arena.child_text_len(ch)
+        off = ch_end
 
 
 def _encode_raw_semantic_tokens(raw: List[_RawSemToken]) -> List[UInt32]:
@@ -1695,6 +2880,38 @@ def _compute_semantic_data(
     filter_range: Optional[LspRange] = None,
 ) -> List[UInt32]:
     var raw = List[_RawSemToken]()
+    if case .some(r) = filter_range:
+        if r.end.line < r.start.line or (
+            r.end.line == r.start.line and r.end.col <= r.start.col
+        ):
+            return List[UInt32]()
+        var start_b = line_index.byte_offset_from_utf16(src, r.start)
+        var end_b = line_index.byte_offset_from_utf16(src, r.end)
+        if end_b <= start_b:
+            return List[UInt32]()
+        _collect_semantic_tokens(
+            tree.arena[],
+            tree.root,
+            UInt32(0),
+            SyntaxKind.MODULE,
+            SyntaxKind.TOK_EOF,
+            False,
+            False,
+            False,
+            False,
+            src,
+            line_index,
+            raw,
+            True,
+            start_b,
+            end_b,
+        )
+        var filtered = List[_RawSemToken]()
+        for i in range(len(raw)):
+            ref t = raw[i]
+            if _token_intersects_range(t.line, t.start_char, t.length, r):
+                filtered.append(t.copy())
+        return _encode_raw_semantic_tokens(filtered)
     _collect_semantic_tokens(
         tree.arena[],
         tree.root,
@@ -1709,13 +2926,6 @@ def _compute_semantic_data(
         line_index,
         raw,
     )
-    if case .some(r) = filter_range:
-        var filtered = List[_RawSemToken]()
-        for i in range(len(raw)):
-            ref t = raw[i]
-            if _token_intersects_range(t.line, t.start_char, t.length, r):
-                filtered.append(t.copy())
-        return _encode_raw_semantic_tokens(filtered)
     return _encode_raw_semantic_tokens(raw)
 
 
@@ -1979,6 +3189,20 @@ def _is_ident_start_byte(b: UInt8) -> Bool:
     )
 
 
+@always_inline
+def _sf_bytes_startswith(
+    bs: Span[UInt8, _], start: Int, end: Int, lit: StaticString
+) -> Bool:
+    var lbs = lit.as_bytes()
+    var ln = len(lbs)
+    if start + ln > end:
+        return False
+    for i in range(ln):
+        if bs[start + i] != lbs[i]:
+            return False
+    return True
+
+
 def _find_enclosing_fn_and_type(
     src: String, byte_off: Int
 ) -> Tuple[Int, Int, String]:
@@ -1987,36 +3211,63 @@ def _find_enclosing_fn_and_type(
     var bs = src.as_bytes()
     var n = len(bs)
     var pos = min(max(byte_off, 0), n)
-    var line_starts = List[Int]()
-    line_starts.append(0)
-    for i in range(pos):
-        if bs[i] == UInt8(ord("\n")) and i + 1 <= n:
-            line_starts.append(i + 1)
+    var scan_end = pos
     var fn_start = -1
     var fn_indent = 0
     var fn_end = pos
     var encl_type = String("")
-    for li in range(len(line_starts) - 1, -1, -1):
-        var ls = line_starts[li]
+    var first_line = True
+    while scan_end > 0 or first_line:
+        first_line = False
+        var ls = scan_end
+        if ls > 0 and ls <= n:
+            if ls == n and bs[ls - 1] == UInt8(ord("\n")):
+                ls -= 1
+            while ls > 0 and bs[ls - 1] != UInt8(ord("\n")):
+                ls -= 1
         var le = ls
         while le < n and bs[le] != UInt8(ord("\n")):
             le += 1
+        var next_end = ls - 1 if ls > 0 else 0
+        var has_more = ls > 0
         var ind = 0
         var p = ls
-        while p < le and (
-            bs[p] == UInt8(ord(" ")) or bs[p] == UInt8(ord("\t"))
-        ):
-            ind += 4 if bs[p] == UInt8(ord("\t")) else 1
+        var skip_ind = False
+        while p < le:
+            var b = bs[p]
+            if b == UInt8(ord(" ")):
+                ind += 1
+            elif b == UInt8(ord("\t")):
+                ind += 4
+            else:
+                break
+            if fn_start >= 0 and ind >= fn_indent:
+                skip_ind = True
+                break
             p += 1
-        if p == le or bs[p] == UInt8(ord("#")):
+        if skip_ind or p == le or bs[p] == UInt8(ord("#")):
+            if not has_more:
+                break
+            scan_end = next_end
             continue
-        var trimmed = String(src[byte=p:le])
         if fn_start < 0:
+            var b0 = bs[p]
             if (
-                trimmed.startswith("def ")
-                or trimmed.startswith("fn ")
-                or trimmed.startswith("async def ")
-                or trimmed.startswith("async fn ")
+                (
+                    b0 == UInt8(ord("d"))
+                    and _sf_bytes_startswith(bs, p, le, "def ")
+                )
+                or (
+                    b0 == UInt8(ord("f"))
+                    and _sf_bytes_startswith(bs, p, le, "fn ")
+                )
+                or (
+                    b0 == UInt8(ord("a"))
+                    and (
+                        _sf_bytes_startswith(bs, p, le, "async def ")
+                        or _sf_bytes_startswith(bs, p, le, "async fn ")
+                    )
+                )
             ):
                 fn_start = ls
                 fn_indent = ind
@@ -2036,27 +3287,40 @@ def _find_enclosing_fn_and_type(
                 if fn_indent == 0:
                     break
         elif ind < fn_indent:
-            for kw_idx in range(4):
-                var kw = String(
-                    "struct " if kw_idx
-                    == 0 else (
-                        "__extension " if kw_idx
-                        == 1 else ("trait " if kw_idx == 2 else "enum ")
-                    )
-                )
-                if trimmed.startswith(kw):
-                    var rest = _trim_ascii_ws(
-                        String(trimmed[byte = kw.byte_length() :])
-                    )
-                    var rbs = rest.as_bytes()
-                    var re = 0
-                    while re < len(rbs) and _is_ident_char(rbs[re]):
-                        re += 1
-                    if re > 0:
-                        encl_type = String(rest[byte=0:re])
-                    break
+            var b0 = bs[p]
+            var kw_len = 0
+            if b0 == UInt8(ord("s")) and _sf_bytes_startswith(
+                bs, p, le, "struct "
+            ):
+                kw_len = 7
+            elif b0 == UInt8(ord("_")) and _sf_bytes_startswith(
+                bs, p, le, "__extension "
+            ):
+                kw_len = 12
+            elif b0 == UInt8(ord("t")) and _sf_bytes_startswith(
+                bs, p, le, "trait "
+            ):
+                kw_len = 6
+            elif b0 == UInt8(ord("e")) and _sf_bytes_startswith(
+                bs, p, le, "enum "
+            ):
+                kw_len = 5
+            if kw_len > 0:
+                var rp = p + kw_len
+                while rp < le and (
+                    bs[rp] == UInt8(ord(" ")) or bs[rp] == UInt8(ord("\t"))
+                ):
+                    rp += 1
+                var re = rp
+                while re < le and _is_ident_char(bs[re]):
+                    re += 1
+                if re > rp:
+                    encl_type = String(src[byte=rp:re])
             if encl_type.byte_length() > 0 or ind == 0:
                 break
+        if not has_more:
+            break
+        scan_end = next_end
     return (fn_start, fn_end, encl_type^)
 
 
@@ -2240,9 +3504,15 @@ def _scan_local_binding_at_cursor(
             bs[lp] == UInt8(ord(" ")) or bs[lp] == UInt8(ord("\t"))
         ):
             lp += 1
-        var is_var = lp + 4 <= le and String(src[byte = lp : lp + 4]) == "var "
+        var is_var = (
+            lp + 4 <= le
+            and bs[lp] == UInt8(ord("v"))
+            and _sf_bytes_startswith(bs, lp, le, "var ")
+        )
         var is_ct = (
-            lp + 9 <= le and String(src[byte = lp : lp + 9]) == "comptime "
+            lp + 9 <= le
+            and bs[lp] == UInt8(ord("c"))
+            and _sf_bytes_startswith(bs, lp, le, "comptime ")
         )
         if is_var or is_ct:
             var np = lp + (4 if is_var else 9)
@@ -2850,11 +4120,17 @@ def compute_hover_local(
             var sig_info = _print_cst_item_signature_with_sig(
                 tree, item_tree, interner, i
             )
-            var md = String(
-                "```mojo\n", sig_info[0], "\n```\nDeclared in `", uri, "`"
+            var md = _format_cst_item_hover_md(
+                uri,
+                String("Declared in"),
+                sig_info[0],
+                sig_info[1],
+                src,
+                tree,
+                item_tree,
+                interner,
+                i,
             )
-            if case .some(ref dsig) = sig_info[1]:
-                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
                     sig_info[0],
@@ -2880,6 +4156,7 @@ def compute_hover_local(
                 vuri,
                 "`)",
             )
+            _append_base_type_summary_md(md, img, matches[0].raw)
             if case .some(ref dsig) = info[3]:
                 _append_decl_meta_md(md, dsig)
             return Optional(
@@ -2915,6 +4192,7 @@ def _hover_for_resolved_symbol(
                 vuri,
                 "`)",
             )
+            _append_base_type_summary_md(md, img, sym.base_decl_idx)
             if case .some(ref dsig) = info[3]:
                 _append_decl_meta_md(md, dsig)
             return Optional(
@@ -2965,6 +4243,7 @@ def _hover_for_resolved_symbol(
                         sym.file_id
                     ):
                         tpath = vp
+                    var crumb = _extract_module_breadcrumb(tpath)
                     var md = String(
                         "```mojo\n",
                         sig_txt,
@@ -2972,7 +4251,70 @@ def _hover_for_resolved_symbol(
                         tpath,
                         "`",
                     )
-                    if sres.is_known():
+                    if crumb.byte_length() > 0:
+                        md.write(" (module `")
+                        md.write(crumb)
+                        md.write("`)")
+                    var target_src = String("")
+                    if case .some(ft) = rctx.state.vfs.read(sym.file_id):
+                        target_src = ft.get().text().copy()
+                    var start_b = find_item_byte_offset(gt, it_tree, idx)
+                    if target_src.byte_length() > 0:
+                        var ds = extract_leading_docstring_from_src(
+                            target_src,
+                            gt.arena[],
+                            item_copy.node_handle,
+                            start_b,
+                        )
+                        if case .some(ref doc_txt) = ds:
+                            if doc_txt.byte_length() > 0:
+                                md.write("\n\n")
+                                md.write(doc_txt)
+                    var summary_it = it_tree.copy()
+                    var summary_int = StringInterner()
+                    if (
+                        item_copy.kind == ItemKind.STRUCT
+                        or item_copy.kind == ItemKind.TRAIT
+                        or item_copy.kind == ItemKind.ENUM
+                        or item_copy.kind == ItemKind.UNION
+                    ):
+                        var kids = summary_it.children_of(idx)
+                        for ki in range(len(kids)):
+                            var kidx = kids[ki]
+                            if (
+                                summary_it.items[kidx].kind == ItemKind.VAR
+                                or summary_it.items[kidx].kind
+                                == ItemKind.VARIANT
+                            ):
+                                summary_it.items[
+                                    kidx
+                                ].name = summary_int.intern(
+                                    rctx.sym_name(summary_it.items[kidx].name)
+                                )
+                    _append_cst_type_summary_md(
+                        md, gt.arena[], summary_it, summary_int, idx
+                    )
+                    if target_src.byte_length() > 0:
+                        var cst_meta = extract_cst_decorator_meta(
+                            target_src, Int(start_b)
+                        )
+                        if sres.is_known():
+                            _append_decl_meta_md(
+                                md, sres.value.value(), Optional(cst_meta^)
+                            )
+                        else:
+                            var meta_md = _format_meta_fields_md(
+                                cst_meta.is_deprecated,
+                                cst_meta.deprecated_message,
+                                cst_meta.deprecated_replacement,
+                                cst_meta.is_unavailable,
+                                cst_meta.unavailable_reason,
+                                cst_meta.unavailable_replacement,
+                                cst_meta.since_version,
+                            )
+                            if meta_md.byte_length() > 0:
+                                md.write(meta_md)
+                    elif sres.is_known():
                         _append_decl_meta_md(md, sres.value.value())
                     return Optional(
                         LspHover(
@@ -3053,11 +4395,17 @@ def _compute_hover_l1_impl(
             var sig_info = _print_cst_item_signature_with_sig(
                 tree, item_tree, interner, idx
             )
-            var md = String(
-                "```mojo\n", sig_info[0], "\n```\nDeclared in `", uri, "`"
+            var md = _format_cst_item_hover_md(
+                uri,
+                String("Declared in"),
+                sig_info[0],
+                sig_info[1],
+                src,
+                tree,
+                item_tree,
+                interner,
+                idx,
             )
-            if case .some(ref dsig) = sig_info[1]:
-                _append_decl_meta_md(md, dsig)
             return Optional(
                 LspHover(
                     sig_info[0],
@@ -3184,6 +4532,7 @@ def _compute_hover_l1_impl(
                         vuri,
                         "`)",
                     )
+                    _append_base_type_summary_md(md, img, member_dids[widx].raw)
                     if case .some(ref dsig) = info[3]:
                         _append_decl_meta_md(md, dsig)
                     return Optional(
@@ -3240,9 +4589,17 @@ def _compute_hover_l1_impl(
                 ):
                     if rhs.byte_length() > 0 and not (rhs in sig):
                         sig = String(sig, " # -> ", rhs)
-        var md = String("```mojo\n", sig, "\n```\nDeclared in `", uri, "`")
-        if case .some(ref dsig) = sig_info[1]:
-            _append_decl_meta_md(md, dsig)
+        var md = _format_cst_item_hover_md(
+            uri,
+            String("Declared in"),
+            sig,
+            sig_info[1],
+            src,
+            tree,
+            item_tree,
+            interner,
+            idx,
+        )
         return Optional(
             LspHover(
                 sig, None, None, md^, Optional(tok_range), DeclId(UInt32(idx))
@@ -3333,6 +4690,7 @@ def _compute_hover_l1_impl(
                 vuri,
                 "`)",
             )
+            _append_base_type_summary_md(md, img, chosen_did.raw)
             if case .some(ref dsig) = info[3]:
                 _append_decl_meta_md(md, dsig)
             return Optional(
