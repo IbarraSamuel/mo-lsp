@@ -147,6 +147,126 @@ def line_col_at(
     return RedPos(off, line, col)
 
 
+def token_at_offset(
+    arena: GreenArena,
+    root: GreenHandle,
+    target_byte: UInt32,
+) -> RedNode:
+    """Return leaf token `RedNode` covering `target_byte` in O(depth + siblings).
+
+    Returns an invalid `RedNode` if `root` is invalid, empty, or `target_byte`
+    is at or past the end of the tree.
+    """
+    if not root.is_valid():
+        return RedNode(GreenHandle.INVALID, 0, 0, 0, -1)
+    var total_len = arena.child_text_len(root)
+    if total_len == 0 or target_byte >= total_len:
+        return RedNode(GreenHandle.INVALID, 0, 0, 0, -1)
+
+    var cur = root
+    var off: UInt32 = 0
+    var line: UInt32 = 0
+    var col: UInt32 = 0
+    var cidx: Int32 = -1
+
+    while cur.is_node():
+        var clen = arena.node_child_count(cur)
+        var descended = False
+        for i in range(clen):
+            var ch = arena.node_child_at(cur, i)
+            var tlen = arena.child_text_len(ch)
+            var ch_end = off + tlen
+            if target_byte < ch_end:
+                cur = ch
+                cidx = Int32(i)
+                descended = True
+                break
+            _advance_pos_child(arena, ch, off, line, col)
+        if not descended:
+            return RedNode(GreenHandle.INVALID, 0, 0, 0, -1)
+
+    return RedNode(cur, off, line, col, cidx)
+
+
+def covering_node(
+    arena: GreenArena,
+    root: GreenHandle,
+    start_byte: UInt32,
+    end_byte: UInt32,
+) -> RedNode:
+    """Return the deepest interior node covering `[start_byte, end_byte]`.
+
+    If `root` is invalid or a token, returns `RedNode.root(root)`. When
+    `start_byte == end_byte`, descends into the deepest interior node whose
+    span contains `start_byte` (using `[start, end)` except at EOF).
+    """
+    if not root.is_valid() or not root.is_node():
+        return RedNode(root, 0, 0, 0, -1)
+    var total_len = arena.child_text_len(root)
+    var req_start = start_byte if start_byte <= total_len else total_len
+    var req_end = end_byte if end_byte <= total_len else total_len
+    if req_end < req_start:
+        req_end = req_start
+
+    var cur = root
+    var off: UInt32 = 0
+    var line: UInt32 = 0
+    var col: UInt32 = 0
+    var cidx: Int32 = -1
+
+    while cur.is_node():
+        var clen = arena.node_child_count(cur)
+        var child_off = off
+        var child_line = line
+        var child_col = col
+        var next_cur = GreenHandle.INVALID
+        var next_off: UInt32 = 0
+        var next_line: UInt32 = 0
+        var next_col: UInt32 = 0
+        var next_idx: Int32 = -1
+
+        for i in range(clen):
+            var ch = arena.node_child_at(cur, i)
+            var tlen = arena.child_text_len(ch)
+            var ch_end = child_off + tlen
+            if ch.is_node():
+                if req_start == req_end:
+                    var matches = (
+                        child_off <= req_start and req_start < ch_end
+                    ) or (
+                        req_start == total_len
+                        and tlen > 0
+                        and ch_end == total_len
+                    )
+                    if matches:
+                        next_cur = ch
+                        next_off = child_off
+                        next_line = child_line
+                        next_col = child_col
+                        next_idx = Int32(i)
+                        break
+                elif child_off <= req_start and req_end <= ch_end:
+                    next_cur = ch
+                    next_off = child_off
+                    next_line = child_line
+                    next_col = child_col
+                    next_idx = Int32(i)
+                    break
+            _advance_pos_child(arena, ch, child_off, child_line, child_col)
+            if child_off > req_start:
+                break
+
+        if not next_cur.is_valid():
+            break
+        cur = next_cur
+        off = next_off
+        line = next_line
+        col = next_col
+        cidx = next_idx
+
+    return RedNode(cur, off, line, col, cidx)
+
+
 @fieldwise_init
 struct RedNode(Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable):
     """Lightweight ephemeral cursor (20 bytes) over a GreenHandle carrying computed position.

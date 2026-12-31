@@ -9,6 +9,7 @@ from std.hash import Hasher
 comptime PARSE_FULL: UInt8 = 0
 comptime PARSE_LAZY_DECL: UInt8 = 1
 comptime PARSE_TOP_SKIP: UInt8 = 2
+comptime PARSE_STRUCTURED: UInt8 = 3
 
 # ---------------------------------------------------------------------------
 # Node / token metadata flags (UInt16 bitmask)
@@ -254,6 +255,91 @@ struct SyntaxKind(
     comptime ERROR_NODE = Self(222)
     comptime MISSING_NODE = Self(223)
 
+    # --- Structured CST node kinds (256+, PARSE_STRUCTURED mode) ---
+    # Declaration header clauses & import items (256..279)
+    comptime PARAM_ITEM = Self(256)
+    comptime CONFORMANCE_LIST = Self(257)
+    comptime CONFORMANCE_ITEM = Self(258)
+    comptime TRAIT_COMPOSITION = Self(259)
+    comptime RETURN_CLAUSE = Self(260)
+    comptime RAISES_CLAUSE = Self(261)
+    comptime WHERE_CLAUSE = Self(262)
+    comptime WHERE_ITEM = Self(263)
+    comptime EFFECT_CLAUSE = Self(264)
+    comptime IMPORT_CLAUSE = Self(265)
+    comptime IMPORT_ITEM = Self(266)
+
+    # Statements & compound header clauses (280..319)
+    comptime STMT_LIST = Self(280)
+    comptime EXPR_STMT = Self(281)
+    comptime ASSIGN_STMT = Self(282)
+    comptime AUG_ASSIGN_STMT = Self(283)
+    comptime RETURN_STMT = Self(284)
+    comptime YIELD_STMT = Self(285)
+    comptime RAISE_STMT = Self(286)
+    comptime ASSERT_STMT = Self(287)
+    comptime DEL_STMT = Self(288)
+    comptime PASS_STMT = Self(289)
+    comptime BREAK_STMT = Self(290)
+    comptime CONTINUE_STMT = Self(291)
+    comptime GLOBAL_STMT = Self(292)
+    comptime IF_STMT = Self(293)
+    comptime ELIF_STMT = Self(294)
+    comptime ELSE_STMT = Self(295)
+    comptime FOR_STMT = Self(296)
+    comptime WHILE_STMT = Self(297)
+    comptime WITH_STMT = Self(298)
+    comptime WITH_ITEM = Self(299)
+    comptime TRY_STMT = Self(300)
+    comptime EXCEPT_STMT = Self(301)
+    comptime FINALLY_STMT = Self(302)
+    comptime MATCH_STMT = Self(303)
+    comptime CASE_STMT = Self(304)
+    comptime GUARD_STMT = Self(305)
+    comptime COMPTIME_IF_STMT = Self(306)
+    comptime COMPTIME_FOR_STMT = Self(307)
+    comptime MLIR_REGION_STMT = Self(308)
+    comptime COND_CHAIN = Self(309)
+    comptime CASE_BINDING = Self(310)
+    comptime TYPE_ANNOTATION = Self(311)
+    comptime INLINE_SUITE = Self(312)
+
+    # Expressions, literals, comprehensions & patterns (320..367)
+    comptime BINARY_EXPR = Self(320)
+    comptime UNARY_EXPR = Self(321)
+    comptime COMPARE_EXPR = Self(322)
+    comptime BOOL_EXPR = Self(323)
+    comptime TERNARY_EXPR = Self(324)
+    comptime TRANSFER_EXPR = Self(325)
+    comptime WALRUS_EXPR = Self(326)
+    comptime PAREN_EXPR = Self(327)
+    comptime TUPLE_EXPR = Self(328)
+    comptime LIST_EXPR = Self(329)
+    comptime DICT_EXPR = Self(330)
+    comptime DICT_ITEM = Self(331)
+    comptime SET_EXPR = Self(332)
+    comptime LIST_COMP = Self(333)
+    comptime DICT_COMP = Self(334)
+    comptime SET_COMP = Self(335)
+    comptime GEN_EXPR = Self(336)
+    comptime COMP_CLAUSE = Self(337)
+    comptime SUBSCRIPT_EXPR = Self(338)
+    comptime SLICE_EXPR = Self(339)
+    comptime STARRED_EXPR = Self(340)
+    comptime KEYWORD_ARG = Self(341)
+    comptime LAMBDA_EXPR = Self(342)
+    comptime FN_TYPE_EXPR = Self(343)
+    comptime IMPLICIT_STRING_CONCAT = Self(344)
+    comptime INTRINSIC_EXPR = Self(345)
+    comptime MLIR_EXPR = Self(346)
+    comptime DOT_ENUM_EXPR = Self(347)
+    comptime REF_TYPE_EXPR = Self(348)
+    comptime CAPTURE_LIST = Self(349)
+    comptime OR_PATTERN = Self(350)
+    comptime AS_PATTERN = Self(351)
+    comptime REF_BINDING_PATTERN = Self(352)
+    comptime CASE_PATTERN = Self(353)
+
     @always_inline
     def __eq__(self, other: Self) -> Bool:
         return self.value == other.value
@@ -402,6 +488,252 @@ struct SyntaxKind(
             return "TOK_TSTRING"
         if self == Self.TOK_TRIPLE_STRING:
             return "TOK_TRIPLE_STRING"
+        if self == Self.PERCENT:
+            return "PERCENT"
+        if self == Self.AMP:
+            return "AMP"
+        if self == Self.L_PAREN:
+            return "L_PAREN"
+        if self == Self.R_PAREN:
+            return "R_PAREN"
+        if self == Self.STAR:
+            return "STAR"
+        if self == Self.PLUS:
+            return "PLUS"
+        if self == Self.COMMA:
+            return "COMMA"
+        if self == Self.MINUS:
+            return "MINUS"
+        if self == Self.DOT:
+            return "DOT"
+        if self == Self.SLASH:
+            return "SLASH"
+        if self == Self.COLON:
+            return "COLON"
+        if self == Self.SEMI:
+            return "SEMI"
+        if self == Self.LESS:
+            return "LESS"
+        if self == Self.EQUAL:
+            return "EQUAL"
+        if self == Self.GREATER:
+            return "GREATER"
+        if self == Self.AT:
+            return "AT"
+        if self == Self.L_BRACKET:
+            return "L_BRACKET"
+        if self == Self.R_BRACKET:
+            return "R_BRACKET"
+        if self == Self.CARET:
+            return "CARET"
+        if self == Self.L_BRACE:
+            return "L_BRACE"
+        if self == Self.PIPE:
+            return "PIPE"
+        if self == Self.R_BRACE:
+            return "R_BRACE"
+        if self == Self.TILDE:
+            return "TILDE"
+        if self == Self.BACKSLASH:
+            return "BACKSLASH"
+        if self == Self.NEQ:
+            return "NEQ"
+        if self == Self.PERCENT_EQ:
+            return "PERCENT_EQ"
+        if self == Self.AMP_EQ:
+            return "AMP_EQ"
+        if self == Self.STAR_STAR:
+            return "STAR_STAR"
+        if self == Self.STAR_EQ:
+            return "STAR_EQ"
+        if self == Self.PLUS_EQ:
+            return "PLUS_EQ"
+        if self == Self.MINUS_EQ:
+            return "MINUS_EQ"
+        if self == Self.ARROW:
+            return "ARROW"
+        if self == Self.SLASH_SLASH:
+            return "SLASH_SLASH"
+        if self == Self.SLASH_EQ:
+            return "SLASH_EQ"
+        if self == Self.COLON_EQ:
+            return "COLON_EQ"
+        if self == Self.LSHIFT:
+            return "LSHIFT"
+        if self == Self.LEQ:
+            return "LEQ"
+        if self == Self.NEQ_DIAMOND:
+            return "NEQ_DIAMOND"
+        if self == Self.EQ_EQ:
+            return "EQ_EQ"
+        if self == Self.GEQ:
+            return "GEQ"
+        if self == Self.RSHIFT:
+            return "RSHIFT"
+        if self == Self.AT_EQ:
+            return "AT_EQ"
+        if self == Self.CARET_EQ:
+            return "CARET_EQ"
+        if self == Self.PIPE_EQ:
+            return "PIPE_EQ"
+        if self == Self.STAR_STAR_EQ:
+            return "STAR_STAR_EQ"
+        if self == Self.ELLIPSIS:
+            return "ELLIPSIS"
+        if self == Self.SLASH_SLASH_EQ:
+            return "SLASH_SLASH_EQ"
+        if self == Self.LSHIFT_EQ:
+            return "LSHIFT_EQ"
+        if self == Self.RSHIFT_EQ:
+            return "RSHIFT_EQ"
+        if self == Self.KW_UNDERSCORE:
+            return "KW_UNDERSCORE"
+        if self == Self.KW_ALIAS:
+            return "KW_ALIAS"
+        if self == Self.KW_AND:
+            return "KW_AND"
+        if self == Self.KW_AS:
+            return "KW_AS"
+        if self == Self.KW_ASSERT:
+            return "KW_ASSERT"
+        if self == Self.KW_ASYNC:
+            return "KW_ASYNC"
+        if self == Self.KW_AWAIT:
+            return "KW_AWAIT"
+        if self == Self.KW_BORROWED:
+            return "KW_BORROWED"
+        if self == Self.KW_BREAK:
+            return "KW_BREAK"
+        if self == Self.KW_CASE:
+            return "KW_CASE"
+        if self == Self.KW_CLASS:
+            return "KW_CLASS"
+        if self == Self.KW_COMPTIME:
+            return "KW_COMPTIME"
+        if self == Self.KW_CONFORMS_TO:
+            return "KW_CONFORMS_TO"
+        if self == Self.KW_CONTINUE:
+            return "KW_CONTINUE"
+        if self == Self.KW_DEF:
+            return "KW_DEF"
+        if self == Self.KW_DEINIT:
+            return "KW_DEINIT"
+        if self == Self.KW_DEL:
+            return "KW_DEL"
+        if self == Self.KW_ELIF:
+            return "KW_ELIF"
+        if self == Self.KW_ELSE:
+            return "KW_ELSE"
+        if self == Self.KW_ENUM:
+            return "KW_ENUM"
+        if self == Self.KW_EXCEPT:
+            return "KW_EXCEPT"
+        if self == Self.KW_FALSE:
+            return "KW_FALSE"
+        if self == Self.KW_FINALLY:
+            return "KW_FINALLY"
+        if self == Self.KW_FN:
+            return "KW_FN"
+        if self == Self.KW_FOR:
+            return "KW_FOR"
+        if self == Self.KW_FROM:
+            return "KW_FROM"
+        if self == Self.KW_GLOBAL:
+            return "KW_GLOBAL"
+        if self == Self.KW_GUARD:
+            return "KW_GUARD"
+        if self == Self.KW_IF:
+            return "KW_IF"
+        if self == Self.KW_IMM:
+            return "KW_IMM"
+        if self == Self.KW_IMPORT:
+            return "KW_IMPORT"
+        if self == Self.KW_IN:
+            return "KW_IN"
+        if self == Self.KW_INOUT:
+            return "KW_INOUT"
+        if self == Self.KW_IS:
+            return "KW_IS"
+        if self == Self.KW_LAMBDA:
+            return "KW_LAMBDA"
+        if self == Self.KW_MATCH:
+            return "KW_MATCH"
+        if self == Self.KW_MUT:
+            return "KW_MUT"
+        if self == Self.KW_NONE:
+            return "KW_NONE"
+        if self == Self.KW_NONLOCAL:
+            return "KW_NONLOCAL"
+        if self == Self.KW_NOT:
+            return "KW_NOT"
+        if self == Self.KW_OR:
+            return "KW_OR"
+        if self == Self.KW_ORIGIN_OF:
+            return "KW_ORIGIN_OF"
+        if self == Self.KW_OUT:
+            return "KW_OUT"
+        if self == Self.KW_OWNED:
+            return "KW_OWNED"
+        if self == Self.KW_PASS:
+            return "KW_PASS"
+        if self == Self.KW_RAISE:
+            return "KW_RAISE"
+        if self == Self.KW_RAISES:
+            return "KW_RAISES"
+        if self == Self.KW_READ:
+            return "KW_READ"
+        if self == Self.KW_REF:
+            return "KW_REF"
+        if self == Self.KW_RETURN:
+            return "KW_RETURN"
+        if self == Self.KW_SELF_TYPE:
+            return "KW_SELF_TYPE"
+        if self == Self.KW_STRUCT:
+            return "KW_STRUCT"
+        if self == Self.KW_TRAIT:
+            return "KW_TRAIT"
+        if self == Self.KW_TRUE:
+            return "KW_TRUE"
+        if self == Self.KW_TRY:
+            return "KW_TRY"
+        if self == Self.KW_TYPE_OF:
+            return "KW_TYPE_OF"
+        if self == Self.KW_UNION:
+            return "KW_UNION"
+        if self == Self.KW_VAR:
+            return "KW_VAR"
+        if self == Self.KW_WHERE:
+            return "KW_WHERE"
+        if self == Self.KW_WHILE:
+            return "KW_WHILE"
+        if self == Self.KW_WITH:
+            return "KW_WITH"
+        if self == Self.KW_YIELD:
+            return "KW_YIELD"
+        if self == Self.KW_EXTENSION:
+            return "KW_EXTENSION"
+        if self == Self.KW_GENERATOR_TYPE:
+            return "KW_GENERATOR_TYPE"
+        if self == Self.KW_GET_ADDRESS_AS_UNINIT_LVALUE:
+            return "KW_GET_ADDRESS_AS_UNINIT_LVALUE"
+        if self == Self.KW_GET_MVALUE_AS_LITREF:
+            return "KW_GET_MVALUE_AS_LITREF"
+        if self == Self.KW_GET_LITREF_AS_MVALUE:
+            return "KW_GET_LITREF_AS_MVALUE"
+        if self == Self.KW_GET_ADDRESS_AS_OWNED_VALUE:
+            return "KW_GET_ADDRESS_AS_OWNED_VALUE"
+        if self == Self.KW_MLIR_REGION:
+            return "KW_MLIR_REGION"
+        if self == Self.KW_FUNCTIONS_IN_MODULE:
+            return "KW_FUNCTIONS_IN_MODULE"
+        if self == Self.KW_GET_CURRENT_FUNCTION_NAME:
+            return "KW_GET_CURRENT_FUNCTION_NAME"
+        if self == Self.KW_STRUCT_FIELD_REF:
+            return "KW_STRUCT_FIELD_REF"
+        if self == Self.KW_IS_RUN_IN_COMPTIME_INTERPRETER:
+            return "KW_IS_RUN_IN_COMPTIME_INTERPRETER"
+        if self == Self.KW___MATCH:
+            return "KW___MATCH"
         if self == Self.MODULE:
             return "MODULE"
         if self == Self.DECL_FUNC:
@@ -450,6 +782,162 @@ struct SyntaxKind(
             return "ERROR_NODE"
         if self == Self.MISSING_NODE:
             return "MISSING_NODE"
+        if self == Self.PARAM_ITEM:
+            return "PARAM_ITEM"
+        if self == Self.CONFORMANCE_LIST:
+            return "CONFORMANCE_LIST"
+        if self == Self.CONFORMANCE_ITEM:
+            return "CONFORMANCE_ITEM"
+        if self == Self.TRAIT_COMPOSITION:
+            return "TRAIT_COMPOSITION"
+        if self == Self.RETURN_CLAUSE:
+            return "RETURN_CLAUSE"
+        if self == Self.RAISES_CLAUSE:
+            return "RAISES_CLAUSE"
+        if self == Self.WHERE_CLAUSE:
+            return "WHERE_CLAUSE"
+        if self == Self.WHERE_ITEM:
+            return "WHERE_ITEM"
+        if self == Self.EFFECT_CLAUSE:
+            return "EFFECT_CLAUSE"
+        if self == Self.IMPORT_CLAUSE:
+            return "IMPORT_CLAUSE"
+        if self == Self.IMPORT_ITEM:
+            return "IMPORT_ITEM"
+        if self == Self.STMT_LIST:
+            return "STMT_LIST"
+        if self == Self.EXPR_STMT:
+            return "EXPR_STMT"
+        if self == Self.ASSIGN_STMT:
+            return "ASSIGN_STMT"
+        if self == Self.AUG_ASSIGN_STMT:
+            return "AUG_ASSIGN_STMT"
+        if self == Self.RETURN_STMT:
+            return "RETURN_STMT"
+        if self == Self.YIELD_STMT:
+            return "YIELD_STMT"
+        if self == Self.RAISE_STMT:
+            return "RAISE_STMT"
+        if self == Self.ASSERT_STMT:
+            return "ASSERT_STMT"
+        if self == Self.DEL_STMT:
+            return "DEL_STMT"
+        if self == Self.PASS_STMT:
+            return "PASS_STMT"
+        if self == Self.BREAK_STMT:
+            return "BREAK_STMT"
+        if self == Self.CONTINUE_STMT:
+            return "CONTINUE_STMT"
+        if self == Self.GLOBAL_STMT:
+            return "GLOBAL_STMT"
+        if self == Self.IF_STMT:
+            return "IF_STMT"
+        if self == Self.ELIF_STMT:
+            return "ELIF_STMT"
+        if self == Self.ELSE_STMT:
+            return "ELSE_STMT"
+        if self == Self.FOR_STMT:
+            return "FOR_STMT"
+        if self == Self.WHILE_STMT:
+            return "WHILE_STMT"
+        if self == Self.WITH_STMT:
+            return "WITH_STMT"
+        if self == Self.WITH_ITEM:
+            return "WITH_ITEM"
+        if self == Self.TRY_STMT:
+            return "TRY_STMT"
+        if self == Self.EXCEPT_STMT:
+            return "EXCEPT_STMT"
+        if self == Self.FINALLY_STMT:
+            return "FINALLY_STMT"
+        if self == Self.MATCH_STMT:
+            return "MATCH_STMT"
+        if self == Self.CASE_STMT:
+            return "CASE_STMT"
+        if self == Self.GUARD_STMT:
+            return "GUARD_STMT"
+        if self == Self.COMPTIME_IF_STMT:
+            return "COMPTIME_IF_STMT"
+        if self == Self.COMPTIME_FOR_STMT:
+            return "COMPTIME_FOR_STMT"
+        if self == Self.MLIR_REGION_STMT:
+            return "MLIR_REGION_STMT"
+        if self == Self.COND_CHAIN:
+            return "COND_CHAIN"
+        if self == Self.CASE_BINDING:
+            return "CASE_BINDING"
+        if self == Self.TYPE_ANNOTATION:
+            return "TYPE_ANNOTATION"
+        if self == Self.INLINE_SUITE:
+            return "INLINE_SUITE"
+        if self == Self.BINARY_EXPR:
+            return "BINARY_EXPR"
+        if self == Self.UNARY_EXPR:
+            return "UNARY_EXPR"
+        if self == Self.COMPARE_EXPR:
+            return "COMPARE_EXPR"
+        if self == Self.BOOL_EXPR:
+            return "BOOL_EXPR"
+        if self == Self.TERNARY_EXPR:
+            return "TERNARY_EXPR"
+        if self == Self.TRANSFER_EXPR:
+            return "TRANSFER_EXPR"
+        if self == Self.WALRUS_EXPR:
+            return "WALRUS_EXPR"
+        if self == Self.PAREN_EXPR:
+            return "PAREN_EXPR"
+        if self == Self.TUPLE_EXPR:
+            return "TUPLE_EXPR"
+        if self == Self.LIST_EXPR:
+            return "LIST_EXPR"
+        if self == Self.DICT_EXPR:
+            return "DICT_EXPR"
+        if self == Self.DICT_ITEM:
+            return "DICT_ITEM"
+        if self == Self.SET_EXPR:
+            return "SET_EXPR"
+        if self == Self.LIST_COMP:
+            return "LIST_COMP"
+        if self == Self.DICT_COMP:
+            return "DICT_COMP"
+        if self == Self.SET_COMP:
+            return "SET_COMP"
+        if self == Self.GEN_EXPR:
+            return "GEN_EXPR"
+        if self == Self.COMP_CLAUSE:
+            return "COMP_CLAUSE"
+        if self == Self.SUBSCRIPT_EXPR:
+            return "SUBSCRIPT_EXPR"
+        if self == Self.SLICE_EXPR:
+            return "SLICE_EXPR"
+        if self == Self.STARRED_EXPR:
+            return "STARRED_EXPR"
+        if self == Self.KEYWORD_ARG:
+            return "KEYWORD_ARG"
+        if self == Self.LAMBDA_EXPR:
+            return "LAMBDA_EXPR"
+        if self == Self.FN_TYPE_EXPR:
+            return "FN_TYPE_EXPR"
+        if self == Self.IMPLICIT_STRING_CONCAT:
+            return "IMPLICIT_STRING_CONCAT"
+        if self == Self.INTRINSIC_EXPR:
+            return "INTRINSIC_EXPR"
+        if self == Self.MLIR_EXPR:
+            return "MLIR_EXPR"
+        if self == Self.DOT_ENUM_EXPR:
+            return "DOT_ENUM_EXPR"
+        if self == Self.REF_TYPE_EXPR:
+            return "REF_TYPE_EXPR"
+        if self == Self.CAPTURE_LIST:
+            return "CAPTURE_LIST"
+        if self == Self.OR_PATTERN:
+            return "OR_PATTERN"
+        if self == Self.AS_PATTERN:
+            return "AS_PATTERN"
+        if self == Self.REF_BINDING_PATTERN:
+            return "REF_BINDING_PATTERN"
+        if self == Self.CASE_PATTERN:
+            return "CASE_PATTERN"
         return String(t"SyntaxKind({self.value})")
 
 
