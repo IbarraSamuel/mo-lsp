@@ -11,24 +11,36 @@ from std.time import perf_counter_ns
 from mo_v4.base import (
     FileId,
     FileLineIndex,
+    INVALID_RAW_ID,
     LspPosition,
     LspRange,
     Severity,
     StringInterner,
 )
 from mo_v4.engine import load_or_build_base_image
+from mo_v4.lsp.code_lens import (
+    _cl_make_lens_data,
+    _cl_make_run_args,
+    resolve_code_lens,
+)
 from mo_v4.lsp.completion import (
     CompletionCache,
     CompletionContextKind,
     CompletionHooks,
+    _make_base_data_json,
+    _make_base_field_data_json,
+    _make_cst_data_json,
+    _make_mod_data_json,
     analyze_completion_cursor,
     compute_completions,
     compute_completions_fast_block,
     extract_enclosing_block_slice,
     reparse_completion_block,
     resolve_completion_item,
+    resolve_completion_item_base_only,
     scan_block_locals,
 )
+from mo_v4.lsp.hierarchy import _hi_make_data_json, _hi_parse_data_json
 from mo_v4.lsp.protocol import (
     LSP_HIGHLIGHT_READ,
     LSP_HIGHLIGHT_WRITE,
@@ -44,7 +56,28 @@ from mo_v4.lsp.protocol import (
     LspWorkspaceEdit,
     encode_initialize_result,
 )
-from mo_v4.lsp.json import JsonDoc
+from mo_v4.lsp.json import (
+    JsonDocument,
+    JsonError,
+    Mode,
+    Result,
+    json_get_array,
+    json_get_i64,
+    json_get_object,
+    json_get_str,
+    parse_lsp_json_eager,
+    serialize_json_view,
+)
+
+
+def _unwrap_ok_eager(
+    var res: Result[JsonDocument[Mode.eager, ImmUntrackedOrigin], JsonError],
+    msg: String = "",
+) raises -> JsonDocument[Mode.eager, ImmUntrackedOrigin]:
+    if res.is_ok():
+        return res^.unsafe_take_value()
+    var err = res^.unsafe_take_error()
+    raise Error(String(msg, ": ", String(err)) if msg.byte_length() > 0 else String(err))
 from mo_v4.lsp.semantic_features import (
     WorkspaceFileDoc,
     build_mention_index_snapshot,
@@ -60,18 +93,24 @@ from mo_v4.lsp.semantic_features import (
     prepare_rename,
 )
 from mo_v4.base import CancelToken
-from mo_v4.lsp.json import JsonKind
 from mo_v4.lsp.scheduler import CANCEL_REQUESTED
 from mo_v4.lsp.formatting import compute_on_type_formatting
 from mo_v4.lsp.protocol import (
     LSP_DIAG_TAG_DEPRECATED,
     LspCallHierarchyItem,
+    LspCodeLens,
     LspFormattingOptions,
+    LspInlayHint,
     LspLocation,
     LspTypeHierarchyItem,
     fs_path_to_uri,
 )
-from mo_v4.lsp.semantic_features import classify_diag_tags
+from mo_v4.lsp.semantic_features import (
+    _make_param_hint_data_json,
+    _make_type_hint_data_json,
+    classify_diag_tags,
+    resolve_inlay_hint,
+)
 from mo_v4.lsp.server import (
     LOG_LEVEL_DEBUG,
     LOG_LEVEL_WARN,
@@ -81,6 +120,7 @@ from mo_v4.lsp.server import (
     _AsyncDiagWorker,
     _LazyWorkProgress,
     _LspDispatchWorker,
+    _rewrite_completion_data_uri,
     lsp_v4_usage_text,
     parse_lsp_v4_cli_args,
 )
@@ -91,7 +131,7 @@ from mo_v4.lsp.syntax_features import (
     extract_declared_traits_from_cst_header,
 )
 from mo_v4.mojoc_base import FrozenBaseImage
-from mo_v4.resolve import list_module_files_impl
+from mo_v4.resolve import ResolverContext, list_module_files_impl
 from mo_v4.syntax import PARSE_FULL, extract_item_tree_from_tree, parse_source
 from mo_v4.vfs import InMemoryFileSystem, OsFileSystem, VfsStore
 from perno.sys.thread import Thread
@@ -1586,17 +1626,13 @@ def test_server_l2_dispatch() raises:
     assert_true('"label":"make_circle"' in comp[0], comp[0])
 
     # completionItem/resolve
-    var cdoc = JsonDoc.parse(comp[0]).doc.copy()
-    var cres = cdoc.obj_get(cdoc.root, "result").value()
-    var citems = cdoc.obj_get_array(cres, "items").value()
+    var cdoc = _unwrap_ok_eager(parse_lsp_json_eager(comp[0]), comp[0])
+    var cres = cdoc.root().get("result").value()
+    var citems = json_get_array(cres, "items").value().as_array().value()
     var mc_json = String("")
-    for i in range(cdoc.arr_len(citems)):
-        var node = cdoc.arr_get(citems, i)
-        if (
-            cdoc.obj_get_string(node, "label").or_else(String(""))
-            == "make_circle"
-        ):
-            mc_json = cdoc.serialize_node(node)
+    for node in citems:
+        if json_get_str(node, "label").or_else(String("")) == "make_circle":
+            mc_json = serialize_json_view(node)
             break
     assert_true(mc_json.byte_length() > 0, "expected make_circle item JSON")
     var res_out = srv.handle_message(
@@ -3113,17 +3149,13 @@ def test_ws3a_lsp_protocol_lifecycle_and_resolve() raises:
         )
     )
     assert_equal(len(comp_a), 1)
-    var doc_a = JsonDoc.parse(comp_a[0]).doc.copy()
-    var res_node_a = doc_a.obj_get(doc_a.root, "result").value()
-    var items_a = doc_a.obj_get_array(res_node_a, "items").value()
+    var doc_a = _unwrap_ok_eager(parse_lsp_json_eager(comp_a[0]))
+    var res_node_a = doc_a.root().get("result").value()
+    var items_a = json_get_array(res_node_a, "items").value().as_array().value()
     var alpha_json = String("")
-    for i in range(doc_a.arr_len(items_a)):
-        var node = doc_a.arr_get(items_a, i)
-        if (
-            doc_a.obj_get_string(node, "label").or_else(String(""))
-            == "alpha_fn"
-        ):
-            alpha_json = doc_a.serialize_node(node)
+    for node in items_a:
+        if json_get_str(node, "label").or_else(String("")) == "alpha_fn":
+            alpha_json = serialize_json_view(node)
             break
     assert_true(alpha_json.byte_length() > 0, "expected alpha_fn item JSON")
     assert_true('"uri":"file:///file_a.mojo"' in alpha_json, alpha_json)
@@ -3611,16 +3643,13 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
         )
     )
     assert_equal(len(wd_first), 1)
-    var wd_doc = JsonDoc.parse(wd_first[0]).doc.copy()
-    var wd_res = wd_doc.obj_get(wd_doc.root, "result").value()
-    var wd_items = wd_doc.obj_get_array(wd_res, "items").value()
+    var wd_doc = _unwrap_ok_eager(parse_lsp_json_eager(wd_first[0]), wd_first[0])
+    var wd_res = wd_doc.root().get("result").value()
+    var wd_items = json_get_array(wd_res, "items").value().as_array().value()
     var pct_rid = String("")
-    for wi in range(wd_doc.arr_len(wd_items)):
-        var witem = wd_doc.arr_get(wd_items, wi)
-        if wd_doc.obj_get_string(witem, "uri").or_else(String("")) == pct_upper:
-            pct_rid = wd_doc.obj_get_string(witem, "resultId").or_else(
-                String("")
-            )
+    for witem in wd_items:
+        if json_get_str(witem, "uri").or_else(String("")) == pct_upper:
+            pct_rid = json_get_str(witem, "resultId").or_else(String(""))
             break
     assert_true(pct_rid.byte_length() > 0, wd_first[0])
 
@@ -3637,17 +3666,13 @@ def test_ws3_b1_member_rename_and_uri_edge_cases() raises:
         )
     )
     assert_equal(len(wd_second), 1)
-    var wd2_doc = JsonDoc.parse(wd_second[0]).doc.copy()
-    var wd2_res = wd2_doc.obj_get(wd2_doc.root, "result").value()
-    var wd2_items = wd2_doc.obj_get_array(wd2_res, "items").value()
+    var wd2_doc = _unwrap_ok_eager(parse_lsp_json_eager(wd_second[0]), wd_second[0])
+    var wd2_res = wd2_doc.root().get("result").value()
+    var wd2_items = json_get_array(wd2_res, "items").value().as_array().value()
     var pct_kind = String("")
-    for wi in range(wd2_doc.arr_len(wd2_items)):
-        var witem = wd2_doc.arr_get(wd2_items, wi)
-        if (
-            wd2_doc.obj_get_string(witem, "uri").or_else(String(""))
-            == pct_upper
-        ):
-            pct_kind = wd2_doc.obj_get_string(witem, "kind").or_else(String(""))
+    for witem in wd2_items:
+        if json_get_str(witem, "uri").or_else(String("")) == pct_upper:
+            pct_kind = json_get_str(witem, "kind").or_else(String(""))
             break
     assert_equal(pct_kind, String("unchanged"), wd_second[0])
 
@@ -5007,22 +5032,23 @@ def _lsp_l2_getpid() -> Int:
 def _extract_completion_item_ver(
     resp_json: String, target_label: String
 ) -> Optional[Int64]:
-    var parsed = JsonDoc.parse(resp_json)
-    if not parsed.ok:
+    var res = parse_lsp_json_eager(resp_json)
+    if res.is_err():
+        var e = res^.unsafe_take_error()
+        _ = String(e)
         return None
-    ref doc = parsed.doc
-    var res_opt = doc.obj_get_object(doc.root, "result")
+    var doc = res^.unsafe_take_value()
+    var res_opt = json_get_object(doc.root(), "result")
     if not res_opt:
         return None
-    var items_opt = doc.obj_get_array(res_opt.value(), "items")
+    var items_opt = json_get_array(res_opt.value(), "items")
     if not items_opt:
         return None
-    var arr_id = items_opt.value()
-    for i in range(doc.arr_len(arr_id)):
-        var it = doc.arr_get(arr_id, i)
-        if doc.obj_get_string(it, "label").or_else(String("")) == target_label:
-            if case .some(d_id) = doc.obj_get_object(it, "data"):
-                return doc.obj_get_int(d_id, "ver")
+    if case .some(arr) = items_opt.value().as_array():
+        for it in arr:
+            if json_get_str(it, "label").or_else(String("")) == target_label:
+                if case .some(d_obj) = json_get_object(it, "data"):
+                    return json_get_i64(d_obj, "ver")
     return None
 
 
@@ -5288,12 +5314,11 @@ def test_cancel_midflight_normal_return_emits_32800() raises:
         "expected cancel to hit active in-flight request 77",
     )
     assert_equal(len(out), 1)
-    var parsed = JsonDoc.parse(out[0])
-    assert_true(parsed.ok, out[0])
-    var err_opt = parsed.doc.obj_get_object(parsed.doc.root, "error")
+    var pdoc = _unwrap_ok_eager(parse_lsp_json_eager(out[0]), out[0])
+    var err_opt = json_get_object(pdoc.root(), "error")
     assert_true(Bool(err_opt), String("expected -32800 error, got ", out[0]))
     assert_equal(
-        parsed.doc.obj_get_int(err_opt.value(), "code").value(), Int64(-32800)
+        json_get_i64(err_opt.value(), "code").value(), Int64(-32800)
     )
 
 
@@ -5669,25 +5694,28 @@ def _nb_pub_has_diag_state(
     msgs: List[String], target_uri: String, expect_empty: Bool
 ) raises -> Bool:
     for i in range(len(msgs)):
-        var parsed = JsonDoc.parse(msgs[i])
-        if not parsed.ok:
+        var res = parse_lsp_json_eager(msgs[i])
+        if res.is_err():
+            var e = res^.unsafe_take_error()
+            _ = String(e)
             continue
-        ref doc = parsed.doc
+        var doc = res^.unsafe_take_value()
+        var root = doc.root()
         if (
-            doc.obj_get_string(doc.root, "method").or_else(String(""))
+            json_get_str(root, "method").or_else(String(""))
             != "textDocument/publishDiagnostics"
         ):
             continue
-        var p_opt = doc.obj_get_object(doc.root, "params")
+        var p_opt = json_get_object(root, "params")
         if not p_opt:
             continue
-        var uri = doc.obj_get_string(p_opt.value(), "uri").or_else(String(""))
+        var uri = json_get_str(p_opt.value(), "uri").or_else(String(""))
         if uri != target_uri:
             continue
-        var d_opt = doc.obj_get_array(p_opt.value(), "diagnostics")
+        var d_opt = json_get_array(p_opt.value(), "diagnostics")
         if not d_opt:
             continue
-        var n_diags = doc.arr_len(d_opt.value())
+        var n_diags = len(d_opt.value())
         if expect_empty and n_diags == 0:
             return True
         if not expect_empty and n_diags > 0:
@@ -6970,13 +6998,12 @@ def _m4_rm_dir(path: String):
 
 
 def _m4_count_cap_keys(resp_json: String) raises -> Int:
-    var p = JsonDoc.parse(resp_json)
-    assert_true(p.ok, String("invalid JSON response: ", resp_json))
-    var res_opt = p.doc.obj_get_object(p.doc.root, "result")
+    var doc = _unwrap_ok_eager(parse_lsp_json_eager(resp_json), String("invalid JSON response: ", resp_json))
+    var res_opt = json_get_object(doc.root(), "result")
     assert_true(Bool(res_opt), String("missing result: ", resp_json))
-    var caps_opt = p.doc.obj_get_object(res_opt.value(), "capabilities")
+    var caps_opt = json_get_object(res_opt.value(), "capabilities")
     assert_true(Bool(caps_opt), String("missing capabilities: ", resp_json))
-    return len(p.doc.nodes[caps_opt.value()].obj_keys)
+    return len(caps_opt.value())
 
 
 def _m4_has_method(frames: List[String], method: String) -> Bool:
@@ -6988,15 +7015,14 @@ def _m4_has_method(frames: List[String], method: String) -> Bool:
 
 
 def _m4_extract_result_json(resp_json: String) raises -> String:
-    var p = JsonDoc.parse(resp_json)
-    assert_true(p.ok, String("invalid JSON: ", resp_json))
+    var doc = _unwrap_ok_eager(parse_lsp_json_eager(resp_json), String("invalid JSON: ", resp_json))
     assert_false(
-        Bool(p.doc.obj_get(p.doc.root, "error")),
+        Bool(doc.root().get("error")),
         String("unexpected RPC error: ", resp_json),
     )
-    var r_opt = p.doc.obj_get(p.doc.root, "result")
+    var r_opt = doc.root().get("result")
     assert_true(Bool(r_opt), String("missing result: ", resp_json))
-    return p.doc.serialize_node(r_opt.value())
+    return serialize_json_view(r_opt.value())
 
 
 def test_sota_cli_flags_and_doctor() raises:
@@ -7060,8 +7086,7 @@ def test_sota_cli_flags_and_doctor() raises:
     var dj = run_doctor(workspace_dir=ws, json_output=True)
     var dt = run_doctor(workspace_dir=ws, json_output=False)
     assert_true("mo-lsp doctor" in dt[1], dt[1])
-    var dp = JsonDoc.parse(dj[1])
-    assert_true(dp.ok, dj[1])
+    var dp_doc = _unwrap_ok_eager(parse_lsp_json_eager(dj[1]), dj[1])
     var req_keys = List[String]()
     req_keys.append(String("capabilityProfile"))
     req_keys.append(String("configFile"))
@@ -7076,7 +7101,7 @@ def test_sota_cli_flags_and_doctor() raises:
     req_keys.append(String("workspace"))
     for i in range(len(req_keys)):
         assert_true(
-            Bool(dp.doc.obj_get(dp.doc.root, req_keys[i])),
+            Bool(dp_doc.root().get(req_keys[i])),
             String("missing doctor key: ", req_keys[i], " in ", dj[1]),
         )
     var dmiss = run_doctor(
@@ -7557,9 +7582,9 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
     )
     var pch_res = _m4_extract_result_json(pch[0])
     assert_true('"helper"' in pch_res, pch_res)
-    var pch_doc = JsonDoc.parse(pch_res)
-    var helper_item = pch_doc.doc.serialize_node(
-        pch_doc.doc.arr_get(pch_doc.doc.root, 0)
+    var pch_doc = _unwrap_ok_eager(parse_lsp_json_eager(pch_res), pch_res)
+    var helper_item = serialize_json_view(
+        pch_doc.root().as_array().value()[0]
     )
     var inc = srv.handle_message(
         String(
@@ -7578,9 +7603,11 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
             '"},"position":{"line":11,"character":5}}}',
         )
     )
-    var caller_doc = JsonDoc.parse(_m4_extract_result_json(pch_c[0]))
-    var caller_item = caller_doc.doc.serialize_node(
-        caller_doc.doc.arr_get(caller_doc.doc.root, 0)
+    var caller_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(_m4_extract_result_json(pch_c[0])), pch_c[0]
+    )
+    var caller_item = serialize_json_view(
+        caller_doc.root().as_array().value()[0]
     )
     var outc = srv.handle_message(
         String(
@@ -7600,9 +7627,11 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
             '"},"position":{"line":3,"character":8}}}',
         )
     )
-    var pth_doc = JsonDoc.parse(_m4_extract_result_json(pth[0]))
-    var dog_item = pth_doc.doc.serialize_node(
-        pth_doc.doc.arr_get(pth_doc.doc.root, 0)
+    var pth_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(_m4_extract_result_json(pth[0])), pth[0]
+    )
+    var dog_item = serialize_json_view(
+        pth_doc.root().as_array().value()[0]
     )
     var sup = srv.handle_message(
         String(
@@ -7613,9 +7642,9 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
     )
     var sup_res = _m4_extract_result_json(sup[0])
     assert_true('"Animal"' in sup_res, sup_res)
-    var sup_doc = JsonDoc.parse(sup_res)
-    var animal_item = sup_doc.doc.serialize_node(
-        sup_doc.doc.arr_get(sup_doc.doc.root, 0)
+    var sup_doc = _unwrap_ok_eager(parse_lsp_json_eager(sup_res), sup_res)
+    var animal_item = serialize_json_view(
+        sup_doc.root().as_array().value()[0]
     )
     var sub = srv.handle_message(
         String(
@@ -7637,12 +7666,11 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
     var cl_res = _m4_extract_result_json(cl[0])
     assert_true('"mo-lsp.run"' in cl_res, cl_res)
     assert_true('"mo-lsp.test"' in cl_res, cl_res)
-    var cl_doc = JsonDoc.parse(cl_res)
+    var cl_doc = _unwrap_ok_eager(parse_lsp_json_eager(cl_res), cl_res)
     var unresolved_lens = String("")
-    for li in range(cl_doc.doc.arr_len(cl_doc.doc.root)):
-        var elem = cl_doc.doc.arr_get(cl_doc.doc.root, li)
-        if not cl_doc.doc.obj_get(elem, "command"):
-            unresolved_lens = cl_doc.doc.serialize_node(elem)
+    for elem in cl_doc.root().as_array().value():
+        if not elem.get("command"):
+            unresolved_lens = serialize_json_view(elem)
             break
     assert_true(unresolved_lens.byte_length() > 0)
     var clr = srv.handle_message(
@@ -7791,9 +7819,11 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
     )
     assert_false("mo-notebook://" in nb_pch[0], nb_pch[0])
     assert_true(c1 in nb_pch[0], nb_pch[0])
-    var nb_pch_doc = JsonDoc.parse(_m4_extract_result_json(nb_pch[0]))
-    var nb_item = nb_pch_doc.doc.serialize_node(
-        nb_pch_doc.doc.arr_get(nb_pch_doc.doc.root, 0)
+    var nb_pch_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(_m4_extract_result_json(nb_pch[0])), nb_pch[0]
+    )
+    var nb_item = serialize_json_view(
+        nb_pch_doc.root().as_array().value()[0]
     )
     var nb_out = srv.handle_message(
         String(
@@ -7814,9 +7844,9 @@ def test_sota_ws_c_dispatch_and_notebooks() raises:
     )
     var nb_cl_res = _m4_extract_result_json(nb_cl[0])
     assert_false("mo-notebook://" in nb_cl_res, nb_cl_res)
-    var nb_cl_doc = JsonDoc.parse(nb_cl_res)
-    var nb_lens = nb_cl_doc.doc.serialize_node(
-        nb_cl_doc.doc.arr_get(nb_cl_doc.doc.root, 0)
+    var nb_cl_doc = _unwrap_ok_eager(parse_lsp_json_eager(nb_cl_res), nb_cl_res)
+    var nb_lens = serialize_json_view(
+        nb_cl_doc.root().as_array().value()[0]
     )
     var nb_clr = srv.handle_message(
         String(
@@ -7985,10 +8015,10 @@ def test_sota_ws_d_dispatch_and_notebooks() raises:
         )
     )
     var ih_res = _m4_extract_result_json(ih[0])
-    var ih_doc = JsonDoc.parse(ih_res)
-    assert_true(ih_doc.doc.arr_len(ih_doc.doc.root) > 0, ih_res)
-    var first_hint = ih_doc.doc.serialize_node(
-        ih_doc.doc.arr_get(ih_doc.doc.root, 0)
+    var ih_doc = _unwrap_ok_eager(parse_lsp_json_eager(ih_res), ih_res)
+    assert_true(len(ih_doc.root()) > 0, ih_res)
+    var first_hint = serialize_json_view(
+        ih_doc.root().as_array().value()[0]
     )
     var ihr = srv.handle_message(
         String(
@@ -8075,10 +8105,10 @@ def test_sota_ws_d_dispatch_and_notebooks() raises:
     )
     var nb_ih_res = _m4_extract_result_json(nb_ih[0])
     assert_false("mo-notebook://" in nb_ih_res, nb_ih_res)
-    var nb_ih_doc = JsonDoc.parse(nb_ih_res)
-    assert_true(nb_ih_doc.doc.arr_len(nb_ih_doc.doc.root) > 0, nb_ih_res)
-    var nb_h0 = nb_ih_doc.doc.serialize_node(
-        nb_ih_doc.doc.arr_get(nb_ih_doc.doc.root, 0)
+    var nb_ih_doc = _unwrap_ok_eager(parse_lsp_json_eager(nb_ih_res), nb_ih_res)
+    assert_true(len(nb_ih_doc.root()) > 0, nb_ih_res)
+    var nb_h0 = serialize_json_view(
+        nb_ih_doc.root().as_array().value()[0]
     )
     var nb_ihr = srv.handle_message(
         String(
@@ -8321,18 +8351,16 @@ def test_sota_wave3_regressions() raises:
     )
     var nb_cmp_res = _m4_extract_result_json(nb_cmp[0])
     assert_false("mo-notebook://" in nb_cmp_res, nb_cmp_res)
-    var nb_cmp_doc = JsonDoc.parse(nb_cmp_res)
-    var items_node = nb_cmp_doc.doc.obj_get_array(
-        nb_cmp_doc.doc.root, "items"
-    ).value()
+    var nb_cmp_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(nb_cmp_res), nb_cmp_res
+    )
+    var items_arr = (
+        json_get_array(nb_cmp_doc.root(), "items").value().as_array().value()
+    )
     var picked_item = String("")
-    for ii in range(nb_cmp_doc.doc.arr_len(items_node)):
-        var it_n = nb_cmp_doc.doc.arr_get(items_node, ii)
-        if (
-            nb_cmp_doc.doc.obj_get_string(it_n, "label").or_else(String(""))
-            == "nb_leak_fn"
-        ):
-            picked_item = nb_cmp_doc.doc.serialize_node(it_n)
+    for it_n in items_arr:
+        if json_get_str(it_n, "label").or_else(String("")) == "nb_leak_fn":
+            picked_item = serialize_json_view(it_n)
             break
     assert_true(picked_item.byte_length() > 0, nb_cmp_res)
     assert_true(c1 in picked_item, picked_item)
@@ -8439,13 +8467,16 @@ def test_sota_wave3_regressions() raises:
             '"}}}',
         )
     )
-    var dep_doc = JsonDoc.parse(_m4_extract_result_json(dep_pull[0]))
-    var dep_items = dep_doc.doc.obj_get_array(dep_doc.doc.root, "items").value()
+    var dep_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(_m4_extract_result_json(dep_pull[0])), dep_pull[0]
+    )
+    var dep_items = (
+        json_get_array(dep_doc.root(), "items").value().as_array().value()
+    )
     var saw_w_dep_tag = False
-    for di in range(dep_doc.doc.arr_len(dep_items)):
-        var dn = dep_doc.doc.arr_get(dep_items, di)
-        var dcode = dep_doc.doc.obj_get_string(dn, "code").or_else(String(""))
-        var dstr = dep_doc.doc.serialize_node(dn)
+    for dn in dep_items:
+        var dcode = json_get_str(dn, "code").or_else(String(""))
+        var dstr = serialize_json_view(dn)
         if dcode == "E_DECORATOR":
             assert_false('"tags":[2]' in dstr, dstr)
         elif dcode == "W_DEPRECATED" and '"tags":[2]' in dstr:
@@ -8520,42 +8551,41 @@ def _assert_valid_progress_frames(frames: List[String]) raises:
     var begin_count = 0
     var end_count = 0
     for fi in range(len(frames)):
-        var parsed = JsonDoc.parse(frames[fi])
-        assert_true(parsed.ok, frames[fi])
-        var d = parsed.doc.copy()
-        var method = d.obj_get_string(d.root, "method").or_else(String(""))
+        var d = _unwrap_ok_eager(parse_lsp_json_eager(frames[fi]), frames[fi])
+        var root = d.root()
+        var method = json_get_str(root, "method").or_else(String(""))
         if method == "window/workDoneProgress/create":
             create_count += 1
-            var rid_opt = d.obj_get_int(d.root, "id")
+            var rid_opt = json_get_i64(root, "id")
             assert_true(Bool(rid_opt), frames[fi])
             var rid = rid_opt.value()
             assert_true(rid > Int64(0), frames[fi])
             assert_false(rid in req_ids, frames[fi])
             req_ids[rid] = True
-            var pnode = d.obj_get_object(d.root, "params").value()
-            var tok = d.obj_get_string(pnode, "token").or_else(String(""))
+            var pnode = json_get_object(root, "params").value()
+            var tok = json_get_str(pnode, "token").or_else(String(""))
             assert_true(tok.byte_length() > 0, frames[fi])
             assert_false(tok in created, frames[fi])
             created[tok] = True
         elif method == "$/progress":
-            var pnode = d.obj_get_object(d.root, "params").value()
-            var tok = d.obj_get_string(pnode, "token").or_else(String(""))
+            var pnode = json_get_object(root, "params").value()
+            var tok = json_get_str(pnode, "token").or_else(String(""))
             assert_true(tok.byte_length() > 0, frames[fi])
             assert_true(tok in created, frames[fi])
-            var vnode = d.obj_get_object(pnode, "value").value()
-            var kind = d.obj_get_string(vnode, "kind").or_else(String(""))
-            if case .some(pct_node) = d.obj_get(vnode, "percentage"):
-                var raw_pct = d.serialize_node(pct_node)
+            var vnode = json_get_object(pnode, "value").value()
+            var kind = json_get_str(vnode, "kind").or_else(String(""))
+            if case .some(pct_node) = vnode.get("percentage"):
+                var raw_pct = serialize_json_view(pct_node)
                 assert_false("." in raw_pct, raw_pct)
                 assert_false("e" in raw_pct, raw_pct)
                 assert_false("E" in raw_pct, raw_pct)
-                var pct_opt = d.as_int(pct_node)
+                var pct_opt = pct_node.as_int64()
                 assert_true(Bool(pct_opt), raw_pct)
                 var pct = pct_opt.value()
                 assert_true(pct >= Int64(0) and pct <= Int64(100), raw_pct)
             if kind == "begin":
                 begin_count += 1
-                var title = d.obj_get_string(vnode, "title").or_else(String(""))
+                var title = json_get_str(vnode, "title").or_else(String(""))
                 assert_true(title.byte_length() > 0, frames[fi])
                 assert_false(tok in state, frames[fi])
                 state[tok] = 1
@@ -8723,6 +8753,260 @@ def test_sota_slow_pass_progress_gating() raises:
     _m4_rm_dir(ws)
 
 
+def test_m4_data_json_serde_and_u32_guards() raises:
+    # 1. code_lens schema, run_args, missing version default, and UInt32 guard.
+    assert_equal(
+        _cl_make_lens_data(
+            "refs",
+            String("file:///ws/s.mojo"),
+            LspPosition(UInt32(2), UInt32(4)),
+            String("target"),
+            Int64(3),
+        ),
+        String(
+            '{"char":4,"kind":"refs","line":2,"name":"target",'
+            '"uri":"file:///ws/s.mojo","version":3}'
+        ),
+    )
+    assert_equal(
+        _cl_make_run_args(String("file:///ws/s.mojo"), String("main")),
+        String('["file:///ws/s.mojo","main"]'),
+    )
+    var cl_src = String("def target() -> Int:\n    return target()\n")
+    var cl_uri = String("file:///ws/s.mojo")
+    var ws_files = List[WorkspaceFileDoc]()
+    ws_files.append(WorkspaceFileDoc(cl_uri, String("/ws/s.mojo"), cl_src))
+    var empty_vfs = VfsStore(InMemoryFileSystem())
+    var rctx = ResolverContext(
+        empty_vfs^, None, List[String](), String("/ws"), True
+    )
+    var base_rng = LspRange(
+        LspPosition(UInt32(0), UInt32(4)), LspPosition(UInt32(0), UInt32(10))
+    )
+    var wrap_lens = LspCodeLens(
+        base_rng,
+        None,
+        String(
+            '{"kind":"refs","uri":"file:///ws/s.mojo","name":"target",'
+            '"line":4294967296,"char":4}'
+        ),
+    )
+    var wrap_res = resolve_code_lens(
+        wrap_lens, ws_files, None, rctx, List[String]()
+    )
+    assert_false(Bool(wrap_res.command))
+    var wrap_char_lens = LspCodeLens(
+        base_rng,
+        None,
+        String(
+            '{"kind":"refs","uri":"file:///ws/s.mojo","name":"target",'
+            '"line":0,"char":4294967296}'
+        ),
+    )
+    assert_false(
+        Bool(
+            resolve_code_lens(
+                wrap_char_lens, ws_files, None, rctx, List[String]()
+            ).command
+        )
+    )
+    var neg_lens = LspCodeLens(
+        base_rng,
+        None,
+        String(
+            '{"kind":"refs","uri":"file:///ws/s.mojo","name":"target",'
+            '"line":-1,"char":4}'
+        ),
+    )
+    assert_false(
+        Bool(
+            resolve_code_lens(
+                neg_lens, ws_files, None, rctx, List[String]()
+            ).command
+        )
+    )
+    var no_ver_lens = LspCodeLens(
+        base_rng,
+        None,
+        String(
+            '{"kind":"refs","uri":"file:///ws/s.mojo","name":"target",'
+            '"line":0,"char":4}'
+        ),
+    )
+    var no_ver_res = resolve_code_lens(
+        no_ver_lens, ws_files, None, rctx, List[String]()
+    )
+    assert_true(Bool(no_ver_res.command))
+    var bad_json_lens = LspCodeLens(base_rng, None, String("{bad"))
+    assert_false(
+        Bool(
+            resolve_code_lens(
+                bad_json_lens, ws_files, None, rctx, List[String]()
+            ).command
+        )
+    )
+
+    # 2. hierarchy optional-field omission and declId UInt32/negative guards.
+    assert_equal(
+        _hi_make_data_json(String(""), String(""), True, UInt32(7), 2),
+        String('{"declId":7,"isMojoc":true,"itemIdx":2}'),
+    )
+    assert_equal(
+        _hi_make_data_json(String("pkg.m"), String("S"), False, UInt32(7), 3),
+        String(
+            '{"declId":7,"isMojoc":false,"itemIdx":3,'
+            '"modName":"pkg.m","owner":"S"}'
+        ),
+    )
+    var h_wrap = _hi_parse_data_json(String('{"declId":4294967296}'))
+    assert_equal(h_wrap[3], INVALID_RAW_ID)
+    var h_neg = _hi_parse_data_json(String('{"declId":-5}'))
+    assert_equal(h_neg[3], INVALID_RAW_ID)
+    var h_ovf = _hi_parse_data_json(String('{"declId":99999999999999999999999999}'))
+    assert_equal(h_ovf[3], INVALID_RAW_ID)
+    var h_min = _hi_parse_data_json(String('{"declId":7,"itemIdx":2}'))
+    assert_equal(h_min[0], String(""))
+    assert_equal(h_min[1], String(""))
+    assert_false(h_min[2])
+    assert_equal(h_min[3], UInt32(7))
+    assert_equal(h_min[4], 2)
+
+    # 3. completion all 4 schemas, optional omission, and UInt32 id guard.
+    assert_equal(
+        _make_base_data_json(UInt32(12)), String('{"src":"base","id":12}')
+    )
+    assert_equal(
+        _make_base_field_data_json(UInt32(12), String("x"), String("Int")),
+        String('{"src":"field","id":12,"name":"x","type":"Int"}'),
+    )
+    assert_equal(
+        _make_cst_data_json(1, String("foo")),
+        String('{"src":"cst","item":1,"name":"foo"}'),
+    )
+    assert_equal(
+        _make_cst_data_json(1, String("foo"), String(""), Optional(Int64(9))),
+        String('{"src":"cst","item":1,"name":"foo"}'),
+    )
+    assert_equal(
+        _make_cst_data_json(
+            1, String("foo"), String("file:///a.mojo"), Optional(Int64(9))
+        ),
+        String(
+            '{"src":"cst","item":1,"name":"foo",'
+            '"uri":"file:///a.mojo","ver":9}'
+        ),
+    )
+    assert_equal(
+        _make_mod_data_json(String("pkg.fire_mod")),
+        String('{"src":"mod","mod":"pkg.fire_mod"}'),
+    )
+    var bimg = _load_cached_base_image()
+    var wrap_base_item = LspCompletionItem(
+        label=String("x"),
+        kind=LspCompletionKind.function,
+        data_json=String('{"src":"base","id":4294967296}'),
+    )
+    var wrap_base_out = resolve_completion_item_base_only(wrap_base_item, bimg)
+    assert_equal(wrap_base_out.detail, String(""))
+    assert_false(Bool(wrap_base_out.docstring))
+    var wrap_field_item = LspCompletionItem(
+        label=String("x"),
+        kind=LspCompletionKind.field,
+        data_json=String('{"src":"field","id":4294967296,"name":"x"}'),
+    )
+    var wrap_field_out = resolve_completion_item_base_only(wrap_field_item, bimg)
+    assert_equal(wrap_field_out.detail, String(""))
+    var mod_item = LspCompletionItem(
+        label=String("fire_mod"),
+        kind=LspCompletionKind.module,
+        data_json=_make_mod_data_json(String("pkg.fire_mod")),
+    )
+    var mod_out = resolve_completion_item_base_only(mod_item, bimg)
+    assert_equal(mod_out.detail, String("module pkg.fire_mod"))
+
+    # Duplicate "uri" in _rewrite_completion_data_uri uses last-wins semantics.
+    var vmap = Dict[String, String]()
+    var dup_uri_rewritten = _rewrite_completion_data_uri(
+        String(
+            '{"src":"cst","item":0,"name":"f",'
+            '"uri":"file:///virtual.mojo","uri":"file:///other.mojo"}'
+        ),
+        String("file:///virtual.mojo"),
+        String("vscode-notebook-cell://nb/c0"),
+        vmap,
+    )
+    assert_false("vscode-notebook-cell://nb/c0" in dup_uri_rewritten)
+    var dup_uri_match = _rewrite_completion_data_uri(
+        String(
+            '{"src":"cst","item":0,"name":"f",'
+            '"uri":"file:///other.mojo","uri":"file:///virtual.mojo"}'
+        ),
+        String("file:///virtual.mojo"),
+        String("vscode-notebook-cell://nb/c0"),
+        vmap,
+    )
+    assert_true(
+        '"uri":"vscode-notebook-cell://nb/c0"' in dup_uri_match, dup_uri_match
+    )
+
+    # 4. semantic_features inlay hint schemas, recv omission, and resolve.
+    assert_equal(
+        _make_type_hint_data_json(String("file:///a.mojo"), String("List[Int]")),
+        String('{"kind":"type","uri":"file:///a.mojo","name":"List"}'),
+    )
+    assert_equal(
+        _make_param_hint_data_json(
+            String("file:///a.mojo"), String("f"), String(""), String("x")
+        ),
+        String('{"kind":"param","uri":"file:///a.mojo","callee":"f","param":"x"}'),
+    )
+    assert_equal(
+        _make_param_hint_data_json(
+            String("file:///a.mojo"), String("f"), String("self"), String("x")
+        ),
+        String(
+            '{"kind":"param","uri":"file:///a.mojo","callee":"f",'
+            '"recv":"self","param":"x"}'
+        ),
+    )
+    var ih_src = String("struct MyType:\n    pass\n")
+    var ih_tree = parse_source(ih_src, PARSE_FULL)
+    var ih_int = StringInterner()
+    var ih_it = extract_item_tree_from_tree(FileId(UInt32(99)), ih_tree, ih_int)
+    var ih_bad = resolve_inlay_hint(
+        LspInlayHint(
+            LspPosition(UInt32(0), UInt32(0)),
+            String(": MyType"),
+            LSP_INLAY_TYPE,
+            data_json=String("{bad"),
+        ),
+        ih_src,
+        FileLineIndex(ih_src),
+        ih_tree,
+        ih_it,
+        ih_int,
+        String("file:///a.mojo"),
+    )
+    assert_false(Bool(ih_bad.tooltip))
+    var ih_good = resolve_inlay_hint(
+        LspInlayHint(
+            LspPosition(UInt32(0), UInt32(0)),
+            String(": MyType"),
+            LSP_INLAY_TYPE,
+            data_json=_make_type_hint_data_json(
+                String("file:///a.mojo"), String("MyType[Int]")
+            ),
+        ),
+        ih_src,
+        FileLineIndex(ih_src),
+        ih_tree,
+        ih_it,
+        ih_int,
+        String("file:///a.mojo"),
+    )
+    assert_equal(ih_good.tooltip.or_else(String("")), String("Type `MyType`"))
+
+
 def main() raises:
     var r = TestRunner("mo_v4.lsp.l2")
     r.run("completion_mode1_member_access", test_completion_mode1_member_access)
@@ -8824,4 +9108,8 @@ def main() raises:
     )
     r.run("sota_wave3_regressions", test_sota_wave3_regressions)
     r.run("sota_slow_pass_progress_gating", test_sota_slow_pass_progress_gating)
+    r.run(
+        "m4_data_json_serde_and_u32_guards",
+        test_m4_data_json_serde_and_u32_guards,
+    )
     r.finish()

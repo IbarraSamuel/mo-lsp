@@ -119,8 +119,6 @@ DEPTH_GUARD_ALLOWLIST: dict[tuple[str, str], str] = {
     ("src/mo_v4/interp/value.mojo", "read_canonical_value"): "returns None on truncated/cyclic serialized blob",
     ("src/mo_v4/lifetimes/origins.mojo", "_same_origin_modulo_mut"): "conservative non-equality (returns False, never fabricates True)",
     ("src/mo_v4/lifetimes/origins.mojo", "_origin_covers_impl"): "returns AnalysisResult.indeterminate(FUEL_EXHAUSTED)",
-    ("src/mo_v4/lsp/json.mojo", "_write_node_bytes"): "JSON serializer recursion guard (writes null)",
-    ("src/mo_v4/lsp/json.mojo", "_parse_value"): "JSON parser returns error ('JSON nesting depth exceeded')",
     ("src/mo_v4/lsp/protocol.mojo", "_write_doc_symbol_node"): "documentSymbol outline recursion safety cap",
     ("src/mo_v4/mojoc_base/base_image.mojo", "format_param_expr"): "display formatter cycle guard ('')",
     ("src/mo_v4/mojoc_base/base_image.mojo", "format_type"): "display formatter cycle guard ('')",

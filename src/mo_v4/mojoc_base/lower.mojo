@@ -644,6 +644,208 @@ def prune_supertraits_with_ancestors(
     return (kept_names^, kept_decls^)
 
 
+struct ExternalDeclSeed(Copyable, Movable):
+    """Lightweight metadata stub for a cross-package declaration (e.g. `std.*`)."""
+
+    var kind: CoreDeclKind
+    var name: String
+    var qualified_name: String
+    var module_fq: String
+    var visibility: UInt8
+    var flags: UInt32
+
+    def __init__(
+        out self,
+        kind: CoreDeclKind,
+        var name: String,
+        var qualified_name: String,
+        var module_fq: String,
+        visibility: UInt8,
+        flags: UInt32,
+    ):
+        self.kind = kind
+        self.name = name^
+        self.qualified_name = qualified_name^
+        self.module_fq = module_fq^
+        self.visibility = visibility
+        self.flags = flags
+
+
+struct ExternalSymbolSeed(Copyable, Movable):
+    """Seed tables built from an already-lowered `CoreModule` (typically `std`).
+
+    Passed into `lower_mojoc_to_core_ir(..., external_seed=...)` when lowering
+    third-party `.mojoc` archives that contain zero local `std.*` stub decls.
+    Matching references lazily materialize minimal `DECL_FLAG_EXTERNAL` stub
+    `CoreDecl`s inside the lowered `CoreModule` (avoiding `DeclId` collisions
+    and keeping the lowered module self-contained), which `merge_core_module_into`
+    then links back to the real `dst` declarations.
+    """
+
+    var decls: List[ExternalDeclSeed]
+    var sym_to_seed: Dict[String, Int]
+    var alias_fq_to_seed: Dict[String, Int]
+    var alias_leaf_to_seed: Dict[String, Int]
+    var trait_ancestors: Dict[String, Set[String]]
+
+    def __init__(out self):
+        self.decls = List[ExternalDeclSeed]()
+        self.sym_to_seed = Dict[String, Int]()
+        self.alias_fq_to_seed = Dict[String, Int]()
+        self.alias_leaf_to_seed = Dict[String, Int]()
+        self.trait_ancestors = Dict[String, Set[String]]()
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return len(self.decls) == 0
+
+
+def build_external_symbol_seed(dst: CoreModule) -> ExternalSymbolSeed:
+    """Index unambiguous non-external declarations and trait hierarchy from `dst`.
+
+    Guards `d.type_id.is_valid()` whenever inspecting `type_id`, skips
+    `EXTENSION` declarations (e.g. `extension mojn.types.sink.extension:String`
+    or `std` extensions with `type_id=INVALID_RAW_ID`), and skips ambiguous
+    overloaded `FN` groups so seed lookups remain deterministic and unambiguous.
+    """
+    var seed = ExternalSymbolSeed()
+
+    # Pre-count FN and non-FN qualified names to exclude ambiguous groups.
+    var fn_counts = Dict[String, Int]()
+    var non_fn_counts = Dict[String, Int]()
+    for i in range(len(dst.decls)):
+        var d = dst.decls[i]
+        if (d.flags & DECL_FLAG_EXTERNAL) != UInt32(0):
+            continue
+        if d.kind == CoreDeclKind.EXTENSION or d.kind == CoreDeclKind.FIELD:
+            continue
+        var fq = dst.resolve_str(d.qualified_name)
+        if fq.byte_length() == 0:
+            continue
+        if d.kind == CoreDeclKind.FN:
+            var prev = 0
+            if case .some(c) = fn_counts.find(fq):
+                prev = c
+            fn_counts[fq] = prev + 1
+        else:
+            var prev = 0
+            if case .some(c) = non_fn_counts.find(fq):
+                prev = c
+            non_fn_counts[fq] = prev + 1
+
+    # Prefer top-level public aliases for leaf lookup (e.g. `Int` -> `std.builtin.int.Int`).
+    var leaf_prio = Dict[String, Int]()
+    for i in range(len(dst.decls)):
+        var d = dst.decls[i]
+        if (d.flags & DECL_FLAG_EXTERNAL) != UInt32(0):
+            continue
+        if d.kind == CoreDeclKind.EXTENSION or d.kind == CoreDeclKind.FIELD:
+            continue
+        var fq = dst.resolve_str(d.qualified_name)
+        if fq.byte_length() == 0:
+            continue
+        if d.kind == CoreDeclKind.FN:
+            var fc = 0
+            if case .some(c) = fn_counts.find(fq):
+                fc = c
+            if fc != 1:
+                continue
+        else:
+            var nc = 0
+            if case .some(c) = non_fn_counts.find(fq):
+                nc = c
+            if nc != 1:
+                continue
+        var name = dst.resolve_str(d.name)
+        var mod_fq = String("")
+        if d.module_id.is_valid() and Int(d.module_id.raw) < len(dst.modules):
+            mod_fq = dst.resolve_str(dst.modules[Int(d.module_id.raw)].qualified_name)
+        var idx = len(seed.decls)
+        seed.decls.append(
+            ExternalDeclSeed(
+                kind=d.kind,
+                name=name.copy(),
+                qualified_name=fq.copy(),
+                module_fq=mod_fq^,
+                visibility=d.visibility,
+                flags=d.flags,
+            )
+        )
+        seed.sym_to_seed[fq] = idx
+        if d.kind == CoreDeclKind.ALIAS:
+            seed.alias_fq_to_seed[fq] = idx
+            if name.byte_length() > 0:
+                var prio = 0
+                if not d.parent_decl.is_valid():
+                    prio += 2
+                if d.visibility == VIS_PUBLIC:
+                    prio += 1
+                var cur_prio = -1
+                if case .some(p) = leaf_prio.find(name):
+                    cur_prio = p
+                if prio > cur_prio:
+                    leaf_prio[name] = prio
+                    seed.alias_leaf_to_seed[name] = idx
+
+    # Build cycle-safe transitive parent trait sets from `dst.conformances`.
+    var direct_parents = Dict[String, List[String]]()
+    var trait_fqs = List[String]()
+    for i in range(len(dst.conformances)):
+        var cf = dst.conformances[i]
+        if cf.kind != CONF_PARENT_TRAIT:
+            continue
+        if not cf.subject_decl.is_valid() or not cf.trait_decl.is_valid():
+            continue
+        var s_raw = Int(cf.subject_decl.raw)
+        var t_raw = Int(cf.trait_decl.raw)
+        if s_raw >= len(dst.decls) or t_raw >= len(dst.decls):
+            continue
+        var sd = dst.decls[s_raw]
+        var td = dst.decls[t_raw]
+        if sd.kind != CoreDeclKind.TRAIT or td.kind != CoreDeclKind.TRAIT:
+            continue
+        var sfq = dst.resolve_str(sd.qualified_name)
+        var tfq = dst.resolve_str(td.qualified_name)
+        if sfq.byte_length() == 0 or tfq.byte_length() == 0 or sfq == tfq:
+            continue
+        if case .some(ref ps) = direct_parents.find(sfq):
+            var found = False
+            for j in range(len(ps)):
+                if ps[j] == tfq:
+                    found = True
+                    break
+            if not found:
+                var copy_ps = ps.copy()
+                copy_ps.append(tfq^)
+                direct_parents[sfq] = copy_ps^
+        else:
+            var new_ps = List[String]()
+            new_ps.append(tfq^)
+            trait_fqs.append(sfq.copy())
+            direct_parents[sfq] = new_ps^
+
+    for ti in range(len(trait_fqs)):
+        var tfq = trait_fqs[ti]
+        var anc = Set[String]()
+        var work = List[String]()
+        if case .some(ref dps) = direct_parents.find(tfq):
+            for pi in range(len(dps)):
+                work.append(dps[pi])
+        while len(work) > 0:
+            var cur = work.pop()
+            if cur == tfq or cur in anc:
+                continue
+            anc.add(cur.copy())
+            if case .some(ref nexts) = direct_parents.find(cur):
+                for ni in range(len(nexts)):
+                    var nx = nexts[ni]
+                    if nx != tfq and nx not in anc:
+                        work.append(nx)
+        seed.trait_ancestors[tfq] = anc^
+
+    return seed^
+
+
 def resolve_implicit_origin_name(
     param_scopes: List[List[String]], scope_depth: Int, index: Int
 ) -> String:
@@ -1198,6 +1400,10 @@ struct _MojocLowerer(Movable):
     var sym_to_decl: Dict[String, DeclId]
     var alias_fq_to_decl: Dict[String, DeclId]
     var alias_leaf_to_decl: Dict[String, DeclId]
+    var has_ext_seed: Bool
+    var ext_seed: ExternalSymbolSeed
+    var seed_to_stub_decl: Dict[Int, DeclId]
+    var ext_mod_fq_to_id: Dict[String, ModuleId]
     var fn_group_counts: Dict[String, Int]
     var lowered_type_cache: Dict[Int, TypeId]
     var struct_field_counts: Dict[UInt32, UInt32]
@@ -1209,6 +1415,7 @@ struct _MojocLowerer(Movable):
         out self,
         bc: MLIRBytecodeFile,
         cancel: CancelToken,
+        external_seed: Optional[ExternalSymbolSeed] = None,
     ):
         var n_dialects = bc.num_dialects()
         var n_ops = bc.num_ops()
@@ -1241,12 +1448,94 @@ struct _MojocLowerer(Movable):
         self.sym_to_decl = Dict[String, DeclId]()
         self.alias_fq_to_decl = Dict[String, DeclId]()
         self.alias_leaf_to_decl = Dict[String, DeclId]()
+        if case .some(ref s) = external_seed:
+            self.has_ext_seed = not s.is_empty()
+            self.ext_seed = s.copy()
+        else:
+            self.has_ext_seed = False
+            self.ext_seed = ExternalSymbolSeed()
+        self.seed_to_stub_decl = Dict[Int, DeclId]()
+        self.ext_mod_fq_to_id = Dict[String, ModuleId]()
         self.fn_group_counts = Dict[String, Int]()
         self.lowered_type_cache = Dict[Int, TypeId]()
         self.struct_field_counts = Dict[UInt32, UInt32]()
         self.param_scopes = List[List[String]]()
         self.param_scope_is_fn = List[Bool]()
         self.trait_ancestors = Dict[String, Set[String]]()
+
+    def _materialize_external_module(mut self, mod_fq: String) -> ModuleId:
+        if mod_fq.byte_length() == 0:
+            return ModuleId.INVALID
+        if case .some(mid) = self.ext_mod_fq_to_id.find(mod_fq):
+            return mid
+        for i in range(len(self.mod.modules)):
+            if self.mod.resolve_str(self.mod.modules[i].qualified_name) == mod_fq:
+                var found = self.mod.modules[i].module_id
+                self.ext_mod_fq_to_id[mod_fq] = found
+                return found
+        var leaf = mod_fq
+        var bs = mod_fq.as_bytes()
+        var last_dot = -1
+        for i in range(len(bs)):
+            if bs[i] == UInt8(ord(".")):
+                last_dot = i
+        if last_dot >= 0 and last_dot + 1 < len(bs):
+            var lb = List[UInt8](capacity=len(bs) - last_dot - 1)
+            for i in range(last_dot + 1, len(bs)):
+                lb.append(bs[i])
+            leaf = String(StringSpan(unsafe_from_utf8=ImmSpan(lb)))
+        var mid = self.mod.add_module(
+            self.mod.intern_str(leaf),
+            self.mod.intern_str(mod_fq),
+            ModuleId.INVALID,
+        )
+        self.ext_mod_fq_to_id[mod_fq] = mid
+        return mid
+
+    def _materialize_external_decl(mut self, seed_idx: Int) -> DeclId:
+        if case .some(existing) = self.seed_to_stub_decl.find(seed_idx):
+            return existing
+        var s = self.ext_seed.decls[seed_idx].copy()
+        var stub_mid = self._materialize_external_module(s.module_fq)
+        var cd = CoreDecl()
+        cd.kind = s.kind
+        cd.visibility = s.visibility
+        cd.flags = s.flags | DECL_FLAG_EXTERNAL
+        cd.name = self.mod.intern_str(s.name)
+        cd.qualified_name = self.mod.intern_str(s.qualified_name)
+        cd.module_id = stub_mid
+        cd.parent_decl = DeclId.INVALID
+        cd.type_id = TypeId.INVALID
+        var stub_id = self.mod.add_decl(cd)
+        self.seed_to_stub_decl[seed_idx] = stub_id
+        self.sym_to_decl[s.qualified_name] = stub_id
+        if s.kind == CoreDeclKind.ALIAS:
+            self.alias_fq_to_decl[s.qualified_name] = stub_id
+        return stub_id
+
+    def _lookup_sym_decl(mut self, fq: String) -> DeclId:
+        if case .some(d) = self.sym_to_decl.find(fq):
+            return d
+        if self.has_ext_seed:
+            if case .some(si) = self.ext_seed.sym_to_seed.find(fq):
+                return self._materialize_external_decl(si)
+        return DeclId.INVALID
+
+    def _lookup_alias_fq(mut self, fq: String) -> DeclId:
+        if case .some(ad) = self.alias_fq_to_decl.find(fq):
+            return ad
+        if self.has_ext_seed:
+            if case .some(si) = self.ext_seed.alias_fq_to_seed.find(fq):
+                return self._materialize_external_decl(si)
+        return DeclId.INVALID
+
+    def _lookup_alias_leaf(mut self, leaf: String) -> DeclId:
+        if case .some(ad) = self.alias_leaf_to_decl.find(leaf):
+            return ad
+        if self.has_ext_seed:
+            if case .some(si) = self.ext_seed.alias_leaf_to_seed.find(leaf):
+                return self._materialize_external_decl(si)
+        return DeclId.INVALID
 
     # ------------------------------------------------------------------
     # Generic TableGen field & custom hook decoder
@@ -4560,20 +4849,22 @@ struct _MojocLowerer(Movable):
         mut self, fq: String, leaf: String, expanded: TypeId
     ) -> TypeId:
         """Preserve alias names like `Int` instead of expanding to `SIMD[DType.int64, 1]`."""
-        if case .some(ad) = self.alias_fq_to_decl.find(fq):
+        var afq = self._lookup_alias_fq(fq)
+        if afq.is_valid():
             self.stats.alias_types_preserved += 1
             return self.mod.types.alias_ref(
-                ad, self.mod.intern_str(leaf), expanded
+                afq, self.mod.intern_str(leaf), expanded
             )
         if leaf == "Int" or leaf == "UInt" or leaf == "Float64" or leaf == "Float32" or leaf == "Float16" or leaf == "Bool" or leaf == "String" or leaf == "Int8" or leaf == "Int16" or leaf == "Int32" or leaf == "Int64" or leaf == "UInt8" or leaf == "UInt16" or leaf == "UInt32" or leaf == "UInt64":
-            if case .some(ad) = self.alias_leaf_to_decl.find(leaf):
+            var al = self._lookup_alias_leaf(leaf)
+            if al.is_valid():
                 self.stats.alias_types_preserved += 1
                 return self.mod.types.alias_ref(
-                    ad, self.mod.intern_str(leaf), expanded
+                    al, self.mod.intern_str(leaf), expanded
                 )
         return TypeId.INVALID
 
-    def _primitive_decl_id(self, kind: CoreTypeKind) -> DeclId:
+    def _primitive_decl_id(mut self, kind: CoreTypeKind) -> DeclId:
         var fq = String("")
         if (
             kind == CoreTypeKind.SIMD
@@ -4596,8 +4887,7 @@ struct _MojocLowerer(Movable):
         elif kind == CoreTypeKind.LIST_TYPE:
             fq = "std.collections.list.List"
         if fq.byte_length() > 0:
-            if case .some(d) = self.sym_to_decl.find(fq):
-                return d
+            return self._lookup_sym_decl(fq)
         return DeclId.INVALID
 
     def _lower_type_to_id(mut self, bc: MLIRBytecodeFile,type_idx: Int, depth: Int = 0) raises -> TypeId:
@@ -4618,9 +4908,10 @@ struct _MojocLowerer(Movable):
                 var raw_i64 = self.mod.types.int_type(
                     64, False, decl_id=self._primitive_decl_id(CoreTypeKind.INT)
                 )
-                if case .some(ad) = self.alias_leaf_to_decl.find("Int"):
+                var int_ad = self._lookup_alias_leaf("Int")
+                if int_ad.is_valid():
                     self.stats.alias_types_preserved += 1
-                    res = self.mod.types.alias_ref(ad, int_sym, raw_i64)
+                    res = self.mod.types.alias_ref(int_ad, int_sym, raw_i64)
                 else:
                     res = raw_i64
             elif rec.tag == _BUILTIN_TYPE_INTEGER:
@@ -4689,9 +4980,7 @@ struct _MojocLowerer(Movable):
                     var p = self._lower_param_attr_to_expr(bc, Int(self.u32_pool[pst + i]), depth + 1)
                     if p.is_valid():
                         p_exprs.append(p)
-                var d_id = DeclId.INVALID
-                if case .some(d) = self.sym_to_decl.find(fq):
-                    d_id = d
+                var d_id = self._lookup_sym_decl(fq)
                 if fq == "std.simd.SIMD" and len(p_exprs) == 2:
                     var dt_e = self.mod.param_exprs.get(p_exprs[0])
                     var w_e = self.mod.param_exprs.get(p_exprs[1])
@@ -4707,9 +4996,7 @@ struct _MojocLowerer(Movable):
                         if w_e.op == ParamOpKind.INT_CONST and w_e.as_int() == 1:
                             var al_nm = _scalar_dtype_alias_name(dcode)
                             if al_nm.byte_length() > 0:
-                                var al_d = DeclId.INVALID
-                                if case .some(ad) = self.alias_leaf_to_decl.find(String(al_nm)):
-                                    al_d = ad
+                                var al_d = self._lookup_alias_leaf(String(al_nm))
                                 self.stats.alias_types_preserved += 1
                                 res = self.mod.types.alias_ref(
                                     al_d, self.mod.intern_str(al_nm), simd_ty
@@ -4727,15 +5014,9 @@ struct _MojocLowerer(Movable):
                             dt_ty, p_exprs[1], decl_id=d_id
                         )
                         if w_e.op == ParamOpKind.INT_CONST and w_e.as_int() == 1:
-                            var al_d = DeclId.INVALID
-                            if case .some(ad) = self.alias_fq_to_decl.find(
-                                "std.simd.Scalar"
-                            ):
-                                al_d = ad
-                            elif case .some(ad) = self.alias_leaf_to_decl.find(
-                                "Scalar"
-                            ):
-                                al_d = ad
+                            var al_d = self._lookup_alias_fq("std.simd.Scalar")
+                            if not al_d.is_valid():
+                                al_d = self._lookup_alias_leaf("Scalar")
                             var empty_ta = List[TypeId]()
                             var sc_pa = List[ParamExprId]()
                             sc_pa.append(p_exprs[0])
@@ -4781,9 +5062,7 @@ struct _MojocLowerer(Movable):
                     var leaf = parts[len(parts) - 1] if len(parts) > 0 else fq
                     if leaf.byte_length() == 0:
                         continue
-                    var d_id = DeclId.INVALID
-                    if case .some(d) = self.sym_to_decl.find(fq):
-                        d_id = d
+                    var d_id = self._lookup_sym_decl(fq)
                     trait_fqs.append(fq^)
                     trait_names.append(leaf^)
                     trait_decls.append(d_id)
@@ -4867,9 +5146,7 @@ struct _MojocLowerer(Movable):
                         var parts = self._get_symbol_ref_parts(bc, Int(sf.ref_idx))
                         var fq = self._join_parts(parts)
                         var leaf = parts[len(parts) - 1] if len(parts) > 0 else fq
-                        var d_id = DeclId.INVALID
-                        if case .some(d) = self.sym_to_decl.find(fq):
-                            d_id = d
+                        var d_id = self._lookup_sym_decl(fq)
                         var st_ty = self.mod.types.struct_type(
                             d_id, self.mod.intern_str(leaf)
                         )
@@ -4895,10 +5172,11 @@ struct _MojocLowerer(Movable):
                                         expanded_ty = self._lower_type_to_id(bc, Int(self._field_at(ser, 0).ref_idx), depth + 1)
                             _ = ep
                         if sug_name.byte_length() > 0:
-                            if case .some(ad) = self.alias_leaf_to_decl.find(sug_name):
+                            var sug_ad = self._lookup_alias_leaf(sug_name)
+                            if sug_ad.is_valid():
                                 self.stats.alias_types_preserved += 1
                                 res = self.mod.types.alias_ref(
-                                    ad, self.mod.intern_str(sug_name), expanded_ty
+                                    sug_ad, self.mod.intern_str(sug_name), expanded_ty
                                 )
                             elif expanded_ty != ERROR_TYPE_ID:
                                 res = self.mod.types.alias_ref(
@@ -5195,9 +5473,7 @@ struct _MojocLowerer(Movable):
                                 continue
                             if tleaf.byte_length() == 0:
                                 continue
-                            var t_did = DeclId.INVALID
-                            if case .some(td) = self.sym_to_decl.find(tfq):
-                                t_did = td
+                            var t_did = self._lookup_sym_decl(tfq)
                             trait_fqs.append(tfq^)
                             trait_names.append(tleaf^)
                             trait_decls.append(t_did)
@@ -5376,9 +5652,7 @@ struct _MojocLowerer(Movable):
             if fq.byte_length() == 0:
                 continue
             var leaf = parts[len(parts) - 1]
-            var tr_decl = DeclId.INVALID
-            if case .some(d) = self.sym_to_decl.find(fq):
-                tr_decl = d
+            var tr_decl = self._lookup_sym_decl(fq)
             var tr_ty = self.mod.types.trait_type(tr_decl, self.mod.intern_str(leaf))
             var c_start = UInt32(len(self.mod.constraints))
             var c_count = UInt32(0)
@@ -5438,9 +5712,7 @@ struct _MojocLowerer(Movable):
                 if fq.byte_length() == 0 or fq in seen_traits:
                     continue
                 var leaf = parts[len(parts) - 1]
-                var tr_decl = DeclId.INVALID
-                if case .some(d) = self.sym_to_decl.find(fq):
-                    tr_decl = d
+                var tr_decl = self._lookup_sym_decl(fq)
                 var tr_ty = self.mod.types.trait_type(tr_decl, self.mod.intern_str(leaf))
                 var spec = ConformanceSpec(
                     subject_decl=subject_decl,
@@ -5479,9 +5751,7 @@ struct _MojocLowerer(Movable):
                         if fq.byte_length() == 0 or fq in seen_traits:
                             continue
                         var leaf = parts[len(parts) - 1]
-                        var tr_decl = DeclId.INVALID
-                        if case .some(d) = self.sym_to_decl.find(fq):
-                            tr_decl = d
+                        var tr_decl = self._lookup_sym_decl(fq)
                         if conf_kind == CONF_PARENT_TRAIT and tr_decl == subject_decl:
                             continue
                         var tr_ty = self.mod.types.trait_type(
@@ -6126,8 +6396,7 @@ struct _MojocLowerer(Movable):
                 var parts = self._get_symbol_ref_parts(bc, Int(sf.ref_idx))
                 var fq = self._join_parts(parts)
                 if fq.byte_length() > 0:
-                    if case .some(did) = self.sym_to_decl.find(fq):
-                        return did
+                    return self._lookup_sym_decl(fq)
                 return DeclId.INVALID
             if rec.tag == KgenAttrTag.CLOSURE_SYMBOL_ATTR:
                 var psf = self._field_at(rec, 0)
@@ -6138,8 +6407,7 @@ struct _MojocLowerer(Movable):
                     parts.append(nested^)
                 var fq = self._join_parts(parts)
                 if fq.byte_length() > 0:
-                    if case .some(did) = self.sym_to_decl.find(fq):
-                        return did
+                    return self._lookup_sym_decl(fq)
                 return DeclId.INVALID
             if rec.tag == KgenAttrTag.GET_WITNESS_ATTR:
                 var tsf = self._field_at(rec, 1)
@@ -6158,8 +6426,7 @@ struct _MojocLowerer(Movable):
                     if len(parts) > 0 and wn.byte_length() > 0:
                         parts.append(wn^)
                         var fq = self._join_parts(parts)
-                        if case .some(did) = self.sym_to_decl.find(fq):
-                            return did
+                        return self._lookup_sym_decl(fq)
                 return DeclId.INVALID
         if (
             (
@@ -6174,8 +6441,7 @@ struct _MojocLowerer(Movable):
             var parts = self._get_symbol_ref_parts(bc, attr_idx)
             var fq = self._join_parts(parts)
             if fq.byte_length() > 0:
-                if case .some(did) = self.sym_to_decl.find(fq):
-                    return did
+                return self._lookup_sym_decl(fq)
         return DeclId.INVALID
 
     def _read_body_op_props(
@@ -6634,6 +6900,14 @@ struct _MojocLowerer(Movable):
                 trait_fqs.append(tfq)
             direct_parents[tfq] = parents^
 
+        if self.has_ext_seed:
+            for item in self.ext_seed.trait_ancestors.items():
+                self.trait_ancestors[item.key] = item.value.copy()
+                var dps = List[String](capacity=len(item.value))
+                for anc_fq in item.value:
+                    dps.append(anc_fq.copy())
+                direct_parents[item.key] = dps^
+
         for ti in range(len(trait_fqs)):
             var tfq = trait_fqs[ti]
             var anc = Set[String]()
@@ -6759,9 +7033,7 @@ struct _MojocLowerer(Movable):
                             continue
                         if tleaf.byte_length() == 0:
                             continue
-                        var t_did = DeclId.INVALID
-                        if case .some(td) = self.sym_to_decl.find(tfq):
-                            t_did = td
+                        var t_did = self._lookup_sym_decl(tfq)
                         trait_fqs.append(tfq^)
                         trait_names.append(tleaf^)
                         trait_decls.append(t_did)
@@ -7096,10 +7368,11 @@ def lower_mlir_bytecode_to_core_ir(
     source_name: String = "",
     lower_bodies: Bool = True,
     cancel: CancelToken = CancelToken.none(),
+    external_seed: Optional[ExternalSymbolSeed] = None,
 ) raises -> Tuple[CoreModule, MojocLowerStats]:
     """Lower an indexed `MLIRBytecodeFile` into a unified `CoreModule`."""
     _ = source_name
-    var lowerer = _MojocLowerer(bc, cancel)
+    var lowerer = _MojocLowerer(bc, cancel, external_seed)
     lowerer.run(bc, lower_bodies)
     return (lowerer.mod.copy(), lowerer.stats.copy())
 
@@ -7108,6 +7381,7 @@ def lower_mojoc_to_core_ir_with_stats(
     mpkg_path: String,
     lower_bodies: Bool = True,
     cancel: CancelToken = CancelToken.none(),
+    external_seed: Optional[ExternalSymbolSeed] = None,
 ) raises -> Tuple[CoreModule, MojocLowerStats]:
     """Load, decompress, decode, and lower a `.mojoc` archive into `CoreModule` + stats."""
     var loaded = load_mpkg_mlir_buffer(
@@ -7121,14 +7395,19 @@ def lower_mojoc_to_core_ir_with_stats(
         hdr.uncompressed_size,
         cancel,
     )
-    return lower_mlir_bytecode_to_core_ir(bc^, mpkg_path, lower_bodies, cancel)
+    return lower_mlir_bytecode_to_core_ir(
+        bc^, mpkg_path, lower_bodies, cancel, external_seed
+    )
 
 
 def lower_mojoc_to_core_ir(
     mpkg_path: String,
     lower_bodies: Bool = True,
     cancel: CancelToken = CancelToken.none(),
+    external_seed: Optional[ExternalSymbolSeed] = None,
 ) raises -> CoreModule:
     """Load, decompress, decode, and lower a `.mojoc` archive into a unified `CoreModule`."""
-    var res = lower_mojoc_to_core_ir_with_stats(mpkg_path, lower_bodies, cancel)
+    var res = lower_mojoc_to_core_ir_with_stats(
+        mpkg_path, lower_bodies, cancel, external_seed
+    )
     return res[0].copy()

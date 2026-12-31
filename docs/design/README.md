@@ -12,7 +12,7 @@ Architectural and Mojo `1.3.0` semantic specification for `mo-lsp` (`src/mo_v4/`
 
 | File | Subsystem / Purpose | v4 Primary Package(s) |
 |---|---|---|
-| [`00-overview.md`](00-overview.md) | Architectural overview: Green/Red CST, CoreIR, `FrozenBaseImage` mmap (`mov4-base-v9`), `perno` concurrent LSP, single CoreIR interpreter, `TypedBody` lifetimes | `src/mo_v4/` |
+| [`00-overview.md`](00-overview.md) | Architectural overview: Green/Red CST, CoreIR, `FrozenBaseImage` mmap (`mov4-base-v10`), `perno` concurrent LSP, single CoreIR interpreter, `TypedBody` lifetimes | `src/mo_v4/` |
 | [`01-architecture-and-ir.md`](01-architecture-and-ir.md) | Live 17-layer `src/mo_v4/` acyclic DAG (114 files, 193,666 LOC, 76 edges), typed `UInt32` IDs, 31-section `MOV4BASE` v1 `flat_format.mojo` (incl. `SEC_DECL_META = 31`), `base/diag.mojo` JSON v1 & Modular NDJSON | `base`, `core_ir`, `mojoc_base`, `engine`, `lsp`, `cli` |
 | [`02-mojoc-and-package-resolution.md`](02-mojoc-and-package-resolution.md) | `MPKG` v1/v2 layout, `libzstd` decompression, `MLIR24.0.0git` bytecode, dialect tags/ODS properties, package precedence & namespace resolution | `mojoc_base`, `resolve`, `vfs` |
 | [`03-comptime-evaluation.md`](03-comptime-evaluation.md) | Two-domain `PValue` vs runtime SSA evaluation, `comptime if`/`match`/`for`/`guard`/`assert`, `reflect[T]`, `materialize[v]()` | `interp` (single CoreIR interpreter) |

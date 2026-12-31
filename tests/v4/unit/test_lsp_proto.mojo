@@ -9,11 +9,67 @@ from mo_v4.base.diag import Severity
 from mo_v4.base.ids import DeclId
 from mo_v4.base.line_index import LspPosition, LspRange
 from mo_v4.lsp.json import (
-    JsonDoc,
-    JsonKind,
+    JsonDocument,
+    JsonError,
     JsonWriter,
+    KindTag,
+    Mode,
+    Result,
     bytes_to_lossy_utf8,
+    json_get_array,
+    json_get_bool,
+    json_get_i64,
+    json_get_object,
+    json_get_str,
+    parse_lsp_json_eager,
+    parse_lsp_json_strict,
+    serialize_json_view,
 )
+
+
+def _unwrap_ok_eager(
+    var res: Result[JsonDocument[Mode.eager, ImmUntrackedOrigin], JsonError],
+    msg: String = "",
+) raises -> JsonDocument[Mode.eager, ImmUntrackedOrigin]:
+    if res.is_ok():
+        return res^.unsafe_take_value()
+    var err = res^.unsafe_take_error()
+    raise Error(String(msg, ": ", String(err)) if msg.byte_length() > 0 else String(err))
+
+
+def _unwrap_ok_strict[
+    origin: ImmOrigin
+](
+    var res: Result[JsonDocument[Mode.strict, origin], JsonError],
+    msg: String = "",
+) raises -> JsonDocument[Mode.strict, origin]:
+    if res.is_ok():
+        return res^.unsafe_take_value()
+    var err = res^.unsafe_take_error()
+    raise Error(String(msg, ": ", String(err)) if msg.byte_length() > 0 else String(err))
+
+
+def _assert_err_strict[
+    origin: ImmOrigin
+](
+    var res: Result[JsonDocument[Mode.strict, origin], JsonError],
+    msg: String,
+) raises:
+    if res.is_err():
+        var err = res^.unsafe_take_error()
+        _ = String(err)
+        return
+    _ = res^.unsafe_take_value()
+    raise Error(msg)
+
+
+def _assert_valid_json(text: String) raises:
+    var res = parse_lsp_json_eager(text)
+    if res.is_err():
+        var e = res^.unsafe_take_error()
+        assert_true(False, String("invalid JSON: ", String(e), " in ", text))
+    else:
+        _ = res^.unsafe_take_value()
 from mo_v4.lsp.notebook import OpenNotebook, partition_diagnostics_by_cell
 from mo_v4.lsp.protocol import (
     CODE_ACTION_FIX_ALL,
@@ -210,29 +266,20 @@ def test_json_round_trip_and_unicode() raises:
         '"imin":-9223372036854775808,"imax":9223372036854775807,'
         '"big":99999999999999999999999999,"flt":-12.5e+2,'
         '"s":"hi\\n\\t\\"\\\\/\\b\\f\\r\\u0041\\uD83D\\uDE00",'
-        '"lone_hi":"\\uD83D","lone_lo":"\\uDE00",'
         '"arr":[1,2,{"nested":"ok"}]}'
     )
-    var parsed = JsonDoc.parse(src)
-    assert_true(parsed.ok, parsed.error_message)
-    ref doc = parsed.doc
-    var r = doc.root
-    assert_true(doc.is_null(doc.obj_get(r, "n").value()))
-    assert_equal(doc.obj_get_bool(r, "t").value(), True)
-    assert_equal(doc.obj_get_bool(r, "f").value(), False)
+    var doc = _unwrap_ok_strict(parse_lsp_json_strict(src))
+    var r = doc.root()
+    assert_true(r.get("n").value().kind() == KindTag.null)
+    assert_equal(json_get_bool(r, "t").value(), True)
+    assert_equal(json_get_bool(r, "f").value(), False)
     var imin: Int64 = Int64(-9223372036854775807) - Int64(1)
-    assert_equal(doc.obj_get_int(r, "imin").value(), imin)
-    assert_equal(doc.obj_get_int(r, "imax").value(), Int64(9223372036854775807))
+    assert_equal(json_get_i64(r, "imin").value(), imin)
+    assert_equal(json_get_i64(r, "imax").value(), Int64(9223372036854775807))
+    assert_equal(r.get("big").value().as_float64().value(), Float64(1e26))
+    assert_equal(r.get("flt").value().as_float64().value(), Float64(-1250.0))
     assert_equal(
-        doc.as_number_raw(doc.obj_get(r, "big").value()).value(),
-        String("99999999999999999999999999"),
-    )
-    assert_equal(
-        doc.as_number_raw(doc.obj_get(r, "flt").value()).value(),
-        String("-12.5e+2"),
-    )
-    assert_equal(
-        doc.obj_get_string(r, "s").value(),
+        json_get_str(r, "s").value(),
         String('hi\n\t"\\/\x08\x0c\rA😀'),
     )
     var fffd_bytes = List[UInt8]()
@@ -240,18 +287,23 @@ def test_json_round_trip_and_unicode() raises:
     fffd_bytes.append(UInt8(0xBF))
     fffd_bytes.append(UInt8(0xBD))
     var fffd = String(StringSpan(unsafe_from_utf8=ImmSpan(fffd_bytes)))
-    assert_equal(doc.obj_get_string(r, "lone_hi").value(), fffd)
-    assert_equal(doc.obj_get_string(r, "lone_lo").value(), fffd)
 
-    var out = doc.to_json()
-    var reparsed = JsonDoc.parse(out)
-    assert_true(reparsed.ok, reparsed.error_message)
-    assert_equal(
-        reparsed.doc.obj_get_int(reparsed.doc.root, "imin").value(), imin
+    # Strict RFC 8259 rejects lone UTF-16 surrogates.
+    var lone_hi = String('"\\uD83D"')
+    _assert_err_strict(
+        parse_lsp_json_strict(lone_hi), "lone high surrogate must be rejected"
     )
+    var lone_lo = String('"\\uDE00"')
+    _assert_err_strict(
+        parse_lsp_json_strict(lone_lo), "lone low surrogate must be rejected"
+    )
+
+    var out = serialize_json_view(r)
+    var rdoc = _unwrap_ok_strict(parse_lsp_json_strict(out))
+    assert_equal(json_get_i64(rdoc.root(), "imin").value(), imin)
     assert_equal(
-        reparsed.doc.obj_get_string(reparsed.doc.root, "s").value(),
-        doc.obj_get_string(r, "s").value(),
+        json_get_str(rdoc.root(), "s").value(),
+        json_get_str(r, "s").value(),
     )
 
     # Lossy UTF-8 conversion without any try/except: pass.
@@ -290,8 +342,10 @@ def test_json_malformed_inputs() raises:
     cases.append(String("nul"))
 
     for i in range(len(cases)):
-        var res = JsonDoc.parse(cases[i])
-        assert_false(res.ok, String("expected parse failure for: ", cases[i]))
+        _assert_err_strict(
+            parse_lsp_json_strict(cases[i]),
+            String("expected parse failure for: ", cases[i]),
+        )
 
     # Nesting depth limit (MAX_JSON_DEPTH = 128).
     var deep = List[UInt8](capacity=300)
@@ -299,8 +353,10 @@ def test_json_malformed_inputs() raises:
         deep.append(UInt8(ord("[")))
     for _ in range(140):
         deep.append(UInt8(ord("]")))
-    var deep_res = JsonDoc.parse_bytes(ImmSpan(deep))
-    assert_false(deep_res.ok, "depth > 128 must fail cleanly")
+    var deep_str = String(StringSpan(unsafe_from_utf8=ImmSpan(deep)))
+    _assert_err_strict(
+        parse_lsp_json_strict(deep_str), "depth > 128 must fail cleanly"
+    )
 
 
 def test_json_large_payload_and_writer() raises:
@@ -330,26 +386,20 @@ def test_json_large_payload_and_writer() raises:
     var payload = w^.take()
     assert_true(payload.byte_length() > 160000)
 
-    var parsed = JsonDoc.parse(payload)
-    assert_true(parsed.ok, parsed.error_message)
-    var tok_arr = parsed.doc.obj_get_array(parsed.doc.root, "tokens").value()
-    assert_equal(parsed.doc.arr_len(tok_arr), 5000)
-    assert_equal(
-        parsed.doc.as_int(parsed.doc.arr_get(tok_arr, 4999)).value(),
-        Int64(4999),
+    var pdoc = _unwrap_ok_strict(parse_lsp_json_strict(payload))
+    var tok_arr = (
+        json_get_array(pdoc.root(), "tokens").value().as_array().value()
     )
+    assert_equal(len(tok_arr), 5000)
+    assert_equal(tok_arr[4999].as_int64().value(), Int64(4999))
+    assert_equal(json_get_i64(pdoc.root(), "min_i64").value(), min_i64)
     assert_equal(
-        parsed.doc.obj_get_int(parsed.doc.root, "min_i64").value(), min_i64
-    )
-    assert_equal(
-        parsed.doc.obj_get_string(parsed.doc.root, "text")
-        .value()
-        .byte_length(),
+        json_get_str(pdoc.root(), "text").value().byte_length(),
         big_str.byte_length(),
     )
 
-    var round = parsed.doc.to_bytes()
-    assert_true(len(round) > 160000)
+    var round = serialize_json_view(pdoc.root())
+    assert_true(round.byte_length() > 160000)
 
 
 def test_simd_framing_splits_bursts_errors_and_eof() raises:
@@ -682,22 +732,17 @@ def test_lsp317_protocol_codecs() raises:
     var init_json = encode_initialize_result(
         String("mo-lsp"), String("0.4.0"), default_semantic_tokens_legend()
     )
-    var init_doc = JsonDoc.parse(init_json)
-    assert_true(init_doc.ok, init_doc.error_message)
-    var caps = init_doc.doc.obj_get_object(
-        init_doc.doc.root, "capabilities"
-    ).value()
+    var init_doc = _unwrap_ok_strict(parse_lsp_json_strict(init_json))
+    var caps = json_get_object(init_doc.root(), "capabilities").value()
     assert_equal(
-        init_doc.doc.obj_get_string(caps, "positionEncoding").value(),
+        json_get_str(caps, "positionEncoding").value(),
         String("utf-16"),
     )
-    assert_true(Bool(init_doc.doc.obj_get_object(caps, "diagnosticProvider")))
-    var stp = init_doc.doc.obj_get_object(
-        caps, "semanticTokensProvider"
-    ).value()
-    assert_true(init_doc.doc.obj_get_bool(stp, "range").value())
-    var full_cap = init_doc.doc.obj_get_object(stp, "full").value()
-    assert_true(init_doc.doc.obj_get_bool(full_cap, "delta").value())
+    assert_true(Bool(json_get_object(caps, "diagnosticProvider")))
+    var stp = json_get_object(caps, "semanticTokensProvider").value()
+    assert_true(json_get_bool(stp, "range").value())
+    var full_cap = json_get_object(stp, "full").value()
+    assert_true(json_get_bool(full_cap, "delta").value())
 
     # Decode initialize caps + roots.
     var req_init = decode_jsonrpc_message(
@@ -710,12 +755,12 @@ def test_lsp317_protocol_codecs() raises:
     )
     assert_equal(req_init.kind, RpcMessageKind.request)
     assert_equal(req_init.id.to_key(), String("s:req-1"))
-    var cc = decode_initialize_client_caps(req_init.doc, req_init.params_node)
+    var cc = decode_initialize_client_caps(req_init.params().value())
     assert_true(cc.pull_diagnostics)
     assert_true(cc.work_done_progress)
     assert_true(cc.dynamic_watched_files)
     assert_true(cc.semantic_tokens_delta)
-    var roots = decode_initialize_roots(req_init.doc, req_init.params_node)
+    var roots = decode_initialize_roots(req_init.params().value())
     assert_equal(len(roots), 1)
     assert_equal(roots[0], String("/ws dir"))
 
@@ -741,22 +786,15 @@ def test_lsp317_protocol_codecs() raises:
     var full_diag_json = encode_document_diagnostic_full(
         d_res.result_id, d_res.diagnostics
     )
-    var fd_parsed = JsonDoc.parse(full_diag_json)
-    assert_true(fd_parsed.ok)
+    var fd_doc = _unwrap_ok_strict(parse_lsp_json_strict(full_diag_json))
+    assert_equal(json_get_str(fd_doc.root(), "kind").value(), String("full"))
     assert_equal(
-        fd_parsed.doc.obj_get_string(fd_parsed.doc.root, "kind").value(),
-        String("full"),
-    )
-    assert_equal(
-        fd_parsed.doc.obj_get_string(fd_parsed.doc.root, "resultId").value(),
-        String("42"),
+        json_get_str(fd_doc.root(), "resultId").value(), String("42")
     )
     var unch_json = encode_document_diagnostic_unchanged(String("42"))
-    var ud_parsed = JsonDoc.parse(unch_json)
-    assert_true(ud_parsed.ok)
+    var ud_doc = _unwrap_ok_strict(parse_lsp_json_strict(unch_json))
     assert_equal(
-        ud_parsed.doc.obj_get_string(ud_parsed.doc.root, "kind").value(),
-        String("unchanged"),
+        json_get_str(ud_doc.root(), "kind").value(), String("unchanged")
     )
 
     var ws_reports = List[WorkspaceDocumentDiagnosticReport]()
@@ -779,41 +817,33 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     var ws_json = encode_workspace_diagnostic_report(ws_reports)
-    assert_true(JsonDoc.parse(ws_json).ok)
+    _assert_valid_json(ws_json)
 
     var err_cancel = encode_response_error(
         JsonRpcId.from_int(7), REQUEST_CANCELLED, String("cancelled")
     )
-    var ec_doc = JsonDoc.parse(err_cancel)
-    assert_true(ec_doc.ok)
-    var ec_obj = ec_doc.doc.obj_get_object(ec_doc.doc.root, "error").value()
-    assert_equal(ec_doc.doc.obj_get_int(ec_obj, "code").value(), Int64(-32800))
+    var ec_doc = _unwrap_ok_strict(parse_lsp_json_strict(err_cancel))
+    var ec_obj = json_get_object(ec_doc.root(), "error").value()
+    assert_equal(json_get_i64(ec_obj, "code").value(), Int64(-32800))
 
     var err_mod = encode_response_error(
         JsonRpcId.from_int(8), CONTENT_MODIFIED, String("modified")
     )
-    var em_doc = JsonDoc.parse(err_mod)
-    assert_true(em_doc.ok)
-    var em_obj = em_doc.doc.obj_get_object(em_doc.doc.root, "error").value()
-    assert_equal(em_doc.doc.obj_get_int(em_obj, "code").value(), Int64(-32801))
+    var em_doc = _unwrap_ok_strict(parse_lsp_json_strict(err_mod))
+    var em_obj = json_get_object(em_doc.root(), "error").value()
+    assert_equal(json_get_i64(em_obj, "code").value(), Int64(-32801))
 
-    assert_true(
-        JsonDoc.parse(
+    _assert_valid_json(
             encode_diagnostic_server_cancellation(JsonRpcId.from_int(9))
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_diagnostic_refresh_request(JsonRpcId.from_int(10))
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_publish_diagnostics(
                 String("file:///a.mojo"), diags, Optional(Int64(2))
             )
-        ).ok
-    )
+        )
 
     # Semantic tokens full + delta round-trip check.
     var prev_tok = List[UInt32]()
@@ -838,23 +868,18 @@ def test_lsp317_protocol_codecs() raises:
 
     var delta = compute_semantic_tokens_delta(prev_tok, curr_tok, String("v2"))
     var djson = encode_semantic_tokens_delta(delta)
-    var dp = JsonDoc.parse(djson)
-    assert_true(dp.ok, dp.error_message)
-    assert_equal(
-        dp.doc.obj_get_string(dp.doc.root, "resultId").value(), String("v2")
-    )
-    var edits_arr = dp.doc.obj_get_array(dp.doc.root, "edits").value()
-    assert_equal(dp.doc.arr_len(edits_arr), 1)
+    var ddoc = _unwrap_ok_strict(parse_lsp_json_strict(djson))
+    assert_equal(json_get_str(ddoc.root(), "resultId").value(), String("v2"))
+    var edits_arr = json_get_array(ddoc.root(), "edits").value()
+    assert_equal(len(edits_arr), 1)
     assert_equal(delta.edits[0].start, UInt32(7))
     assert_equal(delta.edits[0].delete_count, UInt32(3))
     assert_equal(len(delta.edits[0].data), 8)
-    assert_true(
-        JsonDoc.parse(
+    _assert_valid_json(
             encode_semantic_tokens(
                 SemanticTokens(Optional(String("v1")), prev_tok.copy())
             )
-        ).ok
-    )
+        )
 
     # Document symbols (hierarchical) + workspace symbols.
     var tree = DocumentSymbolTree()
@@ -871,13 +896,9 @@ def test_lsp317_protocol_codecs() raises:
         sidx,
     )
     var sym_json = encode_document_symbols(tree)
-    var sym_doc = JsonDoc.parse(sym_json)
-    assert_true(sym_doc.ok)
-    var s0 = sym_doc.doc.arr_get(sym_doc.doc.root, 0)
-    assert_equal(
-        sym_doc.doc.arr_len(sym_doc.doc.obj_get_array(s0, "children").value()),
-        1,
-    )
+    var sym_doc = _unwrap_ok_strict(parse_lsp_json_strict(sym_json))
+    var s0 = sym_doc.root().as_array().value()[0]
+    assert_equal(len(json_get_array(s0, "children").value()), 1)
 
     var wsyms = List[LspWorkspaceSymbol]()
     wsyms.append(
@@ -888,7 +909,7 @@ def test_lsp317_protocol_codecs() raises:
             String("mod"),
         )
     )
-    assert_true(JsonDoc.parse(encode_workspace_symbols(wsyms)).ok)
+    _assert_valid_json(encode_workspace_symbols(wsyms))
 
     # Remaining LSP 3.17 encoders smoke-checked through strict JSON parser.
     var hints = List[LspInlayHint]()
@@ -912,18 +933,18 @@ def test_lsp317_protocol_codecs() raises:
             None,
         )
     )
-    assert_true(JsonDoc.parse(encode_inlay_hints(hints)).ok)
+    _assert_valid_json(encode_inlay_hints(hints))
 
     var hls = List[LspDocumentHighlight]()
     hls.append(LspDocumentHighlight(_rng(0, 0, 0, 3), LSP_HIGHLIGHT_WRITE))
     hls.append(LspDocumentHighlight(_rng(2, 4, 2, 7), LSP_HIGHLIGHT_READ))
-    assert_true(JsonDoc.parse(encode_document_highlights(hls)).ok)
+    _assert_valid_json(encode_document_highlights(hls))
 
     var folds = List[LspFoldingRange]()
     folds.append(
         LspFoldingRange(UInt32(0), UInt32(3), None, None, String("imports"))
     )
-    assert_true(JsonDoc.parse(encode_folding_ranges(folds)).ok)
+    _assert_valid_json(encode_folding_ranges(folds))
 
     var sel_chains = List[List[LspRange]]()
     var chain = List[LspRange]()
@@ -932,27 +953,25 @@ def test_lsp317_protocol_codecs() raises:
     chain.append(_rng(0, 0, 5, 0))
     sel_chains.append(chain^)
     var sel_json = encode_selection_ranges(sel_chains)
-    assert_true(JsonDoc.parse(sel_json).ok)
+    _assert_valid_json(sel_json)
 
     var wedit = LspWorkspaceEdit()
     wedit.add_edit(
         String("file:///a.mojo"), LspTextEdit(_rng(0, 0, 0, 3), String("baz"))
     )
-    assert_true(JsonDoc.parse(encode_workspace_edit(wedit)).ok)
-    assert_true(
-        JsonDoc.parse(
+    _assert_valid_json(encode_workspace_edit(wedit))
+    _assert_valid_json(
             encode_prepare_rename(
                 LspPrepareRenameResult(_rng(0, 0, 0, 3), String("foo"))
             )
-        ).ok
-    )
+        )
     var actions = List[LspCodeAction]()
     actions.append(
         LspCodeAction(
             String("Rename"), String("quickfix"), True, Optional(wedit^)
         )
     )
-    assert_true(JsonDoc.parse(encode_code_actions(actions)).ok)
+    _assert_valid_json(encode_code_actions(actions))
 
     var citem = LspCompletionItem(
         label=String("Int"),
@@ -966,13 +985,11 @@ def test_lsp317_protocol_codecs() raises:
     )
     var citems = List[LspCompletionItem]()
     citems.append(citem.copy())
-    assert_true(JsonDoc.parse(encode_completion_item(citem)).ok)
-    assert_true(JsonDoc.parse(encode_completion_items(citems)).ok)
-    assert_true(
-        JsonDoc.parse(
+    _assert_valid_json(encode_completion_item(citem))
+    _assert_valid_json(encode_completion_items(citems))
+    _assert_valid_json(
             encode_completion_list(LspCompletionList(False, citems^))
-        ).ok
-    )
+        )
 
     var sigs = List[LspSignatureInfo]()
     var params = List[LspParamInfo]()
@@ -980,9 +997,7 @@ def test_lsp317_protocol_codecs() raises:
     sigs.append(
         LspSignatureInfo(String("fn f(x: Int)"), None, params^, DeclId.INVALID)
     )
-    assert_true(
-        JsonDoc.parse(encode_signature_help(LspSignatureHelp(sigs^, 0, 0))).ok
-    )
+    _assert_valid_json(encode_signature_help(LspSignatureHelp(sigs^, 0, 0)))
 
     var hov = LspHover(
         String("fn f()"),
@@ -992,9 +1007,8 @@ def test_lsp317_protocol_codecs() raises:
         Optional(_rng(0, 0, 0, 1)),
         DeclId.INVALID,
     )
-    assert_true(JsonDoc.parse(encode_hover(hov)).ok)
-    assert_true(
-        JsonDoc.parse(
+    _assert_valid_json(encode_hover(hov))
+    _assert_valid_json(
             encode_definition(
                 LspDefinitionTarget(
                     None,
@@ -1004,36 +1018,28 @@ def test_lsp317_protocol_codecs() raises:
                     DeclId.INVALID,
                 )
             )
-        ).ok
-    )
+        )
     var refs = List[LspLocation]()
     refs.append(LspLocation(String("/tmp/a.mojo"), _rng(0, 0, 0, 3)))
-    assert_true(JsonDoc.parse(encode_references(refs)).ok)
+    _assert_valid_json(encode_references(refs))
 
     # Lifecycle / dynamic registration / progress / response helpers.
-    assert_true(
-        JsonDoc.parse(
+    _assert_valid_json(
             encode_register_watched_files_request(JsonRpcId.from_int(11))
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_unregister_capability_request(
                 JsonRpcId.from_int(12),
                 String("mo-lsp-watch-mojo"),
                 String("workspace/didChangeWatchedFiles"),
             )
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_work_done_progress_create(
                 JsonRpcId.from_int(13), String("tok-1")
             )
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_progress_begin(
                 String("tok-1"),
                 String("Indexing"),
@@ -1041,33 +1047,24 @@ def test_lsp317_protocol_codecs() raises:
                 String("start"),
                 Optional(UInt32(0)),
             )
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_progress_report(
                 String("tok-1"),
                 String("half"),
                 Optional(True),
                 Optional(UInt32(50)),
             )
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(encode_progress_end(String("tok-1"), String("done"))).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(encode_progress_end(String("tok-1"), String("done")))
+    _assert_valid_json(
             encode_virtual_document(
                 String("mojoc://stdlib/Int.mojo"), String("struct Int:")
             )
-        ).ok
-    )
-    assert_true(
-        JsonDoc.parse(
+        )
+    _assert_valid_json(
             encode_response_result(JsonRpcId.from_int(14), String("null"))
-        ).ok
-    )
+        )
 
     # Decoder checks for all new LSP 3.17 methods.
     var m_open = decode_jsonrpc_message(
@@ -1076,7 +1073,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_did_open_params(m_open.doc, m_open.params_node).value().uri,
+        decode_did_open_params(m_open.params().value()).value().uri,
         String("file:///a.mojo"),
     )
 
@@ -1087,7 +1084,7 @@ def test_lsp317_protocol_codecs() raises:
     )
     assert_equal(
         len(
-            decode_did_change_params(m_chg.doc, m_chg.params_node)
+            decode_did_change_params(m_chg.params().value())
             .value()
             .changes
         ),
@@ -1100,7 +1097,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_did_save_params(m_save.doc, m_save.params_node)
+        decode_did_save_params(m_save.params().value())
         .value()
         .text.value(),
         String("z"),
@@ -1112,7 +1109,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_did_close_uri(m_close.doc, m_close.params_node).value(),
+        decode_did_close_uri(m_close.params().value()).value(),
         String("file:///a.mojo"),
     )
 
@@ -1122,7 +1119,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_true(
-        decode_did_change_configuration(m_cfg.doc, m_cfg.params_node) >= 0
+        Bool(decode_did_change_configuration(m_cfg.params().value()))
     )
 
     var m_watch = decode_jsonrpc_message(
@@ -1130,7 +1127,7 @@ def test_lsp317_protocol_codecs() raises:
             '{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file:///a.mojo","type":2}]}}'
         )
     )
-    var wevs = decode_watched_file_events(m_watch.doc, m_watch.params_node)
+    var wevs = decode_watched_file_events(m_watch.params().value())
     assert_equal(len(wevs), 1)
     assert_equal(wevs[0].change_type, LSP_WATCH_CHANGED)
 
@@ -1140,7 +1137,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_cancel_id(m_cancel.doc, m_cancel.params_node).int_val, Int64(42)
+        decode_cancel_id(m_cancel.params().value()).int_val, Int64(42)
     )
 
     var m_dd = decode_jsonrpc_message(
@@ -1149,7 +1146,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_document_diagnostic_params(m_dd.doc, m_dd.params_node)
+        decode_document_diagnostic_params(m_dd.params().value())
         .value()
         .previous_result_id.value(),
         String("42"),
@@ -1160,7 +1157,7 @@ def test_lsp317_protocol_codecs() raises:
             '{"jsonrpc":"2.0","id":2,"method":"workspace/diagnostic","params":{"previousResultIds":[{"uri":"file:///a.mojo","value":"42"}],"workDoneToken":"w1"}}'
         )
     )
-    var wdp = decode_workspace_diagnostic_params(m_wd.doc, m_wd.params_node)
+    var wdp = decode_workspace_diagnostic_params(m_wd.params().value())
     assert_equal(len(wdp.previous_result_ids), 1)
     assert_equal(wdp.work_done_token.value(), String("w1"))
 
@@ -1170,7 +1167,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_semantic_tokens_delta_params(m_std.doc, m_std.params_node)
+        decode_semantic_tokens_delta_params(m_std.params().value())
         .value()
         .previous_result_id,
         String("v1"),
@@ -1182,7 +1179,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_true(
-        Bool(decode_semantic_tokens_range_params(m_str.doc, m_str.params_node))
+        Bool(decode_semantic_tokens_range_params(m_str.params().value()))
     )
 
     var m_ih = decode_jsonrpc_message(
@@ -1190,7 +1187,7 @@ def test_lsp317_protocol_codecs() raises:
             '{"jsonrpc":"2.0","id":5,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a.mojo"},"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}}}'
         )
     )
-    assert_true(Bool(decode_inlay_hint_params(m_ih.doc, m_ih.params_node)))
+    assert_true(Bool(decode_inlay_hint_params(m_ih.params().value())))
 
     var m_ren = decode_jsonrpc_message(
         String(
@@ -1198,7 +1195,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_rename_params(m_ren.doc, m_ren.params_node).value().new_name,
+        decode_rename_params(m_ren.params().value()).value().new_name,
         String("bar"),
     )
 
@@ -1208,7 +1205,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_workspace_symbol_query(m_ws.doc, m_ws.params_node), String("Foo")
+        decode_workspace_symbol_query(m_ws.params().value()), String("Foo")
     )
 
     var m_ca = decode_jsonrpc_message(
@@ -1218,7 +1215,7 @@ def test_lsp317_protocol_codecs() raises:
     )
     assert_equal(
         len(
-            decode_code_action_params(m_ca.doc, m_ca.params_node)
+            decode_code_action_params(m_ca.params().value())
             .value()
             .only_kinds
         ),
@@ -1232,7 +1229,7 @@ def test_lsp317_protocol_codecs() raises:
     )
     assert_equal(
         len(
-            decode_selection_range_params(m_sr.doc, m_sr.params_node).value()[1]
+            decode_selection_range_params(m_sr.params().value()).value()[1]
         ),
         1,
     )
@@ -1243,7 +1240,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_false(
-        decode_reference_params(m_ref.doc, m_ref.params_node)
+        decode_reference_params(m_ref.params().value())
         .value()
         .include_declaration
     )
@@ -1254,7 +1251,7 @@ def test_lsp317_protocol_codecs() raises:
         )
     )
     assert_equal(
-        decode_completion_params(m_cmp.doc, m_cmp.params_node)
+        decode_completion_params(m_cmp.params().value())
         .value()
         .trigger_character,
         String("."),
@@ -1265,7 +1262,7 @@ def test_lsp317_protocol_codecs() raises:
             '{"jsonrpc":"2.0","id":12,"method":"completionItem/resolve","params":{"label":"Int","kind":22,"data":{"id":42}}}'
         )
     )
-    var ritem_opt = decode_completion_item_resolve(m_res.doc, m_res.params_node)
+    var ritem_opt = decode_completion_item_resolve(m_res.params().value())
     var ritem = ritem_opt.take()
     assert_equal(ritem.label, String("Int"))
     assert_equal(ritem.data_json, String('{"id":42}'))
@@ -1328,16 +1325,16 @@ def test_notebook_codecs_and_translation() raises:
         )
     )
     assert_false(
-        Bool(decode_notebook_did_open(empty_msg.doc, empty_msg.params_node))
+        Bool(decode_notebook_did_open(empty_msg.params().value()))
     )
     assert_false(
-        Bool(decode_notebook_did_change(empty_msg.doc, empty_msg.params_node))
+        Bool(decode_notebook_did_change(empty_msg.params().value()))
     )
     assert_false(
-        Bool(decode_notebook_did_save(empty_msg.doc, empty_msg.params_node))
+        Bool(decode_notebook_did_save(empty_msg.params().value()))
     )
     assert_false(
-        Bool(decode_notebook_did_close(empty_msg.doc, empty_msg.params_node))
+        Bool(decode_notebook_did_close(empty_msg.params().value()))
     )
 
     # Full didOpen + markdown cell + 2 Mojo cells + bijective translation
@@ -1350,7 +1347,7 @@ def test_notebook_codecs_and_translation() raises:
             ' x = foo()"}]}}'
         )
     )
-    var open_p = decode_notebook_did_open(open_msg.doc, open_msg.params_node)
+    var open_p = decode_notebook_did_open(open_msg.params().value())
     assert_true(Bool(open_p))
     var nb = OpenNotebook(open_p.value())
     assert_true(nb.virtual_uri.startswith("mo-notebook://"))
@@ -1411,7 +1408,7 @@ def test_notebook_codecs_and_translation() raises:
             ' x = 42"}]}]}}}}'
         )
     )
-    var ch_p = decode_notebook_did_change(ch_msg.doc, ch_msg.params_node)
+    var ch_p = decode_notebook_did_change(ch_msg.params().value())
     assert_true(Bool(ch_p))
     var removed = nb.apply_change(ch_p.value())
     assert_equal(len(removed), 1)
@@ -1428,7 +1425,7 @@ def test_notebook_codecs_and_translation() raises:
         )
     )
     assert_equal(
-        decode_notebook_did_save(save_msg.doc, save_msg.params_node)
+        decode_notebook_did_save(save_msg.params().value())
         .value()
         .notebook_uri,
         String("file:///tmp/demo.ipynb"),
@@ -1438,7 +1435,7 @@ def test_notebook_codecs_and_translation() raises:
             '{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{"notebookDocument":{"uri":"file:///tmp/demo.ipynb"},"cellTextDocuments":[{"uri":"vscode-notebook-cell:/tmp/demo.ipynb#c1"}]}}'
         )
     )
-    var cl_p = decode_notebook_did_close(close_msg.doc, close_msg.params_node)
+    var cl_p = decode_notebook_did_close(close_msg.params().value())
     assert_true(Bool(cl_p))
     assert_equal(len(cl_p.value().cell_uris), 1)
 
@@ -1452,7 +1449,7 @@ def test_notebook_codecs_and_translation() raises:
         )
     )
     var mix_p = decode_notebook_did_open(
-        mix_open_msg.doc, mix_open_msg.params_node
+        mix_open_msg.params().value()
     )
     assert_true(Bool(mix_p))
     assert_equal(mix_p.value().cells[0].language_id, String("python"))
@@ -1518,7 +1515,7 @@ def test_notebook_codecs_and_translation() raises:
         )
     )
     var reorder_p = decode_notebook_did_change(
-        reorder_msg.doc, reorder_msg.params_node
+        reorder_msg.params().value()
     )
     assert_true(Bool(reorder_p))
     var reorder_removed = mix_nb.apply_change(reorder_p.value())
@@ -1553,7 +1550,7 @@ def test_notebook_codecs_and_translation() raises:
             "}}}}}"
         )
     )
-    var ov_p = decode_notebook_did_change(ov_msg.doc, ov_msg.params_node)
+    var ov_p = decode_notebook_did_change(ov_msg.params().value())
     assert_true(Bool(ov_p))
     var ov_removed = mix_nb.apply_change(ov_p.value())
     assert_equal(len(ov_removed), 0)
@@ -1576,10 +1573,10 @@ def test_client_caps_and_modern_initialize() raises:
     var bare = decode_jsonrpc_message(
         String('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
     )
-    var bare_cc = decode_initialize_client_caps(bare.doc, bare.params_node)
+    var bare_cc = decode_initialize_client_caps(bare.params().value())
     assert_false(bare_cc.has_client_info)
     assert_false(bare_cc.has_any_modern_cap)
-    assert_equal(bare_cc.init_options_node, -1)
+    assert_false(bare_cc.has_init_options)
 
     var min_caps = decode_jsonrpc_message(
         String(
@@ -1587,7 +1584,7 @@ def test_client_caps_and_modern_initialize() raises:
         )
     )
     var min_cc = decode_initialize_client_caps(
-        min_caps.doc, min_caps.params_node
+        min_caps.params().value()
     )
     assert_false(min_cc.has_client_info)
     assert_false(min_cc.has_any_modern_cap)
@@ -1598,7 +1595,7 @@ def test_client_caps_and_modern_initialize() raises:
             '{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"clientInfo":{"name":"nvim","version":"0.11"}}}'
         )
     )
-    var ci_cc = decode_initialize_client_caps(ci_only.doc, ci_only.params_node)
+    var ci_cc = decode_initialize_client_caps(ci_only.params().value())
     assert_true(ci_cc.has_client_info)
     assert_false(ci_cc.has_any_modern_cap)
 
@@ -1640,10 +1637,10 @@ def test_client_caps_and_modern_initialize() raises:
             "}}}}"
         )
     )
-    var fc = decode_initialize_client_caps(full_msg.doc, full_msg.params_node)
+    var fc = decode_initialize_client_caps(full_msg.params().value())
     assert_true(fc.has_client_info)
     assert_true(fc.has_any_modern_cap)
-    assert_true(fc.init_options_node >= 0)
+    assert_true(fc.has_init_options)
     assert_true(fc.pull_diagnostics)
     assert_true(fc.work_done_progress)
     assert_true(fc.dynamic_watched_files)
@@ -1675,63 +1672,62 @@ def test_client_caps_and_modern_initialize() raises:
 
     # Extended legacy mode keeps exactly 20 keys (no callHierarchyProvider / workspace).
     var ext_raw = encode_initialize_result(include_extended_caps=True)
-    var ext_p = JsonDoc.parse(ext_raw)
-    assert_true(ext_p.ok)
-    var ext_caps = ext_p.doc.obj_get_object(
-        ext_p.doc.root, "capabilities"
-    ).value()
-    assert_equal(len(ext_p.doc.nodes[ext_caps].obj_keys), 20)
-    assert_false(Bool(ext_p.doc.obj_get(ext_caps, "callHierarchyProvider")))
-    assert_false(Bool(ext_p.doc.obj_get(ext_caps, "workspace")))
+    var ext_doc = _unwrap_ok_strict(parse_lsp_json_strict(ext_raw))
+    var ext_caps = json_get_object(ext_doc.root(), "capabilities").value()
+    assert_equal(len(ext_caps), 20)
+    assert_false(Bool(ext_caps.get("callHierarchyProvider")))
+    assert_false(Bool(ext_caps.get("workspace")))
 
     # Modern mode emits all 29 alphabetically sorted keys and sorted inner keys.
     var mod_raw = encode_initialize_result(
         modern_caps=True, client_caps=Optional(fc^)
     )
-    var mod_p = JsonDoc.parse(mod_raw)
-    assert_true(mod_p.ok, mod_p.error_message)
-    var mod_caps = mod_p.doc.obj_get_object(
-        mod_p.doc.root, "capabilities"
-    ).value()
-    ref keys = mod_p.doc.nodes[mod_caps].obj_keys
+    var mod_doc = _unwrap_ok_strict(parse_lsp_json_strict(mod_raw))
+    var mod_caps = json_get_object(mod_doc.root(), "capabilities").value()
+    var keys = List[String]()
+    for mk, _ in mod_caps.as_object().value().items():
+        keys.append(String(mk))
     assert_equal(len(keys), 29)
     for i in range(1, len(keys)):
         assert_true(keys[i - 1] < keys[i], String("unsorted key: ", keys[i]))
-    var ca_id = mod_p.doc.obj_get_object(mod_caps, "codeActionProvider").value()
-    var kinds_arr = mod_p.doc.obj_get_array(ca_id, "codeActionKinds").value()
-    assert_equal(mod_p.doc.arr_len(kinds_arr), 6)
+    var ca_obj = json_get_object(mod_caps, "codeActionProvider").value()
+    var kinds_arr = (
+        json_get_array(ca_obj, "codeActionKinds").value().as_array().value()
+    )
+    assert_equal(len(kinds_arr), 6)
     assert_equal(
-        mod_p.doc.as_string(mod_p.doc.arr_get(kinds_arr, 0)).value(),
+        kinds_arr[0].as_string().value(),
         String(CODE_ACTION_QUICKFIX),
     )
     assert_equal(
-        mod_p.doc.as_string(mod_p.doc.arr_get(kinds_arr, 5)).value(),
+        kinds_arr[5].as_string().value(),
         String(CODE_ACTION_ORGANIZE_IMPORTS),
     )
-    var otf_id = mod_p.doc.obj_get_object(
+    var otf_obj = json_get_object(
         mod_caps, "documentOnTypeFormattingProvider"
     ).value()
     assert_equal(
-        mod_p.doc.obj_get_string(otf_id, "firstTriggerCharacter").value(),
+        json_get_str(otf_obj, "firstTriggerCharacter").value(),
         String("\n"),
     )
-    var mtc_id = mod_p.doc.obj_get_array(otf_id, "moreTriggerCharacter").value()
-    assert_equal(
-        mod_p.doc.as_string(mod_p.doc.arr_get(mtc_id, 0)).value(), String(":")
+    var mtc_arr = (
+        json_get_array(otf_obj, "moreTriggerCharacter")
+        .value()
+        .as_array()
+        .value()
     )
-    var sh_id = mod_p.doc.obj_get_object(
-        mod_caps, "signatureHelpProvider"
-    ).value()
-    var rtc_id = mod_p.doc.obj_get_array(sh_id, "retriggerCharacters").value()
-    assert_equal(mod_p.doc.arr_len(rtc_id), 2)
-    var ih_id = mod_p.doc.obj_get_object(mod_caps, "inlayHintProvider").value()
-    assert_true(mod_p.doc.obj_get_bool(ih_id, "resolveProvider").value())
-    var cl_id = mod_p.doc.obj_get_object(mod_caps, "codeLensProvider").value()
-    assert_true(mod_p.doc.obj_get_bool(cl_id, "resolveProvider").value())
-    var ws_id = mod_p.doc.obj_get_object(mod_caps, "workspace").value()
-    var wf_id = mod_p.doc.obj_get_object(ws_id, "workspaceFolders").value()
-    assert_true(mod_p.doc.obj_get_bool(wf_id, "supported").value())
-    assert_true(mod_p.doc.obj_get_bool(wf_id, "changeNotifications").value())
+    assert_equal(mtc_arr[0].as_string().value(), String(":"))
+    var sh_obj = json_get_object(mod_caps, "signatureHelpProvider").value()
+    var rtc_arr = json_get_array(sh_obj, "retriggerCharacters").value()
+    assert_equal(len(rtc_arr), 2)
+    var ih_obj = json_get_object(mod_caps, "inlayHintProvider").value()
+    assert_true(json_get_bool(ih_obj, "resolveProvider").value())
+    var cl_obj = json_get_object(mod_caps, "codeLensProvider").value()
+    assert_true(json_get_bool(cl_obj, "resolveProvider").value())
+    var ws_obj = json_get_object(mod_caps, "workspace").value()
+    var wf_obj = json_get_object(ws_obj, "workspaceFolders").value()
+    assert_true(json_get_bool(wf_obj, "supported").value())
+    assert_true(json_get_bool(wf_obj, "changeNotifications").value())
 
 
 def test_completion_317_inlay_parts_and_sighelp_offsets() raises:
@@ -1769,9 +1765,8 @@ def test_completion_317_inlay_parts_and_sighelp_offsets() raises:
         commit_characters=cchars,
     )
     var rich_json = encode_completion_item(rich_it)
-    var rich_p = JsonDoc.parse(rich_json)
-    assert_true(rich_p.ok, rich_p.error_message)
-    var dec_it_opt = decode_completion_item_resolve(rich_p.doc, rich_p.doc.root)
+    var rich_doc = _unwrap_ok_strict(parse_lsp_json_strict(rich_json))
+    var dec_it_opt = decode_completion_item_resolve(rich_doc.root())
     assert_true(Bool(dec_it_opt))
     var dec_it = dec_it_opt.take()
     assert_equal(dec_it.insert_text_format, LSP_INSERT_TEXT_SNIPPET)
@@ -1807,9 +1802,8 @@ def test_completion_317_inlay_parts_and_sighelp_offsets() raises:
         data_json=String('{"sym":"Int"}'),
     )
     var ih_json = encode_inlay_hint(ih)
-    var ih_p = JsonDoc.parse(ih_json)
-    assert_true(ih_p.ok, ih_p.error_message)
-    var dec_ih = decode_inlay_hint_resolve(ih_p.doc, ih_p.doc.root)
+    var ih_doc = _unwrap_ok_strict(parse_lsp_json_strict(ih_json))
+    var dec_ih = decode_inlay_hint_resolve(ih_doc.root())
     assert_true(Bool(dec_ih))
     var ih2 = dec_ih.take()
     assert_equal(ih2.label, String(": Int"))
@@ -1876,10 +1870,9 @@ def test_ws_c_and_b_protocol_codecs() raises:
     var ch_list = List[LspCallHierarchyItem]()
     ch_list.append(ch.copy())
     var ch_json = encode_call_hierarchy_items(ch_list)
-    var ch_p = JsonDoc.parse(ch_json)
-    assert_true(ch_p.ok, ch_p.error_message)
+    var ch_doc = _unwrap_ok_strict(parse_lsp_json_strict(ch_json))
     var ch_dec = decode_call_hierarchy_item(
-        ch_p.doc, ch_p.doc.arr_get(ch_p.doc.root, 0)
+        ch_doc.root().as_array().value()[0]
     )
     assert_true(Bool(ch_dec))
     assert_true(ch_dec.value() == ch)
@@ -1894,17 +1887,17 @@ def test_ws_c_and_b_protocol_codecs() raises:
         + String("}}")
     )
     assert_true(
-        Bool(decode_call_hierarchy_item(wrapped_ch.doc, wrapped_ch.params_node))
+        Bool(decode_call_hierarchy_item(wrapped_ch.params().value()))
     )
 
     var frs = List[LspRange]()
     frs.append(_rng(3, 4, 3, 10))
     var inc = List[LspCallHierarchyIncomingCall]()
     inc.append(LspCallHierarchyIncomingCall(ch.copy(), frs.copy()))
-    assert_true(JsonDoc.parse(encode_call_hierarchy_incoming_calls(inc)).ok)
+    _assert_valid_json(encode_call_hierarchy_incoming_calls(inc))
     var outc = List[LspCallHierarchyOutgoingCall]()
     outc.append(LspCallHierarchyOutgoingCall(ch.copy(), frs^))
-    assert_true(JsonDoc.parse(encode_call_hierarchy_outgoing_calls(outc)).ok)
+    _assert_valid_json(encode_call_hierarchy_outgoing_calls(outc))
 
     # Type Hierarchy round-trip.
     var th = LspTypeHierarchyItem(
@@ -1916,10 +1909,9 @@ def test_ws_c_and_b_protocol_codecs() raises:
     )
     var th_list = List[LspTypeHierarchyItem]()
     th_list.append(th.copy())
-    var th_p = JsonDoc.parse(encode_type_hierarchy_items(th_list))
-    assert_true(th_p.ok)
+    var th_doc = _unwrap_ok_eager(parse_lsp_json_eager(encode_type_hierarchy_items(th_list)))
     var th_dec = decode_type_hierarchy_item(
-        th_p.doc, th_p.doc.arr_get(th_p.doc.root, 0)
+        th_doc.root().as_array().value()[0]
     )
     assert_true(Bool(th_dec))
     assert_true(th_dec.value() == th)
@@ -1939,10 +1931,9 @@ def test_ws_c_and_b_protocol_codecs() raises:
     var lenses = List[LspCodeLens]()
     lenses.append(lens.copy())
     var cl_json = encode_code_lenses(lenses)
-    assert_true(JsonDoc.parse(cl_json).ok)
-    var cl_single = JsonDoc.parse(encode_code_lens(lens))
-    assert_true(cl_single.ok)
-    var cl_dec = decode_code_lens_resolve(cl_single.doc, cl_single.doc.root)
+    _assert_valid_json(cl_json)
+    var cl_sdoc = _unwrap_ok_eager(parse_lsp_json_eager(encode_code_lens(lens)))
+    var cl_dec = decode_code_lens_resolve(cl_sdoc.root())
     assert_true(Bool(cl_dec))
     assert_true(cl_dec.value() == lens)
 
@@ -1955,9 +1946,8 @@ def test_ws_c_and_b_protocol_codecs() raises:
             String("Open foo"),
         )
     )
-    var dl_p = JsonDoc.parse(encode_document_links(links))
-    assert_true(dl_p.ok)
-    assert_equal(dl_p.doc.arr_len(dl_p.doc.root), 1)
+    var dl_doc = _unwrap_ok_eager(parse_lsp_json_eager(encode_document_links(links)))
+    assert_equal(len(dl_doc.root()), 1)
 
     # Formatting decoders + text edits encoder.
     var fmt_msg = decode_jsonrpc_message(
@@ -1966,7 +1956,7 @@ def test_ws_c_and_b_protocol_codecs() raises:
         )
     )
     var fmt_p = decode_document_formatting_params(
-        fmt_msg.doc, fmt_msg.params_node
+        fmt_msg.params().value()
     )
     assert_true(Bool(fmt_p))
     assert_equal(fmt_p.value().options.tab_size, 2)
@@ -1983,7 +1973,7 @@ def test_ws_c_and_b_protocol_codecs() raises:
     assert_true(
         Bool(
             decode_document_range_formatting_params(
-                rfmt_msg.doc, rfmt_msg.params_node
+                rfmt_msg.params().value()
             )
         )
     )
@@ -1993,14 +1983,14 @@ def test_ws_c_and_b_protocol_codecs() raises:
         )
     )
     var otf_p = decode_document_on_type_formatting_params(
-        otf_msg.doc, otf_msg.params_node
+        otf_msg.params().value()
     )
     assert_true(Bool(otf_p))
     assert_equal(otf_p.value().ch, String("\n"))
 
     var edits = List[LspTextEdit]()
     edits.append(LspTextEdit(_rng(0, 0, 0, 1), String("    ")))
-    assert_true(JsonDoc.parse(encode_text_edits(edits)).ok)
+    _assert_valid_json(encode_text_edits(edits))
 
     # LinkedEditingRanges.
     assert_equal(encode_linked_editing_ranges(None), String("null"))
@@ -2016,14 +2006,8 @@ def test_ws_c_and_b_protocol_codecs() raises:
     var ler_json = encode_linked_editing_ranges(
         Optional(LspLinkedEditingRanges(lr, String("[A-Za-z_][A-Za-z0-9_]*")))
     )
-    var ler_p = JsonDoc.parse(ler_json)
-    assert_true(ler_p.ok)
-    assert_equal(
-        ler_p.doc.arr_len(
-            ler_p.doc.obj_get_array(ler_p.doc.root, "ranges").value()
-        ),
-        2,
-    )
+    var ler_doc = _unwrap_ok_strict(parse_lsp_json_strict(ler_json))
+    assert_equal(len(json_get_array(ler_doc.root(), "ranges").value()), 2)
 
     # WorkspaceFolders change event.
     var wf_msg = decode_jsonrpc_message(
@@ -2032,7 +2016,7 @@ def test_ws_c_and_b_protocol_codecs() raises:
         )
     )
     var wf_ev = decode_did_change_workspace_folders(
-        wf_msg.doc, wf_msg.params_node
+        wf_msg.params().value()
     )
     assert_true(Bool(wf_ev))
     assert_equal(len(wf_ev.value().added), 1)
@@ -2047,7 +2031,7 @@ def test_ws_c_and_b_protocol_codecs() raises:
     var reg_msg = encode_register_watched_files_multi_request(
         JsonRpcId.from_int(10), String("mo-lsp-watch"), globs
     )
-    assert_true(JsonDoc.parse(reg_msg).ok)
+    _assert_valid_json(reg_msg)
     assert_true("**/*.mojo" in reg_msg)
     assert_true("**/mo-lsp.json" in reg_msg)
     assert_true(
@@ -2192,7 +2176,7 @@ def test_m1_2_protocol_regressions() raises:
     )
     assert_false(
         decode_initialize_client_caps(
-            ci_empty.doc, ci_empty.params_node
+            ci_empty.params().value()
         ).has_client_info
     )
     var ci_blank = decode_jsonrpc_message(
@@ -2202,7 +2186,7 @@ def test_m1_2_protocol_regressions() raises:
     )
     assert_false(
         decode_initialize_client_caps(
-            ci_blank.doc, ci_blank.params_node
+            ci_blank.params().value()
         ).has_client_info
     )
     var empty_caps_msg = decode_jsonrpc_message(
@@ -2216,7 +2200,7 @@ def test_m1_2_protocol_regressions() raises:
         )
     )
     var ec = decode_initialize_client_caps(
-        empty_caps_msg.doc, empty_caps_msg.params_node
+        empty_caps_msg.params().value()
     )
     assert_false(ec.inlay_hint_resolve_support)
     assert_false(ec.code_action_resolve_support)
@@ -2233,7 +2217,7 @@ def test_m1_2_protocol_regressions() raises:
     )
     assert_false(
         decode_initialize_client_caps(
-            tag_empty.doc, tag_empty.params_node
+            tag_empty.params().value()
         ).completion_tag_support
     )
     var tag_ok = decode_jsonrpc_message(
@@ -2244,7 +2228,7 @@ def test_m1_2_protocol_regressions() raises:
             "}}}}"
         )
     )
-    var tc = decode_initialize_client_caps(tag_ok.doc, tag_ok.params_node)
+    var tc = decode_initialize_client_caps(tag_ok.params().value())
     assert_true(tc.completion_tag_support)
     assert_true(tc.diag_tag_support)
     assert_true(tc.has_any_modern_cap)
@@ -2260,10 +2244,10 @@ def test_m1_2_protocol_regressions() raises:
         )
     )
     assert_false(
-        Bool(decode_call_hierarchy_item(bad_hi.doc, bad_hi.params_node))
+        Bool(decode_call_hierarchy_item(bad_hi.params().value()))
     )
     assert_false(
-        Bool(decode_type_hierarchy_item(bad_hi.doc, bad_hi.params_node))
+        Bool(decode_type_hierarchy_item(bad_hi.params().value()))
     )
     var null_hi = decode_jsonrpc_message(
         String(
@@ -2275,47 +2259,36 @@ def test_m1_2_protocol_regressions() raises:
         )
     )
     assert_false(
-        Bool(decode_call_hierarchy_item(null_hi.doc, null_hi.params_node))
+        Bool(decode_call_hierarchy_item(null_hi.params().value()))
     )
     assert_false(
-        Bool(decode_type_hierarchy_item(null_hi.doc, null_hi.params_node))
+        Bool(decode_type_hierarchy_item(null_hi.params().value()))
     )
 
     # P4: null inlay data, tabSize clamp, legacy deprecated bool, empty folder uri.
-    var ih_null = JsonDoc.parse(
+    var ih_null_doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String('{"position":{"line":0,"character":1},"label":"x","data":null}')
-    )
-    assert_true(ih_null.ok)
-    var ihn = decode_inlay_hint_resolve(ih_null.doc, ih_null.doc.root)
+    ))
+    var ihn = decode_inlay_hint_resolve(ih_null_doc.root())
     assert_true(Bool(ihn))
     assert_equal(ihn.value().data_json, String(""))
 
-    var fmt_huge = JsonDoc.parse(String('{"tabSize":999999999999}'))
-    assert_true(fmt_huge.ok)
-    assert_equal(
-        decode_formatting_options(fmt_huge.doc, fmt_huge.doc.root).tab_size, 64
-    )
-    var fmt_zero = JsonDoc.parse(String('{"tabSize":0}'))
-    assert_true(fmt_zero.ok)
-    assert_equal(
-        decode_formatting_options(fmt_zero.doc, fmt_zero.doc.root).tab_size, 4
-    )
+    var fmt_huge_doc = _unwrap_ok_eager(parse_lsp_json_eager(String('{"tabSize":999999999999}')))
+    assert_equal(decode_formatting_options(fmt_huge_doc.root()).tab_size, 64)
+    var fmt_zero_doc = _unwrap_ok_eager(parse_lsp_json_eager(String('{"tabSize":0}')))
+    assert_equal(decode_formatting_options(fmt_zero_doc.root()).tab_size, 4)
 
-    var leg_dep = JsonDoc.parse(String('{"label":"old_fn","deprecated":true}'))
-    assert_true(leg_dep.ok)
+    var leg_dep_doc = _unwrap_ok_eager(parse_lsp_json_eager(
+        String('{"label":"old_fn","deprecated":true}')
+    ))
     assert_true(
-        decode_completion_item_resolve(leg_dep.doc, leg_dep.doc.root)
-        .value()
-        .deprecated
+        decode_completion_item_resolve(leg_dep_doc.root()).value().deprecated
     )
-    var leg_ndep = JsonDoc.parse(
+    var leg_ndep_doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String('{"label":"new_fn","deprecated":false}')
-    )
-    assert_true(leg_ndep.ok)
+    ))
     assert_false(
-        decode_completion_item_resolve(leg_ndep.doc, leg_ndep.doc.root)
-        .value()
-        .deprecated
+        decode_completion_item_resolve(leg_ndep_doc.root()).value().deprecated
     )
 
     var wf_empty = decode_jsonrpc_message(
@@ -2325,7 +2298,7 @@ def test_m1_2_protocol_regressions() raises:
         )
     )
     var wfe = decode_did_change_workspace_folders(
-        wf_empty.doc, wf_empty.params_node
+        wf_empty.params().value()
     )
     assert_true(Bool(wfe))
     assert_equal(len(wfe.value().added), 1)
@@ -2347,7 +2320,7 @@ def test_m1_3_protocol_regressions() raises:
         )
         assert_false(
             decode_initialize_client_caps(
-                ci_ws.doc, ci_ws.params_node
+                ci_ws.params().value()
             ).has_client_info,
             ws_name,
         )
@@ -2392,7 +2365,7 @@ def test_m1_3_protocol_regressions() raises:
                 "}}}",
             )
         )
-        var cc = decode_initialize_client_caps(msg.doc, msg.params_node)
+        var cc = decode_initialize_client_caps(msg.params().value())
         assert_false(cc.inlay_hint_resolve_support, bad_props_and_tags[i])
         assert_false(cc.code_action_resolve_support, bad_props_and_tags[i])
         assert_false(cc.diag_tag_support, bad_props_and_tags[i])
@@ -2411,7 +2384,7 @@ def test_m1_3_protocol_regressions() raises:
             )
         )
         var cc_ok = decode_initialize_client_caps(
-            msg_ok.doc, msg_ok.params_node
+            msg_ok.params().value()
         )
         assert_true(cc_ok.diag_tag_support, valid_vs)
         assert_true(cc_ok.has_any_modern_cap, valid_vs)
@@ -2553,64 +2526,47 @@ def test_m1_3_protocol_regressions() raises:
     assert_true('"label":"b"' in r_unmatched, r_unmatched)
 
     # F3: Skip null `"data"`, skip whitespace-only workspace folder URI, reject empty hierarchy name/uri.
-    var cmp_null = JsonDoc.parse(String('{"label":"foo","data":null}'))
-    assert_true(cmp_null.ok)
+    var cmp_null_doc = _unwrap_ok_eager(parse_lsp_json_eager(String('{"label":"foo","data":null}')))
     assert_equal(
-        decode_completion_item_resolve(cmp_null.doc, cmp_null.doc.root)
-        .value()
-        .data_json,
+        decode_completion_item_resolve(cmp_null_doc.root()).value().data_json,
         String(""),
     )
-    var cl_null = JsonDoc.parse(
+    var cl_null_doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String(
             '{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"data":null}'
         )
-    )
-    assert_true(cl_null.ok)
+    ))
     assert_equal(
-        decode_code_lens_resolve(cl_null.doc, cl_null.doc.root)
-        .value()
-        .data_json,
+        decode_code_lens_resolve(cl_null_doc.root()).value().data_json,
         String(""),
     )
-    var hi_null = JsonDoc.parse(
+    var hi_null_doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String(
             '{"item":{"name":"f","uri":"file:///a.mojo","data":null,'
             '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
             '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}}'
         )
-    )
-    assert_true(hi_null.ok)
+    ))
     assert_equal(
-        decode_call_hierarchy_item(hi_null.doc, hi_null.doc.root)
-        .value()
-        .data_json,
+        decode_call_hierarchy_item(hi_null_doc.root()).value().data_json,
         String(""),
     )
-    var hi_empty = JsonDoc.parse(
+    var hi_empty_doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String(
             '{"item":{"name":"  ","uri":"file:///a.mojo",'
             '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
             '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}}'
         )
-    )
-    assert_true(hi_empty.ok)
-    assert_false(
-        Bool(decode_call_hierarchy_item(hi_empty.doc, hi_empty.doc.root))
-    )
-    var hi_empty_uri = JsonDoc.parse(
+    ))
+    assert_false(Bool(decode_call_hierarchy_item(hi_empty_doc.root())))
+    var hi_empty_uri_doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String(
             '{"item":{"name":"f","uri":"\\t ",'
             '"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},'
             '"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}}'
         )
-    )
-    assert_true(hi_empty_uri.ok)
-    assert_false(
-        Bool(
-            decode_type_hierarchy_item(hi_empty_uri.doc, hi_empty_uri.doc.root)
-        )
-    )
+    ))
+    assert_false(Bool(decode_type_hierarchy_item(hi_empty_uri_doc.root())))
     var wf_ws = decode_jsonrpc_message(
         String(
             '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"'
@@ -2618,7 +2574,7 @@ def test_m1_3_protocol_regressions() raises:
         )
     )
     var wf_res = decode_did_change_workspace_folders(
-        wf_ws.doc, wf_ws.params_node
+        wf_ws.params().value()
     )
     assert_true(Bool(wf_res))
     assert_equal(len(wf_res.value().added), 1)
