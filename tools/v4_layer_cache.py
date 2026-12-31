@@ -92,9 +92,30 @@ def resolve_env_dir(mojo_bin: str, env: dict[str, str]) -> str:
     )
 
 
+def compute_extra_mojoc_fingerprint(env_dir: str) -> str:
+    """Hash sorted non-`std` `*.mojoc` filenames, sizes, and contents in `<env_dir>/lib/mojo`."""
+    h = hashlib.sha256()
+    mojo_lib = Path(env_dir) / "lib" / "mojo"
+    if mojo_lib.is_dir():
+        for entry in sorted(mojo_lib.glob("*.mojoc"), key=lambda p: p.name):
+            if entry.name == "std.mojoc" or not entry.is_file():
+                continue
+            st = entry.stat()
+            h.update(os.fsencode(entry.name))
+            h.update(b"\x00")
+            h.update(str(st.st_size).encode("ascii"))
+            h.update(b"\x00")
+            with entry.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            h.update(b"\x00")
+    return h.hexdigest()
+
+
 def compute_env_hash(mojo_ver: str, env_dir: str) -> str:
+    extra_mojoc_fp = compute_extra_mojoc_fingerprint(env_dir)
     return hashlib.sha256(
-        f"mojo={mojo_ver}\nenv={env_dir}\n".encode("utf-8")
+        f"mojo={mojo_ver}\nenv={env_dir}\nextra_mojoc={extra_mojoc_fp}\n".encode("utf-8")
     ).hexdigest()[:12]
 
 
@@ -309,12 +330,17 @@ def compute_layer_keys(
     env_dir: str,
     perno_key: str,
 ) -> dict[str, str]:
+    extra_mojoc_fp = compute_extra_mojoc_fingerprint(env_dir)
     keys: dict[str, str] = {}
     for layer in order:
         src_sha = _dir_sha256(src_dir / NAMESPACE / layer)
         h = hashlib.sha256()
         h.update(f"ns={NAMESPACE}\nlayer={layer}\n".encode("utf-8"))
-        h.update(f"mojo={mojo_ver}\nenv={env_dir}\nperno={perno_key}\n".encode("utf-8"))
+        h.update(
+            f"mojo={mojo_ver}\nenv={env_dir}\nextra_mojoc={extra_mojoc_fp}\nperno={perno_key}\n".encode(
+                "utf-8"
+            )
+        )
         h.update(f"src={src_sha}\n".encode("utf-8"))
         for dep in sorted(dag.get(layer, ())):
             if dep in keys:
