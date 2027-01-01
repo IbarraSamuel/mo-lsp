@@ -13,13 +13,16 @@ from mo_v4.mojoc_base.base_image import (
     BASE_ERR_NONE,
     BASE_ERR_VALIDATION,
     BASE_IMAGE_DURABILITY_HIGH,
+    BASE_IMAGE_SCHEMA_SALT,
     BASE_IMAGE_SECTION_COUNT,
     BaseImageBuilder,
     BaseImageError,
     FrozenBaseImage,
     base_image_cache_path,
+    compute_composite_base_source_sha,
     default_cache_dir,
     format_hex_u64,
+    merge_core_module_into,
     sanitize_version_token,
 )
 from mo_v4.mojoc_base.dump_golden import (
@@ -300,7 +303,10 @@ from mo_v4.mojoc_base.generated import (
     prop_kind_name,
 )
 from mo_v4.mojoc_base.lower import (
+    ExternalDeclSeed,
+    ExternalSymbolSeed,
     MojocLowerStats,
+    build_external_symbol_seed,
     lower_mlir_bytecode_to_core_ir,
     lower_mojoc_to_core_ir,
     lower_mojoc_to_core_ir_with_stats,
@@ -405,10 +411,12 @@ from mo_v4.mojoc_base.mpkg import (
     ZSTD_STREAM_CHUNK_BYTES,
     decompress_mpkg_payload,
     detect_active_std_mojoc_header,
+    discover_extra_mojoc_paths,
     find_default_std_mojoc_path,
     load_mpkg_frozen,
     load_mpkg_mlir_buffer,
     parse_mpkg_header,
+    read_mpkg_header_for_path,
     reload_mpkg_mlir_buffer,
     validate_mpkg_compatibility,
 )

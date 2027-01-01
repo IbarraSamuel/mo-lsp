@@ -37,7 +37,15 @@ from mo_v4.core_ir import (
     FlatDeclRecord,
 )
 from mo_v4.lsp.completion import scan_block_locals
-from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter
+from mo_v4.lsp.json import (
+    CaseStyle,
+    JsonSerializable,
+    JsonSerializer,
+    LSP_JSON_LIMITS,
+    json_attr,
+    to_json,
+    try_from_json,
+)
 from mo_v4.lsp.protocol import (
     LSP_SYM_ENUM,
     LSP_SYM_FUNCTION,
@@ -683,6 +691,41 @@ def _hi_append_unique_range(mut ranges: List[LspRange], rng: LspRange):
 # ---------------------------------------------------------------------------
 
 
+@__annotation(json_attr.rename_all(CaseStyle.camel))
+@fieldwise_init
+struct _HierarchyData(Copyable, JsonSerializable, Movable):
+    @__annotation(json_attr.default(Int64(-1)))
+    var decl_id: Int64
+    @__annotation(json_attr.default(False))
+    var is_mojoc: Bool
+    @__annotation(json_attr.default(-1))
+    var item_idx: Int
+    @__annotation(json_attr.default(String("")))
+    var mod_name: String
+    @__annotation(json_attr.default(String("")))
+    var owner: String
+
+    def write_json(self, mut out: Some[JsonSerializer]):
+        out.begin_object()
+        out.write_key("declId")
+        out.write_i64(self.decl_id)
+        out.write_comma()
+        out.write_key("isMojoc")
+        out.write_bool(self.is_mojoc)
+        out.write_comma()
+        out.write_key("itemIdx")
+        out.write_i64(Int64(self.item_idx))
+        if self.mod_name.byte_length() > 0:
+            out.write_comma()
+            out.write_key("modName")
+            out.write_str(self.mod_name)
+        if self.owner.byte_length() > 0:
+            out.write_comma()
+            out.write_key("owner")
+            out.write_str(self.owner)
+        out.end_object()
+
+
 def _hi_make_data_json(
     mod_name: String,
     owner: String,
@@ -690,22 +733,15 @@ def _hi_make_data_json(
     decl_id: UInt32,
     item_idx: Int,
 ) -> String:
-    var w = JsonWriter(capacity=96)
-    w.write_raw_lit("{")
-    w.write_key("declId", first=True)
-    w.write_uint(decl_id)
-    w.write_key("isMojoc")
-    w.write_bool(is_mojoc)
-    w.write_key("itemIdx")
-    w.write_int_val(item_idx)
-    if mod_name.byte_length() > 0:
-        w.write_key("modName")
-        w.write_str(mod_name)
-    if owner.byte_length() > 0:
-        w.write_key("owner")
-        w.write_str(owner)
-    w.write_raw_lit("}")
-    return w^.take()
+    return to_json(
+        _HierarchyData(
+            Int64(decl_id),
+            is_mojoc,
+            item_idx,
+            mod_name.copy(),
+            owner.copy(),
+        )
+    )
 
 
 def _hi_parse_data_json(
@@ -713,27 +749,27 @@ def _hi_parse_data_json(
 ) -> Tuple[String, String, Bool, UInt32, Int]:
     if data_json.byte_length() == 0:
         return (String(""), String(""), False, INVALID_RAW_ID, -1)
-    var parsed = JsonDoc.parse(data_json)
-    if not parsed.ok:
+    var res = try_from_json[_HierarchyData](data_json, limits=LSP_JSON_LIMITS)
+    if res.is_err():
+        var err = res^.unsafe_take_error()
         _log_hierarchy_warn(
             "parse_data",
-            String("invalid hierarchy data JSON: ", parsed.error_message),
+            String("invalid hierarchy data JSON: ", String(err)),
         )
         return (String(""), String(""), False, INVALID_RAW_ID, -1)
-    ref doc = parsed.doc
-    if doc.kind_of(doc.root) != JsonKind.object:
-        return (String(""), String(""), False, INVALID_RAW_ID, -1)
-    var mod_name = doc.obj_get_string(doc.root, "modName").or_else(String(""))
-    var owner = doc.obj_get_string(doc.root, "owner").or_else(String(""))
-    var is_mojoc = doc.obj_get_bool(doc.root, "isMojoc").or_else(False)
-    var decl_id_i64 = doc.obj_get_int(doc.root, "declId").or_else(
-        Int64(INVALID_RAW_ID)
-    )
+    var data = res^.unsafe_take_value()
     var decl_id = (
-        UInt32(decl_id_i64) if decl_id_i64 >= Int64(0) else INVALID_RAW_ID
+        UInt32(data.decl_id)
+        if data.decl_id >= Int64(0) and data.decl_id <= Int64(0xFFFFFFFF)
+        else INVALID_RAW_ID
     )
-    var item_idx = Int(doc.obj_get_int(doc.root, "itemIdx").or_else(Int64(-1)))
-    return (mod_name^, owner^, is_mojoc, decl_id, item_idx)
+    return (
+        data.mod_name.copy(),
+        data.owner.copy(),
+        data.is_mojoc,
+        decl_id,
+        data.item_idx,
+    )
 
 
 # ---------------------------------------------------------------------------

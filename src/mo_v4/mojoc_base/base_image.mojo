@@ -18,30 +18,52 @@ Design:
   `Span` / `StringSpan` views tied to `ImmOrigin(o)`.
 """
 
-from std.collections import List, Optional
+from std.collections import Dict, List, Optional, Set
 from std.ffi import c_int
 from std.memory import ImmPointer, MutPointer
+from std.os import abort
 from std.sys import size_of
 
 from mo_v4.base import (
     DeclId,
     FNV1A_64_OFFSET_BASIS,
+    FileId,
     FrozenArc,
     INVALID_RAW_ID,
+    ModuleId,
     SymId,
+    TypeId,
     fnv1a_64,
+    fnv1a_64_extend,
     fnv1a_64_u32,
+    fnv1a_64_u64,
 )
 from mo_v4.core_ir import (
+    ArgSpec,
     BaseImageHeader,
+    BlockId,
+    ConformanceSpec,
+    ConstraintSpec,
+    CoreBlock,
+    CoreDecl,
+    CoreDeclKind,
+    CoreDeclMeta,
+    CoreImportRecord,
     CoreModule,
+    CoreModuleEntry,
+    CoreOp,
+    CoreRegion,
     CoreTypeKind,
+    CoreTypeRecord,
+    DECL_FLAG_EXTERNAL,
+    ERROR_TYPE_ID,
     FLAT_ALIGN,
     FLAT_FLAG_LITTLE_ENDIAN,
     FLAT_FORMAT_VERSION,
     FLAT_HEADER_SIZE,
     FLAT_MAGIC,
     FLAT_SECTION_DESC_SIZE,
+    FieldSpec,
     FlatArgRecord,
     FlatBlockRecord,
     FlatConformanceIndexEntry,
@@ -62,11 +84,16 @@ from mo_v4.core_ir import (
     FlatStringEntry,
     FlatTypeRecord,
     FlatValidationError,
+    OpId,
     OriginKind,
     OriginRecord,
     OriginRef,
     OriginTable,
+    ParamExprId,
+    ParamExprNode,
     ParamOpKind,
+    ParamSpec,
+    RegionId,
     SEC_ARGS,
     SEC_BLOCKS,
     SEC_BLOCK_ARGS,
@@ -101,10 +128,12 @@ from mo_v4.core_ir import (
     TYPE_FLAG_ASYNC,
     TYPE_FLAG_RAISES,
     TYPE_FLAG_UNSIGNED,
+    ValueId,
     align_up_64,
     compute_flat_image_checksum,
     validate_flat_image,
 )
+from mo_v4.mojoc_base.generated import MODULAR_SOURCE_TAG
 from mo_v4.mojoc_base.mmap import (
     MADV_RANDOM,
     MADV_SEQUENTIAL,
@@ -115,6 +144,7 @@ from mo_v4.mojoc_base.mmap import (
     ensure_dir_all,
     posix_getenv,
 )
+from mo_v4.mojoc_base.mpkg import MPKGHeader, canonicalize_mojoc_path
 
 
 # Durability level matching `mo_v4.query_db.Durability.HIGH` / `mo_v4.vfs.Durability.HIGH`
@@ -2421,3 +2451,904 @@ struct FrozenBaseImage(ImplicitlyCopyable, Movable, RegisterPassable):
             return String(t"*{inner}")
         _ = TYPE_FLAG_ASYNC
         return String(k.as_str())
+
+
+# ===-----------------------------------------------------------------------===#
+# Composite base image hashing and CoreModule merging (Option A)
+# ===-----------------------------------------------------------------------===#
+
+# Shared schema salt bumped whenever composite base-image lowering or merge
+# semantics change (used by both `engine/driver.mojo` and `lsp/workspace_config.mojo`).
+comptime BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v10"
+
+
+@always_inline
+def _fnv1a_64_str_lp(h: UInt64, s: StringSpan[_]) -> UInt64:
+    """Hash a length-prefixed UTF-8 byte sequence to prevent concatenation collisions."""
+    var acc = fnv1a_64_u32(h, UInt32(s.byte_length()))
+    return fnv1a_64_extend(acc, s.as_bytes())
+
+
+def compute_composite_base_source_sha(
+    std_hdr: MPKGHeader,
+    std_path: String,
+    extra_hdrs: List[MPKGHeader],
+    extra_paths: List[String],
+    schema_salt: StaticString = BASE_IMAGE_SCHEMA_SALT,
+) -> UInt64:
+    """Compute lockstep FNV-1a 64-bit cache key for `std.mojoc` + extra `.mojoc` archives.
+
+    Every variable-length string field is length-prefixed via `_fnv1a_64_str_lp`,
+    paths are canonicalized via `canonicalize_mojoc_path`, and both
+    `len(extra_hdrs)` and `len(extra_paths)` are hashed (with tagged tail
+    entries if lengths ever differ) so the function stays total and injective
+    without trapping.
+    """
+    var h = FNV1A_64_OFFSET_BASIS
+    h = _fnv1a_64_str_lp(h, schema_salt)
+    h = fnv1a_64_u32(h, FLAT_FORMAT_VERSION)
+    h = _fnv1a_64_str_lp(h, MODULAR_SOURCE_TAG)
+    h = fnv1a_64_u32(h, UInt32(std_hdr.format_version))
+    h = fnv1a_64_u64(h, std_hdr.uncompressed_size)
+    h = _fnv1a_64_str_lp(h, std_hdr.mlir_checksum)
+    h = _fnv1a_64_str_lp(h, std_hdr.mojo_version.display())
+    h = _fnv1a_64_str_lp(h, canonicalize_mojoc_path(std_path))
+
+    var nh = len(extra_hdrs)
+    var np = len(extra_paths)
+    h = fnv1a_64_u64(h, UInt64(nh))
+    h = fnv1a_64_u64(h, UInt64(np))
+    var n = nh if nh < np else np
+    for i in range(n):
+        ref eh = extra_hdrs[i]
+        h = fnv1a_64_u32(h, UInt32(0))
+        h = fnv1a_64_u32(h, UInt32(eh.format_version))
+        h = fnv1a_64_u64(h, eh.uncompressed_size)
+        h = _fnv1a_64_str_lp(h, eh.mlir_checksum)
+        h = _fnv1a_64_str_lp(h, eh.mojo_version.display())
+        h = _fnv1a_64_str_lp(h, canonicalize_mojoc_path(extra_paths[i]))
+    for i in range(n, nh):
+        ref eh = extra_hdrs[i]
+        h = fnv1a_64_u32(h, UInt32(1))
+        h = fnv1a_64_u32(h, UInt32(eh.format_version))
+        h = fnv1a_64_u64(h, eh.uncompressed_size)
+        h = _fnv1a_64_str_lp(h, eh.mlir_checksum)
+        h = _fnv1a_64_str_lp(h, eh.mojo_version.display())
+    for i in range(n, np):
+        h = fnv1a_64_u32(h, UInt32(2))
+        h = _fnv1a_64_str_lp(h, canonicalize_mojoc_path(extra_paths[i]))
+    return h
+
+
+@always_inline
+def _map_sym_raw(raw: UInt32, sym_map: List[SymId]) -> UInt32:
+    if raw == INVALID_RAW_ID or Int(raw) >= len(sym_map):
+        return INVALID_RAW_ID
+    return sym_map[Int(raw)].raw
+
+
+@always_inline
+def _map_sym_id(id: SymId, sym_map: List[SymId]) -> SymId:
+    if not id.is_valid() or Int(id.raw) >= len(sym_map):
+        return SymId.INVALID
+    return sym_map[Int(id.raw)]
+
+
+@always_inline
+def _map_mod_id(id: ModuleId, mod_map: List[ModuleId]) -> ModuleId:
+    if not id.is_valid() or Int(id.raw) >= len(mod_map):
+        return ModuleId.INVALID
+    return mod_map[Int(id.raw)]
+
+
+@always_inline
+def _map_decl_raw(raw: UInt32, decl_map: List[DeclId]) -> UInt32:
+    if raw == INVALID_RAW_ID or Int(raw) >= len(decl_map):
+        return INVALID_RAW_ID
+    return decl_map[Int(raw)].raw
+
+
+@always_inline
+def _map_decl_id(id: DeclId, decl_map: List[DeclId]) -> DeclId:
+    if not id.is_valid() or Int(id.raw) >= len(decl_map):
+        return DeclId.INVALID
+    return decl_map[Int(id.raw)]
+
+
+@always_inline
+def _map_origin_ref(oref: OriginRef, origin_map: List[OriginRef]) -> OriginRef:
+    if (
+        not oref.is_valid()
+        or not oref.is_base()
+        or Int(oref.index()) >= len(origin_map)
+    ):
+        return OriginRef.INVALID
+    return origin_map[Int(oref.index())]
+
+
+@always_inline
+def _map_pe_raw(raw: UInt32, pe_map: List[ParamExprId]) -> UInt32:
+    if raw == INVALID_RAW_ID or Int(raw) >= len(pe_map):
+        return INVALID_RAW_ID
+    return pe_map[Int(raw)].raw
+
+
+@always_inline
+def _map_pe_id(id: ParamExprId, pe_map: List[ParamExprId]) -> ParamExprId:
+    if not id.is_valid() or Int(id.raw) >= len(pe_map):
+        return ParamExprId.INVALID
+    return pe_map[Int(id.raw)]
+
+
+@always_inline
+def _map_type_raw(raw: UInt32, type_map: List[TypeId]) -> UInt32:
+    if raw == INVALID_RAW_ID:
+        return INVALID_RAW_ID
+    if raw == UInt32(0) or Int(raw) >= len(type_map):
+        return ERROR_TYPE_ID.raw
+    return type_map[Int(raw)].raw
+
+
+@always_inline
+def _map_type_id(id: TypeId, type_map: List[TypeId]) -> TypeId:
+    if not id.is_valid():
+        return TypeId.INVALID
+    if id == ERROR_TYPE_ID or Int(id.raw) >= len(type_map):
+        return ERROR_TYPE_ID
+    return type_map[Int(id.raw)]
+
+
+def _append_remapped_constraints(
+    mut dst: CoreModule,
+    src: CoreModule,
+    src_start: UInt32,
+    src_count: UInt32,
+    type_map: List[TypeId],
+    pe_map: List[ParamExprId],
+    decl_map: List[DeclId],
+) -> Tuple[UInt32, UInt32]:
+    if src_count == UInt32(0):
+        return (UInt32(0), UInt32(0))
+    var out_start = UInt32(len(dst.constraints))
+    var out_count = UInt32(0)
+    var st = Int(src_start)
+    var n = Int(src_count)
+    for i in range(n):
+        if st + i >= len(src.constraints):
+            break
+        var c = src.constraints[st + i]
+        var mc = ConstraintSpec(
+            kind=c.kind,
+            flags=c.flags,
+            reserved=c.reserved,
+            lhs_type=_map_type_id(c.lhs_type, type_map),
+            rhs_type=_map_type_id(c.rhs_type, type_map),
+            prop_expr=_map_pe_id(c.prop_expr, pe_map),
+            subject_decl=_map_decl_id(c.subject_decl, decl_map),
+            trait_decl=_map_decl_id(c.trait_decl, decl_map),
+        )
+        _ = dst.add_constraint(mc)
+        out_count += UInt32(1)
+    return (out_start, out_count)
+
+
+def _import_dedup_key(imp: CoreImportRecord) -> String:
+    return String(
+        imp.module_id.raw,
+        "|",
+        imp.source_module.raw,
+        "|",
+        imp.source_name.raw,
+        "|",
+        imp.export_name.raw,
+        "|",
+        imp.relative_level,
+        "|",
+        imp.flags,
+        "|",
+        imp.reserved,
+    )
+
+
+def merge_core_module_into(mut dst: CoreModule, src: CoreModule):
+    """Merge `src` into `dst` producing a single valid composite `CoreModule`.
+
+    Covers all 24 serialized fields of `CoreModule` (skipping unserialized
+    `error_provenance`):
+    - Remaps `strings`, `modules` (reusing matching `qualified_name`), and
+      `decls` (overload-safe reuse of `DECL_FLAG_EXTERNAL` or unique
+      non-`EXTENSION`, non-`FN` matches in pre-existing modules).
+    - Cycle-safely re-interns `origins` (`TIER_BASE` only, routing `UNION`
+      through `intern_base_union`), `param_exprs` (via `_intern_node` so
+      sentinel nodes dedup and `PARAM_FLAG_UNSIGNED` is preserved), and `types`
+      (mapping `ERROR_TYPE_ID = 0 -> 0` and remapping `CoreTypeRecord.aux` for
+      `CoreTypeKind.FN` `raises_type`).
+    - Emits `params`, `args`, `fields`, `constraints`, `conformances`, and
+      `decl_metas` per non-reused declaration so reused stubs never duplicate
+      sub-tables.
+    - Remaps and appends SSA/region tables (`value_types`, `value_origins`,
+      `operands`, `result_values`, `block_args`, `block_ops`, `region_blocks`,
+      `op_regions`, `blocks`, `regions`, `ops`).
+    - Deduplicates `imports` for pre-existing modules.
+    """
+    if dst.origins.is_base_frozen():
+        abort("merge_core_module_into() called on frozen dst OriginTable")
+
+    # 1. StringInterner
+    var n_str = len(src.strings)
+    var sym_map = List[SymId](capacity=n_str)
+    for i in range(n_str):
+        sym_map.append(dst.strings.intern(src.strings.resolve(SymId(UInt32(i)))))
+
+    # 2. Modules (2-pass so forward parent_module references resolve cleanly)
+    var dst_mod_by_fq = Dict[String, ModuleId]()
+    for i in range(len(dst.modules)):
+        var fq = dst.resolve_str(dst.modules[i].qualified_name)
+        if fq.byte_length() > 0 and fq not in dst_mod_by_fq:
+            dst_mod_by_fq[fq] = dst.modules[i].module_id
+
+    var n_mod = len(src.modules)
+    var mod_map = List[ModuleId](capacity=n_mod)
+    var mod_existed = List[Bool](capacity=n_mod)
+    var existed_dst_mod_ids = Set[UInt32]()
+    for i in range(n_mod):
+        var m = src.modules[i]
+        var fq = src.resolve_str(m.qualified_name)
+        if fq.byte_length() > 0:
+            if case .some(existing_mid) = dst_mod_by_fq.find(fq):
+                mod_map.append(existing_mid)
+                mod_existed.append(True)
+                existed_dst_mod_ids.add(existing_mid.raw)
+                continue
+        var new_mid = dst.add_module(
+            name=_map_sym_id(m.name, sym_map),
+            qualified_name=_map_sym_id(m.qualified_name, sym_map),
+            parent_module=ModuleId.INVALID,
+            file_id=FileId.INVALID,
+            flags=m.flags,
+        )
+        if fq.byte_length() > 0:
+            dst_mod_by_fq[fq] = new_mid
+        mod_map.append(new_mid)
+        mod_existed.append(False)
+
+    for i in range(n_mod):
+        if mod_existed[i]:
+            continue
+        var pm = src.modules[i].parent_module
+        if pm.is_valid() and Int(pm.raw) < n_mod:
+            var dst_idx = Int(mod_map[i].raw)
+            dst.modules[dst_idx].parent_module = mod_map[Int(pm.raw)]
+
+    # 3. Decls Pass 1 — overload-safe ID allocation
+    var dst_decl_by_key = Dict[String, DeclId]()
+    var dst_decl_key_ambig = Set[String]()
+    for i in range(len(dst.decls)):
+        var d = dst.decls[i]
+        if (d.flags & DECL_FLAG_EXTERNAL) != UInt32(0):
+            continue
+        if d.kind == CoreDeclKind.EXTENSION:
+            continue
+        var fq = dst.resolve_str(d.qualified_name)
+        if fq.byte_length() == 0:
+            continue
+        var key = String(d.kind.code, ":", fq)
+        if key in dst_decl_key_ambig:
+            continue
+        if key in dst_decl_by_key:
+            dst_decl_key_ambig.add(key)
+        else:
+            dst_decl_by_key[key] = d.decl_id
+
+    var n_decl = len(src.decls)
+    var decl_map = List[DeclId](capacity=n_decl)
+    var decl_reused = List[Bool](capacity=n_decl)
+    for i in range(n_decl):
+        var d = src.decls[i]
+        var is_ext = (d.flags & DECL_FLAG_EXTERNAL) != UInt32(0)
+        var src_mod_existed = (
+            d.module_id.is_valid()
+            and Int(d.module_id.raw) < n_mod
+            and mod_existed[Int(d.module_id.raw)]
+        )
+        var matched = False
+        var match_id = DeclId.INVALID
+        if d.kind != CoreDeclKind.EXTENSION and (
+            is_ext or (src_mod_existed and d.kind != CoreDeclKind.FN)
+        ):
+            var fq = src.resolve_str(d.qualified_name)
+            if fq.byte_length() > 0:
+                var key = String(d.kind.code, ":", fq)
+                if key not in dst_decl_key_ambig:
+                    if case .some(existing_did) = dst_decl_by_key.find(key):
+                        matched = True
+                        match_id = existing_did
+        if matched:
+            decl_map.append(match_id)
+            decl_reused.append(True)
+        else:
+            var new_did = dst.add_decl(CoreDecl())
+            decl_map.append(new_did)
+            decl_reused.append(False)
+
+    # 4. Origins (TIER_BASE only, cycle-safe iterative DFS, UNION via intern_base_union)
+    var n_orig = src.origins.base_len()
+    var origin_map = List[OriginRef](length=n_orig, fill=OriginRef.INVALID)
+    var origin_state = List[UInt8](length=n_orig, fill=UInt8(0))
+    var o_stack_idx = List[Int]()
+    var o_stack_phase = List[UInt8]()
+    for start in range(n_orig):
+        if origin_state[start] != UInt8(0):
+            continue
+        o_stack_idx.append(start)
+        o_stack_phase.append(UInt8(0))
+        while len(o_stack_idx) > 0:
+            var idx = o_stack_idx.pop()
+            var phase = o_stack_phase.pop()
+            if phase == UInt8(0):
+                if origin_state[idx] != UInt8(0):
+                    continue
+                origin_state[idx] = UInt8(1)
+                o_stack_idx.append(idx)
+                o_stack_phase.append(UInt8(1))
+                var oref = OriginRef.from_base(UInt32(idx))
+                if case .some(rec) = src.origins.get(oref):
+                    if rec.kind == OriginKind.UNION:
+                        var mems = src.origins.get_members(oref)
+                        for mi in range(len(mems)):
+                            var m = mems[mi]
+                            if (
+                                m.is_valid()
+                                and m.is_base()
+                                and Int(m.index()) < n_orig
+                                and origin_state[Int(m.index())] == UInt8(0)
+                            ):
+                                o_stack_idx.append(Int(m.index()))
+                                o_stack_phase.append(UInt8(0))
+                    elif (
+                        rec.parent.is_valid()
+                        and rec.parent.is_base()
+                        and Int(rec.parent.index()) < n_orig
+                        and origin_state[Int(rec.parent.index())] == UInt8(0)
+                    ):
+                        o_stack_idx.append(Int(rec.parent.index()))
+                        o_stack_phase.append(UInt8(0))
+            else:
+                if origin_state[idx] == UInt8(2):
+                    continue
+                var oref = OriginRef.from_base(UInt32(idx))
+                if case .some(rec) = src.origins.get(oref):
+                    if rec.kind == OriginKind.UNION:
+                        var mems = src.origins.get_members(oref)
+                        var mapped_mems = List[OriginRef](capacity=len(mems))
+                        for mi in range(len(mems)):
+                            var mm = _map_origin_ref(mems[mi], origin_map)
+                            if mm.is_valid():
+                                mapped_mems.append(mm)
+                        origin_map[idx] = dst.origins.intern_base_union(
+                            rec.mutability, mapped_mems
+                        )
+                    else:
+                        var mapped = OriginRecord(
+                            kind=rec.kind,
+                            mutability=rec.mutability,
+                            flags=rec.flags,
+                            decl_id=_map_decl_raw(rec.decl_id, decl_map),
+                            sym_id=_map_sym_raw(rec.sym_id, sym_map),
+                            parent=_map_origin_ref(rec.parent, origin_map),
+                            member_start=rec.member_start,
+                            member_count=rec.member_count,
+                            depth=rec.depth,
+                            reserved=rec.reserved,
+                        )
+                        origin_map[idx] = dst.origins.intern_base(mapped)
+                origin_state[idx] = UInt8(2)
+
+    # 5. ParamExprStore (cycle-safe iterative DFS via _intern_node)
+    var n_pe = len(src.param_exprs.nodes)
+    var pe_map = List[ParamExprId](length=n_pe, fill=ParamExprId.INVALID)
+    var pe_state = List[UInt8](length=n_pe, fill=UInt8(0))
+    var p_stack_idx = List[Int]()
+    var p_stack_phase = List[UInt8]()
+    for start in range(n_pe):
+        if pe_state[start] != UInt8(0):
+            continue
+        p_stack_idx.append(start)
+        p_stack_phase.append(UInt8(0))
+        while len(p_stack_idx) > 0:
+            var idx = p_stack_idx.pop()
+            var phase = p_stack_phase.pop()
+            if phase == UInt8(0):
+                if pe_state[idx] != UInt8(0):
+                    continue
+                pe_state[idx] = UInt8(1)
+                p_stack_idx.append(idx)
+                p_stack_phase.append(UInt8(1))
+                var node = src.param_exprs.nodes[idx]
+                var astart = Int(node.arg_start)
+                var acnt = Int(node.arg_count)
+                for ai in range(acnt):
+                    if astart + ai >= len(src.param_exprs.args):
+                        break
+                    var a = src.param_exprs.args[astart + ai]
+                    if (
+                        a.is_valid()
+                        and Int(a.raw) < n_pe
+                        and pe_state[Int(a.raw)] == UInt8(0)
+                    ):
+                        p_stack_idx.append(Int(a.raw))
+                        p_stack_phase.append(UInt8(0))
+            else:
+                if pe_state[idx] == UInt8(2):
+                    continue
+                var node = src.param_exprs.nodes[idx]
+                var mapped_node = ParamExprNode(
+                    op=node.op,
+                    flags=node.flags,
+                    sym_id=_map_sym_raw(node.sym_id, sym_map),
+                    decl_id=_map_decl_raw(node.decl_id, decl_map),
+                    arg_start=UInt32(0),
+                    arg_count=UInt32(0),
+                    aux=node.aux,
+                    payload=node.payload,
+                )
+                var astart = Int(node.arg_start)
+                var acnt = Int(node.arg_count)
+                var mapped_args = List[ParamExprId](capacity=acnt)
+                for ai in range(acnt):
+                    if astart + ai >= len(src.param_exprs.args):
+                        break
+                    var ma = _map_pe_id(
+                        src.param_exprs.args[astart + ai], pe_map
+                    )
+                    if ma.is_valid():
+                        mapped_args.append(ma)
+                pe_map[idx] = dst.param_exprs._intern_node(
+                    mapped_node, mapped_args
+                )
+                pe_state[idx] = UInt8(2)
+
+    # 6. CoreTypeStore (slot 0 -> ERROR_TYPE_ID; cycle-safe DFS; remaps FN.aux)
+    var n_ty = len(src.types.records)
+    var type_map = List[TypeId](length=n_ty, fill=ERROR_TYPE_ID)
+    var ty_state = List[UInt8](length=n_ty, fill=UInt8(0))
+    if n_ty > 0:
+        type_map[0] = ERROR_TYPE_ID
+        ty_state[0] = UInt8(2)
+    var t_stack_idx = List[Int]()
+    var t_stack_phase = List[UInt8]()
+    for start in range(1, n_ty):
+        if ty_state[start] != UInt8(0):
+            continue
+        t_stack_idx.append(start)
+        t_stack_phase.append(UInt8(0))
+        while len(t_stack_idx) > 0:
+            var idx = t_stack_idx.pop()
+            var phase = t_stack_phase.pop()
+            if phase == UInt8(0):
+                if ty_state[idx] != UInt8(0):
+                    continue
+                ty_state[idx] = UInt8(1)
+                t_stack_idx.append(idx)
+                t_stack_phase.append(UInt8(1))
+                var rec = src.types.records[idx]
+                if (
+                    rec.primary_type != INVALID_RAW_ID
+                    and rec.primary_type != UInt32(0)
+                    and Int(rec.primary_type) < n_ty
+                    and ty_state[Int(rec.primary_type)] == UInt8(0)
+                ):
+                    t_stack_idx.append(Int(rec.primary_type))
+                    t_stack_phase.append(UInt8(0))
+                if (
+                    rec.kind == CoreTypeKind.FN
+                    and rec.aux != INVALID_RAW_ID
+                    and rec.aux != UInt32(0)
+                    and Int(rec.aux) < n_ty
+                    and ty_state[Int(rec.aux)] == UInt8(0)
+                ):
+                    t_stack_idx.append(Int(rec.aux))
+                    t_stack_phase.append(UInt8(0))
+                var cstart = Int(rec.child_start)
+                var ccnt = Int(rec.child_count)
+                for ci in range(ccnt):
+                    if cstart + ci >= len(src.types.children):
+                        break
+                    var ch = src.types.children[cstart + ci]
+                    if (
+                        ch.is_valid()
+                        and ch != ERROR_TYPE_ID
+                        and Int(ch.raw) < n_ty
+                        and ty_state[Int(ch.raw)] == UInt8(0)
+                    ):
+                        t_stack_idx.append(Int(ch.raw))
+                        t_stack_phase.append(UInt8(0))
+            else:
+                if ty_state[idx] == UInt8(2):
+                    continue
+                var rec = src.types.records[idx]
+                var mapped_aux = rec.aux
+                if rec.kind == CoreTypeKind.FN and rec.aux != INVALID_RAW_ID:
+                    mapped_aux = _map_type_raw(rec.aux, type_map)
+                var mapped_rec = CoreTypeRecord(
+                    kind=rec.kind,
+                    flags=rec.flags,
+                    decl_id=_map_decl_raw(rec.decl_id, decl_map),
+                    name_sym=_map_sym_raw(rec.name_sym, sym_map),
+                    primary_type=_map_type_raw(rec.primary_type, type_map),
+                    origin=_map_origin_ref(rec.origin, origin_map),
+                    param_expr=_map_pe_raw(rec.param_expr, pe_map),
+                    child_start=UInt32(0),
+                    child_count=UInt32(0),
+                    param_start=UInt32(0),
+                    param_count=UInt32(0),
+                    aux=mapped_aux,
+                    reserved=rec.reserved,
+                )
+                var cstart = Int(rec.child_start)
+                var ccnt = Int(rec.child_count)
+                var mapped_children = List[TypeId](capacity=ccnt)
+                for ci in range(ccnt):
+                    if cstart + ci >= len(src.types.children):
+                        break
+                    mapped_children.append(
+                        _map_type_id(src.types.children[cstart + ci], type_map)
+                    )
+                var pstart = Int(rec.param_start)
+                var pcnt = Int(rec.param_count)
+                var mapped_params = List[ParamExprId](capacity=pcnt)
+                for pi in range(pcnt):
+                    if pstart + pi >= len(src.types.param_args):
+                        break
+                    mapped_params.append(
+                        _map_pe_id(src.types.param_args[pstart + pi], pe_map)
+                    )
+                type_map[idx] = dst.types.intern(
+                    mapped_rec, mapped_children, mapped_params
+                )
+                ty_state[idx] = UInt8(2)
+
+    # 7. `error_provenance` intentionally skipped (unserialized in MOV4BASE v1).
+
+    # 8-13. SSA/region tables (compute bases before populating decl body_region)
+    var val_base = UInt32(len(dst.value_types))
+    var op_base = UInt32(len(dst.ops))
+    var blk_base = UInt32(len(dst.blocks))
+    var reg_base = UInt32(len(dst.regions))
+    var operand_base = UInt32(len(dst.operands))
+    var res_val_base = UInt32(len(dst.result_values))
+    var blk_arg_base = UInt32(len(dst.block_args))
+    var blk_op_base = UInt32(len(dst.block_ops))
+    var reg_blk_base = UInt32(len(dst.region_blocks))
+    var op_reg_base = UInt32(len(dst.op_regions))
+
+    for i in range(len(src.value_types)):
+        dst.value_types.append(_map_type_id(src.value_types[i], type_map))
+    for i in range(len(src.value_origins)):
+        dst.value_origins.append(
+            _map_origin_ref(src.value_origins[i], origin_map)
+        )
+    for i in range(len(src.operands)):
+        var v = src.operands[i]
+        dst.operands.append(
+            ValueId(v.raw + val_base) if v.is_valid() else ValueId.INVALID
+        )
+    for i in range(len(src.result_values)):
+        var v = src.result_values[i]
+        dst.result_values.append(
+            ValueId(v.raw + val_base) if v.is_valid() else ValueId.INVALID
+        )
+    for i in range(len(src.block_args)):
+        var v = src.block_args[i]
+        dst.block_args.append(
+            ValueId(v.raw + val_base) if v.is_valid() else ValueId.INVALID
+        )
+    for i in range(len(src.block_ops)):
+        var o = src.block_ops[i]
+        dst.block_ops.append(
+            OpId(o.raw + op_base) if o.is_valid() else OpId.INVALID
+        )
+    for i in range(len(src.region_blocks)):
+        var b = src.region_blocks[i]
+        dst.region_blocks.append(
+            BlockId(b.raw + blk_base) if b.is_valid() else BlockId.INVALID
+        )
+    for i in range(len(src.op_regions)):
+        var r = src.op_regions[i]
+        dst.op_regions.append(
+            RegionId(r.raw + reg_base) if r.is_valid() else RegionId.INVALID
+        )
+    for i in range(len(src.blocks)):
+        var b = src.blocks[i]
+        dst.blocks.append(
+            CoreBlock(
+                arg_start=(
+                    b.arg_start + blk_arg_base
+                    if b.arg_count > UInt32(0)
+                    else UInt32(0)
+                ),
+                arg_count=b.arg_count,
+                op_start=(
+                    b.op_start + blk_op_base
+                    if b.op_count > UInt32(0)
+                    else UInt32(0)
+                ),
+                op_count=b.op_count,
+            )
+        )
+    for i in range(len(src.regions)):
+        var r = src.regions[i]
+        dst.regions.append(
+            CoreRegion(
+                parent_op=(
+                    OpId(r.parent_op.raw + op_base)
+                    if r.parent_op.is_valid()
+                    else OpId.INVALID
+                ),
+                parent_decl=_map_decl_id(r.parent_decl, decl_map),
+                block_start=(
+                    r.block_start + reg_blk_base
+                    if r.block_count > UInt32(0)
+                    else UInt32(0)
+                ),
+                block_count=r.block_count,
+            )
+        )
+    for i in range(len(src.ops)):
+        var o = src.ops[i]
+        dst.ops.append(
+            CoreOp(
+                kind=o.kind,
+                dialect=o.dialect,
+                flags=o.flags,
+                type_id=_map_type_id(o.type_id, type_map),
+                origin=_map_origin_ref(o.origin, origin_map),
+                callee_decl=_map_decl_id(o.callee_decl, decl_map),
+                name_sym=_map_sym_id(o.name_sym, sym_map),
+                param_expr=_map_pe_id(o.param_expr, pe_map),
+                operand_start=(
+                    o.operand_start + operand_base
+                    if o.operand_count > UInt32(0)
+                    else UInt32(0)
+                ),
+                operand_count=o.operand_count,
+                result_start=(
+                    o.result_start + res_val_base
+                    if o.result_count > UInt32(0)
+                    else UInt32(0)
+                ),
+                result_count=o.result_count,
+                region_start=(
+                    o.region_start + op_reg_base
+                    if o.region_count > UInt32(0)
+                    else UInt32(0)
+                ),
+                region_count=o.region_count,
+                span_start=o.span_start,
+                span_end=o.span_end,
+                reserved0=o.reserved0,
+                reserved1=o.reserved1,
+            )
+        )
+
+    # 14. Decls Pass 2 + per-owner emission of params/args/fields/constraints/conformances
+    for i in range(n_decl):
+        if decl_reused[i]:
+            continue
+        var d = src.decls[i]
+
+        var p_start = UInt32(0)
+        var p_count = UInt32(0)
+        if d.param_count > UInt32(0):
+            p_start = UInt32(len(dst.params))
+            var st = Int(d.param_start)
+            for pi in range(Int(d.param_count)):
+                if st + pi >= len(src.params):
+                    break
+                var p = src.params[st + pi]
+                var pcr = _append_remapped_constraints(
+                    dst,
+                    src,
+                    p.constraint_start,
+                    p.constraint_count,
+                    type_map,
+                    pe_map,
+                    decl_map,
+                )
+                _ = dst.add_param(
+                    ParamSpec(
+                        name=_map_sym_id(p.name, sym_map),
+                        type_id=_map_type_id(p.type_id, type_map),
+                        default_expr=_map_pe_id(p.default_expr, pe_map),
+                        origin=_map_origin_ref(p.origin, origin_map),
+                        flags=p.flags,
+                        index=p.index,
+                        constraint_start=pcr[0],
+                        constraint_count=pcr[1],
+                    )
+                )
+                p_count += UInt32(1)
+
+        var a_start = UInt32(0)
+        var a_count = UInt32(0)
+        if d.arg_count > UInt32(0):
+            a_start = UInt32(len(dst.args))
+            var st = Int(d.arg_start)
+            for ai in range(Int(d.arg_count)):
+                if st + ai >= len(src.args):
+                    break
+                var a = src.args[st + ai]
+                _ = dst.add_arg(
+                    ArgSpec(
+                        name=_map_sym_id(a.name, sym_map),
+                        type_id=_map_type_id(a.type_id, type_map),
+                        convention=a.convention,
+                        flags=a.flags,
+                        reserved=a.reserved,
+                        origin=_map_origin_ref(a.origin, origin_map),
+                        default_expr=_map_pe_id(a.default_expr, pe_map),
+                        index=a.index,
+                    )
+                )
+                a_count += UInt32(1)
+
+        var f_start = UInt32(0)
+        var f_count = UInt32(0)
+        if d.field_count > UInt32(0):
+            f_start = UInt32(len(dst.fields))
+            var st = Int(d.field_start)
+            for fi in range(Int(d.field_count)):
+                if st + fi >= len(src.fields):
+                    break
+                var f = src.fields[st + fi]
+                _ = dst.add_field(
+                    FieldSpec(
+                        name=_map_sym_id(f.name, sym_map),
+                        type_id=_map_type_id(f.type_id, type_map),
+                        default_expr=_map_pe_id(f.default_expr, pe_map),
+                        origin=_map_origin_ref(f.origin, origin_map),
+                        offset_index=f.offset_index,
+                        flags=f.flags,
+                    )
+                )
+                f_count += UInt32(1)
+
+        var dcr = _append_remapped_constraints(
+            dst,
+            src,
+            d.constraint_start,
+            d.constraint_count,
+            type_map,
+            pe_map,
+            decl_map,
+        )
+
+        var cf_start = UInt32(0)
+        var cf_count = UInt32(0)
+        if d.conformance_count > UInt32(0):
+            cf_start = UInt32(len(dst.conformances))
+            var st = Int(d.conformance_start)
+            for ci in range(Int(d.conformance_count)):
+                if st + ci >= len(src.conformances):
+                    break
+                var cf = src.conformances[st + ci]
+                var ccr = _append_remapped_constraints(
+                    dst,
+                    src,
+                    cf.constraint_start,
+                    cf.constraint_count,
+                    type_map,
+                    pe_map,
+                    decl_map,
+                )
+                _ = dst.add_conformance(
+                    ConformanceSpec(
+                        subject_decl=_map_decl_id(cf.subject_decl, decl_map),
+                        trait_decl=_map_decl_id(cf.trait_decl, decl_map),
+                        subject_type=_map_type_id(cf.subject_type, type_map),
+                        trait_type=_map_type_id(cf.trait_type, type_map),
+                        kind=cf.kind,
+                        flags=cf.flags,
+                        reserved=cf.reserved,
+                        constraint_start=ccr[0],
+                        constraint_count=ccr[1],
+                    )
+                )
+                cf_count += UInt32(1)
+
+        var new_did = decl_map[i]
+        dst.decls[Int(new_did.raw)] = CoreDecl(
+            decl_id=new_did,
+            kind=d.kind,
+            visibility=d.visibility,
+            reserved=d.reserved,
+            flags=d.flags,
+            name=_map_sym_id(d.name, sym_map),
+            qualified_name=_map_sym_id(d.qualified_name, sym_map),
+            module_id=_map_mod_id(d.module_id, mod_map),
+            parent_decl=_map_decl_id(d.parent_decl, decl_map),
+            type_id=(
+                _map_type_id(d.type_id, type_map)
+                if d.type_id.is_valid()
+                else TypeId.INVALID
+            ),
+            return_type=(
+                _map_type_id(d.return_type, type_map)
+                if d.return_type.is_valid()
+                else TypeId.INVALID
+            ),
+            raises_type=(
+                _map_type_id(d.raises_type, type_map)
+                if d.raises_type.is_valid()
+                else TypeId.INVALID
+            ),
+            value_expr=(
+                _map_pe_id(d.value_expr, pe_map)
+                if d.value_expr.is_valid()
+                else ParamExprId.INVALID
+            ),
+            param_start=p_start,
+            param_count=p_count,
+            arg_start=a_start,
+            arg_count=a_count,
+            field_start=f_start,
+            field_count=f_count,
+            constraint_start=dcr[0],
+            constraint_count=dcr[1],
+            conformance_start=cf_start,
+            conformance_count=cf_count,
+            body_region=(
+                RegionId(d.body_region.raw + reg_base)
+                if d.body_region.is_valid()
+                else RegionId.INVALID
+            ),
+            span_start=d.span_start,
+            span_end=d.span_end,
+            file_id=d.file_id,
+        )
+
+    # 15. Imports (skip exact duplicates for pre-existing modules)
+    var existing_imports = Set[String]()
+    if len(existed_dst_mod_ids) > 0:
+        for i in range(len(dst.imports)):
+            var imp = dst.imports[i]
+            if imp.module_id.raw in existed_dst_mod_ids:
+                existing_imports.add(_import_dedup_key(imp))
+    for i in range(len(src.imports)):
+        var imp = src.imports[i]
+        var src_mod_existed = (
+            imp.module_id.is_valid()
+            and Int(imp.module_id.raw) < n_mod
+            and mod_existed[Int(imp.module_id.raw)]
+        )
+        var mapped_imp = CoreImportRecord(
+            module_id=_map_mod_id(imp.module_id, mod_map),
+            source_module=_map_sym_id(imp.source_module, sym_map),
+            source_name=_map_sym_id(imp.source_name, sym_map),
+            export_name=_map_sym_id(imp.export_name, sym_map),
+            relative_level=imp.relative_level,
+            flags=imp.flags,
+            reserved=imp.reserved,
+        )
+        if src_mod_existed:
+            var k = _import_dedup_key(mapped_imp)
+            if k in existing_imports:
+                continue
+            existing_imports.add(k)
+        _ = dst.add_import(mapped_imp)
+
+    # 16. DeclMetas (skip reused decls)
+    for i in range(len(src.decl_metas)):
+        var dm = src.decl_metas[i]
+        if not dm.decl_id.is_valid() or Int(dm.decl_id.raw) >= n_decl:
+            continue
+        if decl_reused[Int(dm.decl_id.raw)]:
+            continue
+        _ = dst.add_decl_meta(
+            CoreDeclMeta(
+                decl_id=decl_map[Int(dm.decl_id.raw)],
+                deprecated_sym=_map_sym_id(dm.deprecated_sym, sym_map),
+                replacement_sym=_map_sym_id(dm.replacement_sym, sym_map),
+                since_version_sym=_map_sym_id(dm.since_version_sym, sym_map),
+            )
+        )

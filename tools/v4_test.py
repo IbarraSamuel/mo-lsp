@@ -225,7 +225,7 @@ def partition_lpt(
 
 def _resolve_local_module_path(unit_dir: Path, mod_name: str) -> Path | None:
     parts = mod_name.split(".")
-    if not parts or parts[0] in ("std", "mo_v4", "perno"):
+    if not parts or parts[0] in ("std", "mo_v4", "perno", "mojn", "motoml"):
         return None
     base = unit_dir.joinpath(*parts)
     candidates = (
@@ -282,14 +282,17 @@ def compute_test_cache_key(
     mojo_ver: str,
     env_dir: str,
     target_cpu: str = "",
+    extra_mojoc_fp: str | None = None,
 ) -> str:
     """Compute a content-addressed SHA-256 key independent of runtime env vars and shard layout."""
     unit_resolved = unit_dir.resolve()
     target_arch = f"{sys.platform}:{platform.machine()}"
     h = hashlib.sha256()
     h.update(f"schema={TEST_CACHE_SCHEMA_VERSION}\n".encode("utf-8"))
+    if extra_mojoc_fp is None:
+        extra_mojoc_fp = v4_layer_cache.compute_extra_mojoc_fingerprint(env_dir)
     h.update(
-        f"mojo={mojo_ver}\nenv={env_dir}\narch={target_arch}\ncpu={target_cpu}\n".encode(
+        f"mojo={mojo_ver}\nenv={env_dir}\nextra_mojoc={extra_mojoc_fp}\narch={target_arch}\ncpu={target_cpu}\n".encode(
             "utf-8"
         )
     )
@@ -796,6 +799,7 @@ def main() -> int:
         else max(1, cpu_count // args.build_jobs)
     )
 
+    extra_mojoc_fp = v4_layer_cache.compute_extra_mojoc_fingerprint(env_dir)
     plan: list[tuple[Path, Path]] = []
     for t in tests:
         t_order = topo_sort_layers(dag, direct_layers_map[t])
@@ -811,6 +815,7 @@ def main() -> int:
             mojo_ver,
             env_dir,
             target_cpu=target_cpu,
+            extra_mojoc_fp=extra_mojoc_fp,
         )
         plan.append((t, test_cache_dir / f"{t.stem}-{key[:24]}"))
 

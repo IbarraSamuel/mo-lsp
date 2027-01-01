@@ -85,7 +85,14 @@ from mo_v4.lsp.completion import (
     extract_enclosing_block_slice,
     scan_block_locals,
 )
-from mo_v4.lsp.json import JsonDoc, JsonWriter
+from mo_v4.lsp.json import (
+    JsonSerializable,
+    JsonSerializer,
+    LSP_JSON_LIMITS,
+    json_attr,
+    to_json,
+    try_from_json,
+)
 from mo_v4.lsp.protocol import (
     CODE_ACTION_FIX_ALL,
     CODE_ACTION_ORGANIZE_IMPORTS,
@@ -2967,39 +2974,77 @@ def _ownership_hint_prefix(conv: ArgConvention, arg_seg: String) -> String:
     return String("")
 
 
+@fieldwise_init
+struct _TypeHintData(Copyable, Movable):
+    var kind: String
+    var uri: String
+    var name: String
+
+
+@fieldwise_init
+struct _ParamHintData(Copyable, JsonSerializable, Movable):
+    var kind: String
+    var uri: String
+    var callee: String
+    var recv: String
+    var param: String
+
+    def write_json(self, mut out: Some[JsonSerializer]):
+        out.begin_object()
+        out.write_key("kind")
+        out.write_str(self.kind)
+        out.write_comma()
+        out.write_key("uri")
+        out.write_str(self.uri)
+        out.write_comma()
+        out.write_key("callee")
+        out.write_str(self.callee)
+        if self.recv.byte_length() > 0:
+            out.write_comma()
+            out.write_key("recv")
+            out.write_str(self.recv)
+        out.write_comma()
+        out.write_key("param")
+        out.write_str(self.param)
+        out.end_object()
+
+
+@fieldwise_init
+struct _InlayHintData(Copyable, Movable):
+    @__annotation(json_attr.default(String("")))
+    var kind: String
+    @__annotation(json_attr.default(String("")))
+    var uri: String
+    @__annotation(json_attr.default(String("")))
+    var name: String
+    @__annotation(json_attr.default(String("")))
+    var callee: String
+    @__annotation(json_attr.default(String("")))
+    var recv: String
+    @__annotation(json_attr.default(String("")))
+    var param: String
+
+
 def _make_type_hint_data_json(doc_uri: String, type_name: String) -> String:
-    var w = JsonWriter(
-        capacity=doc_uri.byte_length() + type_name.byte_length() + 48
+    return to_json(
+        _TypeHintData(
+            String("type"), doc_uri.copy(), _strip_generic_args(type_name)
+        )
     )
-    w.write_raw_lit('{"kind":"type","uri":')
-    w.write_str(doc_uri)
-    w.write_raw_lit(',"name":')
-    w.write_str(_strip_generic_args(type_name))
-    w.write_raw_lit("}")
-    return w^.take()
 
 
 def _make_param_hint_data_json(
     doc_uri: String, callee: String, recv: String, param: String
 ) -> String:
-    var w = JsonWriter(
-        capacity=doc_uri.byte_length()
-        + callee.byte_length()
-        + recv.byte_length()
-        + param.byte_length()
-        + 64
+    return to_json(
+        _ParamHintData(
+            String("param"),
+            doc_uri.copy(),
+            callee.copy(),
+            recv.copy(),
+            param.copy(),
+        )
     )
-    w.write_raw_lit('{"kind":"param","uri":')
-    w.write_str(doc_uri)
-    w.write_raw_lit(',"callee":')
-    w.write_str(callee)
-    if recv.byte_length() > 0:
-        w.write_raw_lit(',"recv":')
-        w.write_str(recv)
-    w.write_raw_lit(',"param":')
-    w.write_str(param)
-    w.write_raw_lit("}")
-    return w^.take()
 
 
 def _find_matching_call_close(
@@ -3617,19 +3662,23 @@ def resolve_inlay_hint(
     )
     if out.data_json.byte_length() == 0:
         return out^
-    var parsed = JsonDoc.parse(out.data_json)
-    if not parsed.ok:
+    var res = try_from_json[_InlayHintData](
+        out.data_json, limits=LSP_JSON_LIMITS
+    )
+    if res.is_err():
+        var err = res^.unsafe_take_error()
+        _ = String(err)
         return out^
-    var doc = parsed.doc.copy()
-    var hkind = doc.obj_get_string(doc.root, "kind").or_else(String(""))
-    var target_uri = doc.obj_get_string(doc.root, "uri").or_else(String(""))
+    var data = res^.unsafe_take_value()
+    var hkind = data.kind.copy()
+    var target_uri = data.uri.copy()
     if target_uri.byte_length() == 0:
         target_uri = uri.copy()
     var resolved_loc: Optional[LspLocation] = None
     var resolved_tip = String("")
 
     if hkind == "type":
-        var tname = doc.obj_get_string(doc.root, "name").or_else(String(""))
+        var tname = data.name.copy()
         if tname.byte_length() > 0:
             var offsets = compute_item_byte_offsets(tree, item_tree)
             for i in range(len(item_tree.items)):
@@ -3680,9 +3729,9 @@ def resolve_inlay_hint(
             if resolved_tip.byte_length() == 0:
                 resolved_tip = String("Inferred type: ", tname)
     elif hkind == "param":
-        var callee = doc.obj_get_string(doc.root, "callee").or_else(String(""))
-        var recv = doc.obj_get_string(doc.root, "recv").or_else(String(""))
-        var pname = doc.obj_get_string(doc.root, "param").or_else(String(""))
+        var callee = data.callee.copy()
+        var recv = data.recv.copy()
+        var pname = data.param.copy()
         var offsets = compute_item_byte_offsets(tree, item_tree)
         var recv_type = String("")
         if recv.byte_length() > 0:

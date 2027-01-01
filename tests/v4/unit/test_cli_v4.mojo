@@ -433,8 +433,8 @@ def test_base_image_cache_and_hello_world_timing() raises:
             'def main():\n    print("hello world")\n',
         )
 
-        # 1. Cold build into fresh cache directory (schema mov4-base-v9), ignoring stale v8.
-        assert_equal(String(_BASE_IMAGE_SCHEMA_SALT), "mov4-base-v9")
+        # 1. Cold build into fresh cache directory (schema mov4-base-v10), ignoring stale v8.
+        assert_equal(String(_BASE_IMAGE_SCHEMA_SALT), "mov4-base-v10")
         var std_p_opt = find_default_std_mojoc_path()
         var hdr_opt = detect_active_std_mojoc_header()
         assert_true(Bool(std_p_opt) and Bool(hdr_opt))

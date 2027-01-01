@@ -62,7 +62,14 @@ from mo_v4.core_ir import (
     IMPORT_FLAG_PRIVATE,
     IMPORT_FLAG_WILDCARD,
 )
-from mo_v4.lsp.json import JsonDoc, JsonWriter
+from mo_v4.lsp.json import (
+    JsonSerializable,
+    JsonSerializer,
+    LSP_JSON_LIMITS,
+    json_attr,
+    to_json,
+    try_from_json,
+)
 from mo_v4.lsp.protocol import (
     LSP_INSERT_TEXT_PLAIN,
     LSP_INSERT_TEXT_SNIPPET,
@@ -1283,28 +1290,87 @@ def _core_kind_to_completion_kind(
     return LspCompletionKind.module
 
 
+@fieldwise_init
+struct _BaseCompletionData(Copyable, Movable):
+    var src: String
+    var id: Int64
+
+
+@fieldwise_init
+struct _FieldCompletionData(Copyable, Movable):
+    var src: String
+    var id: Int64
+    var name: String
+    var type: String
+
+
+@fieldwise_init
+struct _CstCompletionData(Copyable, JsonSerializable, Movable):
+    var src: String
+    var item: Int
+    var name: String
+    var uri: String
+    var ver: Optional[Int64]
+
+    def write_json(self, mut out: Some[JsonSerializer]):
+        out.begin_object()
+        out.write_key("src")
+        out.write_str(self.src)
+        out.write_comma()
+        out.write_key("item")
+        out.write_i64(Int64(self.item))
+        out.write_comma()
+        out.write_key("name")
+        out.write_str(self.name)
+        if self.uri.byte_length() > 0:
+            out.write_comma()
+            out.write_key("uri")
+            out.write_str(self.uri)
+            if case .some(v) = self.ver:
+                out.write_comma()
+                out.write_key("ver")
+                out.write_i64(v)
+        out.end_object()
+
+
+@fieldwise_init
+struct _ModCompletionData(Copyable, Movable):
+    var src: String
+    var mod: String
+
+
+@fieldwise_init
+struct _CompletionDataPayload(Copyable, Movable):
+    @__annotation(json_attr.default(String("")))
+    var src: String
+    var id: Optional[Int64]
+    var item: Optional[Int]
+    var name: Optional[String]
+    var uri: Optional[String]
+    var ver: Optional[Int64]
+    var mod: Optional[String]
+
+
+@inline(.always)
+def _valid_u32_id(val: Int64) -> Bool:
+    return val >= Int64(0) and val <= Int64(0xFFFFFFFF)
+
+
 def _make_base_data_json(decl_idx: UInt32) -> String:
-    var w = JsonWriter(capacity=32)
-    w.write_raw_lit('{"src":"base","id":')
-    w.write_uint(decl_idx)
-    w.write_raw_lit("}")
-    return w^.take()
+    return to_json(_BaseCompletionData(String("base"), Int64(decl_idx)))
 
 
 def _make_base_field_data_json(
     owner_decl_idx: UInt32, field_name: String, type_name: String
 ) -> String:
-    var w = JsonWriter(
-        capacity=field_name.byte_length() + type_name.byte_length() + 56
+    return to_json(
+        _FieldCompletionData(
+            String("field"),
+            Int64(owner_decl_idx),
+            field_name.copy(),
+            type_name.copy(),
+        )
     )
-    w.write_raw_lit('{"src":"field","id":')
-    w.write_uint(owner_decl_idx)
-    w.write_raw_lit(',"name":')
-    w.write_str(field_name)
-    w.write_raw_lit(',"type":')
-    w.write_str(type_name)
-    w.write_raw_lit("}")
-    return w^.take()
 
 
 def _make_cst_data_json(
@@ -1313,27 +1379,15 @@ def _make_cst_data_json(
     uri: String = "",
     version: Optional[Int64] = None,
 ) -> String:
-    var w = JsonWriter(capacity=name.byte_length() + uri.byte_length() + 64)
-    w.write_raw_lit('{"src":"cst","item":')
-    w.write_int_val(item_idx)
-    w.write_raw_lit(',"name":')
-    w.write_str(name)
-    if uri.byte_length() > 0:
-        w.write_raw_lit(',"uri":')
-        w.write_str(uri)
-        if case .some(ver) = version:
-            w.write_raw_lit(',"ver":')
-            w.write_int(ver)
-    w.write_raw_lit("}")
-    return w^.take()
+    return to_json(
+        _CstCompletionData(
+            String("cst"), item_idx, name.copy(), uri.copy(), version
+        )
+    )
 
 
 def _make_mod_data_json(mod_qname: String) -> String:
-    var w = JsonWriter(capacity=mod_qname.byte_length() + 28)
-    w.write_raw_lit('{"src":"mod","mod":')
-    w.write_str(mod_qname)
-    w.write_raw_lit("}")
-    return w^.take()
+    return to_json(_ModCompletionData(String("mod"), mod_qname.copy()))
 
 
 # ---------------------------------------------------------------------------
@@ -4913,45 +4967,38 @@ def _complete_member_access(
                 )
                 and out[oi].data_json.byte_length() > 0
             ):
-                var parsed_d = JsonDoc.parse(out[oi].data_json)
-                if parsed_d.ok:
-                    var ddoc = parsed_d.doc.copy()
-                    var stag = ddoc.obj_get_string(ddoc.root, "src").or_else(
-                        String("")
-                    )
-                    if stag == "base":
+                var dres = try_from_json[_CompletionDataPayload](
+                    out[oi].data_json, limits=LSP_JSON_LIMITS
+                )
+                if dres.is_ok():
+                    var data = dres^.unsafe_take_value()
+                    if data.src == "base":
                         if case .some(img) = base_image:
-                            if case .some(bid) = ddoc.obj_get_int(
-                                ddoc.root, "id"
-                            ):
-                                var binfo = _base_decl_snippet_and_deprecated(
-                                    img,
-                                    UInt32(bid),
-                                    out[oi].label,
-                                    out[oi].kind,
-                                    want_snip,
-                                )
-                                if (
-                                    want_snip
-                                    and out[oi].insert_text_format
-                                    == LSP_INSERT_TEXT_PLAIN
-                                    and binfo[0].byte_length() > 0
-                                ):
-                                    out[oi].insert_text = binfo[0].copy()
-                                    out[oi].insert_text_format = binfo[1]
-                                if binfo[2]:
-                                    out[oi].deprecated = True
-                    elif stag == "cst":
-                        var c_uri = ddoc.obj_get_string(
-                            ddoc.root, "uri"
-                        ).or_else(String(""))
+                            if case .some(bid) = data.id:
+                                if _valid_u32_id(bid):
+                                    var binfo = _base_decl_snippet_and_deprecated(
+                                        img,
+                                        UInt32(bid),
+                                        out[oi].label,
+                                        out[oi].kind,
+                                        want_snip,
+                                    )
+                                    if (
+                                        want_snip
+                                        and out[oi].insert_text_format
+                                        == LSP_INSERT_TEXT_PLAIN
+                                        and binfo[0].byte_length() > 0
+                                    ):
+                                        out[oi].insert_text = binfo[0].copy()
+                                        out[oi].insert_text_format = binfo[1]
+                                    if binfo[2]:
+                                        out[oi].deprecated = True
+                    elif data.src == "cst":
+                        var c_uri = data.uri.or_else(String(""))
                         if (
                             c_uri.byte_length() == 0 or c_uri == doc_uri
                         ) and src.byte_length() > 0:
-                            if case .some(cidx_i64) = ddoc.obj_get_int(
-                                ddoc.root, "item"
-                            ):
-                                var cidx = Int(cidx_i64)
+                            if case .some(cidx) = data.item:
                                 if (
                                     cidx >= 0
                                     and cidx < len(item_tree.items)
@@ -4988,6 +5035,9 @@ def _complete_member_access(
                                         out[oi].label_detail = cinfo[2].copy()
                                     if cinfo[3]:
                                         out[oi].deprecated = True
+                else:
+                    var derr = dres^.unsafe_take_error()
+                    _ = String(derr)
 
 
 # ---------------------------------------------------------------------------
@@ -7224,21 +7274,21 @@ def _enrich_lexical_completion_items(
     for oi in range(len(items)):
         if items[oi].data_json.byte_length() == 0:
             continue
-        var parsed_d = JsonDoc.parse(items[oi].data_json)
-        if not parsed_d.ok:
+        var dres = try_from_json[_CompletionDataPayload](
+            items[oi].data_json, limits=LSP_JSON_LIMITS
+        )
+        if dres.is_err():
+            var derr = dres^.unsafe_take_error()
+            _ = String(derr)
             continue
-        var ddoc = parsed_d.doc.copy()
-        var stag = ddoc.obj_get_string(ddoc.root, "src").or_else(String(""))
-        if stag == "cst":
+        var data = dres^.unsafe_take_value()
+        if data.src == "cst":
             if src.byte_length() == 0:
                 continue
-            var c_uri = ddoc.obj_get_string(ddoc.root, "uri").or_else(
-                String("")
-            )
+            var c_uri = data.uri.or_else(String(""))
             if c_uri.byte_length() > 0 and c_uri != doc_uri:
                 continue
-            if case .some(cidx_i64) = ddoc.obj_get_int(ddoc.root, "item"):
-                var cidx = Int(cidx_i64)
+            if case .some(cidx) = data.item:
                 if (
                     cidx < 0
                     or cidx >= len(item_tree.items)
@@ -7282,26 +7332,27 @@ def _enrich_lexical_completion_items(
                     items[oi].label_detail = cinfo[2].copy()
                 if hooks.tag_support and cinfo[3]:
                     items[oi].deprecated = True
-        elif stag == "base" and (want_snip or hooks.tag_support):
+        elif data.src == "base" and (want_snip or hooks.tag_support):
             if case .some(img) = base_image:
-                if case .some(bid) = ddoc.obj_get_int(ddoc.root, "id"):
-                    var binfo = _base_decl_snippet_and_deprecated(
-                        img,
-                        UInt32(bid),
-                        items[oi].label,
-                        items[oi].kind,
-                        want_snip,
-                    )
-                    if (
-                        want_snip
-                        and items[oi].insert_text_format
-                        == LSP_INSERT_TEXT_PLAIN
-                        and binfo[0].byte_length() > 0
-                    ):
-                        items[oi].insert_text = binfo[0].copy()
-                        items[oi].insert_text_format = binfo[1]
-                    if hooks.tag_support and binfo[2]:
-                        items[oi].deprecated = True
+                if case .some(bid) = data.id:
+                    if _valid_u32_id(bid):
+                        var binfo = _base_decl_snippet_and_deprecated(
+                            img,
+                            UInt32(bid),
+                            items[oi].label,
+                            items[oi].kind,
+                            want_snip,
+                        )
+                        if (
+                            want_snip
+                            and items[oi].insert_text_format
+                            == LSP_INSERT_TEXT_PLAIN
+                            and binfo[0].byte_length() > 0
+                        ):
+                            items[oi].insert_text = binfo[0].copy()
+                            items[oi].insert_text_format = binfo[1]
+                        if hooks.tag_support and binfo[2]:
+                            items[oi].deprecated = True
 
 
 # ---------------------------------------------------------------------------
@@ -7736,14 +7787,12 @@ def _find_node_byte_off(
 
 def _resolve_non_cst_completion_item(
     mut out: LspCompletionItem,
-    doc: JsonDoc,
-    root: Int,
-    src_tag: String,
+    data: _CompletionDataPayload,
     base_image: Optional[FrozenBaseImage],
 ) -> Bool:
-    if src_tag == "base":
-        var id_opt = doc.obj_get_int(root, "id")
-        if not id_opt:
+    if data.src == "base":
+        var id_opt = data.id
+        if not id_opt or not _valid_u32_id(id_opt.value()):
             return True
         var decl_idx = UInt32(id_opt.value())
         if case .some(img) = base_image:
@@ -7771,10 +7820,10 @@ def _resolve_non_cst_completion_item(
                 out.docstring = Optional(md^)
         return True
 
-    if src_tag == "field":
-        var id_opt = doc.obj_get_int(root, "id")
-        var fname = doc.obj_get_string(root, "name").or_else(out.label)
-        if not id_opt:
+    if data.src == "field":
+        var id_opt = data.id
+        var fname = data.name.or_else(out.label)
+        if not id_opt or not _valid_u32_id(id_opt.value()):
             return True
         var owner_idx = UInt32(id_opt.value())
         if case .some(img) = base_image:
@@ -7795,8 +7844,8 @@ def _resolve_non_cst_completion_item(
                     break
         return True
 
-    if src_tag == "mod":
-        var mq = doc.obj_get_string(root, "mod").or_else(out.label)
+    if data.src == "mod":
+        var mq = data.mod.or_else(out.label)
         out.detail = String("module ", mq)
         if base_image:
             var vuri = make_mojoc_virtual_uri(mq, String("__init__"))
@@ -7820,13 +7869,15 @@ def resolve_completion_item_base_only(
     var out = item.copy()
     if item.data_json.byte_length() == 0:
         return out^
-    var parsed = JsonDoc.parse(item.data_json)
-    if not parsed.ok:
+    var res = try_from_json[_CompletionDataPayload](
+        item.data_json, limits=LSP_JSON_LIMITS
+    )
+    if res.is_err():
+        var err = res^.unsafe_take_error()
+        _ = String(err)
         return out^
-    var doc = parsed.doc.copy()
-    var root = doc.root
-    var src_tag = doc.obj_get_string(root, "src").or_else(String(""))
-    _ = _resolve_non_cst_completion_item(out, doc, root, src_tag, base_image)
+    var data = res^.unsafe_take_value()
+    _ = _resolve_non_cst_completion_item(out, data, base_image)
     return out^
 
 
@@ -7844,25 +7895,27 @@ def resolve_completion_item(
     if item.data_json.byte_length() == 0:
         return out^
 
-    var parsed = JsonDoc.parse(item.data_json)
-    if not parsed.ok:
+    var res = try_from_json[_CompletionDataPayload](
+        item.data_json, limits=LSP_JSON_LIMITS
+    )
+    if res.is_err():
+        var err = res^.unsafe_take_error()
+        _ = String(err)
         return out^
-    var doc = parsed.doc.copy()
-    var root = doc.root
-    var src_tag = doc.obj_get_string(root, "src").or_else(String(""))
+    var data = res^.unsafe_take_value()
 
-    if _resolve_non_cst_completion_item(out, doc, root, src_tag, base_image):
+    if _resolve_non_cst_completion_item(out, data, base_image):
         return out^
 
-    if src_tag == "cst":
-        var idx_opt = doc.obj_get_int(root, "item")
+    if data.src == "cst":
+        var idx_opt = data.item
         if not idx_opt:
             return out^
-        var idx = Int(idx_opt.value())
+        var idx = idx_opt.value()
         if idx < 0 or idx >= len(item_tree.items):
             return out^
         ref it = item_tree.items[idx]
-        if case .some(exp_name) = doc.obj_get_string(root, "name"):
+        if case .some(ref exp_name) = data.name:
             if interner.resolve(it.name) != exp_name:
                 return out^
         var owner = String("")
