@@ -1,7 +1,9 @@
 """Unit tests and latency benchmarks for `mmap`, `base_image`, and `dump_golden`."""
 
-from std.collections import List
+from std.collections import List, Set
 from std.memory import MutPointer
+from std.os import rmdir
+from std.os.path import join
 from std.time import perf_counter_ns
 
 from _harness import (
@@ -17,6 +19,7 @@ from mo_v4.core_ir import (
     ArgConvention,
     ArgSpec,
     BaseImageHeader,
+    BlockId,
     CONF_CONDITIONAL,
     CONF_IMPLEMENTS,
     CONF_PARENT_TRAIT,
@@ -25,6 +28,7 @@ from mo_v4.core_ir import (
     CONSTRAINT_PROP,
     ConformanceSpec,
     ConstraintSpec,
+    CoreBlock,
     CoreDecl,
     CoreDeclKind,
     CoreDeclMeta,
@@ -32,13 +36,18 @@ from mo_v4.core_ir import (
     CoreModule,
     CoreOp,
     CoreOpKind,
+    CoreRegion,
+    CoreTypeKind,
+    CoreTypeRecord,
     DECL_FLAG_ASYNC,
     DECL_FLAG_COPYABLE,
+    DECL_FLAG_EXTERNAL,
     DECL_FLAG_METHOD,
     DECL_FLAG_PUBLIC,
     DECL_FLAG_RAISES,
     DECL_FLAG_REGISTER_PASSABLE,
     DECL_FLAG_STATIC,
+    ERROR_TYPE_ID,
     FLAT_ERR_BAD_ALIGNMENT,
     FLAT_ERR_BAD_FLAGS,
     FLAT_ERR_BAD_HEADER_SIZE,
@@ -62,12 +71,17 @@ from mo_v4.core_ir import (
     IMPORT_FLAG_PRIVATE,
     IMPORT_FLAG_RESOLVED,
     IMPORT_FLAG_WILDCARD,
+    OpId,
+    OriginKind,
     OriginMutability,
     OriginRecord,
     OriginRef,
+    PARAM_FLAG_UNSIGNED,
     PARAM_SPEC_HAS_DEFAULT,
     PARAM_SPEC_KWONLY,
     ParamExprId,
+    ParamExprNode,
+    ParamOpKind,
     ParamSpec,
     RegionId,
     VIS_PUBLIC,
@@ -77,14 +91,21 @@ from mo_v4.mojoc_base.base_image import (
     BASE_ERR_MMAP,
     BASE_ERR_VALIDATION,
     BASE_IMAGE_DURABILITY_HIGH,
+    BASE_IMAGE_SCHEMA_SALT,
     BASE_IMAGE_SECTION_COUNT,
     BaseImageBuilder,
     FrozenBaseImage,
     base_image_cache_path,
+    compute_composite_base_source_sha,
+    merge_core_module_into,
 )
 from mo_v4.mojoc_base.dump_golden import (
     dump_base_image_golden_json,
     write_base_image_golden_json,
+)
+from mo_v4.mojoc_base.lower import (
+    build_external_symbol_seed,
+    lower_mojoc_to_core_ir,
 )
 from mo_v4.mojoc_base.mmap import (
     MADV_RANDOM,
@@ -104,6 +125,12 @@ from mo_v4.mojoc_base.mmap import (
     posix_getpid,
     posix_open,
     posix_unlink,
+)
+from mo_v4.mojoc_base.mpkg import (
+    MPKGHeader,
+    MojoVersion,
+    discover_extra_mojoc_paths,
+    find_default_std_mojoc_path,
 )
 
 
@@ -1192,6 +1219,751 @@ def test_decl_meta_section_roundtrip_and_lookup() raises:
     _ = posix_unlink(p)
 
 
+def _write_synthetic_mpkg_v2(
+    path: String,
+    mlir_checksum: String,
+    uncomp_size: UInt64,
+    major: UInt8 = UInt8(1),
+    minor: UInt8 = UInt8(3),
+    patch: UInt16 = UInt16(0),
+) raises:
+    var buf = List[UInt8]()
+    # Magic "MPKG"
+    buf.append(UInt8(ord("M")))
+    buf.append(UInt8(ord("P")))
+    buf.append(UInt8(ord("K")))
+    buf.append(UInt8(ord("G")))
+    # Format version 2 + 3 reserved bytes
+    buf.append(UInt8(2))
+    buf.append(UInt8(0))
+    buf.append(UInt8(0))
+    buf.append(UInt8(0))
+    # mojo_version (major, minor, patch_le16, empty label cstr)
+    buf.append(major)
+    buf.append(minor)
+    buf.append(UInt8(patch & UInt16(0xFF)))
+    buf.append(UInt8((patch >> UInt16(8)) & UInt16(0xFF)))
+    buf.append(UInt8(0))
+    # modular_version (26.8.0, empty label cstr)
+    buf.append(UInt8(26))
+    buf.append(UInt8(8))
+    buf.append(UInt8(0))
+    buf.append(UInt8(0))
+    buf.append(UInt8(0))
+    # mlir_checksum cstr
+    var cbs = mlir_checksum.as_bytes()
+    for i in range(len(cbs)):
+        buf.append(cbs[i])
+    buf.append(UInt8(0))
+    # uncompressed_size LE64
+    for i in range(8):
+        buf.append(UInt8((uncomp_size >> UInt64(i * 8)) & UInt64(0xFF)))
+    # Pad header to 8-byte alignment
+    while (len(buf) % 8) != 0:
+        buf.append(UInt8(0))
+    atomic_write_file(path, Span(buf))
+
+
+def test_merge_core_module_into_all_tables() raises:
+    var dir = _tmp_dir()
+    ensure_dir_all(dir)
+    var img_path = join(dir, "merged_synth.moimg")
+
+    # Build `dst` mimicking `std`.
+    var dst = CoreModule()
+    var dst_mod_std = dst.add_module(
+        dst.intern_str("std"), dst.intern_str("std")
+    )
+    var dst_mod_b = dst.add_module(
+        dst.intern_str("builtin"),
+        dst.intern_str("std.builtin"),
+        parent_module=dst_mod_std,
+    )
+    var dst_trait_rec = CoreDecl()
+    dst_trait_rec.kind = CoreDeclKind.TRAIT
+    dst_trait_rec.visibility = VIS_PUBLIC
+    dst_trait_rec.flags = DECL_FLAG_PUBLIC
+    dst_trait_rec.name = dst.intern_str("MyTrait")
+    dst_trait_rec.qualified_name = dst.intern_str("std.builtin.MyTrait")
+    dst_trait_rec.module_id = dst_mod_b
+    var dst_trait_id = dst.add_decl(dst_trait_rec)
+
+    var dst_err_rec = CoreDecl()
+    dst_err_rec.kind = CoreDeclKind.STRUCT
+    dst_err_rec.name = dst.intern_str("StdErr")
+    dst_err_rec.qualified_name = dst.intern_str("std.builtin.StdErr")
+    dst_err_rec.module_id = dst_mod_b
+    var dst_err_id = dst.add_decl(dst_err_rec)
+
+    var dst_fn_uniq = CoreDecl()
+    dst_fn_uniq.kind = CoreDeclKind.FN
+    dst_fn_uniq.name = dst.intern_str("helper_fn")
+    dst_fn_uniq.qualified_name = dst.intern_str("std.builtin.helper_fn")
+    dst_fn_uniq.module_id = dst_mod_b
+    var dst_fn_uniq_id = dst.add_decl(dst_fn_uniq)
+
+    var dst_ov1 = CoreDecl()
+    dst_ov1.kind = CoreDeclKind.FN
+    dst_ov1.name = dst.intern_str("ov_fn")
+    dst_ov1.qualified_name = dst.intern_str("std.builtin.ov_fn")
+    dst_ov1.module_id = dst_mod_b
+    _ = dst.add_decl(dst_ov1)
+
+    var dst_ov2 = CoreDecl()
+    dst_ov2.kind = CoreDeclKind.FN
+    dst_ov2.name = dst.intern_str("ov_fn")
+    dst_ov2.qualified_name = dst.intern_str("std.builtin.ov_fn")
+    dst_ov2.module_id = dst_mod_b
+    _ = dst.add_decl(dst_ov2)
+
+    # Pre-existing extension in dst with INVALID type_id (must never collapse).
+    var dst_ext = CoreDecl()
+    dst_ext.kind = CoreDeclKind.EXTENSION
+    dst_ext.name = dst.intern_str("extension:String")
+    dst_ext.qualified_name = dst.intern_str("std.builtin.extension:String")
+    dst_ext.module_id = dst_mod_b
+    dst_ext.type_id = TypeId.INVALID
+    _ = dst.add_decl(dst_ext)
+
+    # Pre-existing import in dst.std.builtin (must dedup when merged).
+    _ = dst.add_import(
+        CoreImportRecord(
+            module_id=dst_mod_b,
+            source_module=dst.intern_str("std.other"),
+            source_name=dst.intern_str("Foo"),
+            export_name=dst.intern_str("Foo"),
+            relative_level=UInt16(0),
+            flags=IMPORT_FLAG_RESOLVED,
+            reserved=UInt32(0),
+        )
+    )
+    # Pre-existing decl meta for dst_trait_id (stub meta must be skipped).
+    _ = dst.add_decl_meta(
+        CoreDeclMeta(
+            dst_trait_id,
+            dst.intern_str("old trait"),
+            SymId.INVALID,
+            dst.intern_str("1.0"),
+        )
+    )
+    # Pre-seed one op/value/block/region in dst so SSA bases are non-zero.
+    var dst_i64 = dst.types.int_type(64, False)
+    var dst_o0 = dst.origins.intern_base(OriginRecord.external(OriginMutability.IMM))
+    dst.value_types.append(dst_i64)
+    dst.value_origins.append(dst_o0)
+    dst.operands.append(ValueId(UInt32(0)))
+    dst.result_values.append(ValueId(UInt32(0)))
+    dst.block_args.append(ValueId(UInt32(0)))
+    dst.block_ops.append(OpId(UInt32(0)))
+    dst.region_blocks.append(BlockId(UInt32(0)))
+    dst.op_regions.append(RegionId(UInt32(0)))
+    dst.blocks.append(CoreBlock(UInt32(0), UInt32(1), UInt32(0), UInt32(1)))
+    dst.regions.append(
+        CoreRegion(OpId(UInt32(0)), dst_fn_uniq_id, UInt32(0), UInt32(1))
+    )
+    dst.ops.append(CoreOp.make(CoreOpKind.LIT_CALL, type_id=dst_i64))
+    var dst_mod_count_before = len(dst.modules)
+    var dst_decl_count_before = len(dst.decls)
+    var dst_pe_count_before = len(dst.param_exprs.nodes)
+
+    # Build `src` mimicking a third-party package referencing `std` stubs.
+    var src = CoreModule()
+    # Child module placed BEFORE parent module to exercise 2-pass parent remap.
+    var src_mod_sub = src.add_module(
+        src.intern_str("sub"),
+        src.intern_str("ext.sub"),
+        parent_module=ModuleId(UInt32(1)),
+    )
+    var src_mod_ext = src.add_module(
+        src.intern_str("ext"), src.intern_str("ext")
+    )
+    var src_mod_b = src.add_module(
+        src.intern_str("builtin"), src.intern_str("std.builtin")
+    )
+
+    # External stubs pointing to dst decls.
+    var stub_trait = CoreDecl()
+    stub_trait.kind = CoreDeclKind.TRAIT
+    stub_trait.flags = DECL_FLAG_EXTERNAL
+    stub_trait.name = src.intern_str("MyTrait")
+    stub_trait.qualified_name = src.intern_str("std.builtin.MyTrait")
+    stub_trait.module_id = src_mod_b
+    var stub_trait_id = src.add_decl(stub_trait)
+    # Stub decl_meta must NOT be copied on merge.
+    _ = src.add_decl_meta(
+        CoreDeclMeta(
+            stub_trait_id,
+            src.intern_str("stub deprecated"),
+            SymId.INVALID,
+            SymId.INVALID,
+        )
+    )
+
+    var stub_err = CoreDecl()
+    stub_err.kind = CoreDeclKind.STRUCT
+    stub_err.flags = DECL_FLAG_EXTERNAL
+    stub_err.name = src.intern_str("StdErr")
+    stub_err.qualified_name = src.intern_str("std.builtin.StdErr")
+    stub_err.module_id = src_mod_b
+    var stub_err_id = src.add_decl(stub_err)
+
+    var stub_fn_uniq = CoreDecl()
+    stub_fn_uniq.kind = CoreDeclKind.FN
+    stub_fn_uniq.flags = DECL_FLAG_EXTERNAL
+    stub_fn_uniq.name = src.intern_str("helper_fn")
+    stub_fn_uniq.qualified_name = src.intern_str("std.builtin.helper_fn")
+    stub_fn_uniq.module_id = src_mod_b
+    var stub_fn_uniq_id = src.add_decl(stub_fn_uniq)
+
+    # External stub matching ambiguous overloaded FN group in dst: must NOT collapse.
+    var stub_ov = CoreDecl()
+    stub_ov.kind = CoreDeclKind.FN
+    stub_ov.flags = DECL_FLAG_EXTERNAL
+    stub_ov.name = src.intern_str("ov_fn")
+    stub_ov.qualified_name = src.intern_str("std.builtin.ov_fn")
+    stub_ov.module_id = src_mod_b
+    var stub_ov_id = src.add_decl(stub_ov)
+
+    # Extension decl with INVALID type_id in src: must NOT collapse into dst's extension.
+    var src_ext_decl = CoreDecl()
+    src_ext_decl.kind = CoreDeclKind.EXTENSION
+    src_ext_decl.name = src.intern_str("extension:String")
+    src_ext_decl.qualified_name = src.intern_str("std.builtin.extension:String")
+    src_ext_decl.module_id = src_mod_b
+    src_ext_decl.type_id = TypeId.INVALID
+    _ = src.add_decl(src_ext_decl)
+
+    # Origins including UNION origin routed via intern_base_union.
+    var so_a = src.origins.intern_base(
+        OriginRecord.param(
+            OriginMutability.IMM,
+            stub_fn_uniq_id.raw,
+            src.intern_str("a").raw,
+            UInt32(0),
+        )
+    )
+    var so_b = src.origins.intern_base(
+        OriginRecord.param(
+            OriginMutability.MUT,
+            stub_fn_uniq_id.raw,
+            src.intern_str("b").raw,
+            UInt32(1),
+        )
+    )
+    var so_pair = List[OriginRef]()
+    so_pair.append(so_b)
+    so_pair.append(so_a)
+    var so_union = src.origins.intern_base_union(OriginMutability.MUT, so_pair)
+
+    # ParamExprs including unsigned INT_CONST + sentinel reuse (zero/one/false/true).
+    var pe_u42 = src.param_exprs.int_const(Int64(42), unsigned=True)
+    var pe_ref_node = ParamExprNode()
+    pe_ref_node.op = ParamOpKind.PARAM_REF
+    pe_ref_node.sym_id = src.intern_str("N").raw
+    pe_ref_node.decl_id = stub_trait_id.raw
+    var empty_pe_args = List[ParamExprId]()
+    var pe_ref = src.param_exprs._intern_node(pe_ref_node, empty_pe_args)
+
+    # Types including ERROR_TYPE_ID, INT (aux=64), STRUCT, TRAIT, and FN with raises_type in `aux`.
+    var src_i64 = src.types.int_type(64, False)
+    var src_err_ty = src.types.struct_type(stub_err_id, src.intern_str("StdErr"))
+    var src_trait_ty = src.types.trait_type(stub_trait_id, src.intern_str("MyTrait"))
+    var fn_arg_tys = List[TypeId]()
+    fn_arg_tys.append(ERROR_TYPE_ID)
+    fn_arg_tys.append(src_i64)
+    var src_fn_ty = src.types.fn_type(
+        fn_arg_tys, src_i64, raises=True, raises_type=src_err_ty
+    )
+
+    # Real struct + fn in `ext.sub` with params, args, fields, constraints, conformances, SSA body, decl_meta.
+    var s_struct = CoreDecl()
+    s_struct.kind = CoreDeclKind.STRUCT
+    s_struct.name = src.intern_str("Widget")
+    s_struct.qualified_name = src.intern_str("ext.sub.Widget")
+    s_struct.module_id = src_mod_sub
+    s_struct.type_id = TypeId.INVALID
+
+    var pc_start = UInt32(len(src.constraints))
+    var pc = ConstraintSpec()
+    pc.kind = CONSTRAINT_CONFORMS
+    pc.lhs_type = src_i64
+    pc.rhs_type = src_trait_ty
+    pc.prop_expr = pe_u42
+    pc.trait_decl = stub_trait_id
+    _ = src.add_constraint(pc)
+
+    s_struct.param_start = UInt32(len(src.params))
+    s_struct.param_count = UInt32(1)
+    _ = src.add_param(
+        ParamSpec(
+            name=src.intern_str("N"),
+            type_id=src_i64,
+            default_expr=pe_u42,
+            origin=so_union,
+            flags=PARAM_SPEC_HAS_DEFAULT,
+            index=UInt32(0),
+            constraint_start=pc_start,
+            constraint_count=UInt32(1),
+        )
+    )
+    s_struct.field_start = UInt32(len(src.fields))
+    s_struct.field_count = UInt32(1)
+    _ = src.add_field(
+        FieldSpec(
+            name=src.intern_str("count"),
+            type_id=src_i64,
+            default_expr=pe_ref,
+            origin=so_a,
+            offset_index=UInt32(0),
+            flags=UInt32(0),
+        )
+    )
+    var s_struct_id = src.add_decl(s_struct)
+
+    # Conformance linking ext.sub.Widget -> std.builtin.MyTrait (reused!).
+    var cf_c_start = UInt32(len(src.constraints))
+    var cfc = ConstraintSpec()
+    cfc.kind = CONSTRAINT_PROP
+    cfc.prop_expr = pe_u42
+    cfc.subject_decl = s_struct_id
+    cfc.trait_decl = stub_trait_id
+    _ = src.add_constraint(cfc)
+    src.decls[Int(s_struct_id.raw)].conformance_start = UInt32(len(src.conformances))
+    src.decls[Int(s_struct_id.raw)].conformance_count = UInt32(1)
+    _ = src.add_conformance(
+        ConformanceSpec(
+            subject_decl=s_struct_id,
+            trait_decl=stub_trait_id,
+            subject_type=TypeId.INVALID,
+            trait_type=src_trait_ty,
+            kind=CONF_CONDITIONAL,
+            flags=UInt8(0),
+            reserved=UInt16(0),
+            constraint_start=cf_c_start,
+            constraint_count=UInt32(1),
+        )
+    )
+    _ = src.add_decl_meta(
+        CoreDeclMeta(
+            s_struct_id,
+            src.intern_str("use WidgetV2"),
+            src.intern_str("WidgetV2"),
+            src.intern_str("1.3"),
+        )
+    )
+
+    var s_fn = CoreDecl()
+    s_fn.kind = CoreDeclKind.FN
+    s_fn.name = src.intern_str("make")
+    s_fn.qualified_name = src.intern_str("ext.sub.make")
+    s_fn.module_id = src_mod_sub
+    s_fn.type_id = src_fn_ty
+    s_fn.return_type = src_i64
+    s_fn.raises_type = src_err_ty
+    s_fn.value_expr = pe_u42
+    s_fn.arg_start = UInt32(len(src.args))
+    s_fn.arg_count = UInt32(1)
+    _ = src.add_arg(
+        ArgSpec(
+            name=src.intern_str("x"),
+            type_id=src_i64,
+            convention=ArgConvention.READ,
+            flags=ARG_SPEC_HAS_DEFAULT,
+            reserved=UInt16(0),
+            origin=so_union,
+            default_expr=pe_u42,
+            index=UInt32(0),
+        )
+    )
+    # Attach SSA body calling stub_fn_uniq_id (should remap to dst_fn_uniq_id).
+    src.value_types.append(src_i64)
+    src.value_origins.append(so_union)
+    src.operands.append(ValueId(UInt32(0)))
+    src.result_values.append(ValueId(UInt32(0)))
+    src.block_args.append(ValueId(UInt32(0)))
+    src.block_ops.append(OpId(UInt32(0)))
+    src.region_blocks.append(BlockId(UInt32(0)))
+    src.op_regions.append(RegionId(UInt32(0)))
+    src.blocks.append(CoreBlock(UInt32(0), UInt32(1), UInt32(0), UInt32(1)))
+    var s_fn_reg = RegionId(UInt32(len(src.regions)))
+    var s_fn_id = src.add_decl(s_fn)
+    src.regions.append(
+        CoreRegion(OpId(UInt32(0)), s_fn_id, UInt32(0), UInt32(1))
+    )
+    src.ops.append(
+        CoreOp(
+            kind=CoreOpKind.LIT_CALL,
+            dialect=CoreOpKind.LIT_CALL.dialect(),
+            flags=UInt8(0),
+            type_id=src_i64,
+            origin=so_union,
+            callee_decl=stub_fn_uniq_id,
+            name_sym=src.intern_str("helper_fn"),
+            param_expr=pe_u42,
+            operand_start=UInt32(0),
+            operand_count=UInt32(1),
+            result_start=UInt32(0),
+            result_count=UInt32(1),
+            region_start=UInt32(0),
+            region_count=UInt32(1),
+            span_start=UInt32(10),
+            span_end=UInt32(20),
+            reserved0=UInt32(0),
+            reserved1=UInt32(0),
+        )
+    )
+    src.decls[Int(s_fn_id.raw)].body_region = s_fn_reg
+
+    # Duplicate import for std.builtin (must skip) + new import for ext.sub (must keep).
+    _ = src.add_import(
+        CoreImportRecord(
+            module_id=src_mod_b,
+            source_module=src.intern_str("std.other"),
+            source_name=src.intern_str("Foo"),
+            export_name=src.intern_str("Foo"),
+            relative_level=UInt16(0),
+            flags=IMPORT_FLAG_RESOLVED,
+            reserved=UInt32(0),
+        )
+    )
+    _ = src.add_import(
+        CoreImportRecord(
+            module_id=src_mod_ext,
+            source_module=src.intern_str("ext.sub"),
+            source_name=src.intern_str("Widget"),
+            export_name=src.intern_str("Widget"),
+            relative_level=UInt16(1),
+            flags=IMPORT_FLAG_RESOLVED,
+            reserved=UInt32(0),
+        )
+    )
+    _ = stub_ov_id
+
+    merge_core_module_into(dst, src)
+
+    # Modules: only ext and ext.sub added; std.builtin reused; forward parent_module resolved.
+    assert_equal(len(dst.modules), dst_mod_count_before + 2)
+    var ext_sub_mid = ModuleId.INVALID
+    var ext_mid = ModuleId.INVALID
+    for i in range(len(dst.modules)):
+        var fq = dst.resolve_str(dst.modules[i].qualified_name)
+        if fq == "ext":
+            ext_mid = dst.modules[i].module_id
+        elif fq == "ext.sub":
+            ext_sub_mid = dst.modules[i].module_id
+    assert_true(ext_mid.is_valid() and ext_sub_mid.is_valid())
+    assert_equal(Int(dst.modules[Int(ext_sub_mid.raw)].parent_module.raw), Int(ext_mid.raw))
+
+    # Decls: stub_trait, stub_err, stub_fn_uniq reused; stub_ov, src_ext_decl, Widget, make appended (+4).
+    assert_equal(len(dst.decls), dst_decl_count_before + 4)
+    # Verify ParamExprStore deduplicated the 4 sentinel nodes (only pe_u42 and pe_ref added = +2).
+    assert_equal(len(dst.param_exprs.nodes), dst_pe_count_before + 2)
+    var found_widget = DeclId.INVALID
+    var found_make = DeclId.INVALID
+    for i in range(len(dst.decls)):
+        var fq = dst.resolve_str(dst.decls[i].qualified_name)
+        if fq == "ext.sub.Widget":
+            found_widget = dst.decls[i].decl_id
+        elif fq == "ext.sub.make":
+            found_make = dst.decls[i].decl_id
+    assert_true(found_widget.is_valid() and found_make.is_valid())
+
+    # Verify FN.aux (raises_type) remapped cleanly to dst_err_id's struct type!
+    var make_d = dst.decls[Int(found_make.raw)]
+    var make_fn_rec = dst.types.get(make_d.type_id)
+    assert_equal(Int(make_fn_rec.kind.code), Int(CoreTypeKind.FN.code))
+    assert_true(make_fn_rec.aux != INVALID_RAW_ID)
+    var raises_rec = dst.types.get(TypeId(make_fn_rec.aux))
+    assert_equal(Int(raises_rec.kind.code), Int(CoreTypeKind.STRUCT.code))
+    assert_equal(Int(raises_rec.decl_id), Int(dst_err_id.raw))
+    assert_equal(Int(dst.types.get_children(make_d.type_id)[0].raw), Int(ERROR_TYPE_ID.raw))
+    # Verify INT bitwidth aux preserved (64).
+    assert_equal(Int(dst.types.get(make_d.return_type).aux), 64)
+    # Verify PARAM_FLAG_UNSIGNED preserved on Widget's param default_expr.
+    var w_d = dst.decls[Int(found_widget.raw)]
+    var w_pe = dst.param_exprs.get(dst.params[Int(w_d.param_start)].default_expr)
+    assert_true((w_pe.flags & PARAM_FLAG_UNSIGNED) != UInt16(0))
+    assert_equal(Int(w_pe.as_int()), 42)
+    # Verify OriginKind.UNION remapped and preserved.
+    var w_orig = dst.params[Int(w_d.param_start)].origin
+    var w_orig_rec = dst.origins.get(w_orig)
+    assert_true(Bool(w_orig_rec))
+    assert_equal(Int(w_orig_rec.value().kind.code), Int(OriginKind.UNION.code))
+    assert_equal(len(dst.origins.get_members(w_orig)), 2)
+    # Verify SSA call callee_decl linked back to dst_fn_uniq_id and offsets shifted.
+    assert_equal(len(dst.ops), 2)
+    assert_equal(Int(dst.ops[1].callee_decl.raw), Int(dst_fn_uniq_id.raw))
+    assert_equal(Int(dst.ops[1].operand_start), 1)
+    assert_equal(Int(dst.ops[1].result_start), 1)
+    assert_equal(Int(dst.ops[1].region_start), 1)
+    assert_equal(Int(dst.operands[1].raw), 1)
+    assert_equal(Int(dst.regions[1].parent_op.raw), 1)
+    assert_equal(Int(dst.regions[1].parent_decl.raw), Int(found_make.raw))
+    assert_equal(Int(make_d.body_region.raw), 1)
+    # Verify imports deduped (1 for std.builtin + 1 for ext = 2).
+    assert_equal(len(dst.imports), 2)
+    # Verify stub decl_meta skipped (1 for dst_trait + 1 for Widget = 2).
+    assert_equal(len(dst.decl_metas), 2)
+
+    # Round-trip through MOV4BASE v1 writer and FrozenBaseImage reader.
+    _ = BaseImageBuilder.write_atomic(dst, img_path)
+    var img = FrozenBaseImage.open(img_path, verify_checksum=True)
+    assert_true(img.conforms_lookup(found_widget.raw, dst_trait_id.raw) is not None)
+    var dm_w = img.decl_meta(found_widget.raw)
+    assert_true(dm_w is not None)
+    assert_equal(String(img.get_str(dm_w.value().replacement_sym)), "WidgetV2")
+    var dm_t = img.decl_meta(dst_trait_id.raw)
+    assert_true(dm_t is not None)
+    assert_equal(String(img.get_str(dm_t.value().deprecated_sym)), "old trait")
+    assert_equal(len(img.imports_for_module(dst_mod_b.raw)), 1)
+    assert_equal(len(img.imports_for_module(ext_mid.raw)), 1)
+    _ = posix_unlink(img_path)
+    try:
+        rmdir(dir)
+    except:
+        pass
+
+
+def test_composite_source_sha_and_discovery() raises:
+    var std_hdr = MPKGHeader(
+        UInt8(2),
+        MojoVersion(1, 3, 0),
+        MojoVersion(26, 8, 0),
+        String("abc123"),
+        UInt64(1000),
+        96,
+    )
+    var e1 = MPKGHeader(
+        UInt8(2),
+        MojoVersion(1, 3, 0),
+        MojoVersion(26, 8, 0),
+        String("abc123"),
+        UInt64(200),
+        96,
+    )
+    var e2 = MPKGHeader(
+        UInt8(2),
+        MojoVersion(1, 3, 0),
+        MojoVersion(26, 8, 0),
+        String("abc123"),
+        UInt64(201),
+        96,
+    )
+    var no_hdrs = List[MPKGHeader]()
+    var no_paths = List[String]()
+    var h_base = compute_composite_base_source_sha(
+        std_hdr, "/env/std.mojoc", no_hdrs, no_paths, BASE_IMAGE_SCHEMA_SALT
+    )
+    var h_base2 = compute_composite_base_source_sha(
+        std_hdr, "/env/std.mojoc", no_hdrs, no_paths, BASE_IMAGE_SCHEMA_SALT
+    )
+    assert_equal(h_base, h_base2)
+
+    var eh1 = List[MPKGHeader]()
+    eh1.append(e1.copy())
+    var ep1 = List[String]()
+    ep1.append("/env/alpha.mojoc")
+    var h_with_a = compute_composite_base_source_sha(
+        std_hdr, "/env/std.mojoc", eh1, ep1, BASE_IMAGE_SCHEMA_SALT
+    )
+    assert_true(h_with_a != h_base)
+
+    var eh2 = List[MPKGHeader]()
+    eh2.append(e2.copy())
+    var h_with_a_mod = compute_composite_base_source_sha(
+        std_hdr, "/env/std.mojoc", eh2, ep1, BASE_IMAGE_SCHEMA_SALT
+    )
+    assert_true(h_with_a_mod != h_with_a)
+
+    var h_salt = compute_composite_base_source_sha(
+        std_hdr, "/env/std.mojoc", eh1, ep1, "mov4-base-other"
+    )
+    assert_true(h_salt != h_with_a)
+
+    # COLLISION_D: length-prefixed fields must separate mojo_version.label || std_path.
+    var std_hdr_ab = MPKGHeader(
+        UInt8(2),
+        MojoVersion(1, 3, 0, "ab"),
+        MojoVersion(26, 8, 0),
+        String("abc123"),
+        UInt64(1000),
+        96,
+    )
+    var std_hdr_a = MPKGHeader(
+        UInt8(2),
+        MojoVersion(1, 3, 0, "a"),
+        MojoVersion(26, 8, 0),
+        String("abc123"),
+        UInt64(1000),
+        96,
+    )
+    var h_cd1 = compute_composite_base_source_sha(
+        std_hdr_ab, "c", no_hdrs, no_paths, BASE_IMAGE_SCHEMA_SALT
+    )
+    var h_cd2 = compute_composite_base_source_sha(
+        std_hdr_a, "bc", no_hdrs, no_paths, BASE_IMAGE_SCHEMA_SALT
+    )
+    assert_true(h_cd1 != h_cd2)
+
+    # COLLISION_E: mismatched extra_hdrs/extra_paths lengths must not silently truncate.
+    var eh_two = List[MPKGHeader]()
+    eh_two.append(e1.copy())
+    eh_two.append(e2.copy())
+    var h_ce_two_one = compute_composite_base_source_sha(
+        std_hdr, "/env/std.mojoc", eh_two, ep1, BASE_IMAGE_SCHEMA_SALT
+    )
+    assert_true(h_ce_two_one != h_with_a)
+
+    # Path normalization: ./a/b.mojoc and a/b.mojoc must hash identically.
+    var h_norm_dot = compute_composite_base_source_sha(
+        std_hdr, "./a/b.mojoc", no_hdrs, no_paths, BASE_IMAGE_SCHEMA_SALT
+    )
+    var h_norm_plain = compute_composite_base_source_sha(
+        std_hdr, "a/b.mojoc", no_hdrs, no_paths, BASE_IMAGE_SCHEMA_SALT
+    )
+    assert_equal(h_norm_dot, h_norm_plain)
+
+    var ep_dot = List[String]()
+    ep_dot.append("./a/extra.mojoc")
+    var ep_plain = List[String]()
+    ep_plain.append("a/extra.mojoc")
+    assert_equal(
+        compute_composite_base_source_sha(
+            std_hdr, "./a/b.mojoc", eh1, ep_dot, BASE_IMAGE_SCHEMA_SALT
+        ),
+        compute_composite_base_source_sha(
+            std_hdr, "a/b.mojoc", eh1, ep_plain, BASE_IMAGE_SCHEMA_SALT
+        ),
+    )
+
+    # Test discover_extra_mojoc_paths dedup, precedence, sorting, incompatible skip.
+    var root = join(_tmp_dir(), "disc")
+    var lib_dir = join(root, "lib")
+    var r0 = join(root, "r0")
+    var r1 = join(root, "r1")
+    ensure_dir_all(lib_dir)
+    ensure_dir_all(r0)
+    ensure_dir_all(r1)
+    var p_std = join(lib_dir, "std.mojoc")
+    var p_lib_a = join(lib_dir, "alpha.mojoc")
+    var p_lib_b = join(lib_dir, "beta.mojoc")
+    var p_lib_bad = join(lib_dir, "bad.mojoc")
+    var p_lib_mm = join(lib_dir, "mismatch.mojoc")
+    var p_r0_a = join(r0, "alpha.mojoc")
+    var p_r0_bad_b = join(r0, "beta.mojoc")
+    var p_r1_a = join(r1, "alpha.mojoc")
+    var p_r1_g = join(r1, "gamma.mojoc")
+    try:
+        _write_synthetic_mpkg_v2(p_std, "deadbeef", UInt64(100))
+        _write_synthetic_mpkg_v2(p_lib_a, "deadbeef", UInt64(200))
+        _write_synthetic_mpkg_v2(p_lib_b, "deadbeef", UInt64(300))
+        _write_synthetic_mpkg_v2(p_lib_mm, "cafebabe", UInt64(400))
+        _write_synthetic_mpkg_v2(p_r0_a, "deadbeef", UInt64(500))
+        _write_synthetic_mpkg_v2(p_r1_a, "deadbeef", UInt64(600))
+        _write_synthetic_mpkg_v2(p_r1_g, "deadbeef", UInt64(700))
+        var corrupt = List[UInt8]()
+        corrupt.append(UInt8(0xDE))
+        corrupt.append(UInt8(0xAD))
+        atomic_write_file(p_lib_bad, Span(corrupt))
+        atomic_write_file(p_r0_bad_b, Span(corrupt))
+
+        var inc = List[String]()
+        inc.append(r0)
+        inc.append(r1)
+        var found = discover_extra_mojoc_paths(p_std, inc)
+        assert_equal(len(found), 3)
+        # alpha from r0 wins over r1 & lib; corrupt r0/beta falls back to lib/beta; gamma from r1.
+        assert_equal(found[0], p_r0_a)
+        assert_equal(found[1], p_lib_b)
+        assert_equal(found[2], p_r1_g)
+
+        var found_inc_mm = discover_extra_mojoc_paths(
+            p_std, inc, ignore_incompatible=True
+        )
+        assert_equal(len(found_inc_mm), 4)
+        assert_equal(found_inc_mm[3], p_lib_mm)
+
+        # Fail closed when std_mojoc_path is unreadable and no checksum is provided.
+        var found_missing_std = discover_extra_mojoc_paths(
+            "missing_std.mojoc", inc
+        )
+        assert_equal(len(found_missing_std), 0)
+    finally:
+        _ = posix_unlink(p_std)
+        _ = posix_unlink(p_lib_a)
+        _ = posix_unlink(p_lib_b)
+        _ = posix_unlink(p_lib_bad)
+        _ = posix_unlink(p_lib_mm)
+        _ = posix_unlink(p_r0_a)
+        _ = posix_unlink(p_r0_bad_b)
+        _ = posix_unlink(p_r1_a)
+        _ = posix_unlink(p_r1_g)
+        try:
+            rmdir(lib_dir)
+            rmdir(r0)
+            rmdir(r1)
+            rmdir(root)
+            rmdir(_tmp_dir())
+        except:
+            pass
+
+
+def test_external_seed_links_conformances() raises:
+    var std_opt = find_default_std_mojoc_path()
+    assert_true(Bool(std_opt))
+    var std_path = std_opt.value()
+    var extras = discover_extra_mojoc_paths(std_path)
+    assert_true(len(extras) >= 2, "expected mojn.mojoc and motoml.mojoc installed")
+
+    var std_mod = lower_mojoc_to_core_ir(std_path, lower_bodies=True)
+    var std_mod_count = len(std_mod.modules)
+    var seed = build_external_symbol_seed(std_mod)
+    assert_true(not seed.is_empty())
+
+    for ei in range(len(extras)):
+        var extra_mod = lower_mojoc_to_core_ir(
+            extras[ei], lower_bodies=True, external_seed=seed.copy()
+        )
+        var inv_conf = 0
+        for ci in range(len(extra_mod.conformances)):
+            if not extra_mod.conformances[ci].trait_decl.is_valid():
+                inv_conf += 1
+        assert_equal(
+            inv_conf,
+            0,
+            String("expected 0 unresolved conformance trait_decls in ", extras[ei]),
+        )
+        merge_core_module_into(std_mod, extra_mod)
+
+    var ext_decls = 0
+    for di in range(len(std_mod.decls)):
+        if (std_mod.decls[di].flags & DECL_FLAG_EXTERNAL) != UInt32(0):
+            ext_decls += 1
+    assert_equal(
+        ext_decls,
+        0,
+        "expected 0 leaked DECL_FLAG_EXTERNAL decls in composite base",
+    )
+
+    var seen_mod_fqs = Set[String]()
+    var dup_mods = 0
+    for mi in range(len(std_mod.modules)):
+        var fq = std_mod.resolve_str(std_mod.modules[mi].qualified_name)
+        if fq in seen_mod_fqs:
+            dup_mods += 1
+        else:
+            seen_mod_fqs.add(fq^)
+    assert_equal(
+        dup_mods,
+        0,
+        "expected 0 duplicate module qualified names in composite base",
+    )
+
+    var bytes = BaseImageBuilder.build_bytes(std_mod)
+    assert_true(len(bytes) > 0)
+    assert_true(len(std_mod.modules) > std_mod_count)
+
+
 def main() raises:
     var runner = TestRunner("base_image")
     runner.run("mmap_region_roundtrip_and_guards", test_mmap_region_roundtrip_and_guards)
@@ -1207,6 +1979,18 @@ def main() raises:
     runner.run(
         "decl_meta_section_roundtrip_and_lookup",
         test_decl_meta_section_roundtrip_and_lookup,
+    )
+    runner.run(
+        "merge_core_module_into_all_tables",
+        test_merge_core_module_into_all_tables,
+    )
+    runner.run(
+        "composite_source_sha_and_discovery",
+        test_composite_source_sha_and_discovery,
+    )
+    runner.run(
+        "external_seed_links_conformances",
+        test_external_seed_links_conformances,
     )
     runner.run("mmap_open_latency_bench", test_mmap_open_latency_bench)
     runner.finish()

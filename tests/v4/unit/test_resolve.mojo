@@ -18,9 +18,13 @@ from mo_v4.core_ir import (
 from mo_v4.mojoc_base import (
     BaseImageBuilder,
     FrozenBaseImage,
+    build_external_symbol_seed,
+    discover_extra_mojoc_paths,
     find_default_std_mojoc_path,
     lower_mojoc_to_core_ir,
+    merge_core_module_into,
     posix_getpid,
+    posix_unlink,
 )
 from mo_v4.resolve import (
     ModuleKind,
@@ -1618,6 +1622,97 @@ def test_real_os_symlink_dedup_and_exclusion_guards() raises:
         raise Error(err_msg)
 
 
+def _build_composite_base_image() raises -> FrozenBaseImage:
+    var img_path = String(
+        "/tmp/mo_v4_test_resolve_composite_", posix_getpid(), ".moimg"
+    )
+    try:
+        var std_path_opt = find_default_std_mojoc_path()
+        assert_true(std_path_opt.__bool__())
+        var std_path = std_path_opt.value()
+        var extras = discover_extra_mojoc_paths(std_path)
+        assert_true(len(extras) >= 2)
+        var core_mod = lower_mojoc_to_core_ir(std_path, lower_bodies=True)
+        var seed = build_external_symbol_seed(core_mod)
+        for i in range(len(extras)):
+            var extra_mod = lower_mojoc_to_core_ir(
+                extras[i], lower_bodies=True, external_seed=seed.copy()
+            )
+            merge_core_module_into(core_mod, extra_mod)
+        _ = BaseImageBuilder.write_atomic(
+            core_mod,
+            img_path,
+            source_checksum=UInt64(0xCAFE_BABE_ABCD_0001),
+        )
+        return FrozenBaseImage.open(img_path)
+    finally:
+        _ = posix_unlink(img_path)
+
+
+def test_third_party_mojn_and_motoml_reexports_resolve() raises:
+    var img = _build_composite_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws_3p")
+    var roots = List[String]()
+    roots.append("/ws_3p")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws_3p",
+    )
+
+    var mojn_sc_res = module_scope(ctx, "mojn")
+    assert_true(mojn_sc_res.is_known(), "mojn package scope must be known")
+    var mojn_sc = mojn_sc_res.unwrap()
+    var mojn_syms = List[String]()
+    mojn_syms.append("try_parse_json")
+    mojn_syms.append("Mode")
+    mojn_syms.append("ParseLimits")
+    mojn_syms.append("Json")
+    mojn_syms.append("JsonDocument")
+    mojn_syms.append("JsonSerializable")
+    mojn_syms.append("to_json")
+    mojn_syms.append("try_from_json")
+    mojn_syms.append("KindTag")
+    mojn_syms.append("Result")
+    mojn_syms.append("json_attr")
+    for i in range(len(mojn_syms)):
+        var nm = mojn_syms[i]
+        var r = resolve_path(ctx, mojn_sc, nm)
+        assert_true(
+            r.is_known() and len(r.unwrap()) >= 1,
+            String("expected mojn.", nm, " to resolve"),
+        )
+        var er = resolve_export_in_module(ctx, "mojn", nm)
+        assert_true(
+            er.is_known() and len(er.unwrap()) >= 1,
+            String("expected export mojn.", nm, " to resolve"),
+        )
+
+    var motoml_sc_res = module_scope(ctx, "motoml")
+    assert_true(motoml_sc_res.is_known(), "motoml package scope must be known")
+    var motoml_sc = motoml_sc_res.unwrap()
+    var motoml_syms = List[String]()
+    motoml_syms.append("KindTag")
+    motoml_syms.append("Mode")
+    motoml_syms.append("Toml")
+    motoml_syms.append("TomlDocument")
+    motoml_syms.append("try_parse_toml")
+    motoml_syms.append("Result")
+    for i in range(len(motoml_syms)):
+        var nm = motoml_syms[i]
+        var r = resolve_path(ctx, motoml_sc, nm)
+        assert_true(
+            r.is_known() and len(r.unwrap()) >= 1,
+            String("expected motoml.", nm, " to resolve"),
+        )
+        var er = resolve_export_in_module(ctx, "motoml", nm)
+        assert_true(
+            er.is_known() and len(er.unwrap()) >= 1,
+            String("expected export motoml.", nm, " to resolve"),
+        )
+
+
 def main() raises:
     var runner = TestRunner("resolve")
     runner.run(
@@ -1643,6 +1738,10 @@ def main() raises:
     runner.run(
         "test_all_std_reexports_resolve_in_base_image",
         test_all_std_reexports_resolve_in_base_image,
+    )
+    runner.run(
+        "test_third_party_mojn_and_motoml_reexports_resolve",
+        test_third_party_mojn_and_motoml_reexports_resolve,
     )
     runner.run(
         "test_import_cycle_detection_and_cancellation",

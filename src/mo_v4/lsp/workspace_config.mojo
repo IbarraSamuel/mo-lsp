@@ -1,7 +1,7 @@
 """Zero-config workspace discovery, project config parsing, thread-safe `.moimg` loader, and `--doctor`.
 
 Layer: `mo_v4.lsp` (Layer 15; depends only on `base`, `core_ir`, `mojoc_base`,
-and `lsp.json` — intentionally does NOT import `engine` or `server`).
+`lsp.json`, and `motoml` — intentionally does NOT import `engine` or `server`).
 """
 
 from std.collections import ImmSpan, List, Optional, Set
@@ -20,16 +20,20 @@ from std.pathlib import cwd as os_cwd
 from std.sys import inlined_assembly, stderr
 from std.time import perf_counter_ns
 
-from mo_v4.base import (
-    CancelToken,
-    FNV1A_64_OFFSET_BASIS,
-    fnv1a_64_extend,
-    fnv1a_64_u32,
-    fnv1a_64_u64,
+from motoml import KindTag, Mode, Toml, try_parse_toml
+
+from mo_v4.base import CancelToken
+from mo_v4.lsp.json import (
+    Json,
+    JsonSerializable,
+    JsonSerializer,
+    KindTag as JsonKindTag,
+    Mode as JsonMode,
+    parse_lsp_json_strict,
+    to_json,
 )
-from mo_v4.core_ir import FLAT_FORMAT_VERSION
-from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter
 from mo_v4.mojoc_base import (
+    BASE_IMAGE_SCHEMA_SALT,
     BaseImageBuilder,
     FrozenBaseImage,
     MODULAR_SOURCE_TAG,
@@ -39,15 +43,20 @@ from mo_v4.mojoc_base import (
     O_RDWR,
     atomic_write_file,
     base_image_cache_path,
+    build_external_symbol_seed,
+    compute_composite_base_source_sha,
     default_cache_dir,
+    discover_extra_mojoc_paths,
     ensure_dir_all,
     find_default_std_mojoc_path,
     lower_mojoc_to_core_ir,
+    merge_core_module_into,
     parse_mpkg_header,
     posix_close,
     posix_errno,
     posix_getenv,
     posix_open,
+    read_mpkg_header_for_path,
 )
 from mo_v4.mojoc_base.mpkg import (
     find_std_mojoc_in_roots,
@@ -55,8 +64,8 @@ from mo_v4.mojoc_base.mpkg import (
 )
 
 
-# Must stay in lockstep with `src/mo_v4/engine/driver.mojo:92,507-519`.
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v9"
+# Must stay in lockstep with `src/mo_v4/engine/driver.mojo`.
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = BASE_IMAGE_SCHEMA_SALT
 comptime DEFAULT_MAX_WORKSPACE_FILES: Int = 512
 comptime DEFAULT_DEBOUNCE_MS: Int = 75
 comptime DEFAULT_TAB_SIZE: Int = 4
@@ -83,15 +92,28 @@ def _contains_nul_byte(s: String) -> Bool:
     return False
 
 
-def _json_doc_contains_nul(doc: JsonDoc) -> Bool:
-    for i in range(len(doc.nodes)):
-        ref node = doc.nodes[i]
-        if node.kind == JsonKind.string and _contains_nul_byte(node.str_val):
-            return True
-        if node.kind == JsonKind.object:
-            for j in range(len(node.obj_keys)):
-                if _contains_nul_byte(node.obj_keys[j]):
+def _json_view_contains_nul[
+    origin: ImmOrigin, mode: JsonMode
+](root: Json[origin, mode]) -> Bool:
+    var stack = List[Json[origin, mode]]()
+    stack.append(root)
+    while len(stack) > 0:
+        var cur = stack.pop()
+        var k = cur.kind()
+        if k == JsonKindTag.string:
+            if case .some(sv) = cur.as_string():
+                if _contains_nul_byte(sv):
                     return True
+        elif k == JsonKindTag.array:
+            if case .some(arr) = cur.as_array():
+                for elem in arr:
+                    stack.append(elem)
+        elif k == JsonKindTag.object:
+            if case .some(obj) = cur.as_object():
+                for key, child in obj.items():
+                    if _contains_nul_byte(String(key)):
+                        return True
+                    stack.append(child)
     return False
 
 
@@ -446,91 +468,95 @@ struct LspRuntimeSettings(Copyable, Movable):
                 self.exclude_paths = vals^
                 self.mask.has_exclude_paths = True
 
-    def _apply_flat_json_obj(mut self, doc: JsonDoc, obj_id: Int):
-        if doc.kind_of(obj_id) != JsonKind.object:
+    def _apply_flat_json_obj(mut self, val: Json[_, _]):
+        if val.kind() != JsonKindTag.object:
             return
-        ref node = doc.nodes[obj_id]
-        for i in range(len(node.obj_keys)):
-            var key = node.obj_keys[i]
-            var val_id = node.obj_vals[i]
-            var vk = doc.kind_of(val_id)
+        if case .some(obj) = val.as_object():
+            for raw_key, child in obj.items():
+                var key = String(raw_key)
+                var vk = child.kind()
 
-            # Nested section objects.
-            if vk == JsonKind.object and (
-                key == "inlayHints"
-                or key == "inlay_hints"
-                or key == "completion"
-                or key == "diagnostics"
-                or key == "formatting"
-                or key == "codeLens"
-                or key == "code_lens"
-            ):
-                ref sub = doc.nodes[val_id]
-                for j in range(len(sub.obj_keys)):
-                    var sk = sub.obj_keys[j]
-                    var sv = sub.obj_vals[j]
-                    var svk = doc.kind_of(sv)
-                    if svk == JsonKind.boolean:
-                        if case .some(bv) = doc.as_bool(sv):
-                            self._set_bool_key(key, sk, bv)
-                    elif svk == JsonKind.integer:
-                        if case .some(iv) = doc.as_int(sv):
-                            self._set_int_key(key, sk, Int(iv))
-                continue
+                # Nested section objects.
+                if vk == JsonKindTag.object and (
+                    key == "inlayHints"
+                    or key == "inlay_hints"
+                    or key == "completion"
+                    or key == "diagnostics"
+                    or key == "formatting"
+                    or key == "codeLens"
+                    or key == "code_lens"
+                ):
+                    if case .some(sub) = child.as_object():
+                        for raw_sk, sv in sub.items():
+                            var sk = String(raw_sk)
+                            var svk = sv.kind()
+                            if svk == JsonKindTag.boolean:
+                                if case .some(bv) = sv.as_bool():
+                                    self._set_bool_key(key, sk, bv)
+                            elif svk == JsonKindTag.integer:
+                                if case .some(iv) = sv.as_int64():
+                                    self._set_int_key(key, sk, Int(iv))
+                    continue
 
-            # Dotted flat keys (`inlayHints.enabled`, `completion.postfix`, ...).
-            if case .some(dot_idx) = key.find("."):
-                var sec = String(key[byte=0:dot_idx])
-                var subk = String(key[byte = dot_idx + 1 :])
-                if vk == JsonKind.boolean:
-                    if case .some(bv) = doc.as_bool(val_id):
-                        self._set_bool_key(sec, subk, bv)
-                elif vk == JsonKind.integer:
-                    if case .some(iv) = doc.as_int(val_id):
-                        self._set_int_key(sec, subk, Int(iv))
-                continue
+                # Dotted flat keys (`inlayHints.enabled`, `completion.postfix`, ...).
+                if case .some(dot_idx) = key.find("."):
+                    var sec = String(key[byte=0:dot_idx])
+                    var subk = String(key[byte = dot_idx + 1 :])
+                    if vk == JsonKindTag.boolean:
+                        if case .some(bv) = child.as_bool():
+                            self._set_bool_key(sec, subk, bv)
+                    elif vk == JsonKindTag.integer:
+                        if case .some(iv) = child.as_int64():
+                            self._set_int_key(sec, subk, Int(iv))
+                    continue
 
-            # Top-level scalars and string arrays.
-            if vk == JsonKind.string:
-                if case .some(sv) = doc.as_string(val_id):
-                    self._set_str_key(String(""), key, sv)
-            elif vk == JsonKind.integer:
-                if case .some(iv) = doc.as_int(val_id):
-                    self._set_int_key(String(""), key, Int(iv))
-            elif vk == JsonKind.array:
-                var arr = List[String]()
-                var an = doc.arr_len(val_id)
-                arr.reserve(an)
-                for ai in range(an):
-                    if case .some(s) = doc.as_string(doc.arr_get(val_id, ai)):
-                        arr.append(s.copy())
-                if an > 0 and len(arr) == 0:
-                    _log_config_warn(
-                        "_apply_flat_json_obj",
-                        String("ignoring non-string array for key '", key, "'"),
-                    )
-                else:
-                    self._set_str_list_key(String(""), key, arr^)
+                # Top-level scalars and string arrays.
+                if vk == JsonKindTag.string:
+                    if case .some(sv) = child.as_string():
+                        self._set_str_key(String(""), key, sv)
+                elif vk == JsonKindTag.integer:
+                    if case .some(iv) = child.as_int64():
+                        self._set_int_key(String(""), key, Int(iv))
+                elif vk == JsonKindTag.array:
+                    var arr = List[String]()
+                    var an = 0
+                    if case .some(jarr) = child.as_array():
+                        an = len(jarr)
+                        arr.reserve(an)
+                        for elem in jarr:
+                            if case .some(s) = elem.as_string():
+                                arr.append(s.copy())
+                    if an > 0 and len(arr) == 0:
+                        _log_config_warn(
+                            "_apply_flat_json_obj",
+                            String(
+                                "ignoring non-string array for key '", key, "'"
+                            ),
+                        )
+                    else:
+                        self._set_str_list_key(String(""), key, arr^)
 
-    def apply_from_json_node(mut self, doc: JsonDoc, node_id: Int):
-        """Apply settings from a parsed JSON node (unwrapping `settings`/`mo-lsp`/`moLsp`/`mojo.lsp`).
+    def apply_from_json(mut self, val: Json[_, _]):
+        """Apply settings from a parsed `mojn.Json` view (unwrapping `settings`/`mo-lsp`/`moLsp`/`mojo.lsp`).
         """
-        if (
-            not doc.is_valid_id(node_id)
-            or doc.kind_of(node_id) != JsonKind.object
-        ):
+        if val.kind() != JsonKindTag.object:
             return
-        var target = node_id
-        if case .some(settings_obj) = doc.obj_get_object(target, "settings"):
-            target = settings_obj
-        if case .some(wrapped) = doc.obj_get_object(target, "mo-lsp"):
-            target = wrapped
-        elif case .some(wrapped) = doc.obj_get_object(target, "moLsp"):
-            target = wrapped
-        elif case .some(mojo_obj) = doc.obj_get_object(target, "mojo"):
-            if case .some(lsp_obj) = doc.obj_get_object(mojo_obj, "lsp"):
-                target = lsp_obj
-        self._apply_flat_json_obj(doc, target)
+        var target = val
+        if case .some(settings_obj) = target.get("settings"):
+            if settings_obj.kind() == JsonKindTag.object:
+                target = settings_obj
+        if case .some(wrapped) = target.get("mo-lsp"):
+            if wrapped.kind() == JsonKindTag.object:
+                target = wrapped
+        elif case .some(wrapped) = target.get("moLsp"):
+            if wrapped.kind() == JsonKindTag.object:
+                target = wrapped
+        elif case .some(mojo_obj) = target.get("mojo"):
+            if mojo_obj.kind() == JsonKindTag.object:
+                if case .some(lsp_obj) = mojo_obj.get("lsp"):
+                    if lsp_obj.kind() == JsonKindTag.object:
+                        target = lsp_obj
+        self._apply_flat_json_obj(target)
 
     def apply_from_toml(mut self, text: String) -> Optional[String]:
         """Parse `[tool.mo-lsp]` (and subtables) from TOML text.
@@ -650,368 +676,12 @@ def merge_settings_precedence(
 
 
 # ---------------------------------------------------------------------------
-# Minimal TOML parser for `[tool.mo-lsp]` and subtables
+# TOML 1.1 parser for `[tool.mo-lsp]` and subtables (backed by `motoml`)
 # ---------------------------------------------------------------------------
 
 
-def _is_ws(b: UInt8) -> Bool:
-    return (
-        b == UInt8(ord(" ")) or b == UInt8(ord("\t")) or b == UInt8(ord("\r"))
-    )
-
-
-def _trim_slice(bs: ImmSpan[UInt8, _], mut s: Int, mut e: Int):
-    while s < e and _is_ws(bs[s]):
-        s += 1
-    while e > s and _is_ws(bs[e - 1]):
-        e -= 1
-
-
-def _is_toml_bare_key_char(b: UInt8) -> Bool:
-    return (
-        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
-        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
-        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("-"))
-    )
-
-
-def _strip_toml_comment(bs: ImmSpan[UInt8, _], s: Int, e: Int) -> Int:
-    """Return end index excluding trailing `# ...` outside quotes."""
-    var quote: UInt8 = 0
-    var i = s
-    while i < e:
-        var b = bs[i]
-        if quote != 0:
-            if quote == UInt8(ord('"')) and b == UInt8(ord("\\")) and i + 1 < e:
-                i += 2
-                continue
-            if b == quote:
-                quote = 0
-        else:
-            if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-                quote = b
-            elif b == UInt8(ord("#")):
-                return i
-        i += 1
-    return e
-
-
-def _advance_toml_multiline_state(
-    bs: ImmSpan[UInt8, _], s: Int, e: Int, mut ml_quote: UInt8
-):
-    """Scan line `[s, e)` updating `ml_quote` for TOML `\"\"\"...\"\"\"` and `'''...'''` strings.
-    """
-    var sq_quote: UInt8 = 0
-    var i = s
-    while i < e:
-        var b = bs[i]
-        if ml_quote != 0:
-            if (
-                ml_quote == UInt8(ord('"'))
-                and b == UInt8(ord("\\"))
-                and i + 1 < e
-            ):
-                i += 2
-                continue
-            if (
-                b == ml_quote
-                and i + 2 < e
-                and bs[i + 1] == ml_quote
-                and bs[i + 2] == ml_quote
-            ):
-                var run = 3
-                while i + run < e and bs[i + run] == ml_quote and run < 5:
-                    run += 1
-                i += run
-                ml_quote = 0
-                continue
-            i += 1
-            continue
-        if sq_quote != 0:
-            if (
-                sq_quote == UInt8(ord('"'))
-                and b == UInt8(ord("\\"))
-                and i + 1 < e
-            ):
-                i += 2
-                continue
-            if b == sq_quote:
-                sq_quote = 0
-            i += 1
-            continue
-        if b == UInt8(ord("#")):
-            return
-        if (
-            (b == UInt8(ord('"')) or b == UInt8(ord("'")))
-            and i + 2 < e
-            and bs[i + 1] == b
-            and bs[i + 2] == b
-        ):
-            ml_quote = b
-            i += 3
-            continue
-        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-            sq_quote = b
-        i += 1
-
-
-def _hex_digit_val(b: UInt8) -> Int:
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return Int(b - UInt8(ord("0")))
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("f")):
-        return 10 + Int(b - UInt8(ord("a")))
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
-        return 10 + Int(b - UInt8(ord("A")))
-    return -1
-
-
-def _append_utf8_scalar(mut out: List[UInt8], cp: UInt32) -> Bool:
-    if (
-        cp == UInt32(0)
-        or cp > UInt32(0x10FFFF)
-        or (cp >= UInt32(0xD800) and cp <= UInt32(0xDFFF))
-    ):
-        return False
-    if cp < UInt32(0x80):
-        out.append(UInt8(cp))
-    elif cp < UInt32(0x800):
-        out.append(UInt8(0xC0) | UInt8(cp >> 6))
-        out.append(UInt8(0x80) | UInt8(cp & UInt32(0x3F)))
-    elif cp < UInt32(0x10000):
-        out.append(UInt8(0xE0) | UInt8(cp >> 12))
-        out.append(UInt8(0x80) | UInt8((cp >> 6) & UInt32(0x3F)))
-        out.append(UInt8(0x80) | UInt8(cp & UInt32(0x3F)))
-    else:
-        out.append(UInt8(0xF0) | UInt8(cp >> 18))
-        out.append(UInt8(0x80) | UInt8((cp >> 12) & UInt32(0x3F)))
-        out.append(UInt8(0x80) | UInt8((cp >> 6) & UInt32(0x3F)))
-        out.append(UInt8(0x80) | UInt8(cp & UInt32(0x3F)))
-    return True
-
-
-def _parse_toml_unicode_escape(
-    bs: ImmSpan[UInt8, _],
-    mut pos: Int,
-    end: Int,
-    digits: Int,
-    mut out: List[UInt8],
-) -> Tuple[Bool, String]:
-    if pos + digits > end:
-        return (False, String("truncated unicode escape in string"))
-    var cp: UInt32 = 0
-    for i in range(digits):
-        var hv = _hex_digit_val(bs[pos + i])
-        if hv < 0:
-            return (False, String("invalid hex digit in unicode escape"))
-        cp = (cp << 4) | UInt32(hv)
-    pos += digits
-    if not _append_utf8_scalar(out, cp):
-        return (False, String("invalid unicode scalar value in string"))
-    return (True, String(""))
-
-
-def _parse_toml_string(
-    bs: ImmSpan[UInt8, _], mut pos: Int, end: Int
-) -> Tuple[Bool, String, String]:
-    """Parse a single- or double-quoted TOML string at `pos`. Returns `(ok, value, err)`.
-    """
-    if pos >= end:
-        return (False, String(""), String("expected string"))
-    var q = bs[pos]
-    if q != UInt8(ord('"')) and q != UInt8(ord("'")):
-        return (False, String(""), String("expected quote"))
-    pos += 1
-    var out = List[UInt8]()
-    while pos < end:
-        var b = bs[pos]
-        if b == UInt8(ord("\n")) or b == UInt8(ord("\r")):
-            return (False, String(""), String("unterminated string literal"))
-        if (
-            b <= UInt8(0x08)
-            or b == UInt8(0x0B)
-            or b == UInt8(0x0C)
-            or (b >= UInt8(0x0E) and b <= UInt8(0x1F))
-            or b == UInt8(0x7F)
-        ):
-            return (
-                False,
-                String(""),
-                String("unescaped control character in string"),
-            )
-        if q == UInt8(ord('"')) and b == UInt8(ord("\\")):
-            if pos + 1 >= end:
-                return (
-                    False,
-                    String(""),
-                    String("unterminated escape sequence in string"),
-                )
-            var esc = bs[pos + 1]
-            pos += 2
-            if esc == UInt8(ord("b")):
-                out.append(UInt8(0x08))
-            elif esc == UInt8(ord("t")):
-                out.append(UInt8(0x09))
-            elif esc == UInt8(ord("n")):
-                out.append(UInt8(0x0A))
-            elif esc == UInt8(ord("f")):
-                out.append(UInt8(0x0C))
-            elif esc == UInt8(ord("r")):
-                out.append(UInt8(0x0D))
-            elif esc == UInt8(ord('"')):
-                out.append(UInt8(0x22))
-            elif esc == UInt8(ord("\\")):
-                out.append(UInt8(0x5C))
-            elif esc == UInt8(ord("u")):
-                var ur = _parse_toml_unicode_escape(bs, pos, end, 4, out)
-                if not ur[0]:
-                    return (False, String(""), ur[1].copy())
-            elif esc == UInt8(ord("U")):
-                var ur = _parse_toml_unicode_escape(bs, pos, end, 8, out)
-                if not ur[0]:
-                    return (False, String(""), ur[1].copy())
-            else:
-                return (
-                    False,
-                    String(""),
-                    String("invalid escape sequence in string"),
-                )
-            continue
-        if b == q:
-            pos += 1
-            return (
-                True,
-                String(StringSpan(unsafe_from_utf8=ImmSpan(out))),
-                String(""),
-            )
-        out.append(b)
-        pos += 1
-    return (False, String(""), String("unterminated string literal"))
-
-
-def _parse_toml_key_segments(
-    bs: ImmSpan[UInt8, _], s: Int, e: Int
-) -> Tuple[Bool, List[String], String]:
-    """Parse dot-separated TOML key segments supporting bare, basic, and literal keys.
-    """
-    var segs = List[String]()
-    var p = s
-    var end = e
-    _trim_slice(bs, p, end)
-    if p >= end:
-        return (False, segs^, String("empty key"))
-    while True:
-        while p < end and _is_ws(bs[p]):
-            p += 1
-        if p >= end:
-            return (False, segs^, String("trailing '.' in key"))
-        var b = bs[p]
-        if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-            var parsed = _parse_toml_string(bs, p, end)
-            if not parsed[0]:
-                return (False, segs^, parsed[2].copy())
-            segs.append(parsed[1].copy())
-        else:
-            var ks = p
-            while p < end and _is_toml_bare_key_char(bs[p]):
-                p += 1
-            if p == ks:
-                return (False, segs^, String("invalid character in key"))
-            segs.append(String(StringSpan(unsafe_from_utf8=bs[ks:p])))
-        while p < end and _is_ws(bs[p]):
-            p += 1
-        if p >= end:
-            break
-        if bs[p] != UInt8(ord(".")):
-            return (False, segs^, String("expected '.' between key segments"))
-        p += 1
-    return (True, segs^, String(""))
-
-
-def _match_tool_mo_lsp_segments(segs: List[String]) -> Tuple[Bool, String]:
-    """Return `(is_mo_lsp_table, subtable_name)` for parsed TOML header segments.
-    """
-    if len(segs) >= 2 and segs[0] == "tool" and segs[1] == "mo-lsp":
-        if len(segs) == 2:
-            return (True, String(""))
-        var sub = segs[2].copy()
-        for i in range(3, len(segs)):
-            sub.write(".", segs[i])
-        return (True, sub^)
-    return (False, String(""))
-
-
-def _find_toml_eq_outside_quotes(bs: ImmSpan[UInt8, _], s: Int, e: Int) -> Int:
-    var quote: UInt8 = 0
-    var i = s
-    while i < e:
-        var b = bs[i]
-        if quote != 0:
-            if quote == UInt8(ord('"')) and b == UInt8(ord("\\")) and i + 1 < e:
-                i += 2
-                continue
-            if b == quote:
-                quote = 0
-        else:
-            if b == UInt8(ord('"')) or b == UInt8(ord("'")):
-                quote = b
-            elif b == UInt8(ord("=")):
-                return i
-        i += 1
-    return -1
-
-
-def _parse_toml_int(raw: String) -> Tuple[Bool, Int]:
-    var bs = raw.as_bytes()
-    var n = len(bs)
-    if n == 0:
-        return (False, 0)
-    var i = 0
-    var neg = False
-    if bs[0] == UInt8(ord("-")):
-        neg = True
-        i = 1
-    elif bs[0] == UInt8(ord("+")):
-        i = 1
-    if i >= n:
-        return (False, 0)
-    var first = bs[i]
-    if first < UInt8(ord("0")) or first > UInt8(ord("9")):
-        return (False, 0)
-    # Reject leading zeros (`00`, `007`, `-01`, `0_1`).
-    if first == UInt8(ord("0")) and i + 1 < n:
-        return (False, 0)
-    var limit: UInt64 = UInt64(9223372036854775808) if neg else UInt64(
-        9223372036854775807
-    )
-    var acc: UInt64 = 0
-    var prev_underscore = False
-    while i < n:
-        var b = bs[i]
-        if b == UInt8(ord("_")):
-            if prev_underscore or i + 1 >= n:
-                return (False, 0)
-            prev_underscore = True
-            i += 1
-            continue
-        if b < UInt8(ord("0")) or b > UInt8(ord("9")):
-            return (False, 0)
-        var dig = UInt64(b - UInt8(ord("0")))
-        if acc > (limit - dig) // UInt64(10):
-            return (False, 0)
-        acc = acc * UInt64(10) + dig
-        prev_underscore = False
-        i += 1
-    if neg:
-        if acc == UInt64(9223372036854775808):
-            return (True, Int(Int64(-9223372036854775807) - Int64(1)))
-        return (True, -Int(acc))
-    return (True, Int(acc))
-
-
 def _known_key_kind(section: String, key: String) -> Int:
-    """Return `0=unknown, 1=bool, 2=int, 3=string, 4=string_array`."""
+    """Return `0=unknown, 1=bool, 2=int, 3=string, 4=string_array, 5=table`."""
     if section.byte_length() == 0:
         if key == "maxWorkspaceFiles" or key == "max_workspace_files":
             return 2
@@ -1029,6 +699,16 @@ def _known_key_kind(section: String, key: String) -> Int:
             or key == "exclude_paths"
         ):
             return 4
+        if (
+            key == "inlayHints"
+            or key == "inlay_hints"
+            or key == "completion"
+            or key == "diagnostics"
+            or key == "formatting"
+            or key == "codeLens"
+            or key == "code_lens"
+        ):
+            return 5
         return 0
     if section == "inlayHints" or section == "inlay_hints":
         if (
@@ -1105,335 +785,547 @@ def _toml_kind_name(k: Int) -> StaticString:
         return "string"
     if k == 4:
         return "string array"
+    if k == 5:
+        return "table"
     return "value"
+
+
+def _format_motoml_error(err: String) -> String:
+    """Normalize `TOML parse error at L:C: rest` to `line L: rest`."""
+    comptime PREFIX: StaticString = "TOML parse error at "
+    if not err.startswith(PREFIX):
+        return err.copy()
+    var rest = String(err[byte = PREFIX.byte_length() :])
+    var colon1 = rest.find(":")
+    if not colon1:
+        return err.copy()
+    var line_str = String(rest[byte = 0 : colon1.value()])
+    var lbs = line_str.as_bytes()
+    if len(lbs) == 0:
+        return err.copy()
+    for i in range(len(lbs)):
+        if lbs[i] < UInt8(ord("0")) or lbs[i] > UInt8(ord("9")):
+            return err.copy()
+    var after_colon1 = String(rest[byte = colon1.value() + 1 :])
+    var msg_delim = after_colon1.find(": ")
+    if not msg_delim:
+        return String("line ", line_str, ": ", after_colon1)
+    var col_str = String(after_colon1[byte = 0 : msg_delim.value()])
+    var cbs = col_str.as_bytes()
+    if len(cbs) == 0:
+        return err.copy()
+    for i in range(len(cbs)):
+        if cbs[i] < UInt8(ord("0")) or cbs[i] > UInt8(ord("9")):
+            return err.copy()
+    var msg = String(after_colon1[byte = msg_delim.value() + 2 :])
+    return String("line ", line_str, ": ", msg)
+
+
+def _motoml_kind_name(k: KindTag) -> StaticString:
+    if k == KindTag.Boolean:
+        return "boolean"
+    if k == KindTag.Integer:
+        return "integer"
+    if k == KindTag.Float:
+        return "float"
+    if k == KindTag.String:
+        return "string"
+    if k == KindTag.Date:
+        return "date"
+    if k == KindTag.Time:
+        return "time"
+    if k == KindTag.DateTime:
+        return "datetime"
+    if k == KindTag.Array:
+        return "array"
+    if k == KindTag.Table:
+        return "table"
+    return "value"
+
+
+def _is_toml_hws(b: UInt8) -> Bool:
+    return (
+        b == UInt8(ord(" ")) or b == UInt8(ord("\t")) or b == UInt8(ord("\r"))
+    )
+
+
+def _is_toml_bare_key_char(b: UInt8) -> Bool:
+    return (
+        (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+        or (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+        or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+        or b == UInt8(ord("-"))
+        or b == UInt8(ord("_"))
+    )
+
+
+def _toml_hex_val(b: UInt8) -> Int:
+    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+        return Int(b - UInt8(ord("0")))
+    if b >= UInt8(ord("a")) and b <= UInt8(ord("f")):
+        return 10 + Int(b - UInt8(ord("a")))
+    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
+        return 10 + Int(b - UInt8(ord("A")))
+    return -1
+
+
+def _decode_toml_basic_char(bs: ImmSpan[UInt8, _], mut p: Int, e: Int) -> Int:
+    """Decode one byte or basic-string escape; returns `-1` on invalid escape."""
+    if p >= e:
+        return -1
+    var b = bs[p]
+    if b != UInt8(ord("\\")):
+        p += 1
+        return Int(b)
+    if p + 1 >= e:
+        return -1
+    var esc = bs[p + 1]
+    if esc == UInt8(ord("\\")):
+        p += 2
+        return Int(ord("\\"))
+    if esc == UInt8(ord('"')):
+        p += 2
+        return Int(ord('"'))
+    if esc == UInt8(ord("b")):
+        p += 2
+        return 0x08
+    if esc == UInt8(ord("t")):
+        p += 2
+        return 0x09
+    if esc == UInt8(ord("n")):
+        p += 2
+        return 0x0A
+    if esc == UInt8(ord("f")):
+        p += 2
+        return 0x0C
+    if esc == UInt8(ord("r")):
+        p += 2
+        return 0x0D
+    if esc == UInt8(ord("e")):
+        p += 2
+        return 0x1B
+    var digits: Int
+    if esc == UInt8(ord("x")):
+        digits = 2
+    elif esc == UInt8(ord("u")):
+        digits = 4
+    elif esc == UInt8(ord("U")):
+        digits = 8
+    else:
+        return -1
+    if p + 2 + digits > e:
+        return -1
+    var cp = 0
+    for j in range(digits):
+        var hv = _toml_hex_val(bs[p + 2 + j])
+        if hv < 0:
+            return -1
+        cp = (cp << 4) | hv
+    if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+        return -1
+    p += 2 + digits
+    return cp
+
+
+def _has_closing_toml_quote(
+    bs: ImmSpan[UInt8, _], p: Int, e: Int, quote: UInt8
+) -> Bool:
+    var i = p
+    while i < e:
+        var b = bs[i]
+        if quote == UInt8(ord('"')) and b == UInt8(ord("\\")) and i + 1 < e:
+            i += 2
+            continue
+        if b == quote:
+            return True
+        i += 1
+    return False
+
+
+def _match_toml_header_key(
+    bs: ImmSpan[UInt8, _],
+    mut p: Int,
+    e: Int,
+    target: StaticString,
+    allow_unclosed: Bool = False,
+) -> Bool:
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    if p >= e:
+        return False
+    var tb = target.as_bytes()
+    var tlen = len(tb)
+    var quote: UInt8 = 0
+    if bs[p] == UInt8(ord('"')) or bs[p] == UInt8(ord("'")):
+        quote = bs[p]
+        p += 1
+    if quote == UInt8(ord('"')):
+        for i in range(tlen):
+            if p >= e or bs[p] == quote:
+                return False
+            var ch = _decode_toml_basic_char(bs, p, e)
+            if ch != Int(tb[i]):
+                return False
+        if p < e and bs[p] == quote:
+            p += 1
+            return True
+        if allow_unclosed and not _has_closing_toml_quote(bs, p, e, quote):
+            return (
+                p >= e
+                or bs[p] == UInt8(ord("]"))
+                or bs[p] == UInt8(ord("#"))
+                or _is_toml_hws(bs[p])
+            )
+        return False
+    if p + tlen > e:
+        return False
+    for i in range(tlen):
+        if bs[p + i] != tb[i]:
+            return False
+    p += tlen
+    if quote != 0:
+        # Literal strings do not decode escape sequences.
+        if p < e and bs[p] == quote:
+            p += 1
+            return True
+        if allow_unclosed and not _has_closing_toml_quote(bs, p, e, quote):
+            return (
+                p >= e
+                or bs[p] == UInt8(ord("]"))
+                or bs[p] == UInt8(ord("#"))
+                or _is_toml_hws(bs[p])
+            )
+        return False
+    if p < e and _is_toml_bare_key_char(bs[p]):
+        return False
+    return True
+
+
+def _line_starts_with_bracket(bs: ImmSpan[UInt8, _], s: Int, e: Int) -> Bool:
+    var p = s
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    return p < e and bs[p] == UInt8(ord("["))
+
+
+def _line_has_tool_mo_lsp_header(
+    bs: ImmSpan[UInt8, _], s: Int, e: Int
+) -> Bool:
+    var p = s
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    if p >= e or bs[p] != UInt8(ord("[")):
+        return False
+    p += 1
+    var is_aot = False
+    if p < e and bs[p] == UInt8(ord("[")):
+        is_aot = True
+        p += 1
+    if not _match_toml_header_key(bs, p, e, "tool"):
+        return False
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    # Also recognize mistyped bracketed root segment like `["\u0074ool"]."mo-lsp".x = [`.
+    if not is_aot and p < e and bs[p] == UInt8(ord("]")):
+        p += 1
+        while p < e and _is_toml_hws(bs[p]):
+            p += 1
+    if p >= e or bs[p] != UInt8(ord(".")):
+        return False
+    p += 1
+    return _match_toml_header_key(bs, p, e, "mo-lsp", allow_unclosed=True)
+
+
+def _line_has_tool_mo_lsp_dotted(
+    bs: ImmSpan[UInt8, _], s: Int, e: Int
+) -> Bool:
+    var p = s
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    if p >= e or bs[p] == UInt8(ord("[")) or bs[p] == UInt8(ord("#")):
+        return False
+    if not _match_toml_header_key(bs, p, e, "tool"):
+        return False
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    if p >= e or bs[p] != UInt8(ord(".")):
+        return False
+    p += 1
+    if not _match_toml_header_key(bs, p, e, "mo-lsp"):
+        return False
+    while p < e and _is_toml_hws(bs[p]):
+        p += 1
+    return p < e and (bs[p] == UInt8(ord(".")) or bs[p] == UInt8(ord("=")))
+
+
+def _has_malformed_tool_mo_lsp_header(text: String) -> Bool:
+    """Fallback header scan used only when strict `motoml` parsing fails."""
+    var bs = text.as_bytes()
+    var n = len(bs)
+    var pos = 0
+    if (
+        n >= 3
+        and bs[0] == UInt8(0xEF)
+        and bs[1] == UInt8(0xBB)
+        and bs[2] == UInt8(0xBF)
+    ):
+        pos = 3
+    var ml_quote: UInt8 = 0
+    var in_root_table = True
+    while pos < n:
+        var line_end = pos
+        while line_end < n and bs[line_end] != UInt8(ord("\n")):
+            line_end += 1
+        if ml_quote == 0:
+            if _line_has_tool_mo_lsp_header(bs, pos, line_end):
+                return True
+            if _line_starts_with_bracket(bs, pos, line_end):
+                in_root_table = False
+            elif in_root_table and _line_has_tool_mo_lsp_dotted(
+                bs, pos, line_end
+            ):
+                return True
+        var sq_quote: UInt8 = 0
+        var i = pos
+        while i < line_end:
+            var b = bs[i]
+            if ml_quote != 0:
+                if (
+                    ml_quote == UInt8(ord('"'))
+                    and b == UInt8(ord("\\"))
+                    and i + 1 < line_end
+                ):
+                    i += 2
+                    continue
+                if (
+                    b == ml_quote
+                    and i + 2 < line_end
+                    and bs[i + 1] == ml_quote
+                    and bs[i + 2] == ml_quote
+                ):
+                    var run = 3
+                    while (
+                        i + run < line_end
+                        and bs[i + run] == ml_quote
+                        and run < 5
+                    ):
+                        run += 1
+                    i += run
+                    ml_quote = 0
+                    continue
+                i += 1
+                continue
+            if sq_quote != 0:
+                if (
+                    sq_quote == UInt8(ord('"'))
+                    and b == UInt8(ord("\\"))
+                    and i + 1 < line_end
+                ):
+                    i += 2
+                    continue
+                if b == sq_quote:
+                    sq_quote = 0
+                i += 1
+                continue
+            if b == UInt8(ord("#")):
+                break
+            if (
+                (b == UInt8(ord('"')) or b == UInt8(ord("'")))
+                and i + 2 < line_end
+                and bs[i + 1] == b
+                and bs[i + 2] == b
+            ):
+                ml_quote = b
+                i += 3
+                continue
+            if b == UInt8(ord('"')) or b == UInt8(ord("'")):
+                sq_quote = b
+            i += 1
+        pos = line_end + 1
+    return False
 
 
 def has_tool_mo_lsp_section(text: String) -> Bool:
     """Return True if TOML `text` contains a `[tool.mo-lsp]` or `[tool.mo-lsp.*]` section header.
     """
-    var bs = text.as_bytes()
-    var n = len(bs)
-    var pos = 0
-    var ml_quote: UInt8 = 0
-    while pos < n:
-        var line_end = pos
-        while line_end < n and bs[line_end] != UInt8(ord("\n")):
-            line_end += 1
-        var started_in_ml = ml_quote != 0
-        if not started_in_ml:
-            var eff_end = _strip_toml_comment(bs, pos, line_end)
-            var s = pos
-            var e = eff_end
-            _trim_slice(bs, s, e)
-            if (
-                e - s >= 2
-                and bs[s] == UInt8(ord("["))
-                and bs[e - 1] == UInt8(ord("]"))
-            ):
-                var is_aot = (
-                    e - s >= 4
-                    and bs[s + 1] == UInt8(ord("["))
-                    and bs[e - 2] == UInt8(ord("]"))
-                )
-                var hs = s + 2 if is_aot else s + 1
-                var he = e - 2 if is_aot else e - 1
-                var parsed_hdr = _parse_toml_key_segments(bs, hs, he)
-                if parsed_hdr[0]:
-                    var m = _match_tool_mo_lsp_segments(parsed_hdr[1])
-                    if m[0]:
-                        return True
-        _advance_toml_multiline_state(bs, pos, line_end, ml_quote)
-        pos = line_end + 1
-    return False
+    var res = try_parse_toml[Mode.Strict](StringSpan(text))
+    if res.is_ok():
+        var doc = res^.unsafe_take_value()
+        if case .some(tool) = doc.get("tool"):
+            return tool.kind() == KindTag.Table and Bool(tool.get("mo-lsp"))
+        return False
+    var e = res^.unsafe_take_error()
+    _ = String(e)
+    return _has_malformed_tool_mo_lsp_header(text)
+
+
+def _apply_toml_table(
+    mut settings: LspRuntimeSettings,
+    root_table: Toml[_, _],
+) -> Optional[String]:
+    var stack = List[Tuple[String, Toml[root_table.origin, root_table.mode]]]()
+    stack.append((String(""), root_table))
+    while len(stack) > 0:
+        var cur = stack.pop()
+        var section = cur[0].copy()
+        var table = cur[1]
+        var subtables = List[
+            Tuple[String, Toml[root_table.origin, root_table.mode]]
+        ]()
+        for item in table.items():
+            var key = item[0]
+            var val = item[1]
+            if _contains_nul_byte(key):
+                return Optional(String("TOML key contains NUL byte"))
+            var raw_key = key.copy() if section.byte_length() == 0 else String(
+                section, ".", key
+            )
+            var known_kind = _known_key_kind(section, key)
+            var vk = val.kind()
+
+            if vk == KindTag.Table:
+                if known_kind != 0 and known_kind != 5:
+                    return Optional(
+                        String(
+                            "expected ",
+                            _toml_kind_name(known_kind),
+                            " for '",
+                            raw_key,
+                            "', got table",
+                        )
+                    )
+                subtables.append((raw_key^, val))
+            elif vk == KindTag.Boolean:
+                if known_kind != 0 and known_kind != 1:
+                    return Optional(
+                        String(
+                            "expected ",
+                            _toml_kind_name(known_kind),
+                            " for '",
+                            raw_key,
+                            "', got boolean",
+                        )
+                    )
+                var br = val.try_take[Bool]()
+                if br.is_ok():
+                    var bv = br^.unsafe_take_value()
+                    settings._set_bool_key(section, key, bv)
+                else:
+                    var e = br^.unsafe_take_error()
+                    return Optional(_format_motoml_error(String(e)))
+            elif vk == KindTag.Integer:
+                if known_kind != 0 and known_kind != 2:
+                    return Optional(
+                        String(
+                            "expected ",
+                            _toml_kind_name(known_kind),
+                            " for '",
+                            raw_key,
+                            "', got integer",
+                        )
+                    )
+                var ir = val.try_take[Int64]()
+                if ir.is_ok():
+                    var iv = ir^.unsafe_take_value()
+                    settings._set_int_key(section, key, Int(iv))
+                else:
+                    var e = ir^.unsafe_take_error()
+                    return Optional(_format_motoml_error(String(e)))
+            elif vk == KindTag.String:
+                var sr = val.try_take[String]()
+                if not sr.is_ok():
+                    var e = sr^.unsafe_take_error()
+                    return Optional(_format_motoml_error(String(e)))
+                var sv = sr^.unsafe_take_value()
+                if _contains_nul_byte(sv):
+                    return Optional(
+                        String("string contains NUL byte for '", raw_key, "'")
+                    )
+                if known_kind != 0 and known_kind != 3:
+                    return Optional(
+                        String(
+                            "expected ",
+                            _toml_kind_name(known_kind),
+                            " for '",
+                            raw_key,
+                            "', got string",
+                        )
+                    )
+                settings._set_str_key(section, key, sv)
+            elif vk == KindTag.Array:
+                if known_kind != 0 and known_kind != 4:
+                    return Optional(
+                        String(
+                            "expected ",
+                            _toml_kind_name(known_kind),
+                            " for '",
+                            raw_key,
+                            "', got array",
+                        )
+                    )
+                var arr_vals = List[String]()
+                for elem in val:
+                    if elem.kind() != KindTag.String:
+                        return Optional(
+                            String(
+                                "expected string element in array for '",
+                                raw_key,
+                                "'",
+                            )
+                        )
+                    var er = elem.try_take[String]()
+                    if not er.is_ok():
+                        var e = er^.unsafe_take_error()
+                        return Optional(_format_motoml_error(String(e)))
+                    var es = er^.unsafe_take_value()
+                    if _contains_nul_byte(es):
+                        return Optional(
+                            String(
+                                "string array element contains NUL byte for '",
+                                raw_key,
+                                "'",
+                            )
+                        )
+                    arr_vals.append(es^)
+                settings._set_str_list_key(section, key, arr_vals^)
+            else:
+                if known_kind != 0:
+                    return Optional(
+                        String(
+                            "expected ",
+                            _toml_kind_name(known_kind),
+                            " for '",
+                            raw_key,
+                            "', got ",
+                            _motoml_kind_name(vk),
+                        )
+                    )
+        var si = len(subtables) - 1
+        while si >= 0:
+            stack.append(subtables[si].copy())
+            si -= 1
+    return None
 
 
 def _parse_tool_mo_lsp_toml(
     mut settings: LspRuntimeSettings, text: String
 ) -> Optional[String]:
-    var bs = text.as_bytes()
-    var n = len(bs)
-    var pos = 0
-    var in_section = False
-    var cur_subtable = String("")
-    var line_no = 0
-    var ml_quote: UInt8 = 0
-
-    while pos < n:
-        line_no += 1
-        var line_end = pos
-        while line_end < n and bs[line_end] != UInt8(ord("\n")):
-            line_end += 1
-        var line_start = pos
-        pos = line_end + 1
-
-        if ml_quote != 0:
-            _advance_toml_multiline_state(bs, line_start, line_end, ml_quote)
-            continue
-
-        var eff_end = _strip_toml_comment(bs, line_start, line_end)
-        var s = line_start
-        var e = eff_end
-        _trim_slice(bs, s, e)
-
-        if s >= e:
-            continue
-
-        if bs[s] == UInt8(ord("[")):
-            if bs[e - 1] != UInt8(ord("]")):
-                if in_section:
-                    return String(
-                        "line ", line_no, ": malformed TOML section header"
-                    )
-                _advance_toml_multiline_state(
-                    bs, line_start, line_end, ml_quote
+    var res = try_parse_toml[Mode.Strict](StringSpan(text))
+    if not res.is_ok():
+        var e = res^.unsafe_take_error()
+        return Optional(_format_motoml_error(String(e)))
+    var doc = res^.unsafe_take_value()
+    if case .some(tool) = doc.get("tool"):
+        if tool.kind() != KindTag.Table:
+            return None
+        if case .some(mo_lsp) = tool.get("mo-lsp"):
+            if mo_lsp.kind() == KindTag.Array:
+                return Optional(
+                    String("[tool.mo-lsp] cannot be an array of tables")
                 )
-                continue
-            var is_aot = (
-                e - s >= 4
-                and bs[s + 1] == UInt8(ord("["))
-                and bs[e - 2] == UInt8(ord("]"))
-            )
-            var hs = s + 2 if is_aot else s + 1
-            var he = e - 2 if is_aot else e - 1
-            var parsed_hdr = _parse_toml_key_segments(bs, hs, he)
-            if not parsed_hdr[0]:
-                if in_section:
-                    return String("line ", line_no, ": ", parsed_hdr[2])
-                in_section = False
-                cur_subtable = String("")
-                continue
-            var m = _match_tool_mo_lsp_segments(parsed_hdr[1])
-            if is_aot:
-                if m[0]:
-                    return String(
-                        "line ",
-                        line_no,
-                        ": [tool.mo-lsp] cannot be an array of tables",
-                    )
-                in_section = False
-                cur_subtable = String("")
-                continue
-            in_section = m[0]
-            cur_subtable = m[1].copy()
-            continue
-
-        if not in_section:
-            _advance_toml_multiline_state(bs, line_start, line_end, ml_quote)
-            continue
-
-        # Parse `key = value` (value may span multiple lines if it is an array `[...]`).
-        var eq_idx = _find_toml_eq_outside_quotes(bs, s, e)
-        if eq_idx < 0:
-            return String(
-                "line ", line_no, ": expected '=' in [tool.mo-lsp] entry"
-            )
-        var parsed_key = _parse_toml_key_segments(bs, s, eq_idx)
-        if not parsed_key[0]:
-            return String("line ", line_no, ": ", parsed_key[2])
-        ref ksegs = parsed_key[1]
-        var raw_key = ksegs[0].copy()
-        for ki in range(1, len(ksegs)):
-            raw_key.write(".", ksegs[ki])
-
-        var section = cur_subtable.copy()
-        var key = ksegs[0].copy()
-        if len(ksegs) == 2:
-            if section.byte_length() == 0:
-                section = ksegs[0].copy()
-                key = ksegs[1].copy()
-            else:
-                section.write(".", ksegs[0])
-                key = ksegs[1].copy()
-        elif len(ksegs) > 2:
-            if section.byte_length() > 0:
-                section.write(".", ksegs[0])
-            else:
-                section = ksegs[0].copy()
-            for ki in range(1, len(ksegs) - 1):
-                section.write(".", ksegs[ki])
-            key = ksegs[len(ksegs) - 1].copy()
-
-        var known_kind = _known_key_kind(section, key)
-
-        var vs = eq_idx + 1
-        var ve = e
-        _trim_slice(bs, vs, ve)
-        if vs >= ve:
-            return String(
-                "line ", line_no, ": missing value for '", raw_key, "'"
-            )
-
-        var v0 = bs[vs]
-        if v0 == UInt8(ord('"')) or v0 == UInt8(ord("'")):
-            if vs + 2 < ve and bs[vs + 1] == v0 and bs[vs + 2] == v0:
-                return String(
-                    "line ",
-                    line_no,
-                    ": multiline string is not supported for '",
-                    raw_key,
-                    "'",
-                )
-            var sp = vs
-            var parsed = _parse_toml_string(bs, sp, ve)
-            if not parsed[0]:
-                return String("line ", line_no, ": ", parsed[2])
-            _trim_slice(bs, sp, ve)
-            if sp != ve:
-                return String(
-                    "line ",
-                    line_no,
-                    ": trailing characters after string for '",
-                    raw_key,
-                    "'",
-                )
-            if known_kind != 0 and known_kind != 3:
-                return String(
-                    "line ",
-                    line_no,
-                    ": expected ",
-                    _toml_kind_name(known_kind),
-                    " for '",
-                    raw_key,
-                    "', got string",
-                )
-            settings._set_str_key(section, key, parsed[1])
-        elif v0 == UInt8(ord("[")):
-            # Collect array body possibly across multiple lines with strict comma rules.
-            var arr_vals = List[String]()
-            var ap = vs + 1
-            var closed = False
-            var state = 0  # 0 = expect element or ']', 1 = expect ',' or ']'
-            while ap < n:
-                var ab = bs[ap]
-                if (
-                    ab == UInt8(ord(" "))
-                    or ab == UInt8(ord("\t"))
-                    or ab == UInt8(ord("\r"))
-                ):
-                    ap += 1
-                    continue
-                if ab == UInt8(ord("\n")):
-                    line_no += 1
-                    ap += 1
-                    continue
-                if ab == UInt8(ord("#")):
-                    while ap < n and bs[ap] != UInt8(ord("\n")):
-                        ap += 1
-                    if ap < n and bs[ap] == UInt8(ord("\n")):
-                        line_no += 1
-                        ap += 1
-                    continue
-                if ab == UInt8(ord("]")):
-                    ap += 1
-                    closed = True
-                    break
-                if ab == UInt8(ord(",")):
-                    if state != 1:
-                        return String(
-                            "line ",
-                            line_no,
-                            ": unexpected ',' in array for '",
-                            raw_key,
-                            "'",
-                        )
-                    state = 0
-                    ap += 1
-                    continue
-                if state != 0:
-                    return String(
-                        "line ",
-                        line_no,
-                        ": expected ',' or ']' in array for '",
-                        raw_key,
-                        "'",
-                    )
-                if ab == UInt8(ord('"')) or ab == UInt8(ord("'")):
-                    var cur_line_end = ap
-                    while cur_line_end < n and bs[cur_line_end] != UInt8(
-                        ord("\n")
-                    ):
-                        cur_line_end += 1
-                    var parsed = _parse_toml_string(bs, ap, cur_line_end)
-                    if not parsed[0]:
-                        return String("line ", line_no, ": ", parsed[2])
-                    arr_vals.append(parsed[1])
-                    state = 1
-                else:
-                    return String(
-                        "line ",
-                        line_no,
-                        ": expected string element in array for '",
-                        raw_key,
-                        "'",
-                    )
-            if not closed:
-                return String(
-                    "line ", line_no, ": unterminated array for '", raw_key, "'"
-                )
-            # Advance outer `pos` to next newline after the closing `]`.
-            var after_line_end = ap
-            while after_line_end < n and bs[after_line_end] != UInt8(ord("\n")):
-                after_line_end += 1
-            var after_eff = _strip_toml_comment(bs, ap, after_line_end)
-            _trim_slice(bs, ap, after_eff)
-            if ap != after_eff:
-                return String(
-                    "line ",
-                    line_no,
-                    ": trailing characters after array for '",
-                    raw_key,
-                    "'",
-                )
-            pos = after_line_end + 1
-            if known_kind != 0 and known_kind != 4:
-                return String(
-                    "line ",
-                    line_no,
-                    ": expected ",
-                    _toml_kind_name(known_kind),
-                    " for '",
-                    raw_key,
-                    "', got array",
-                )
-            settings._set_str_list_key(section, key, arr_vals^)
-        else:
-            var raw_val = String(StringSpan(unsafe_from_utf8=bs[vs:ve]))
-            if raw_val == "true" or raw_val == "false":
-                if known_kind != 0 and known_kind != 1:
-                    return String(
-                        "line ",
-                        line_no,
-                        ": expected ",
-                        _toml_kind_name(known_kind),
-                        " for '",
-                        raw_key,
-                        "', got boolean",
-                    )
-                settings._set_bool_key(section, key, raw_val == "true")
-            else:
-                var iv = _parse_toml_int(raw_val)
-                if not iv[0]:
-                    return String(
-                        "line ",
-                        line_no,
-                        ": unsupported value '",
-                        raw_val,
-                        "' for '",
-                        raw_key,
-                        "'",
-                    )
-                if known_kind != 0 and known_kind != 2:
-                    return String(
-                        "line ",
-                        line_no,
-                        ": expected ",
-                        _toml_kind_name(known_kind),
-                        " for '",
-                        raw_key,
-                        "', got integer",
-                    )
-                settings._set_int_key(section, key, iv[1])
-
+            if mo_lsp.kind() != KindTag.Table:
+                return Optional(String("[tool.mo-lsp] must be a table"))
+            return _apply_toml_table(settings, mo_lsp)
     return None
 
 
@@ -1471,14 +1363,17 @@ def load_workspace_config_file_with_error(
             var emsg = String("failed to read ", cfg_path, ": ", rd[2])
             _log_config_warn("load_workspace_config_file", emsg)
             continue
-        var parsed = JsonDoc.parse(rd[1])
-        if not parsed.ok:
+        var res = parse_lsp_json_strict(rd[1])
+        if res.is_err():
+            var err = res^.unsafe_take_error()
             var emsg = String(
-                "invalid JSON in ", cfg_path, ": ", parsed.error_message
+                "invalid JSON in ", cfg_path, ": ", String(err)
             )
             _log_config_warn("load_workspace_config_file", emsg)
             return (None, cfg_path^, emsg^)
-        if parsed.doc.kind_of(parsed.doc.root) != JsonKind.object:
+        var jdoc = res^.unsafe_take_value()
+        var root = jdoc.root()
+        if root.kind() != JsonKindTag.object:
             var emsg = String(
                 "invalid JSON in ",
                 cfg_path,
@@ -1486,7 +1381,7 @@ def load_workspace_config_file_with_error(
             )
             _log_config_warn("load_workspace_config_file", emsg)
             return (None, cfg_path^, emsg^)
-        if _json_doc_contains_nul(parsed.doc):
+        if _json_view_contains_nul(root):
             var emsg = String(
                 "invalid JSON in ",
                 cfg_path,
@@ -1495,7 +1390,7 @@ def load_workspace_config_file_with_error(
             _log_config_warn("load_workspace_config_file", emsg)
             return (None, cfg_path^, emsg^)
         var st = LspRuntimeSettings()
-        st.apply_from_json_node(parsed.doc, parsed.doc.root)
+        st.apply_from_json(root)
         return (Optional((cfg_path^, st^)), String(""), String(""))
 
     var toml_names = List[String]()
@@ -2000,22 +1895,6 @@ struct BaseImageLoadResult(Copyable, Movable):
         self.error_message = error_message.copy()
 
 
-def _compute_base_source_sha(
-    header: MPKGHeader, std_mojoc_path: String
-) -> UInt64:
-    """Match `src/mo_v4/engine/driver.mojo:507-519` byte-for-byte."""
-    var h = FNV1A_64_OFFSET_BASIS
-    h = fnv1a_64_extend(h, _BASE_IMAGE_SCHEMA_SALT.as_bytes())
-    h = fnv1a_64_u32(h, FLAT_FORMAT_VERSION)
-    h = fnv1a_64_extend(h, MODULAR_SOURCE_TAG.as_bytes())
-    h = fnv1a_64_u32(h, UInt32(header.format_version))
-    h = fnv1a_64_u64(h, header.uncompressed_size)
-    h = fnv1a_64_extend(h, header.mlir_checksum.as_bytes())
-    h = fnv1a_64_extend(h, header.mojo_version.display().as_bytes())
-    h = fnv1a_64_extend(h, std_mojoc_path.as_bytes())
-    return h
-
-
 def _read_mpkg_header_at(path: String) -> Tuple[Optional[MPKGHeader], String]:
     try:
         var head_bytes: List[UInt8]
@@ -2032,8 +1911,30 @@ def _read_mpkg_header_at(path: String) -> Tuple[Optional[MPKGHeader], String]:
         return (None, String(err))
 
 
+def _collect_extra_mojocs(
+    std_path: String,
+    std_hdr: MPKGHeader,
+    include_roots: List[String],
+) -> Tuple[List[String], List[MPKGHeader]]:
+    var discovered = discover_extra_mojoc_paths(
+        std_path,
+        include_roots,
+        expected_mlir_checksum=std_hdr.mlir_checksum,
+    )
+    var paths = List[String](capacity=len(discovered))
+    var hdrs = List[MPKGHeader](capacity=len(discovered))
+    for i in range(len(discovered)):
+        var p = discovered[i].copy()
+        if case .some(h) = read_mpkg_header_for_path(p):
+            paths.append(p^)
+            hdrs.append(h.copy())
+    return (paths^, hdrs^)
+
+
 def _compute_moimg_cache_info(
-    std_path: String, cache_dir: String
+    std_path: String,
+    cache_dir: String,
+    include_roots: List[String] = List[String](),
 ) -> Tuple[Bool, String, UInt64, String, String]:
     """Return `(ok, ver_str, source_sha, cache_path, err_msg)`."""
     var hdr_pair = _read_mpkg_header_at(std_path)
@@ -2054,7 +1955,10 @@ def _compute_moimg_cache_info(
     var ver_str = header.mojo_version.display()
     if ver_str.byte_length() == 0 or ver_str == "0.0.0":
         ver_str = String(MODULAR_SOURCE_TAG)
-    var source_sha = _compute_base_source_sha(header, std_path)
+    var extras = _collect_extra_mojocs(std_path, header, include_roots)
+    var source_sha = compute_composite_base_source_sha(
+        header, std_path, extras[1], extras[0], _BASE_IMAGE_SCHEMA_SALT
+    )
     var target_dir = (
         cache_dir if cache_dir.byte_length() > 0 else default_cache_dir()
     )
@@ -2174,6 +2078,7 @@ def load_or_build_base_image_at_path(
     cache_dir: String = "",
     disable_prebuilt: Bool = False,
     cancel: CancelToken = CancelToken.none(),
+    include_roots: List[String] = List[String](),
 ) -> BaseImageLoadResult:
     """Thread-safely mmap cached `.moimg` or build it atomically for `std_path`.
 
@@ -2188,16 +2093,29 @@ def load_or_build_base_image_at_path(
             error_message=String("std.mojoc not found at '", std_path, "'"),
         )
 
-    var info = _compute_moimg_cache_info(std_path, cache_dir)
-    if not info[0]:
+    var hdr_pair = _read_mpkg_header_at(std_path)
+    if not hdr_pair[0]:
         return BaseImageLoadResult(
-            std_mojoc_path=std_path, error_message=info[4]
+            std_mojoc_path=std_path,
+            error_message=String(
+                "failed to read MPKG header from '",
+                std_path,
+                "': ",
+                hdr_pair[1],
+            ),
         )
-    var source_sha = info[2]
-    var cache_path = info[3]
+    var header = hdr_pair[0].value().copy()
+    var ver_str = header.mojo_version.display()
+    if ver_str.byte_length() == 0 or ver_str == "0.0.0":
+        ver_str = String(MODULAR_SOURCE_TAG)
+    var extras = _collect_extra_mojocs(std_path, header, include_roots)
+    var source_sha = compute_composite_base_source_sha(
+        header, std_path, extras[1], extras[0], _BASE_IMAGE_SCHEMA_SALT
+    )
     var target_dir = (
         cache_dir if cache_dir.byte_length() > 0 else default_cache_dir()
     )
+    var cache_path = base_image_cache_path(ver_str, source_sha, target_dir)
 
     if case .some(hit) = _try_open_cached_image(
         std_path, cache_path, log_corrupt=True
@@ -2242,6 +2160,28 @@ def load_or_build_base_image_at_path(
         var core_mod = lower_mojoc_to_core_ir(
             std_path, lower_bodies=True, cancel=cancel
         )
+        if cancel.is_cancelled():
+            return BaseImageLoadResult(
+                std_mojoc_path=std_path,
+                cache_path=cache_path,
+                error_message="",
+            )
+        if len(extras[0]) > 0:
+            var seed = build_external_symbol_seed(core_mod)
+            for ei in range(len(extras[0])):
+                if cancel.is_cancelled():
+                    return BaseImageLoadResult(
+                        std_mojoc_path=std_path,
+                        cache_path=cache_path,
+                        error_message="",
+                    )
+                var extra_mod = lower_mojoc_to_core_ir(
+                    extras[0][ei],
+                    lower_bodies=True,
+                    cancel=cancel,
+                    external_seed=seed.copy(),
+                )
+                merge_core_module_into(core_mod, extra_mod)
         if cancel.is_cancelled():
             return BaseImageLoadResult(
                 std_mojoc_path=std_path,
@@ -2331,11 +2271,73 @@ def load_or_build_base_image_at_path(
 # ---------------------------------------------------------------------------
 
 
-def _write_opt_str_json(mut w: JsonWriter, opt: Optional[String]):
+@inline(.always)
+def _write_opt_str_ser(mut out: Some[JsonSerializer], opt: Optional[String]):
     if case .some(ref s) = opt:
-        w.write_str(s)
+        out.write_str(s)
     else:
-        w.write_null()
+        out.write_null()
+
+
+@fieldwise_init
+struct _DoctorReport(Copyable, JsonSerializable, Movable):
+    var cache_error: String
+    var capability_profile: String
+    var config_error: String
+    var config_file: Optional[String]
+    var healthy: Bool
+    var include_roots: List[String]
+    var moimg_cache_path: Optional[String]
+    var moimg_cache_state: String
+    var moimg_mmap_us: UInt64
+    var mojo_path: Optional[String]
+    var std_mojoc: Optional[String]
+    var version: String
+    var workspace: String
+
+    def write_json(self, mut out: Some[JsonSerializer]):
+        out.begin_object()
+        if self.cache_error.byte_length() > 0:
+            out.write_key("cacheError")
+            out.write_str(self.cache_error)
+            out.write_comma()
+        out.write_key("capabilityProfile")
+        out.write_str(self.capability_profile)
+        if self.config_error.byte_length() > 0:
+            out.write_comma()
+            out.write_key("configError")
+            out.write_str(self.config_error)
+        out.write_comma()
+        out.write_key("configFile")
+        _write_opt_str_ser(out, self.config_file)
+        out.write_comma()
+        out.write_key("healthy")
+        out.write_bool(self.healthy)
+        out.write_comma()
+        out.write_key("includeRoots")
+        out.write_raw_json(to_json(self.include_roots))
+        out.write_comma()
+        out.write_key("moimgCachePath")
+        _write_opt_str_ser(out, self.moimg_cache_path)
+        out.write_comma()
+        out.write_key("moimgCacheState")
+        out.write_str(self.moimg_cache_state)
+        out.write_comma()
+        out.write_key("moimgMmapUs")
+        out.write_u64(self.moimg_mmap_us)
+        out.write_comma()
+        out.write_key("mojoPath")
+        _write_opt_str_ser(out, self.mojo_path)
+        out.write_comma()
+        out.write_key("stdMojoc")
+        _write_opt_str_ser(out, self.std_mojoc)
+        out.write_comma()
+        out.write_key("version")
+        out.write_str(self.version)
+        out.write_comma()
+        out.write_key("workspace")
+        out.write_str(self.workspace)
+        out.end_object()
 
 
 def run_doctor(
@@ -2402,7 +2404,9 @@ def run_doctor(
     var mmap_us: UInt64 = UInt64(0)
     var cache_err = String("")
     if case .some(ref std_path) = std_mojoc:
-        var info = _compute_moimg_cache_info(std_path, cache_dir)
+        var info = _compute_moimg_cache_info(
+            std_path, cache_dir, include_roots
+        )
         if not info[0]:
             cache_state = String("error")
             cache_err = info[4].copy()
@@ -2439,42 +2443,22 @@ def run_doctor(
 
     var exit_code = 0 if healthy else 1
     if json_output:
-        var w = JsonWriter(capacity=512)
-        w.write_raw_lit("{")
-        if cache_err.byte_length() > 0:
-            w.write_raw_lit('"cacheError":')
-            w.write_str(cache_err)
-            w.write_raw_lit(",")
-        w.write_raw_lit('"capabilityProfile":')
-        w.write_str(cap_profile)
-        if config_err.byte_length() > 0:
-            w.write_raw_lit(',"configError":')
-            w.write_str(config_err)
-        w.write_raw_lit(',"configFile":')
-        _write_opt_str_json(w, config_file)
-        w.write_raw_lit(',"healthy":')
-        w.write_bool(healthy)
-        w.write_raw_lit(',"includeRoots":[')
-        for i in range(len(include_roots)):
-            if i > 0:
-                w.write_raw_lit(",")
-            w.write_str(include_roots[i])
-        w.write_raw_lit('],"moimgCachePath":')
-        _write_opt_str_json(w, cache_path)
-        w.write_raw_lit(',"moimgCacheState":')
-        w.write_str(cache_state)
-        w.write_raw_lit(',"moimgMmapUs":')
-        w.write_u64(mmap_us)
-        w.write_raw_lit(',"mojoPath":')
-        _write_opt_str_json(w, mojo_cli)
-        w.write_raw_lit(',"stdMojoc":')
-        _write_opt_str_json(w, std_mojoc)
-        w.write_raw_lit(',"version":')
-        w.write_str(server_version)
-        w.write_raw_lit(',"workspace":')
-        w.write_str(root)
-        w.write_raw_lit("}")
-        return (exit_code, w^.take())
+        var doc_report = _DoctorReport(
+            cache_err.copy(),
+            cap_profile.copy(),
+            config_err.copy(),
+            config_file.copy(),
+            healthy,
+            include_roots.copy(),
+            cache_path.copy(),
+            cache_state.copy(),
+            mmap_us,
+            mojo_cli.copy(),
+            std_mojoc.copy(),
+            server_version.copy(),
+            root.copy(),
+        )
+        return (exit_code, to_json(doc_report))
 
     var report = String()
     report.write("mo-lsp doctor (version ", server_version, ")\n")

@@ -17,18 +17,14 @@ from mo_v4.base import (
     DiagNote,
     Diagnostic,
     DiagnosticEngine,
-    FNV1A_64_OFFSET_BASIS,
     FileId,
     FileLineIndex,
     IndeterminateReason,
     Severity,
     StringInterner,
     TextSpan,
-    fnv1a_64_extend,
-    fnv1a_64_u32,
-    fnv1a_64_u64,
 )
-from mo_v4.core_ir import FLAT_FORMAT_VERSION, OriginTable
+from mo_v4.core_ir import OriginTable
 from mo_v4.interp import ComptimeFFIPolicy, InterpConfig
 from mo_v4.lifetimes import (
     AccessContract,
@@ -47,16 +43,21 @@ from mo_v4.lifetimes import (
     resolve_contract_origins,
 )
 from mo_v4.mojoc_base import (
+    BASE_IMAGE_SCHEMA_SALT,
     BaseImageBuilder,
     FrozenBaseImage,
     MODULAR_SOURCE_TAG,
     MPKGHeader,
     base_image_cache_path,
+    build_external_symbol_seed,
+    compute_composite_base_source_sha,
     default_cache_dir,
     detect_active_std_mojoc_header,
+    discover_extra_mojoc_paths,
     find_default_std_mojoc_path,
     lower_mojoc_to_core_ir,
-    parse_mpkg_header,
+    merge_core_module_into,
+    read_mpkg_header_for_path,
 )
 from mo_v4.resolve import (
     ParsedImport,
@@ -89,7 +90,7 @@ from perno.sched import ComputePool, compute_pool_config
 
 comptime DEFAULT_LOOP_UNROLL_WARN_THRESHOLD: UInt64 = 65536
 comptime DEFAULT_MAX_EXPR_NESTING_DEPTH: Int = 1000
-comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v9"
+comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = BASE_IMAGE_SCHEMA_SALT
 comptime _MAX_WORKER_CACHED_GREEN_TREES: Int = 180
 comptime _MAX_WORKER_CACHED_MEMOS: Int = 12000
 comptime _MAX_ENGINE_CACHED_GREEN_TREES: Int = 64
@@ -504,49 +505,19 @@ def _to_lower_ascii(s: String) -> String:
     return res^
 
 
-def _compute_base_source_sha(
-    header: MPKGHeader, std_mojoc_path: String
-) -> UInt64:
-    var h = FNV1A_64_OFFSET_BASIS
-    h = fnv1a_64_extend(h, _BASE_IMAGE_SCHEMA_SALT.as_bytes())
-    h = fnv1a_64_u32(h, FLAT_FORMAT_VERSION)
-    h = fnv1a_64_extend(h, MODULAR_SOURCE_TAG.as_bytes())
-    h = fnv1a_64_u32(h, UInt32(header.format_version))
-    h = fnv1a_64_u64(h, header.uncompressed_size)
-    h = fnv1a_64_extend(h, header.mlir_checksum.as_bytes())
-    h = fnv1a_64_extend(h, header.mojo_version.display().as_bytes())
-    h = fnv1a_64_extend(h, std_mojoc_path.as_bytes())
-    return h
-
-
-def _read_mpkg_header_for_path(path: String) -> Optional[MPKGHeader]:
-    try:
-        var head_bytes: List[UInt8]
-        with open(path, "r") as f:
-            head_bytes = f.read_bytes(4096)
-        var hdr = parse_mpkg_header(ImmSpan(head_bytes), path)
-        if hdr.format_version == 1:
-            var full_bytes: List[UInt8]
-            with open(path, "r") as f2:
-                full_bytes = f2.read_bytes()
-            return parse_mpkg_header(ImmSpan(full_bytes), path)
-        return hdr^
-    except:
-        return None
-
-
 def load_or_build_base_image(
     cache_dir: String = "",
     disable_prebuilt: Bool = False,
     ignore_incompatible: Bool = False,
     expected_mlir_checksum: Optional[String] = None,
     cancel: CancelToken = CancelToken.none(),
+    include_roots: List[String] = List[String](),
 ) -> BaseImageLoadInfo:
     """Auto-load cached mmap `FrozenBaseImage` or lazily build it atomically.
 
     Stores the image at `<cache_dir>/base_<ver>_<sha>.moimg` (defaulting to
     `$XDG_CACHE_HOME/mo-lsp` or `~/.cache/mo-lsp`) so subsequent invocations
-    mmap stdlib in < 1 ms.
+    mmap stdlib + discovered third-party `.mojoc` packages in < 1 ms.
     """
     if disable_prebuilt:
         return BaseImageLoadInfo()
@@ -556,7 +527,7 @@ def load_or_build_base_image(
         return BaseImageLoadInfo()
     var std_path = path_opt.value()
 
-    var hdr_opt = _read_mpkg_header_for_path(std_path)
+    var hdr_opt = read_mpkg_header_for_path(std_path)
     if not hdr_opt:
         hdr_opt = detect_active_std_mojoc_header()
     if not hdr_opt:
@@ -567,8 +538,10 @@ def load_or_build_base_image(
         )
     var header = hdr_opt.value().copy()
 
-    if not ignore_incompatible:
-        if case .some(ref exp_cksum) = expected_mlir_checksum:
+    var eff_expected_cksum = header.mlir_checksum
+    if case .some(ref exp_cksum) = expected_mlir_checksum:
+        eff_expected_cksum = exp_cksum.copy()
+        if not ignore_incompatible:
             if header.mlir_checksum.byte_length() > 0:
                 if _to_lower_ascii(header.mlir_checksum) != _to_lower_ascii(
                     exp_cksum
@@ -586,10 +559,26 @@ def load_or_build_base_image(
                         )
                     )
 
+    var discovered = discover_extra_mojoc_paths(
+        std_path,
+        include_roots,
+        expected_mlir_checksum=eff_expected_cksum,
+        ignore_incompatible=ignore_incompatible,
+    )
+    var extra_paths = List[String](capacity=len(discovered))
+    var extra_hdrs = List[MPKGHeader](capacity=len(discovered))
+    for i in range(len(discovered)):
+        var ep = discovered[i].copy()
+        if case .some(eh) = read_mpkg_header_for_path(ep):
+            extra_paths.append(ep^)
+            extra_hdrs.append(eh.copy())
+
     var ver_str = header.mojo_version.display()
     if ver_str.byte_length() == 0 or ver_str == "0.0.0":
         ver_str = String(MODULAR_SOURCE_TAG)
-    var source_sha = _compute_base_source_sha(header, std_path)
+    var source_sha = compute_composite_base_source_sha(
+        header, std_path, extra_hdrs, extra_paths, _BASE_IMAGE_SCHEMA_SALT
+    )
     var target_dir = (
         cache_dir if cache_dir.byte_length() > 0 else default_cache_dir()
     )
@@ -621,13 +610,28 @@ def load_or_build_base_image(
             error_message="",
         )
 
-    # Cold path: decode std.mojoc -> CoreModule -> atomic MOV4BASE v1 (schema mov4-base-v9) write -> mmap.
+    # Cold path: decode std.mojoc + extra .mojoc archives -> composite CoreModule -> atomic MOV4BASE v1 write -> mmap.
     var t_build0 = perf_counter_ns()
     var built_path: String
     try:
         var core_mod = lower_mojoc_to_core_ir(
             std_path, lower_bodies=True, cancel=cancel
         )
+        if len(extra_paths) > 0:
+            var seed = build_external_symbol_seed(core_mod)
+            for ei in range(len(extra_paths)):
+                if cancel.is_cancelled():
+                    return BaseImageLoadInfo(
+                        cache_path=cache_path,
+                        error_message="",
+                    )
+                var extra_mod = lower_mojoc_to_core_ir(
+                    extra_paths[ei],
+                    lower_bodies=True,
+                    cancel=cancel,
+                    external_seed=seed.copy(),
+                )
+                merge_core_module_into(core_mod, extra_mod)
         built_path = BaseImageBuilder.write_to_cache(
             core_mod,
             toolchain_ver=ver_str,
@@ -2045,14 +2049,15 @@ struct CheckerEngine(Deinitable, not Movable):
     var _pass1_resolve_diags: Dict[FileId, List[Diagnostic]]
 
     def __init__(out self, var config: CheckerConfig):
+        var os_vfs = VfsStore(OsFileSystem())
+        var roots = _resolve_include_roots(os_vfs, config.include_roots)
         var info = load_or_build_base_image(
             cache_dir=config.effective_cache_dir(),
             disable_prebuilt=config.disable_prebuilt_packages,
             ignore_incompatible=config.ignore_incompatible_precompiled_file_errors,
             expected_mlir_checksum=config.expected_mlir_checksum,
+            include_roots=roots,
         )
-        var os_vfs = VfsStore(OsFileSystem())
-        var roots = _resolve_include_roots(os_vfs, config.include_roots)
         var roots_copy = roots.copy()
         var disable_pre = config.disable_prebuilt_packages
         var disable_builts = config.disable_builtins

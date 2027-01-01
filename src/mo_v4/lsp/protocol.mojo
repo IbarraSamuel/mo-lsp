@@ -6,10 +6,19 @@ from mo_v4.base.ids import DeclId
 from mo_v4.base.line_index import FileLineIndex, LspPosition, LspRange
 from mo_v4.base.diag import Severity
 from mo_v4.lsp.json import (
-    JsonDoc,
-    JsonKind,
+    Json,
+    JsonDocument,
     JsonWriter,
+    KindTag,
+    Mode,
     bytes_to_lossy_utf8,
+    json_get_array,
+    json_get_bool,
+    json_get_i64,
+    json_get_object,
+    json_get_str,
+    parse_lsp_json_eager,
+    serialize_json_view,
     write_decimal_i64_bytes,
     write_json_escaped_bytes,
 )
@@ -203,16 +212,36 @@ enum RpcMessageKind(Equatable, Hashable, ImplicitlyCopyable, Writable):
     case response
 
 
-@fieldwise_init
-struct DecodedRpcMessage(Copyable, Movable):
-    """Parsed JSON-RPC 2.0 envelope with retained `JsonDoc`."""
+struct DecodedRpcMessage(Movable):
+    """Parsed JSON-RPC 2.0 envelope with retained `mojn.JsonDocument`."""
 
     var kind: RpcMessageKind
     var id: JsonRpcId
     var method: String
-    var params_node: Int
-    var doc: JsonDoc
+    var doc: Optional[JsonDocument[Mode.eager, ImmUntrackedOrigin]]
     var error_message: String
+
+    def __init__(
+        out self,
+        kind: RpcMessageKind,
+        var id: JsonRpcId,
+        var method: String,
+        var doc: Optional[JsonDocument[Mode.eager, ImmUntrackedOrigin]],
+        var error_message: String,
+    ):
+        self.kind = kind
+        self.id = id^
+        self.method = method^
+        self.doc = doc^
+        self.error_message = error_message^
+
+    def params(
+        ref self,
+    ) -> Optional[Json[origin_of(self.doc.value()), Mode.eager]]:
+        """Return the `"params"` JSON view borrowed from `self.doc`, if present."""
+        if self.doc:
+            return self.doc.value().root().get("params")
+        return None
 
 
 # ---------------------------------------------------------------------------- #
@@ -1255,7 +1284,7 @@ struct InitializeClientCaps(Copyable, Movable):
     var ws_code_lens_refresh: Bool
     var ws_semantic_tokens_refresh: Bool
     var ws_diagnostics_refresh: Bool
-    var init_options_node: Int
+    var has_init_options: Bool
 
     def __init__(
         out self,
@@ -1290,7 +1319,7 @@ struct InitializeClientCaps(Copyable, Movable):
         ws_code_lens_refresh: Bool = False,
         ws_semantic_tokens_refresh: Bool = False,
         ws_diagnostics_refresh: Bool = False,
-        init_options_node: Int = -1,
+        has_init_options: Bool = False,
     ):
         self.position_encoding = position_encoding.copy()
         self.pull_diagnostics = pull_diagnostics
@@ -1323,7 +1352,7 @@ struct InitializeClientCaps(Copyable, Movable):
         self.ws_code_lens_refresh = ws_code_lens_refresh
         self.ws_semantic_tokens_refresh = ws_semantic_tokens_refresh
         self.ws_diagnostics_refresh = ws_diagnostics_refresh
-        self.init_options_node = init_options_node
+        self.has_init_options = has_init_options
 
 
 def compute_has_any_modern_cap(cc: InitializeClientCaps) -> Bool:
@@ -1612,16 +1641,15 @@ def apply_content_changes(
 # ---------------------------------------------------------------------------- #
 
 
-def _decode_rpc_id(doc: JsonDoc, node_id: Int) -> Tuple[Bool, JsonRpcId]:
-    var k = doc.kind_of(node_id)
-    if k == JsonKind.integer:
-        return (True, JsonRpcId.from_int(doc.as_int(node_id).or_else(0)))
-    if k == JsonKind.string:
-        return (
-            True,
-            JsonRpcId.from_str(doc.as_string(node_id).or_else(String(""))),
-        )
-    if k == JsonKind.null:
+def _decode_rpc_id(val: Json[_, _]) -> Tuple[Bool, JsonRpcId]:
+    var k = val.kind()
+    if k == KindTag.integer:
+        if case .some(iv) = val.as_int64():
+            return (True, JsonRpcId.from_int(iv))
+        return (False, JsonRpcId.none())
+    if k == KindTag.string:
+        return (True, JsonRpcId.from_str(val.as_string().or_else(String(""))))
+    if k == KindTag.null:
         return (True, JsonRpcId.none())
     return (False, JsonRpcId.none())
 
@@ -1630,96 +1658,73 @@ def _decode_rpc_id(doc: JsonDoc, node_id: Int) -> Tuple[Bool, JsonRpcId]:
 def decode_jsonrpc_message(text: String) -> DecodedRpcMessage:
     """Decode raw JSON text into a `DecodedRpcMessage` without ever raising or aborting.
     """
-    var parsed = JsonDoc.parse(text)
-    if not parsed.ok:
+    var res = parse_lsp_json_eager(text)
+    if res.is_err():
+        var err = res^.unsafe_take_error()
         return DecodedRpcMessage(
             kind=RpcMessageKind.parse_error,
             id=JsonRpcId.none(),
             method=String(""),
-            params_node=-1,
-            doc=JsonDoc(),
-            error_message=parsed.error_message.copy(),
+            doc=None,
+            error_message=String(err),
         )
-    var doc = parsed.doc.copy()
-    var root = doc.root
-    if doc.kind_of(root) != JsonKind.object:
-        return DecodedRpcMessage(
-            kind=RpcMessageKind.invalid_request,
-            id=JsonRpcId.none(),
-            method=String(""),
-            params_node=-1,
-            doc=doc^,
-            error_message=String("JSON-RPC message must be a JSON object"),
-        )
-
+    var doc = res^.unsafe_take_value()
+    var kind = RpcMessageKind.invalid_request
     var rpc_id = JsonRpcId.none()
+    var method = String("")
+    var err_msg = String("")
+    var done = False
+
+    var root = doc.root()
+    if root.kind() != KindTag.object:
+        err_msg = String("JSON-RPC message must be a JSON object")
+        done = True
+
     var has_id = False
-    if case .some(id_node) = doc.obj_get(root, "id"):
-        var dec = _decode_rpc_id(doc, id_node)
-        if not dec[0]:
-            return DecodedRpcMessage(
-                kind=RpcMessageKind.invalid_request,
-                id=JsonRpcId.none(),
-                method=String(""),
-                params_node=-1,
-                doc=doc^,
-                error_message=String(
+    if not done:
+        if case .some(id_node) = root.get("id"):
+            var dec = _decode_rpc_id(id_node)
+            if not dec[0]:
+                err_msg = String(
                     "JSON-RPC 'id' must be number, string, or null"
-                ),
-            )
-        rpc_id = dec[1].copy()
-        has_id = True
+                )
+                done = True
+            else:
+                rpc_id = dec[1].copy()
+                has_id = True
 
-    var params_node = doc.obj_get(root, "params").or_else(-1)
-    if case .some(m_node) = doc.obj_get(root, "method"):
-        if case .some(method) = doc.as_string(m_node):
-            var kind = (
-                RpcMessageKind.request if has_id else RpcMessageKind.notification
-            )
-            return DecodedRpcMessage(
-                kind=kind,
-                id=rpc_id^,
-                method=method.copy(),
-                params_node=params_node,
-                doc=doc^,
-                error_message=String(""),
-            )
-        return DecodedRpcMessage(
-            kind=RpcMessageKind.invalid_request,
-            id=rpc_id^,
-            method=String(""),
-            params_node=-1,
-            doc=doc^,
-            error_message=String("JSON-RPC 'method' must be a string"),
-        )
+    if not done:
+        if case .some(m_node) = root.get("method"):
+            if case .some(m_str) = m_node.as_string():
+                kind = (
+                    RpcMessageKind.request if has_id else RpcMessageKind.notification
+                )
+                method = m_str.copy()
+                done = True
+            else:
+                err_msg = String("JSON-RPC 'method' must be a string")
+                done = True
 
-    if has_id and (
-        Bool(doc.obj_get(root, "result")) or Bool(doc.obj_get(root, "error"))
-    ):
-        return DecodedRpcMessage(
-            kind=RpcMessageKind.response,
-            id=rpc_id^,
-            method=String(""),
-            params_node=-1,
-            doc=doc^,
-            error_message=String(""),
-        )
+    if not done:
+        if has_id and (Bool(root.get("result")) or Bool(root.get("error"))):
+            kind = RpcMessageKind.response
+        else:
+            err_msg = String("JSON-RPC message missing 'method'")
 
     return DecodedRpcMessage(
-        kind=RpcMessageKind.invalid_request,
+        kind=kind,
         id=rpc_id^,
-        method=String(""),
-        params_node=-1,
-        doc=doc^,
-        error_message=String("JSON-RPC message missing 'method'"),
+        method=method^,
+        doc=Optional(doc^),
+        error_message=err_msg^,
     )
 
 
-def decode_position(doc: JsonDoc, node_id: Int) -> Optional[LspPosition]:
-    if doc.kind_of(node_id) != JsonKind.object:
+def decode_position(val: Json[_, _]) -> Optional[LspPosition]:
+    if val.kind() != KindTag.object:
         return None
-    var line_opt = doc.obj_get_int(node_id, "line")
-    var char_opt = doc.obj_get_int(node_id, "character")
+    var line_opt = json_get_i64(val, "line")
+    var char_opt = json_get_i64(val, "character")
     if not line_opt or not char_opt:
         return None
     var lv = line_opt.value()
@@ -1731,106 +1736,100 @@ def decode_position(doc: JsonDoc, node_id: Int) -> Optional[LspPosition]:
     return LspPosition(UInt32(lv), UInt32(cv))
 
 
-def decode_range(doc: JsonDoc, node_id: Int) -> Optional[LspRange]:
-    if doc.kind_of(node_id) != JsonKind.object:
+def decode_range(val: Json[_, _]) -> Optional[LspRange]:
+    if val.kind() != KindTag.object:
         return None
-    var s_node = doc.obj_get(node_id, "start")
-    var e_node = doc.obj_get(node_id, "end")
+    var s_node = val.get("start")
+    var e_node = val.get("end")
     if not s_node or not e_node:
         return None
-    var sp = decode_position(doc, s_node.value())
-    var ep = decode_position(doc, e_node.value())
+    var sp = decode_position(s_node.value())
+    var ep = decode_position(e_node.value())
     if not sp or not ep:
         return None
     return LspRange(sp.value(), ep.value())
 
 
-def decode_text_doc_uri(doc: JsonDoc, params_id: Int) -> Optional[String]:
-    if doc.kind_of(params_id) != JsonKind.object:
+def decode_text_doc_uri(params: Json[_, _]) -> Optional[String]:
+    if params.kind() != KindTag.object:
         return None
-    if case .some(td) = doc.obj_get(params_id, "textDocument"):
-        return doc.obj_get_string(td, "uri")
+    if case .some(td) = params.get("textDocument"):
+        return json_get_str(td, "uri")
     return None
 
 
 def decode_text_doc_position(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[Tuple[String, LspPosition]]:
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var td_opt = doc.obj_get(params_id, "textDocument")
-    var pos_opt = doc.obj_get(params_id, "position")
+    var td_opt = params.get("textDocument")
+    var pos_opt = params.get("position")
     if not td_opt or not pos_opt:
         return None
-    var uri_opt = doc.obj_get_string(td_opt.value(), "uri")
-    var pos = decode_position(doc, pos_opt.value())
+    var uri_opt = json_get_str(td_opt.value(), "uri")
+    var pos = decode_position(pos_opt.value())
     if not uri_opt or not pos:
         return None
     return (uri_opt.take(), pos.value())
 
 
-def decode_did_open_params(
-    doc: JsonDoc, params_id: Int
-) -> Optional[DidOpenParams]:
-    if doc.kind_of(params_id) != JsonKind.object:
+def decode_did_open_params(params: Json[_, _]) -> Optional[DidOpenParams]:
+    if params.kind() != KindTag.object:
         return None
-    var td_opt = doc.obj_get(params_id, "textDocument")
+    var td_opt = params.get("textDocument")
     if not td_opt:
         return None
     var td = td_opt.value()
-    var uri_opt = doc.obj_get_string(td, "uri")
-    var text_opt = doc.obj_get_string(td, "text")
+    var uri_opt = json_get_str(td, "uri")
+    var text_opt = json_get_str(td, "text")
     if not uri_opt or not text_opt:
         return None
-    var lang = doc.obj_get_string(td, "languageId").or_else(String("mojo"))
-    var ver = doc.obj_get_int(td, "version")
+    var lang = json_get_str(td, "languageId").or_else(String("mojo"))
+    var ver = json_get_i64(td, "version")
     return DidOpenParams(uri_opt.take(), lang^, ver, text_opt.take())
 
 
-def decode_did_change_params(
-    doc: JsonDoc, params_id: Int
-) -> Optional[DidChangeParams]:
-    if doc.kind_of(params_id) != JsonKind.object:
+def decode_did_change_params(params: Json[_, _]) -> Optional[DidChangeParams]:
+    if params.kind() != KindTag.object:
         return None
-    var td_opt = doc.obj_get(params_id, "textDocument")
-    var cc_opt = doc.obj_get(params_id, "contentChanges")
+    var td_opt = params.get("textDocument")
+    var cc_opt = params.get("contentChanges")
     if not td_opt or not cc_opt:
         return None
-    var uri_opt = doc.obj_get_string(td_opt.value(), "uri")
+    var uri_opt = json_get_str(td_opt.value(), "uri")
     if not uri_opt:
         return None
-    var ver = doc.obj_get_int(td_opt.value(), "version")
-    var cc_id = cc_opt.value()
-    if doc.kind_of(cc_id) != JsonKind.array:
+    var ver = json_get_i64(td_opt.value(), "version")
+    var cc = cc_opt.value()
+    if cc.kind() != KindTag.array:
         return None
-    var n = doc.arr_len(cc_id)
-    var changes = List[TextDocumentContentChange](capacity=n)
-    for i in range(n):
-        var item = doc.arr_get(cc_id, i)
-        if doc.kind_of(item) != JsonKind.object:
-            continue
-        var txt_opt = doc.obj_get_string(item, "text")
-        if not txt_opt:
-            continue
-        var rng_opt: Optional[LspRange] = None
-        if case .some(rn) = doc.obj_get(item, "range"):
-            rng_opt = decode_range(doc, rn)
-        changes.append(TextDocumentContentChange(rng_opt, txt_opt.take()))
+    var changes = List[TextDocumentContentChange]()
+    if case .some(arr) = cc.as_array():
+        changes.reserve(len(arr))
+        for item in arr:
+            if item.kind() != KindTag.object:
+                continue
+            var txt_opt = json_get_str(item, "text")
+            if not txt_opt:
+                continue
+            var rng_opt: Optional[LspRange] = None
+            if case .some(rn) = item.get("range"):
+                rng_opt = decode_range(rn)
+            changes.append(TextDocumentContentChange(rng_opt, txt_opt.take()))
     return DidChangeParams(uri_opt.take(), ver, changes^)
 
 
-def decode_did_save_params(
-    doc: JsonDoc, params_id: Int
-) -> Optional[DidSaveParams]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
+def decode_did_save_params(params: Json[_, _]) -> Optional[DidSaveParams]:
+    var uri_opt = decode_text_doc_uri(params)
     if not uri_opt:
         return None
-    var text = doc.obj_get_string(params_id, "text")
+    var text = json_get_str(params, "text")
     return DidSaveParams(uri_opt.take(), text^)
 
 
-def decode_did_close_uri(doc: JsonDoc, params_id: Int) -> Optional[String]:
-    return decode_text_doc_uri(doc, params_id)
+def decode_did_close_uri(params: Json[_, _]) -> Optional[String]:
+    return decode_text_doc_uri(params)
 
 
 # ---------------------------------------------------------------------------
@@ -1982,49 +1981,46 @@ struct NotebookDidCloseParams(Copyable, Movable):
 
 
 def _decode_nb_cell_text_docs(
-    doc: JsonDoc, arr_id: Int
+    arr_val: Json[_, _],
 ) -> List[NotebookCellOpenParam]:
     var out = List[NotebookCellOpenParam]()
-    var n = doc.arr_len(arr_id)
-    for i in range(n):
-        var item = doc.arr_get(arr_id, i)
-        if doc.kind_of(item) != JsonKind.object:
-            continue
-        var uri_opt = doc.obj_get_string(item, "uri")
-        if not uri_opt:
-            continue
-        var lang = doc.obj_get_string(item, "languageId").or_else(
-            String("mojo")
-        )
-        var ver = doc.obj_get_int(item, "version").or_else(Int64(0))
-        var txt = doc.obj_get_string(item, "text").or_else(String(""))
-        out.append(
-            NotebookCellOpenParam(uri_opt.value(), Int64(2), lang, txt, ver)
-        )
+    if case .some(arr) = arr_val.as_array():
+        for item in arr:
+            if item.kind() != KindTag.object:
+                continue
+            var uri_opt = json_get_str(item, "uri")
+            if not uri_opt:
+                continue
+            var lang = json_get_str(item, "languageId").or_else(String("mojo"))
+            var ver = json_get_i64(item, "version").or_else(Int64(0))
+            var txt = json_get_str(item, "text").or_else(String(""))
+            out.append(
+                NotebookCellOpenParam(uri_opt.value(), Int64(2), lang, txt, ver)
+            )
     return out^
 
 
 def decode_notebook_did_open(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[NotebookDidOpenParams]:
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    var nb_opt = json_get_object(params, "notebookDocument")
     if not nb_opt:
         return None
-    var nb_id = nb_opt.value()
-    var uri_opt = doc.obj_get_string(nb_id, "uri")
+    var nb = nb_opt.value()
+    var uri_opt = json_get_str(nb, "uri")
     if not uri_opt:
         return None
-    var nb_type = doc.obj_get_string(nb_id, "notebookType").or_else(
+    var nb_type = json_get_str(nb, "notebookType").or_else(
         String("jupyter-notebook")
     )
-    var ver = doc.obj_get_int(nb_id, "version").or_else(Int64(0))
+    var ver = json_get_i64(nb, "version").or_else(Int64(0))
 
     var cells_out = List[NotebookCellOpenParam]()
     var text_by_uri = Dict[String, Tuple[String, Int64, String]]()
-    if case .some(cts_id) = doc.obj_get_array(params_id, "cellTextDocuments"):
-        var parsed_tds = _decode_nb_cell_text_docs(doc, cts_id)
+    if case .some(cts) = json_get_array(params, "cellTextDocuments"):
+        var parsed_tds = _decode_nb_cell_text_docs(cts)
         for ti in range(len(parsed_tds)):
             text_by_uri[parsed_tds[ti].uri] = (
                 parsed_tds[ti].text.copy(),
@@ -2032,50 +2028,49 @@ def decode_notebook_did_open(
                 parsed_tds[ti].language_id.copy(),
             )
 
-    if case .some(cells_arr) = doc.obj_get_array(nb_id, "cells"):
-        var cn = doc.arr_len(cells_arr)
-        for ci in range(cn):
-            var cobj = doc.arr_get(cells_arr, ci)
-            if doc.kind_of(cobj) != JsonKind.object:
-                continue
-            var doc_uri_opt = doc.obj_get_string(cobj, "document")
-            if not doc_uri_opt:
-                continue
-            var curi = doc_uri_opt.take()
-            var ckind = doc.obj_get_int(cobj, "kind").or_else(Int64(2))
-            var ctxt = String("")
-            var cver = Int64(0)
-            var clang = String("mojo")
-            var has_od = False
-            if case .some(tv) = text_by_uri.find(curi):
-                ctxt = tv[0].copy()
-                cver = tv[1]
-                clang = tv[2].copy()
-                has_od = True
-            cells_out.append(
-                NotebookCellOpenParam(
-                    curi, ckind, clang, ctxt, cver, has_open_doc=has_od
+    if case .some(cells_val) = json_get_array(nb, "cells"):
+        if case .some(cells_arr) = cells_val.as_array():
+            for cobj in cells_arr:
+                if cobj.kind() != KindTag.object:
+                    continue
+                var doc_uri_opt = json_get_str(cobj, "document")
+                if not doc_uri_opt:
+                    continue
+                var curi = doc_uri_opt.take()
+                var ckind = json_get_i64(cobj, "kind").or_else(Int64(2))
+                var ctxt = String("")
+                var cver = Int64(0)
+                var clang = String("mojo")
+                var has_od = False
+                if case .some(tv) = text_by_uri.find(curi):
+                    ctxt = tv[0].copy()
+                    cver = tv[1]
+                    clang = tv[2].copy()
+                    has_od = True
+                cells_out.append(
+                    NotebookCellOpenParam(
+                        curi, ckind, clang, ctxt, cver, has_open_doc=has_od
+                    )
                 )
-            )
-    elif case .some(cts_id) = doc.obj_get_array(params_id, "cellTextDocuments"):
-        cells_out = _decode_nb_cell_text_docs(doc, cts_id)
+    elif case .some(cts) = json_get_array(params, "cellTextDocuments"):
+        cells_out = _decode_nb_cell_text_docs(cts)
 
     return NotebookDidOpenParams(uri_opt.take(), nb_type, ver, cells_out^)
 
 
 def decode_notebook_did_change(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[NotebookDidChangeParams]:
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    var nb_opt = json_get_object(params, "notebookDocument")
     if not nb_opt:
         return None
-    var nb_id = nb_opt.value()
-    var uri_opt = doc.obj_get_string(nb_id, "uri")
+    var nb = nb_opt.value()
+    var uri_opt = json_get_str(nb, "uri")
     if not uri_opt:
         return None
-    var ver = doc.obj_get_int(nb_id, "version").or_else(Int64(0))
+    var ver = json_get_i64(nb, "version").or_else(Int64(0))
 
     var has_structure = False
     var struct_start = 0
@@ -2084,100 +2079,96 @@ def decode_notebook_did_change(
     var text_changes = List[NotebookCellTextChange]()
     var removed_uris = List[String]()
 
-    if case .some(ch_id) = doc.obj_get_object(params_id, "change"):
-        if case .some(cells_id) = doc.obj_get_object(ch_id, "cells"):
-            if case .some(st_id) = doc.obj_get_object(cells_id, "structure"):
+    if case .some(ch) = json_get_object(params, "change"):
+        if case .some(cells) = json_get_object(ch, "cells"):
+            if case .some(st) = json_get_object(cells, "structure"):
                 var open_docs_map = Dict[String, NotebookCellOpenParam]()
-                if case .some(do_arr) = doc.obj_get_array(st_id, "didOpen"):
-                    var parsed_open = _decode_nb_cell_text_docs(doc, do_arr)
+                if case .some(do_val) = json_get_array(st, "didOpen"):
+                    var parsed_open = _decode_nb_cell_text_docs(do_val)
                     for oi in range(len(parsed_open)):
                         open_docs_map[parsed_open[oi].uri] = parsed_open[
                             oi
                         ].copy()
-                if case .some(dc_arr) = doc.obj_get_array(st_id, "didClose"):
-                    var dcn = doc.arr_len(dc_arr)
-                    for di in range(dcn):
-                        var item = doc.arr_get(dc_arr, di)
-                        if doc.kind_of(item) == JsonKind.object:
-                            if case .some(ru) = doc.obj_get_string(item, "uri"):
-                                removed_uris.append(ru.copy())
-                if case .some(arr_id) = doc.obj_get_object(st_id, "array"):
+                if case .some(dc_val) = json_get_array(st, "didClose"):
+                    if case .some(dc_arr) = dc_val.as_array():
+                        for item in dc_arr:
+                            if item.kind() == KindTag.object:
+                                if case .some(ru) = json_get_str(item, "uri"):
+                                    removed_uris.append(ru.copy())
+                if case .some(arr_obj) = json_get_object(st, "array"):
                     has_structure = True
                     struct_start = Int(
-                        doc.obj_get_int(arr_id, "start").or_else(Int64(0))
+                        json_get_i64(arr_obj, "start").or_else(Int64(0))
                     )
                     struct_del = Int(
-                        doc.obj_get_int(arr_id, "deleteCount").or_else(Int64(0))
+                        json_get_i64(arr_obj, "deleteCount").or_else(Int64(0))
                     )
-                    if case .some(new_arr) = doc.obj_get_array(arr_id, "cells"):
-                        var nn = doc.arr_len(new_arr)
-                        for ni in range(nn):
-                            var nc = doc.arr_get(new_arr, ni)
-                            if doc.kind_of(nc) != JsonKind.object:
-                                continue
-                            var du_opt = doc.obj_get_string(nc, "document")
-                            if not du_opt:
-                                continue
-                            var du = du_opt.take()
-                            var ckind = doc.obj_get_int(nc, "kind").or_else(
-                                Int64(2)
-                            )
-                            var ctxt = String("")
-                            var cver = Int64(0)
-                            var clang = String("mojo")
-                            var has_od = False
-                            if case .some(od) = open_docs_map.find(du):
-                                ctxt = od.text.copy()
-                                cver = od.version
-                                clang = od.language_id.copy()
-                                has_od = True
-                            added_cells.append(
-                                NotebookCellOpenParam(
-                                    du,
-                                    ckind,
-                                    clang,
-                                    ctxt,
-                                    cver,
-                                    has_open_doc=has_od,
+                    if case .some(new_val) = json_get_array(arr_obj, "cells"):
+                        if case .some(new_arr) = new_val.as_array():
+                            for nc in new_arr:
+                                if nc.kind() != KindTag.object:
+                                    continue
+                                var du_opt = json_get_str(nc, "document")
+                                if not du_opt:
+                                    continue
+                                var du = du_opt.take()
+                                var ckind = json_get_i64(nc, "kind").or_else(
+                                    Int64(2)
                                 )
-                            )
-            if case .some(tc_arr) = doc.obj_get_array(cells_id, "textContent"):
-                var tn = doc.arr_len(tc_arr)
-                for ti in range(tn):
-                    var tc = doc.arr_get(tc_arr, ti)
-                    if doc.kind_of(tc) != JsonKind.object:
-                        continue
-                    var doc_opt = doc.obj_get_object(tc, "document")
-                    if not doc_opt:
-                        continue
-                    var doc_id = doc_opt.value()
-                    var cu_opt = doc.obj_get_string(doc_id, "uri")
-                    if not cu_opt:
-                        continue
-                    var cver = doc.obj_get_int(doc_id, "version").or_else(
-                        Int64(0)
-                    )
-                    var chs = List[TextDocumentContentChange]()
-                    if case .some(cc_arr) = doc.obj_get_array(tc, "changes"):
-                        var ccn = doc.arr_len(cc_arr)
-                        for ci in range(ccn):
-                            var citem = doc.arr_get(cc_arr, ci)
-                            if doc.kind_of(citem) != JsonKind.object:
-                                continue
-                            var txt_opt = doc.obj_get_string(citem, "text")
-                            if not txt_opt:
-                                continue
-                            var rng_opt: Optional[LspRange] = None
-                            if case .some(rn) = doc.obj_get(citem, "range"):
-                                rng_opt = decode_range(doc, rn)
-                            chs.append(
-                                TextDocumentContentChange(
-                                    rng_opt, txt_opt.take()
+                                var ctxt = String("")
+                                var cver = Int64(0)
+                                var clang = String("mojo")
+                                var has_od = False
+                                if case .some(od) = open_docs_map.find(du):
+                                    ctxt = od.text.copy()
+                                    cver = od.version
+                                    clang = od.language_id.copy()
+                                    has_od = True
+                                added_cells.append(
+                                    NotebookCellOpenParam(
+                                        du,
+                                        ckind,
+                                        clang,
+                                        ctxt,
+                                        cver,
+                                        has_open_doc=has_od,
+                                    )
                                 )
-                            )
-                    text_changes.append(
-                        NotebookCellTextChange(cu_opt.take(), cver, chs^)
-                    )
+            if case .some(tc_val) = json_get_array(cells, "textContent"):
+                if case .some(tc_arr) = tc_val.as_array():
+                    for tc in tc_arr:
+                        if tc.kind() != KindTag.object:
+                            continue
+                        var doc_opt = json_get_object(tc, "document")
+                        if not doc_opt:
+                            continue
+                        var doc_obj = doc_opt.value()
+                        var cu_opt = json_get_str(doc_obj, "uri")
+                        if not cu_opt:
+                            continue
+                        var cver = json_get_i64(doc_obj, "version").or_else(
+                            Int64(0)
+                        )
+                        var chs = List[TextDocumentContentChange]()
+                        if case .some(cc_val) = json_get_array(tc, "changes"):
+                            if case .some(cc_arr) = cc_val.as_array():
+                                for citem in cc_arr:
+                                    if citem.kind() != KindTag.object:
+                                        continue
+                                    var txt_opt = json_get_str(citem, "text")
+                                    if not txt_opt:
+                                        continue
+                                    var rng_opt: Optional[LspRange] = None
+                                    if case .some(rn) = citem.get("range"):
+                                        rng_opt = decode_range(rn)
+                                    chs.append(
+                                        TextDocumentContentChange(
+                                            rng_opt, txt_opt.take()
+                                        )
+                                    )
+                        text_changes.append(
+                            NotebookCellTextChange(cu_opt.take(), cver, chs^)
+                        )
 
     return NotebookDidChangeParams(
         uri_opt.take(),
@@ -2192,99 +2183,96 @@ def decode_notebook_did_change(
 
 
 def decode_notebook_did_save(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[NotebookDidSaveParams]:
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    var nb_opt = json_get_object(params, "notebookDocument")
     if not nb_opt:
         return None
-    var uri_opt = doc.obj_get_string(nb_opt.value(), "uri")
+    var uri_opt = json_get_str(nb_opt.value(), "uri")
     if not uri_opt:
         return None
     return NotebookDidSaveParams(uri_opt.take())
 
 
 def decode_notebook_did_close(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[NotebookDidCloseParams]:
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var nb_opt = doc.obj_get_object(params_id, "notebookDocument")
+    var nb_opt = json_get_object(params, "notebookDocument")
     if not nb_opt:
         return None
-    var uri_opt = doc.obj_get_string(nb_opt.value(), "uri")
+    var uri_opt = json_get_str(nb_opt.value(), "uri")
     if not uri_opt:
         return None
     var cell_uris = List[String]()
-    if case .some(ct_arr) = doc.obj_get_array(params_id, "cellTextDocuments"):
-        var n = doc.arr_len(ct_arr)
-        for i in range(n):
-            var item = doc.arr_get(ct_arr, i)
-            if doc.kind_of(item) == JsonKind.object:
-                if case .some(cu) = doc.obj_get_string(item, "uri"):
-                    cell_uris.append(cu.copy())
+    if case .some(ct_val) = json_get_array(params, "cellTextDocuments"):
+        if case .some(ct_arr) = ct_val.as_array():
+            for item in ct_arr:
+                if item.kind() == KindTag.object:
+                    if case .some(cu) = json_get_str(item, "uri"):
+                        cell_uris.append(cu.copy())
     return NotebookDidCloseParams(uri_opt.take(), cell_uris^)
 
 
-def decode_did_change_configuration(doc: JsonDoc, params_id: Int) -> Int:
-    """Return the `settings` JSON node id inside `workspace/didChangeConfiguration`, or `-1`.
+def decode_did_change_configuration[
+    origin: ImmOrigin, mode: Mode
+](params: Json[origin, mode]) -> Optional[Json[origin, mode]]:
+    """Return the `settings` JSON view inside `workspace/didChangeConfiguration`, or `None`.
     """
-    if doc.kind_of(params_id) != JsonKind.object:
-        return -1
-    return doc.obj_get(params_id, "settings").or_else(-1)
+    if params.kind() != KindTag.object:
+        return None
+    return params.get("settings")
 
 
-def decode_watched_file_events(
-    doc: JsonDoc, params_id: Int
-) -> List[WatchedFileEvent]:
+def decode_watched_file_events(params: Json[_, _]) -> List[WatchedFileEvent]:
     var out = List[WatchedFileEvent]()
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return out^
-    var ch_opt = doc.obj_get_array(params_id, "changes")
+    var ch_opt = json_get_array(params, "changes")
     if not ch_opt:
         return out^
-    var ch_id = ch_opt.value()
-    var n = doc.arr_len(ch_id)
-    out.reserve(n)
-    for i in range(n):
-        var ev = doc.arr_get(ch_id, i)
-        if doc.kind_of(ev) != JsonKind.object:
-            continue
-        if case .some(uri) = doc.obj_get_string(ev, "uri"):
-            var ctype = Int(
-                doc.obj_get_int(ev, "type").or_else(Int64(LSP_WATCH_CHANGED))
-            )
-            out.append(WatchedFileEvent(uri.copy(), ctype))
+    if case .some(arr) = ch_opt.value().as_array():
+        out.reserve(len(arr))
+        for ev in arr:
+            if ev.kind() != KindTag.object:
+                continue
+            if case .some(uri) = json_get_str(ev, "uri"):
+                var ctype = Int(
+                    json_get_i64(ev, "type").or_else(Int64(LSP_WATCH_CHANGED))
+                )
+                out.append(WatchedFileEvent(uri.copy(), ctype))
     return out^
 
 
-def decode_cancel_id(doc: JsonDoc, params_id: Int) -> JsonRpcId:
-    if doc.kind_of(params_id) != JsonKind.object:
+def decode_cancel_id(params: Json[_, _]) -> JsonRpcId:
+    if params.kind() != KindTag.object:
         return JsonRpcId.none()
-    if case .some(id_node) = doc.obj_get(params_id, "id"):
-        var dec = _decode_rpc_id(doc, id_node)
+    if case .some(id_node) = params.get("id"):
+        var dec = _decode_rpc_id(id_node)
         if dec[0]:
             return dec[1].copy()
     return JsonRpcId.none()
 
 
-def decode_initialize_roots(doc: JsonDoc, params_id: Int) -> List[String]:
+def decode_initialize_roots(params: Json[_, _]) -> List[String]:
     """Extract filesystem workspace root directories from LSP `initialize` params.
     """
     var roots = List[String]()
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return roots^
-    if case .some(wf_id) = doc.obj_get_array(params_id, "workspaceFolders"):
-        for i in range(doc.arr_len(wf_id)):
-            var item = doc.arr_get(wf_id, i)
-            if case .some(u) = doc.obj_get_string(item, "uri"):
-                if case .some(p) = uri_to_fs_path(u):
-                    roots.append(p.copy())
-    if case .some(ru) = doc.obj_get_string(params_id, "rootUri"):
+    if case .some(wf_val) = json_get_array(params, "workspaceFolders"):
+        if case .some(wf_arr) = wf_val.as_array():
+            for item in wf_arr:
+                if case .some(u) = json_get_str(item, "uri"):
+                    if case .some(p) = uri_to_fs_path(u):
+                        roots.append(p.copy())
+    if case .some(ru) = json_get_str(params, "rootUri"):
         if case .some(p) = uri_to_fs_path(ru):
             roots.append(p.copy())
-    if case .some(rp) = doc.obj_get_string(params_id, "rootPath"):
+    if case .some(rp) = json_get_str(params, "rootPath"):
         if rp.byte_length() > 0:
             roots.append(rp.copy())
     return roots^
@@ -2304,169 +2292,156 @@ def _has_non_ws(s: String) -> Bool:
     return False
 
 
-def decode_initialize_client_caps(
-    doc: JsonDoc, params_id: Int
-) -> InitializeClientCaps:
+def decode_initialize_client_caps(params: Json[_, _]) -> InitializeClientCaps:
     var cc = InitializeClientCaps()
 
-    if doc.kind_of(params_id) == JsonKind.object:
-        if case .some(cinfo) = doc.obj_get_object(params_id, "clientInfo"):
-            if case .some(cname) = doc.obj_get_string(cinfo, "name"):
+    if params.kind() == KindTag.object:
+        if case .some(cinfo) = json_get_object(params, "clientInfo"):
+            if case .some(cname) = json_get_str(cinfo, "name"):
                 if _has_non_ws(cname):
                     cc.has_client_info = True
-        cc.init_options_node = doc.obj_get(
-            params_id, "initializationOptions"
-        ).or_else(-1)
-        if case .some(caps) = doc.obj_get_object(params_id, "capabilities"):
-            if case .some(gen) = doc.obj_get_object(caps, "general"):
-                if case .some(encs) = doc.obj_get_array(
+        cc.has_init_options = Bool(params.get("initializationOptions"))
+        if case .some(caps) = json_get_object(params, "capabilities"):
+            if case .some(gen) = json_get_object(caps, "general"):
+                if case .some(encs_val) = json_get_array(
                     gen, "positionEncodings"
                 ):
-                    for i in range(doc.arr_len(encs)):
-                        if case .some(s) = doc.as_string(doc.arr_get(encs, i)):
-                            if s == "utf-16":
-                                cc.position_encoding = String("utf-16")
-                                break
-            if case .some(td) = doc.obj_get_object(caps, "textDocument"):
-                if Bool(doc.obj_get_object(td, "diagnostic")):
+                    if case .some(encs) = encs_val.as_array():
+                        for enc in encs:
+                            if case .some(s) = enc.as_string():
+                                if s == "utf-16":
+                                    cc.position_encoding = String("utf-16")
+                                    break
+            if case .some(td) = json_get_object(caps, "textDocument"):
+                if Bool(json_get_object(td, "diagnostic")):
                     cc.pull_diagnostics = True
-                if case .some(st) = doc.obj_get_object(td, "semanticTokens"):
-                    if case .some(reqs) = doc.obj_get_object(st, "requests"):
-                        if case .some(full) = doc.obj_get_object(reqs, "full"):
-                            cc.semantic_tokens_delta = doc.obj_get_bool(
+                if case .some(st) = json_get_object(td, "semanticTokens"):
+                    if case .some(reqs) = json_get_object(st, "requests"):
+                        if case .some(full) = json_get_object(reqs, "full"):
+                            cc.semantic_tokens_delta = json_get_bool(
                                 full, "delta"
                             ).or_else(False)
-                if Bool(doc.obj_get_object(td, "typeDefinition")):
+                if Bool(json_get_object(td, "typeDefinition")):
                     cc.td_type_definition = True
-                if Bool(doc.obj_get_object(td, "callHierarchy")):
+                if Bool(json_get_object(td, "callHierarchy")):
                     cc.td_call_hierarchy = True
-                if Bool(doc.obj_get_object(td, "typeHierarchy")):
+                if Bool(json_get_object(td, "typeHierarchy")):
                     cc.td_type_hierarchy = True
-                if Bool(doc.obj_get_object(td, "codeLens")):
+                if Bool(json_get_object(td, "codeLens")):
                     cc.td_code_lens = True
-                if Bool(doc.obj_get_object(td, "documentLink")):
+                if Bool(json_get_object(td, "documentLink")):
                     cc.td_document_link = True
-                if Bool(doc.obj_get_object(td, "linkedEditingRange")):
+                if Bool(json_get_object(td, "linkedEditingRange")):
                     cc.td_linked_editing_range = True
-                if Bool(doc.obj_get_object(td, "formatting")):
+                if Bool(json_get_object(td, "formatting")):
                     cc.td_formatting = True
-                if Bool(doc.obj_get_object(td, "rangeFormatting")):
+                if Bool(json_get_object(td, "rangeFormatting")):
                     cc.td_range_formatting = True
-                if Bool(doc.obj_get_object(td, "onTypeFormatting")):
+                if Bool(json_get_object(td, "onTypeFormatting")):
                     cc.td_on_type_formatting = True
-                if case .some(ih) = doc.obj_get_object(td, "inlayHint"):
-                    if case .some(rs) = doc.obj_get_object(
-                        ih, "resolveSupport"
-                    ):
-                        if case .some(props) = doc.obj_get_array(
+                if case .some(ih) = json_get_object(td, "inlayHint"):
+                    if case .some(rs) = json_get_object(ih, "resolveSupport"):
+                        if case .some(props_val) = json_get_array(
                             rs, "properties"
                         ):
-                            for pi in range(doc.arr_len(props)):
-                                var pe = doc.arr_get(props, pi)
-                                if doc.kind_of(pe) == JsonKind.string:
-                                    if case .some(ps) = doc.as_string(pe):
-                                        if _has_non_ws(ps):
-                                            cc.inlay_hint_resolve_support = True
-                                            break
-                if case .some(ca) = doc.obj_get_object(td, "codeAction"):
-                    if case .some(rs) = doc.obj_get_object(
-                        ca, "resolveSupport"
-                    ):
-                        if case .some(props) = doc.obj_get_array(
+                            if case .some(props) = props_val.as_array():
+                                for pe in props:
+                                    if pe.kind() == KindTag.string:
+                                        if case .some(ps) = pe.as_string():
+                                            if _has_non_ws(ps):
+                                                cc.inlay_hint_resolve_support = (
+                                                    True
+                                                )
+                                                break
+                if case .some(ca) = json_get_object(td, "codeAction"):
+                    if case .some(rs) = json_get_object(ca, "resolveSupport"):
+                        if case .some(props_val) = json_get_array(
                             rs, "properties"
                         ):
-                            for pi in range(doc.arr_len(props)):
-                                var pe = doc.arr_get(props, pi)
-                                if doc.kind_of(pe) == JsonKind.string:
-                                    if case .some(ps) = doc.as_string(pe):
-                                        if _has_non_ws(ps):
-                                            cc.code_action_resolve_support = (
-                                                True
-                                            )
-                                            break
-                if case .some(cmp) = doc.obj_get_object(td, "completion"):
-                    if case .some(ci) = doc.obj_get_object(
+                            if case .some(props) = props_val.as_array():
+                                for pe in props:
+                                    if pe.kind() == KindTag.string:
+                                        if case .some(ps) = pe.as_string():
+                                            if _has_non_ws(ps):
+                                                cc.code_action_resolve_support = (
+                                                    True
+                                                )
+                                                break
+                if case .some(cmp) = json_get_object(td, "completion"):
+                    if case .some(ci) = json_get_object(
                         cmp, "completionItem"
                     ):
-                        cc.completion_snippet_support = doc.obj_get_bool(
+                        cc.completion_snippet_support = json_get_bool(
                             ci, "snippetSupport"
                         ).or_else(False)
-                        cc.completion_label_details_support = doc.obj_get_bool(
+                        cc.completion_label_details_support = json_get_bool(
                             ci, "labelDetailsSupport"
                         ).or_else(False)
-                        if case .some(ts) = doc.obj_get_object(
-                            ci, "tagSupport"
-                        ):
-                            if case .some(vs) = doc.obj_get_array(
+                        if case .some(ts) = json_get_object(ci, "tagSupport"):
+                            if case .some(vs_val) = json_get_array(
                                 ts, "valueSet"
                             ):
-                                for vi in range(doc.arr_len(vs)):
-                                    if (
-                                        doc.as_int(doc.arr_get(vs, vi)).or_else(
-                                            0
-                                        )
-                                        == 1
-                                    ):
-                                        cc.completion_tag_support = True
-                                        break
-                        cc.completion_commit_chars_support = doc.obj_get_bool(
+                                if case .some(vs) = vs_val.as_array():
+                                    for ve in vs:
+                                        if ve.as_int64().or_else(0) == 1:
+                                            cc.completion_tag_support = True
+                                            break
+                        cc.completion_commit_chars_support = json_get_bool(
                             ci, "commitCharactersSupport"
                         ).or_else(False)
-                if case .some(sh) = doc.obj_get_object(td, "signatureHelp"):
-                    if case .some(si) = doc.obj_get_object(
+                if case .some(sh) = json_get_object(td, "signatureHelp"):
+                    if case .some(si) = json_get_object(
                         sh, "signatureInformation"
                     ):
-                        if case .some(pi) = doc.obj_get_object(
+                        if case .some(pi) = json_get_object(
                             si, "parameterInformation"
                         ):
-                            cc.sig_help_label_offset_support = doc.obj_get_bool(
+                            cc.sig_help_label_offset_support = json_get_bool(
                                 pi, "labelOffsetSupport"
                             ).or_else(False)
-                if case .some(pd) = doc.obj_get_object(
-                    td, "publishDiagnostics"
-                ):
-                    if case .some(ts) = doc.obj_get_object(pd, "tagSupport"):
-                        if case .some(vs) = doc.obj_get_array(ts, "valueSet"):
-                            for vi in range(doc.arr_len(vs)):
-                                var ve = doc.arr_get(vs, vi)
-                                if doc.kind_of(ve) == JsonKind.integer:
-                                    if case .some(tv) = doc.as_int(ve):
-                                        if tv == 1 or tv == 2:
-                                            cc.diag_tag_support = True
-                                            break
-            if case .some(win) = doc.obj_get_object(caps, "window"):
-                cc.work_done_progress = doc.obj_get_bool(
+                if case .some(pd) = json_get_object(td, "publishDiagnostics"):
+                    if case .some(ts) = json_get_object(pd, "tagSupport"):
+                        if case .some(vs_val) = json_get_array(ts, "valueSet"):
+                            if case .some(vs) = vs_val.as_array():
+                                for ve in vs:
+                                    if ve.kind() == KindTag.integer:
+                                        if case .some(tv) = ve.as_int64():
+                                            if tv == 1 or tv == 2:
+                                                cc.diag_tag_support = True
+                                                break
+            if case .some(win) = json_get_object(caps, "window"):
+                cc.work_done_progress = json_get_bool(
                     win, "workDoneProgress"
                 ).or_else(False)
-            if case .some(ws) = doc.obj_get_object(caps, "workspace"):
-                if Bool(doc.obj_get_object(ws, "symbol")):
+            if case .some(ws) = json_get_object(caps, "workspace"):
+                if Bool(json_get_object(ws, "symbol")):
                     cc.ws_symbol = True
-                cc.ws_folders = doc.obj_get_bool(
-                    ws, "workspaceFolders"
-                ).or_else(False)
-                cc.ws_configuration = doc.obj_get_bool(
+                cc.ws_folders = json_get_bool(ws, "workspaceFolders").or_else(
+                    False
+                )
+                cc.ws_configuration = json_get_bool(
                     ws, "configuration"
                 ).or_else(False)
-                if case .some(dw) = doc.obj_get_object(
+                if case .some(dw) = json_get_object(
                     ws, "didChangeWatchedFiles"
                 ):
-                    cc.dynamic_watched_files = doc.obj_get_bool(
+                    cc.dynamic_watched_files = json_get_bool(
                         dw, "dynamicRegistration"
                     ).or_else(False)
-                if case .some(wih) = doc.obj_get_object(ws, "inlayHint"):
-                    cc.ws_inlay_hint_refresh = doc.obj_get_bool(
+                if case .some(wih) = json_get_object(ws, "inlayHint"):
+                    cc.ws_inlay_hint_refresh = json_get_bool(
                         wih, "refreshSupport"
                     ).or_else(False)
-                if case .some(wcl) = doc.obj_get_object(ws, "codeLens"):
-                    cc.ws_code_lens_refresh = doc.obj_get_bool(
+                if case .some(wcl) = json_get_object(ws, "codeLens"):
+                    cc.ws_code_lens_refresh = json_get_bool(
                         wcl, "refreshSupport"
                     ).or_else(False)
-                if case .some(wst) = doc.obj_get_object(ws, "semanticTokens"):
-                    cc.ws_semantic_tokens_refresh = doc.obj_get_bool(
+                if case .some(wst) = json_get_object(ws, "semanticTokens"):
+                    cc.ws_semantic_tokens_refresh = json_get_bool(
                         wst, "refreshSupport"
                     ).or_else(False)
-                if case .some(wdg) = doc.obj_get_object(ws, "diagnostics"):
-                    cc.ws_diagnostics_refresh = doc.obj_get_bool(
+                if case .some(wdg) = json_get_object(ws, "diagnostics"):
+                    cc.ws_diagnostics_refresh = json_get_bool(
                         wdg, "refreshSupport"
                     ).or_else(False)
 
@@ -2474,30 +2449,26 @@ def decode_initialize_client_caps(
     return cc^
 
 
-def decode_reference_params(
-    doc: JsonDoc, params_id: Int
-) -> Optional[ReferenceParams]:
-    var base = decode_text_doc_position(doc, params_id)
+def decode_reference_params(params: Json[_, _]) -> Optional[ReferenceParams]:
+    var base = decode_text_doc_position(params)
     if not base:
         return None
     var incl = True
-    if case .some(ctx) = doc.obj_get_object(params_id, "context"):
-        incl = doc.obj_get_bool(ctx, "includeDeclaration").or_else(True)
+    if case .some(ctx) = json_get_object(params, "context"):
+        incl = json_get_bool(ctx, "includeDeclaration").or_else(True)
     var pair = base.take()
     return ReferenceParams(pair[0].copy(), pair[1], incl)
 
 
-def decode_completion_params(
-    doc: JsonDoc, params_id: Int
-) -> Optional[CompletionParams]:
-    var base = decode_text_doc_position(doc, params_id)
+def decode_completion_params(params: Json[_, _]) -> Optional[CompletionParams]:
+    var base = decode_text_doc_position(params)
     if not base:
         return None
     var tk = 1
     var tc = String("")
-    if case .some(ctx) = doc.obj_get_object(params_id, "context"):
-        tk = Int(doc.obj_get_int(ctx, "triggerKind").or_else(1))
-        tc = doc.obj_get_string(ctx, "triggerCharacter").or_else(String(""))
+    if case .some(ctx) = json_get_object(params, "context"):
+        tk = Int(json_get_i64(ctx, "triggerKind").or_else(1))
+        tc = json_get_str(ctx, "triggerCharacter").or_else(String(""))
     var pair = base.take()
     return CompletionParams(pair[0].copy(), pair[1], tk, tc^)
 
@@ -2528,94 +2499,89 @@ def _completion_kind_from_lsp_code(code: Int64) -> LspCompletionKind:
     return LspCompletionKind.variable
 
 
-def _decode_location(doc: JsonDoc, node_id: Int) -> Optional[LspLocation]:
-    if doc.kind_of(node_id) != JsonKind.object:
+def _decode_location(val: Json[_, _]) -> Optional[LspLocation]:
+    if val.kind() != KindTag.object:
         return None
-    var uri_opt = doc.obj_get_string(node_id, "uri")
-    var rng_opt = doc.obj_get(node_id, "range")
+    var uri_opt = json_get_str(val, "uri")
+    var rng_opt = val.get("range")
     if not uri_opt or not rng_opt:
         return None
-    var rng = decode_range(doc, rng_opt.value())
+    var rng = decode_range(rng_opt.value())
     if not rng:
         return None
     return LspLocation(uri_opt.take(), rng.value())
 
 
-def _decode_text_edits(doc: JsonDoc, arr_id: Int) -> List[LspTextEdit]:
+def _decode_text_edits(arr_val: Json[_, _]) -> List[LspTextEdit]:
     var out = List[LspTextEdit]()
-    if doc.kind_of(arr_id) != JsonKind.array:
+    if arr_val.kind() != KindTag.array:
         return out^
-    var n = doc.arr_len(arr_id)
-    out.reserve(n)
-    for i in range(n):
-        var elem = doc.arr_get(arr_id, i)
-        if doc.kind_of(elem) != JsonKind.object:
-            continue
-        var nt = doc.obj_get_string(elem, "newText")
-        var rn = doc.obj_get(elem, "range")
-        if not nt or not rn:
-            continue
-        if case .some(rng) = decode_range(doc, rn.value()):
-            out.append(LspTextEdit(rng, nt.take()))
+    if case .some(arr) = arr_val.as_array():
+        out.reserve(len(arr))
+        for elem in arr:
+            if elem.kind() != KindTag.object:
+                continue
+            var nt = json_get_str(elem, "newText")
+            var rn = elem.get("range")
+            if not nt or not rn:
+                continue
+            if case .some(rng) = decode_range(rn.value()):
+                out.append(LspTextEdit(rng, nt.take()))
     return out^
 
 
 def decode_completion_item_resolve(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[LspCompletionItem]:
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var lbl_opt = doc.obj_get_string(params_id, "label")
+    var lbl_opt = json_get_str(params, "label")
     if not lbl_opt:
         return None
     var kind = _completion_kind_from_lsp_code(
-        doc.obj_get_int(params_id, "kind").or_else(6)
+        json_get_i64(params, "kind").or_else(6)
     )
-    var detail = doc.obj_get_string(params_id, "detail").or_else(String(""))
-    var insert_text = doc.obj_get_string(params_id, "insertText").or_else(
-        String("")
-    )
+    var detail = json_get_str(params, "detail").or_else(String(""))
+    var insert_text = json_get_str(params, "insertText").or_else(String(""))
     var insert_text_format = Int(
-        doc.obj_get_int(params_id, "insertTextFormat").or_else(
+        json_get_i64(params, "insertTextFormat").or_else(
             Int64(LSP_INSERT_TEXT_PLAIN)
         )
     )
-    var filter_text = doc.obj_get_string(params_id, "filterText").or_else(
-        String("")
-    )
+    var filter_text = json_get_str(params, "filterText").or_else(String(""))
     var ds: Optional[String] = None
-    if case .some(dnode) = doc.obj_get(params_id, "documentation"):
-        if doc.kind_of(dnode) == JsonKind.string:
-            ds = doc.as_string(dnode)
-        elif doc.kind_of(dnode) == JsonKind.object:
-            ds = doc.obj_get_string(dnode, "value")
+    if case .some(dnode) = params.get("documentation"):
+        if dnode.kind() == KindTag.string:
+            ds = dnode.as_string()
+        elif dnode.kind() == KindTag.object:
+            ds = json_get_str(dnode, "value")
     var label_detail = String("")
     var label_description = String("")
-    if case .some(ld) = doc.obj_get_object(params_id, "labelDetails"):
-        label_detail = doc.obj_get_string(ld, "detail").or_else(String(""))
-        label_description = doc.obj_get_string(ld, "description").or_else(
-            String("")
-        )
+    if case .some(ld) = json_get_object(params, "labelDetails"):
+        label_detail = json_get_str(ld, "detail").or_else(String(""))
+        label_description = json_get_str(ld, "description").or_else(String(""))
     var add_edits = List[LspTextEdit]()
-    if case .some(ae) = doc.obj_get_array(params_id, "additionalTextEdits"):
-        add_edits = _decode_text_edits(doc, ae)
+    if case .some(ae) = json_get_array(params, "additionalTextEdits"):
+        add_edits = _decode_text_edits(ae)
     var deprecated = False
-    if case .some(tags_arr) = doc.obj_get_array(params_id, "tags"):
-        for ti in range(doc.arr_len(tags_arr)):
-            if doc.as_int(doc.arr_get(tags_arr, ti)).or_else(0) == 1:
-                deprecated = True
-                break
+    if case .some(tags_val) = json_get_array(params, "tags"):
+        if case .some(tags_arr) = tags_val.as_array():
+            for te in tags_arr:
+                if te.as_int64().or_else(0) == 1:
+                    deprecated = True
+                    break
     if not deprecated:
-        deprecated = doc.obj_get_bool(params_id, "deprecated").or_else(False)
+        deprecated = json_get_bool(params, "deprecated").or_else(False)
     var commit_chars = List[String]()
-    if case .some(cc_arr) = doc.obj_get_array(params_id, "commitCharacters"):
-        for ci in range(doc.arr_len(cc_arr)):
-            if case .some(cs) = doc.as_string(doc.arr_get(cc_arr, ci)):
-                commit_chars.append(cs.copy())
+    if case .some(cc_val) = json_get_array(params, "commitCharacters"):
+        if case .some(cc_arr) = cc_val.as_array():
+            for ce in cc_arr:
+                if case .some(cs) = ce.as_string():
+                    commit_chars.append(cs.copy())
     var data_json = String("")
-    if case .some(dn) = doc.obj_get(params_id, "data"):
-        if doc.kind_of(dn) != JsonKind.null:
-            data_json = doc.serialize_node(dn)
+    if case .some(dn) = params.get("data"):
+        if dn.kind() != KindTag.null:
+            data_json = serialize_json_view(dn)
     return LspCompletionItem(
         label=lbl_opt.take(),
         kind=kind,
@@ -2635,164 +2601,164 @@ def decode_completion_item_resolve(
 
 
 def decode_document_diagnostic_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[DocumentDiagnosticParams]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
+    var uri_opt = decode_text_doc_uri(params)
     if not uri_opt:
         return None
-    var ident = doc.obj_get_string(params_id, "identifier").or_else(String(""))
-    var prev = doc.obj_get_string(params_id, "previousResultId")
+    var ident = json_get_str(params, "identifier").or_else(String(""))
+    var prev = json_get_str(params, "previousResultId")
     return DocumentDiagnosticParams(uri_opt.take(), ident^, prev^)
 
 
-def _decode_token_as_str(doc: JsonDoc, node_id: Int) -> Optional[String]:
-    var k = doc.kind_of(node_id)
-    if k == JsonKind.string:
-        return doc.as_string(node_id)
-    if k == JsonKind.integer:
-        var buf = List[UInt8](capacity=24)
-        write_decimal_i64_bytes(buf, doc.as_int(node_id).or_else(0))
-        return bytes_to_lossy_utf8(ImmSpan(buf))
+def _decode_token_as_str(val: Json[_, _]) -> Optional[String]:
+    var k = val.kind()
+    if k == KindTag.string:
+        return val.as_string()
+    if k == KindTag.integer:
+        if case .some(iv) = val.as_int64():
+            var buf = List[UInt8](capacity=24)
+            write_decimal_i64_bytes(buf, iv)
+            return bytes_to_lossy_utf8(ImmSpan(buf))
     return None
 
 
 def decode_workspace_diagnostic_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> WorkspaceDiagnosticParams:
     var ident = String("")
     var prev_ids = List[PreviousResultId]()
     var wdt: Optional[String] = None
     var prt: Optional[String] = None
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return WorkspaceDiagnosticParams(ident^, prev_ids^, wdt^, prt^)
-    ident = doc.obj_get_string(params_id, "identifier").or_else(String(""))
-    if case .some(arr) = doc.obj_get_array(params_id, "previousResultIds"):
-        var n = doc.arr_len(arr)
-        prev_ids.reserve(n)
-        for i in range(n):
-            var item = doc.arr_get(arr, i)
-            var u = doc.obj_get_string(item, "uri")
-            var v = doc.obj_get_string(item, "value")
-            if Bool(u) and Bool(v):
-                prev_ids.append(PreviousResultId(u.take(), v.take()))
-    if case .some(wn) = doc.obj_get(params_id, "workDoneToken"):
-        wdt = _decode_token_as_str(doc, wn)
-    if case .some(pn) = doc.obj_get(params_id, "partialResultToken"):
-        prt = _decode_token_as_str(doc, pn)
+    ident = json_get_str(params, "identifier").or_else(String(""))
+    if case .some(arr_val) = json_get_array(params, "previousResultIds"):
+        if case .some(arr) = arr_val.as_array():
+            prev_ids.reserve(len(arr))
+            for item in arr:
+                var u = json_get_str(item, "uri")
+                var v = json_get_str(item, "value")
+                if Bool(u) and Bool(v):
+                    prev_ids.append(PreviousResultId(u.take(), v.take()))
+    if case .some(wn) = params.get("workDoneToken"):
+        wdt = _decode_token_as_str(wn)
+    if case .some(pn) = params.get("partialResultToken"):
+        prt = _decode_token_as_str(pn)
     return WorkspaceDiagnosticParams(ident^, prev_ids^, wdt^, prt^)
 
 
 def decode_semantic_tokens_delta_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[SemanticTokensDeltaParams]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
-    var prev_opt = doc.obj_get_string(params_id, "previousResultId")
+    var uri_opt = decode_text_doc_uri(params)
+    var prev_opt = json_get_str(params, "previousResultId")
     if not uri_opt or not prev_opt:
         return None
     return SemanticTokensDeltaParams(uri_opt.take(), prev_opt.take())
 
 
 def decode_semantic_tokens_range_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[SemanticTokensRangeParams]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
-    var rng_node = doc.obj_get(params_id, "range")
+    var uri_opt = decode_text_doc_uri(params)
+    var rng_node = params.get("range")
     if not uri_opt or not rng_node:
         return None
-    var rng = decode_range(doc, rng_node.value())
+    var rng = decode_range(rng_node.value())
     if not rng:
         return None
     return SemanticTokensRangeParams(uri_opt.take(), rng.value())
 
 
 def decode_inlay_hint_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[Tuple[String, LspRange]]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
-    var rng_node = doc.obj_get(params_id, "range")
+    var uri_opt = decode_text_doc_uri(params)
+    var rng_node = params.get("range")
     if not uri_opt or not rng_node:
         return None
-    var rng = decode_range(doc, rng_node.value())
+    var rng = decode_range(rng_node.value())
     if not rng:
         return None
     return (uri_opt.take(), rng.value())
 
 
-def decode_rename_params(
-    doc: JsonDoc, params_id: Int
-) -> Optional[RenameParams]:
-    var base = decode_text_doc_position(doc, params_id)
-    var new_name = doc.obj_get_string(params_id, "newName")
+def decode_rename_params(params: Json[_, _]) -> Optional[RenameParams]:
+    var base = decode_text_doc_position(params)
+    var new_name = json_get_str(params, "newName")
     if not base or not new_name:
         return None
     var pair = base.take()
     return RenameParams(pair[0].copy(), pair[1], new_name.take())
 
 
-def decode_workspace_symbol_query(doc: JsonDoc, params_id: Int) -> String:
-    if doc.kind_of(params_id) != JsonKind.object:
+def decode_workspace_symbol_query(params: Json[_, _]) -> String:
+    if params.kind() != KindTag.object:
         return String("")
-    return doc.obj_get_string(params_id, "query").or_else(String(""))
+    return json_get_str(params, "query").or_else(String(""))
 
 
 def decode_code_action_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[CodeActionParams]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
-    var rng_node = doc.obj_get(params_id, "range")
+    var uri_opt = decode_text_doc_uri(params)
+    var rng_node = params.get("range")
     if not uri_opt or not rng_node:
         return None
-    var rng = decode_range(doc, rng_node.value())
+    var rng = decode_range(rng_node.value())
     if not rng:
         return None
     var only = List[String]()
     var tk = 1
-    if case .some(ctx) = doc.obj_get_object(params_id, "context"):
-        tk = Int(doc.obj_get_int(ctx, "triggerKind").or_else(1))
-        if case .some(oa) = doc.obj_get_array(ctx, "only"):
-            for i in range(doc.arr_len(oa)):
-                if case .some(ks) = doc.as_string(doc.arr_get(oa, i)):
-                    only.append(ks.copy())
+    if case .some(ctx) = json_get_object(params, "context"):
+        tk = Int(json_get_i64(ctx, "triggerKind").or_else(1))
+        if case .some(oa_val) = json_get_array(ctx, "only"):
+            if case .some(oa) = oa_val.as_array():
+                for elem in oa:
+                    if case .some(ks) = elem.as_string():
+                        only.append(ks.copy())
     return CodeActionParams(uri_opt.take(), rng.value(), only^, tk)
 
 
 def decode_selection_range_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[Tuple[String, List[LspPosition]]]:
-    var uri_opt = decode_text_doc_uri(doc, params_id)
-    var pos_arr = doc.obj_get_array(params_id, "positions")
-    if not uri_opt or not pos_arr:
+    var uri_opt = decode_text_doc_uri(params)
+    var pos_arr_opt = json_get_array(params, "positions")
+    if not uri_opt or not pos_arr_opt:
         return None
-    var arr_id = pos_arr.value()
-    var n = doc.arr_len(arr_id)
-    var out = List[LspPosition](capacity=n)
-    for i in range(n):
-        if case .some(p) = decode_position(doc, doc.arr_get(arr_id, i)):
-            out.append(p)
+    var out = List[LspPosition]()
+    if case .some(arr) = pos_arr_opt.value().as_array():
+        out.reserve(len(arr))
+        for elem in arr:
+            if case .some(p) = decode_position(elem):
+                out.append(p)
     return (uri_opt.take(), out^)
 
 
-def _decode_int_list(doc: JsonDoc, arr_id: Int) -> List[Int]:
+def _decode_int_list(arr_val: Json[_, _]) -> List[Int]:
     var out = List[Int]()
-    if doc.kind_of(arr_id) != JsonKind.array:
+    if arr_val.kind() != KindTag.array:
         return out^
-    for i in range(doc.arr_len(arr_id)):
-        if case .some(v) = doc.as_int(doc.arr_get(arr_id, i)):
-            out.append(Int(v))
+    if case .some(arr) = arr_val.as_array():
+        for elem in arr:
+            if case .some(v) = elem.as_int64():
+                out.append(Int(v))
     return out^
 
 
 def _decode_hierarchy_item_node(
-    doc: JsonDoc, node_id: Int
+    val: Json[_, _],
 ) -> Optional[
     Tuple[String, Int, List[Int], String, String, LspRange, LspRange, String]
 ]:
-    if doc.kind_of(node_id) != JsonKind.object:
+    if val.kind() != KindTag.object:
         return None
-    var name_opt = doc.obj_get_string(node_id, "name")
-    var uri_opt = doc.obj_get_string(node_id, "uri")
-    var rng_node = doc.obj_get(node_id, "range")
-    var sel_node = doc.obj_get(node_id, "selectionRange")
+    var name_opt = json_get_str(val, "name")
+    var uri_opt = json_get_str(val, "uri")
+    var rng_node = val.get("range")
+    var sel_node = val.get("selectionRange")
     if (
         not name_opt
         or not uri_opt
@@ -2802,21 +2768,19 @@ def _decode_hierarchy_item_node(
         or not _has_non_ws(uri_opt.value())
     ):
         return None
-    var rng = decode_range(doc, rng_node.value())
-    var sel = decode_range(doc, sel_node.value())
+    var rng = decode_range(rng_node.value())
+    var sel = decode_range(sel_node.value())
     if not rng or not sel:
         return None
-    var kind = Int(
-        doc.obj_get_int(node_id, "kind").or_else(Int64(LSP_SYM_FUNCTION))
-    )
-    var detail = doc.obj_get_string(node_id, "detail").or_else(String(""))
+    var kind = Int(json_get_i64(val, "kind").or_else(Int64(LSP_SYM_FUNCTION)))
+    var detail = json_get_str(val, "detail").or_else(String(""))
     var tags = List[Int]()
-    if case .some(ta) = doc.obj_get_array(node_id, "tags"):
-        tags = _decode_int_list(doc, ta)
+    if case .some(ta) = json_get_array(val, "tags"):
+        tags = _decode_int_list(ta)
     var data_json = String("")
-    if case .some(dn) = doc.obj_get(node_id, "data"):
-        if doc.kind_of(dn) != JsonKind.null:
-            data_json = doc.serialize_node(dn)
+    if case .some(dn) = val.get("data"):
+        if dn.kind() != KindTag.null:
+            data_json = serialize_json_view(dn)
     return (
         name_opt.take(),
         kind,
@@ -2830,18 +2794,18 @@ def _decode_hierarchy_item_node(
 
 
 def decode_call_hierarchy_item(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[LspCallHierarchyItem]:
     """Decode a `CallHierarchyItem` from `{"item": ...}` params or a raw item object.
     """
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var target = params_id
-    if case .some(raw_it) = doc.obj_get(params_id, "item"):
-        if doc.kind_of(raw_it) != JsonKind.object:
+    var target = params
+    if case .some(raw_it) = params.get("item"):
+        if raw_it.kind() != KindTag.object:
             return None
         target = raw_it
-    if case .some(t) = _decode_hierarchy_item_node(doc, target):
+    if case .some(t) = _decode_hierarchy_item_node(target):
         return LspCallHierarchyItem(
             name=t[0].copy(),
             kind=t[1],
@@ -2856,18 +2820,18 @@ def decode_call_hierarchy_item(
 
 
 def decode_type_hierarchy_item(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[LspTypeHierarchyItem]:
     """Decode a `TypeHierarchyItem` from `{"item": ...}` params or a raw item object.
     """
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var target = params_id
-    if case .some(raw_it) = doc.obj_get(params_id, "item"):
-        if doc.kind_of(raw_it) != JsonKind.object:
+    var target = params
+    if case .some(raw_it) = params.get("item"):
+        if raw_it.kind() != KindTag.object:
             return None
         target = raw_it
-    if case .some(t) = _decode_hierarchy_item_node(doc, target):
+    if case .some(t) = _decode_hierarchy_item_node(target):
         return LspTypeHierarchyItem(
             name=t[0].copy(),
             kind=t[1],
@@ -2881,84 +2845,77 @@ def decode_type_hierarchy_item(
     return None
 
 
-def decode_code_lens_resolve(
-    doc: JsonDoc, params_id: Int
-) -> Optional[LspCodeLens]:
+def decode_code_lens_resolve(params: Json[_, _]) -> Optional[LspCodeLens]:
     """Decode `codeLens/resolve` params."""
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var rng_node = doc.obj_get(params_id, "range")
+    var rng_node = params.get("range")
     if not rng_node:
         return None
-    var rng = decode_range(doc, rng_node.value())
+    var rng = decode_range(rng_node.value())
     if not rng:
         return None
     var cmd: Optional[LspCommand] = None
-    if case .some(cn) = doc.obj_get_object(params_id, "command"):
-        var title = doc.obj_get_string(cn, "title").or_else(String(""))
-        var cname = doc.obj_get_string(cn, "command").or_else(String(""))
+    if case .some(cn) = json_get_object(params, "command"):
+        var title = json_get_str(cn, "title").or_else(String(""))
+        var cname = json_get_str(cn, "command").or_else(String(""))
         var args_json = String("")
-        if case .some(an) = doc.obj_get_array(cn, "arguments"):
-            args_json = doc.serialize_node(an)
+        if case .some(an) = json_get_array(cn, "arguments"):
+            args_json = serialize_json_view(an)
         cmd = Optional(LspCommand(title, cname, args_json))
     var data_json = String("")
-    if case .some(dn) = doc.obj_get(params_id, "data"):
-        if doc.kind_of(dn) != JsonKind.null:
-            data_json = doc.serialize_node(dn)
+    if case .some(dn) = params.get("data"):
+        if dn.kind() != KindTag.null:
+            data_json = serialize_json_view(dn)
     return LspCodeLens(rng.value(), cmd, data_json)
 
 
-def decode_inlay_hint_resolve(
-    doc: JsonDoc, params_id: Int
-) -> Optional[LspInlayHint]:
+def decode_inlay_hint_resolve(params: Json[_, _]) -> Optional[LspInlayHint]:
     """Decode `inlayHint/resolve` params."""
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var pos_node = doc.obj_get(params_id, "position")
+    var pos_node = params.get("position")
     if not pos_node:
         return None
-    var pos = decode_position(doc, pos_node.value())
+    var pos = decode_position(pos_node.value())
     if not pos:
         return None
     var label = String("")
     var parts = List[LspInlayHintLabelPart]()
-    if case .some(ln) = doc.obj_get(params_id, "label"):
-        if doc.kind_of(ln) == JsonKind.string:
-            label = doc.as_string(ln).or_else(String(""))
-        elif doc.kind_of(ln) == JsonKind.array:
-            var n = doc.arr_len(ln)
-            parts.reserve(n)
-            for i in range(n):
-                var item = doc.arr_get(ln, i)
-                if doc.kind_of(item) != JsonKind.object:
-                    continue
-                var val = doc.obj_get_string(item, "value").or_else(String(""))
-                var ptip: Optional[String] = None
-                if case .some(tn) = doc.obj_get(item, "tooltip"):
-                    if doc.kind_of(tn) == JsonKind.string:
-                        ptip = doc.as_string(tn)
-                    elif doc.kind_of(tn) == JsonKind.object:
-                        ptip = doc.obj_get_string(tn, "value")
-                var ploc: Optional[LspLocation] = None
-                if case .some(locn) = doc.obj_get_object(item, "location"):
-                    ploc = _decode_location(doc, locn)
-                label.write(val)
-                parts.append(LspInlayHintLabelPart(val, ptip, ploc))
-    var kind = Int(
-        doc.obj_get_int(params_id, "kind").or_else(Int64(LSP_INLAY_TYPE))
-    )
-    var pad_left = doc.obj_get_bool(params_id, "paddingLeft").or_else(False)
-    var pad_right = doc.obj_get_bool(params_id, "paddingRight").or_else(False)
+    if case .some(ln) = params.get("label"):
+        if ln.kind() == KindTag.string:
+            label = ln.as_string().or_else(String(""))
+        elif ln.kind() == KindTag.array:
+            if case .some(larr) = ln.as_array():
+                parts.reserve(len(larr))
+                for item in larr:
+                    if item.kind() != KindTag.object:
+                        continue
+                    var val = json_get_str(item, "value").or_else(String(""))
+                    var ptip: Optional[String] = None
+                    if case .some(tn) = item.get("tooltip"):
+                        if tn.kind() == KindTag.string:
+                            ptip = tn.as_string()
+                        elif tn.kind() == KindTag.object:
+                            ptip = json_get_str(tn, "value")
+                    var ploc: Optional[LspLocation] = None
+                    if case .some(locn) = json_get_object(item, "location"):
+                        ploc = _decode_location(locn)
+                    label.write(val)
+                    parts.append(LspInlayHintLabelPart(val, ptip, ploc))
+    var kind = Int(json_get_i64(params, "kind").or_else(Int64(LSP_INLAY_TYPE)))
+    var pad_left = json_get_bool(params, "paddingLeft").or_else(False)
+    var pad_right = json_get_bool(params, "paddingRight").or_else(False)
     var tip: Optional[String] = None
-    if case .some(tn) = doc.obj_get(params_id, "tooltip"):
-        if doc.kind_of(tn) == JsonKind.string:
-            tip = doc.as_string(tn)
-        elif doc.kind_of(tn) == JsonKind.object:
-            tip = doc.obj_get_string(tn, "value")
+    if case .some(tn) = params.get("tooltip"):
+        if tn.kind() == KindTag.string:
+            tip = tn.as_string()
+        elif tn.kind() == KindTag.object:
+            tip = json_get_str(tn, "value")
     var data_json = String("")
-    if case .some(dn) = doc.obj_get(params_id, "data"):
-        if doc.kind_of(dn) != JsonKind.null:
-            data_json = doc.serialize_node(dn)
+    if case .some(dn) = params.get("data"):
+        if dn.kind() != KindTag.null:
+            data_json = serialize_json_view(dn)
     return LspInlayHint(
         pos.value(),
         label,
@@ -2971,71 +2928,67 @@ def decode_inlay_hint_resolve(
     )
 
 
-def decode_formatting_options(
-    doc: JsonDoc, node_id: Int
-) -> LspFormattingOptions:
+def decode_formatting_options(val: Json[_, _]) -> LspFormattingOptions:
     """Decode LSP `FormattingOptions` with sensible defaults on missing fields.
     """
-    if doc.kind_of(node_id) != JsonKind.object:
+    if val.kind() != KindTag.object:
         return LspFormattingOptions()
-    var tab_size_i64 = doc.obj_get_int(node_id, "tabSize").or_else(Int64(4))
+    var tab_size_i64 = json_get_i64(val, "tabSize").or_else(Int64(4))
     var tab_size = 4
     if tab_size_i64 > Int64(64):
         tab_size = 64
     elif tab_size_i64 > Int64(0):
         tab_size = Int(tab_size_i64)
-    var insert_spaces = doc.obj_get_bool(node_id, "insertSpaces").or_else(True)
-    var trim_ws = doc.obj_get_bool(node_id, "trimTrailingWhitespace").or_else(
-        False
-    )
-    var ins_nl = doc.obj_get_bool(node_id, "insertFinalNewline").or_else(False)
-    var trim_nl = doc.obj_get_bool(node_id, "trimFinalNewlines").or_else(False)
+    var insert_spaces = json_get_bool(val, "insertSpaces").or_else(True)
+    var trim_ws = json_get_bool(val, "trimTrailingWhitespace").or_else(False)
+    var ins_nl = json_get_bool(val, "insertFinalNewline").or_else(False)
+    var trim_nl = json_get_bool(val, "trimFinalNewlines").or_else(False)
     return LspFormattingOptions(
         tab_size, insert_spaces, trim_ws, ins_nl, trim_nl
     )
 
 
 def decode_document_formatting_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[DocumentFormattingParams]:
     """Decode `textDocument/formatting` parameters."""
-    var uri_opt = decode_text_doc_uri(doc, params_id)
+    var uri_opt = decode_text_doc_uri(params)
     if not uri_opt:
         return None
     var opts = LspFormattingOptions()
-    if case .some(onode) = doc.obj_get_object(params_id, "options"):
-        opts = decode_formatting_options(doc, onode)
+    if case .some(onode) = json_get_object(params, "options"):
+        opts = decode_formatting_options(onode)
     return DocumentFormattingParams(uri_opt.take(), opts^)
 
 
 def decode_document_range_formatting_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[DocumentRangeFormattingParams]:
     """Decode `textDocument/rangeFormatting` parameters."""
-    var uri_opt = decode_text_doc_uri(doc, params_id)
-    var rng_node = doc.obj_get(params_id, "range")
+    var uri_opt = decode_text_doc_uri(params)
+    var rng_node = params.get("range")
     if not uri_opt or not rng_node:
         return None
-    var rng = decode_range(doc, rng_node.value())
+    var rng = decode_range(rng_node.value())
     if not rng:
         return None
     var opts = LspFormattingOptions()
-    if case .some(onode) = doc.obj_get_object(params_id, "options"):
-        opts = decode_formatting_options(doc, onode)
+    if case .some(onode) = json_get_object(params, "options"):
+        opts = decode_formatting_options(onode)
     return DocumentRangeFormattingParams(uri_opt.take(), rng.value(), opts^)
 
 
 def decode_document_on_type_formatting_params(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[DocumentOnTypeFormattingParams]:
     """Decode `textDocument/onTypeFormatting` parameters."""
-    var base = decode_text_doc_position(doc, params_id)
-    var ch_opt = doc.obj_get_string(params_id, "ch")
+    var base = decode_text_doc_position(params)
+    var ch_opt = json_get_str(params, "ch")
     if not base or not ch_opt:
         return None
     var opts = LspFormattingOptions()
-    if case .some(onode) = doc.obj_get_object(params_id, "options"):
-        opts = decode_formatting_options(doc, onode)
+    if case .some(onode) = json_get_object(params, "options"):
+        opts = decode_formatting_options(onode)
     var pair = base.take()
     return DocumentOnTypeFormattingParams(
         pair[0].copy(), pair[1], ch_opt.take(), opts^
@@ -3043,41 +2996,40 @@ def decode_document_on_type_formatting_params(
 
 
 def _decode_workspace_folder_array(
-    doc: JsonDoc, arr_id: Int
+    arr_val: Json[_, _],
 ) -> List[LspWorkspaceFolder]:
     var out = List[LspWorkspaceFolder]()
-    if doc.kind_of(arr_id) != JsonKind.array:
+    if arr_val.kind() != KindTag.array:
         return out^
-    var n = doc.arr_len(arr_id)
-    out.reserve(n)
-    for i in range(n):
-        var elem = doc.arr_get(arr_id, i)
-        if doc.kind_of(elem) != JsonKind.object:
-            continue
-        if case .some(u) = doc.obj_get_string(elem, "uri"):
-            if not _has_non_ws(u):
+    if case .some(arr) = arr_val.as_array():
+        out.reserve(len(arr))
+        for elem in arr:
+            if elem.kind() != KindTag.object:
                 continue
-            var nm = doc.obj_get_string(elem, "name").or_else(String(""))
-            out.append(LspWorkspaceFolder(u.copy(), nm^))
+            if case .some(u) = json_get_str(elem, "uri"):
+                if not _has_non_ws(u):
+                    continue
+                var nm = json_get_str(elem, "name").or_else(String(""))
+                out.append(LspWorkspaceFolder(u.copy(), nm^))
     return out^
 
 
 def decode_did_change_workspace_folders(
-    doc: JsonDoc, params_id: Int
+    params: Json[_, _],
 ) -> Optional[WorkspaceFoldersChangeEvent]:
     """Decode `workspace/didChangeWorkspaceFolders` parameters."""
-    if doc.kind_of(params_id) != JsonKind.object:
+    if params.kind() != KindTag.object:
         return None
-    var ev_opt = doc.obj_get_object(params_id, "event")
+    var ev_opt = json_get_object(params, "event")
     if not ev_opt:
         return None
-    var ev_id = ev_opt.value()
+    var ev = ev_opt.value()
     var added = List[LspWorkspaceFolder]()
     var removed = List[LspWorkspaceFolder]()
-    if case .some(aa) = doc.obj_get_array(ev_id, "added"):
-        added = _decode_workspace_folder_array(doc, aa)
-    if case .some(ra) = doc.obj_get_array(ev_id, "removed"):
-        removed = _decode_workspace_folder_array(doc, ra)
+    if case .some(aa) = json_get_array(ev, "added"):
+        added = _decode_workspace_folder_array(aa)
+    if case .some(ra) = json_get_array(ev, "removed"):
+        removed = _decode_workspace_folder_array(ra)
     return WorkspaceFoldersChangeEvent(added^, removed^)
 
 

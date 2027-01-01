@@ -48,6 +48,7 @@ from mo_v4.base import (
 from mo_v4.core_ir import CoreDeclKind
 from mo_v4.engine import CheckerConfig, CheckerEngine
 from mo_v4.lsp.code_lens import (
+    _CodeLensData,
     compute_code_lenses,
     compute_document_links,
     resolve_code_lens,
@@ -76,15 +77,48 @@ from mo_v4.lsp.hierarchy import (
     prepare_call_hierarchy_with_stubs,
     prepare_type_hierarchy_with_stubs,
 )
-from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter, bytes_to_lossy_utf8
+from mo_v4.lsp.json import (
+    Json,
+    JsonWriter,
+    KindTag,
+    LSP_JSON_LIMITS,
+    bytes_to_lossy_utf8,
+    json_get_array,
+    json_get_bool,
+    json_get_i64,
+    json_get_object,
+    json_get_str,
+    parse_lsp_json_strict,
+    serialize_json_view,
+    to_json,
+    try_from_json,
+)
 from mo_v4.lsp.notebook import (
     NotebookCellDiagSlice,
     OpenNotebook,
     partition_diagnostics_by_cell,
 )
 from mo_v4.lsp.protocol import (
+    CodeActionParams,
+    CompletionParams,
     DecodedRpcMessage,
+    DidChangeParams,
+    DidOpenParams,
+    DidSaveParams,
+    DocumentDiagnosticParams,
+    DocumentFormattingParams,
+    DocumentOnTypeFormattingParams,
+    DocumentRangeFormattingParams,
     DocumentSymbolTree,
+    NotebookDidChangeParams,
+    NotebookDidCloseParams,
+    NotebookDidOpenParams,
+    NotebookDidSaveParams,
+    ReferenceParams,
+    RenameParams,
+    SemanticTokensDeltaParams,
+    SemanticTokensRangeParams,
+    WatchedFileEvent,
     ERR_INTERNAL_ERROR,
     ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST,
@@ -109,6 +143,7 @@ from mo_v4.lsp.protocol import (
     LspCallHierarchyItem,
     LspCallHierarchyOutgoingCall,
     LspCodeLens,
+    LspCompletionItem,
     LspDiagnostic,
     LspDiagnosticsResult,
     LspDocumentHighlight,
@@ -231,6 +266,7 @@ from mo_v4.lsp.scheduler import (
 )
 from mo_v4.lsp.semantic_features import (
     WorkspaceFileDoc,
+    _InlayHintData,
     build_mention_index_snapshot,
     classify_diag_tags,
     collect_match_diagnostics,
@@ -435,48 +471,49 @@ def _rewrite_lens_data(
     name: String,
     version: Int64,
 ) -> String:
-    var w = JsonWriter(capacity=uri.byte_length() + name.byte_length() + 96)
-    w.write_raw_lit("{")
-    w.write_key("char", first=True)
-    w.write_int_val(Int(pos.col))
-    w.write_key("kind")
-    w.write_str(kind)
-    w.write_key("line")
-    w.write_int_val(Int(pos.line))
-    w.write_key("name")
-    w.write_str(name)
-    w.write_key("uri")
-    w.write_str(uri)
-    w.write_key("version")
-    w.write_int(version)
-    w.write_raw_lit("}")
-    return w^.take()
+    return to_json(
+        _CodeLensData(
+            Int64(pos.col),
+            kind.copy(),
+            Int64(pos.line),
+            name.copy(),
+            uri.copy(),
+            Optional(version),
+        )
+    )
 
 
 def _rewrite_inlay_data_uri(data_json: String, new_uri: String) -> String:
-    var parsed = JsonDoc.parse(data_json)
-    if not parsed.ok or parsed.doc.kind_of(parsed.doc.root) != JsonKind.object:
+    var res = parse_lsp_json_strict(data_json)
+    if res.is_err():
+        var err = res^.unsafe_take_error()
+        _ = String(err)
         return data_json.copy()
-    ref doc = parsed.doc
-    ref node = doc.nodes[doc.root]
+    var doc = res^.unsafe_take_value()
+    var root = doc.root()
+    if root.kind() != KindTag.object:
+        return data_json.copy()
     var w = JsonWriter(
         capacity=data_json.byte_length() + new_uri.byte_length() + 24
     )
     w.write_raw_lit("{")
     var saw_uri = False
-    for i in range(len(node.obj_keys)):
-        var k = node.obj_keys[i]
-        if i > 0:
-            w.write_raw_lit(",")
-        w.write_str(k)
-        w.write_raw_lit(":")
-        if k == "uri":
-            w.write_str(new_uri)
-            saw_uri = True
-        else:
-            w.write_raw(doc.serialize_node(node.obj_vals[i]))
+    var count = 0
+    if case .some(obj) = root.as_object():
+        for raw_k, val in obj.items():
+            var k = String(raw_k)
+            if count > 0:
+                w.write_raw_lit(",")
+            w.write_str(k)
+            w.write_raw_lit(":")
+            if k == "uri":
+                w.write_str(new_uri)
+                saw_uri = True
+            else:
+                w.write_raw(serialize_json_view(val))
+            count += 1
     if not saw_uri:
-        if len(node.obj_keys) > 0:
+        if count > 0:
             w.write_raw_lit(",")
         w.write_raw_lit('"uri":')
         w.write_str(new_uri)
@@ -494,33 +531,43 @@ def _rewrite_completion_data_uri(
     """
     if data_json.byte_length() == 0 or not ('"uri"' in data_json):
         return data_json.copy()
-    var parsed = JsonDoc.parse(data_json)
-    if not parsed.ok or parsed.doc.kind_of(parsed.doc.root) != JsonKind.object:
+    var res = parse_lsp_json_strict(data_json)
+    if res.is_err():
+        var err = res^.unsafe_take_error()
+        _ = String(err)
         return data_json.copy()
-    ref doc = parsed.doc
-    ref node = doc.nodes[doc.root]
+    var doc = res^.unsafe_take_value()
+    var root = doc.root()
+    if root.kind() != KindTag.object:
+        return data_json.copy()
     var uri_idx = -1
-    for i in range(len(node.obj_keys)):
-        if node.obj_keys[i] == "uri":
-            var uv = doc.as_string(node.obj_vals[i]).or_else(String(""))
-            if uv == doc_uri or uv in virtual_to_notebook:
+    var uri_matches = False
+    if case .some(obj) = root.as_object():
+        var i = 0
+        for raw_k, val in obj.items():
+            if String(raw_k) == "uri":
+                var uv = val.as_string().or_else(String(""))
                 uri_idx = i
-            break
-    if uri_idx < 0:
+                uri_matches = uv == doc_uri or uv in virtual_to_notebook
+            i += 1
+    if uri_idx < 0 or not uri_matches:
         return data_json.copy()
     var w = JsonWriter(
         capacity=data_json.byte_length() + cell_uri.byte_length() + 16
     )
     w.write_raw_lit("{")
-    for i in range(len(node.obj_keys)):
-        if i > 0:
-            w.write_raw_lit(",")
-        w.write_str(node.obj_keys[i])
-        w.write_raw_lit(":")
-        if i == uri_idx:
-            w.write_str(cell_uri)
-        else:
-            w.write_raw(doc.serialize_node(node.obj_vals[i]))
+    if case .some(obj) = root.as_object():
+        var i = 0
+        for raw_k, val in obj.items():
+            if i > 0:
+                w.write_raw_lit(",")
+            w.write_str(String(raw_k))
+            w.write_raw_lit(":")
+            if i == uri_idx:
+                w.write_str(cell_uri)
+            else:
+                w.write_raw(serialize_json_view(val))
+            i += 1
     w.write_raw_lit("}")
     return w^.take()
 
@@ -6003,6 +6050,7 @@ struct LspServerV4(Deinitable, not Movable):
     var base_image: Optional[FrozenBaseImage]
     var _pending_std_mojoc_path: String
     var _loaded_std_mojoc_path: String
+    var _loaded_base_cache_path: String
     var workspace_folders: List[String]
     var _cli_overrides: LspRuntimeSettings
     var _config_file_settings: LspRuntimeSettings
@@ -6062,6 +6110,7 @@ struct LspServerV4(Deinitable, not Movable):
         var bimg = base_image_override
         var pending_std = String("")
         var loaded_std = String("")
+        var loaded_cache_path = String("")
         if not bimg and not config.disable_prebuilt_packages:
             var std_opt = discover_std_mojoc_path(
                 dedup_roots, String(""), String("")
@@ -6069,7 +6118,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not std_opt:
                 std_opt = _resolve_lsp_std_mojoc_fallback(config.log_level)
             if case .some(std_path) = std_opt:
-                var info = _compute_moimg_cache_info(std_path, config.cache_dir)
+                var info = _compute_moimg_cache_info(
+                    std_path, config.cache_dir, dedup_roots
+                )
                 if info[0] and isfile(info[3]):
                     try:
                         var img = FrozenBaseImage.open(
@@ -6077,6 +6128,7 @@ struct LspServerV4(Deinitable, not Movable):
                         )
                         bimg = Optional(img)
                         loaded_std = std_path.copy()
+                        loaded_cache_path = info[3].copy()
                     except err:
                         _log_stderr(
                             "warn",
@@ -6140,6 +6192,7 @@ struct LspServerV4(Deinitable, not Movable):
         self.base_image = bimg
         self._pending_std_mojoc_path = pending_std^
         self._loaded_std_mojoc_path = loaded_std^
+        self._loaded_base_cache_path = loaded_cache_path^
         self.workspace_folders = List[String]()
         self._cli_overrides = cli_ov^
         self._config_file_settings = LspRuntimeSettings()
@@ -6506,7 +6559,7 @@ struct LspServerV4(Deinitable, not Movable):
 
     def _ensure_base_image_for_roots(
         mut self, tok: CancelToken, mut outgoing: List[String]
-    ):
+    ) raises:
         if self.disable_prebuilt_packages:
             return
         var std_opt = discover_std_mojoc_path(
@@ -6521,10 +6574,17 @@ struct LspServerV4(Deinitable, not Movable):
             std_path = self._pending_std_mojoc_path.copy()
         if std_path.byte_length() == 0:
             return
-        if self.base_image and std_path == self._loaded_std_mojoc_path:
+        var info = _compute_moimg_cache_info(
+            std_path, self.cache_dir, self.include_roots
+        )
+        if (
+            self.base_image
+            and std_path == self._loaded_std_mojoc_path
+            and info[0]
+            and info[3] == self._loaded_base_cache_path
+        ):
             return
 
-        var info = _compute_moimg_cache_info(std_path, self.cache_dir)
         var is_cold_miss = not info[0] or not isfile(info[3])
         var emit_prog = (
             is_cold_miss
@@ -6557,6 +6617,7 @@ struct LspServerV4(Deinitable, not Movable):
             cache_dir=self.cache_dir,
             disable_prebuilt=False,
             cancel=tok,
+            include_roots=self.include_roots,
         )
         if emit_prog:
             self._emit_live_frame(
@@ -6580,12 +6641,21 @@ struct LspServerV4(Deinitable, not Movable):
         if case .some(img) = loaded.image:
             self.base_image = Optional(img)
             self._loaded_std_mojoc_path = std_path.copy()
+            self._loaded_base_cache_path = loaded.cache_path.copy()
             self._pending_std_mojoc_path = String("")
             self.rctx.set_base_image(img)
             self._sync_sessions.set_base_image(img)
             if case .some(wp) = self._diag_worker_ptr:
                 wp[].set_base_image(img)
             self.comp_cache.clear_imported_members()
+            self._ws_sym_cache.clear()
+            self._invalidate_auto_import_cache()
+            for di in range(len(self.doc_order)):
+                var u = self.doc_order[di]
+                if u in self.docs:
+                    self.docs[u].sem_snapshot = LspSemanticSnapshot()
+                    self.docs[u].cached_extra_locals.clear()
+                    self.sem_cache.remove_uri(u)
             if self.log_level >= LOG_LEVEL_DEBUG:
                 self._log(
                     "debug",
@@ -6610,14 +6680,14 @@ struct LspServerV4(Deinitable, not Movable):
         self._formatter_ready = True
 
     def _apply_formatting_option_defaults(
-        self, doc: JsonDoc, params_node: Int, mut opts: LspFormattingOptions
+        self, params: Json[_, _], mut opts: LspFormattingOptions
     ):
         var has_tab = False
         var has_spaces = False
-        if case .some(onode) = doc.obj_get_object(params_node, "options"):
-            if doc.obj_get(onode, "tabSize"):
+        if case .some(onode) = json_get_object(params, "options"):
+            if onode.get("tabSize"):
                 has_tab = True
-            if doc.obj_get(onode, "insertSpaces"):
+            if onode.get("insertSpaces"):
                 has_spaces = True
         if not has_tab and self.runtime_settings.formatting.tab_size > 0:
             opts.tab_size = self.runtime_settings.formatting.tab_size
@@ -6673,7 +6743,7 @@ struct LspServerV4(Deinitable, not Movable):
         )
         if prev.mojo_path != self.runtime_settings.mojo_path:
             self._formatter_ready = False
-        if stdlib_cfg_changed or not self.base_image:
+        if stdlib_cfg_changed or roots_changed or not self.base_image:
             self._ensure_base_image_for_roots(tok, outgoing)
         self._sync_sessions.set_diag_settings(
             self.runtime_settings.diagnostics.unused_warnings,
@@ -7576,49 +7646,48 @@ struct LspServerV4(Deinitable, not Movable):
         return hooks^
 
     def _decode_client_diagnostics(
-        self, doc: JsonDoc, params_node: Int, fallback_path: String
+        self, params: Json[_, _], fallback_path: String
     ) -> List[LspDiagnostic]:
         var out = List[LspDiagnostic]()
-        var ctx_opt = doc.obj_get_object(params_node, "context")
+        var ctx_opt = json_get_object(params, "context")
         if not ctx_opt:
             return out^
-        var arr_opt = doc.obj_get_array(ctx_opt.value(), "diagnostics")
+        var arr_opt = json_get_array(ctx_opt.value(), "diagnostics")
         if not arr_opt:
             return out^
-        var arr = arr_opt.value()
-        for i in range(doc.arr_len(arr)):
-            var item = doc.arr_get(arr, i)
-            if doc.kind_of(item) != JsonKind.object:
-                continue
-            var rnode = doc.obj_get(item, "range")
-            var msg_opt = doc.obj_get_string(item, "message")
-            if not rnode or not msg_opt:
-                continue
-            var rng_opt = decode_range(doc, rnode.value())
-            if not rng_opt:
-                continue
-            var sev_i = doc.obj_get_int(item, "severity").or_else(Int64(1))
-            var sev = Severity.ERROR if sev_i == 1 else (
-                Severity.WARNING if sev_i == 2 else Severity.NOTE
-            )
-            var code = doc.obj_get_string(item, "code").or_else(String(""))
-            var source = doc.obj_get_string(item, "source").or_else(
-                String("mojo")
-            )
-            var category = doc.obj_get_string(item, "category").or_else(
-                String("")
-            )
-            out.append(
-                LspDiagnostic(
-                    fallback_path,
-                    rng_opt.value(),
-                    sev,
-                    code,
-                    msg_opt.value(),
-                    source=source,
-                    category=category,
+        if case .some(arr) = arr_opt.value().as_array():
+            for item in arr:
+                if item.kind() != KindTag.object:
+                    continue
+                var rnode = item.get("range")
+                var msg_opt = json_get_str(item, "message")
+                if not rnode or not msg_opt:
+                    continue
+                var rng_opt = decode_range(rnode.value())
+                if not rng_opt:
+                    continue
+                var sev_i = json_get_i64(item, "severity").or_else(Int64(1))
+                var sev = Severity.ERROR if sev_i == 1 else (
+                    Severity.WARNING if sev_i == 2 else Severity.NOTE
                 )
-            )
+                var code = json_get_str(item, "code").or_else(String(""))
+                var source = json_get_str(item, "source").or_else(
+                    String("mojo")
+                )
+                var category = json_get_str(item, "category").or_else(
+                    String("")
+                )
+                out.append(
+                    LspDiagnostic(
+                        fallback_path,
+                        rng_opt.value(),
+                        sev,
+                        code,
+                        msg_opt.value(),
+                        source=source,
+                        category=category,
+                    )
+                )
         return out^
 
     def _maybe_push_diagnostics(
@@ -7668,7 +7737,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_did_open(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_did_open_params(msg.doc, msg.params_node)
+        var params_opt: Optional[DidOpenParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_did_open_params(p)
         if not params_opt:
             _log_stderr(
                 "warn",
@@ -7767,7 +7838,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_did_change(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_did_change_params(msg.doc, msg.params_node)
+        var params_opt: Optional[DidChangeParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_did_change_params(p)
         if not params_opt:
             _log_stderr(
                 "warn",
@@ -7857,7 +7930,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_did_save(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_did_save_params(msg.doc, msg.params_node)
+        var params_opt: Optional[DidSaveParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_did_save_params(p)
         if not params_opt:
             return
         var p = params_opt.value().copy()
@@ -7890,7 +7965,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_did_close(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var uri_opt = decode_did_close_uri(msg.doc, msg.params_node)
+        var uri_opt: Optional[String] = None
+        if case .some(p) = msg.params():
+            uri_opt = decode_did_close_uri(p)
         if not uri_opt:
             return
         var raw_uri = uri_opt.value()
@@ -7948,7 +8025,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_notebook_did_open(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_notebook_did_open(msg.doc, msg.params_node)
+        var params_opt: Optional[NotebookDidOpenParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_notebook_did_open(p)
         if not params_opt:
             _log_stderr(
                 "warn",
@@ -8062,7 +8141,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_notebook_did_change(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_notebook_did_change(msg.doc, msg.params_node)
+        var params_opt: Optional[NotebookDidChangeParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_notebook_did_change(p)
         if not params_opt:
             _log_stderr(
                 "warn",
@@ -8138,7 +8219,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_notebook_did_save(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_notebook_did_save(msg.doc, msg.params_node)
+        var params_opt: Optional[NotebookDidSaveParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_notebook_did_save(p)
         if not params_opt:
             return
         var nb_uri = params_opt.value().notebook_uri
@@ -8152,7 +8235,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_notebook_did_close(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var params_opt = decode_notebook_did_close(msg.doc, msg.params_node)
+        var params_opt: Optional[NotebookDidCloseParams] = None
+        if case .some(p) = msg.params():
+            params_opt = decode_notebook_did_close(p)
         if not params_opt:
             return
         var p = params_opt.value().copy()
@@ -8277,7 +8362,9 @@ struct LspServerV4(Deinitable, not Movable):
     def _handle_watched_files(
         mut self, msg: DecodedRpcMessage, mut outgoing: List[String]
     ) raises:
-        var events = decode_watched_file_events(msg.doc, msg.params_node)
+        var events = List[WatchedFileEvent]()
+        if case .some(p) = msg.params():
+            events = decode_watched_file_events(p)
         if len(events) == 0:
             return
         var any_structural = False
@@ -8356,7 +8443,9 @@ struct LspServerV4(Deinitable, not Movable):
             )
 
     def _handle_cancel(mut self, msg: DecodedRpcMessage):
-        var cid = decode_cancel_id(msg.doc, msg.params_node)
+        var cid = JsonRpcId.none()
+        if case .some(p) = msg.params():
+            cid = decode_cancel_id(p)
         var key = cid.to_key()
         if key.byte_length() > 0:
             _ = self.scheduler.submit_cancel(key, CANCEL_REQUESTED)
@@ -8431,13 +8520,9 @@ struct LspServerV4(Deinitable, not Movable):
         elif msg.method == "workspace/didChangeWatchedFiles":
             self._handle_watched_files(msg, outgoing)
         elif msg.method == "workspace/didChangeConfiguration":
-            var node_id = decode_did_change_configuration(
-                msg.doc, msg.params_node
-            )
-            if node_id >= 0:
-                self._did_change_config_settings.apply_from_json_node(
-                    msg.doc, node_id
-                )
+            if case .some(p) = msg.params():
+                if case .some(settings_val) = decode_did_change_configuration(p):
+                    self._did_change_config_settings.apply_from_json(settings_val)
             if self.log_level >= LOG_LEVEL_DEBUG:
                 self._log(
                     "debug",
@@ -8452,9 +8537,10 @@ struct LspServerV4(Deinitable, not Movable):
                 rerun_diags_on_change=True,
             )
         elif msg.method == "workspace/didChangeWorkspaceFolders":
-            if case .some(ev) = decode_did_change_workspace_folders(
-                msg.doc, msg.params_node
-            ):
+            var ev_opt: Optional[WorkspaceFoldersChangeEvent] = None
+            if case .some(p) = msg.params():
+                ev_opt = decode_did_change_workspace_folders(p)
+            if case .some(ev) = ev_opt:
                 var removed_keys = Set[String]()
                 for ri in range(len(ev.removed)):
                     var rp = safe_normpath(
@@ -8523,9 +8609,16 @@ struct LspServerV4(Deinitable, not Movable):
             )
             return
         if msg.method == "initialize":
-            self.client_caps = decode_initialize_client_caps(
-                msg.doc, msg.params_node
-            )
+            var init_opts = LspRuntimeSettings()
+            var roots = List[String]()
+            if case .some(p) = msg.params():
+                self.client_caps = decode_initialize_client_caps(p)
+                if self.client_caps.has_init_options:
+                    if case .some(init_val) = p.get("initializationOptions"):
+                        init_opts.apply_from_json(init_val)
+                roots = decode_initialize_roots(p)
+            else:
+                self.client_caps = InitializeClientCaps()
             self.modern_caps = (not self.compat_upstream) and (
                 self.extended_capabilities
                 or self.client_caps.has_client_info
@@ -8533,14 +8626,7 @@ struct LspServerV4(Deinitable, not Movable):
             )
             if case .some(wp) = self._diag_worker_ptr:
                 wp[].set_progress_enabled(self._ws_progress_enabled())
-            var init_opts = LspRuntimeSettings()
-            if self.client_caps.init_options_node >= 0:
-                init_opts.apply_from_json_node(
-                    msg.doc, self.client_caps.init_options_node
-                )
             self._init_options_settings = init_opts^
-
-            var roots = decode_initialize_roots(msg.doc, msg.params_node)
             var folders = List[String]()
             var seen_folders = Set[String]()
             for i in range(len(roots)):
@@ -8634,7 +8720,9 @@ struct LspServerV4(Deinitable, not Movable):
         self.rctx.set_cancel_token(tok)
 
         if msg.method == "textDocument/hover":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -8688,7 +8776,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/definition":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -8746,7 +8836,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/typeDefinition":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -8819,7 +8911,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/implementation":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -8899,9 +8993,11 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "mo-lsp/virtualDocument":
-            var uri_opt = decode_text_doc_uri(msg.doc, msg.params_node)
-            if not uri_opt:
-                uri_opt = msg.doc.obj_get_string(msg.params_node, "uri")
+            var uri_opt: Optional[String] = None
+            if case .some(p) = msg.params():
+                uri_opt = decode_text_doc_uri(p)
+                if not uri_opt:
+                    uri_opt = json_get_str(p, "uri")
             if case .some(vuri) = uri_opt:
                 var content = String("")
                 if case .some(c) = self.virtual_docs.find(vuri):
@@ -8922,7 +9018,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/documentSymbol":
-            var uri_opt = decode_text_doc_uri(msg.doc, msg.params_node)
+            var uri_opt: Optional[String] = None
+            if case .some(p) = msg.params():
+                uri_opt = decode_text_doc_uri(p)
             if not uri_opt:
                 outgoing.append(
                     encode_response_error(
@@ -8956,7 +9054,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "workspace/symbol":
-            var query = decode_workspace_symbol_query(msg.doc, msg.params_node)
+            var query = String("")
+            if case .some(p) = msg.params():
+                query = decode_workspace_symbol_query(p)
             var ws_prog = _LazyWorkProgress(
                 self._ws_progress_enabled(),
                 String("Searching workspace symbols"),
@@ -9085,7 +9185,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/foldingRange":
-            var uri_opt = decode_text_doc_uri(msg.doc, msg.params_node)
+            var uri_opt: Optional[String] = None
+            if case .some(p) = msg.params():
+                uri_opt = decode_text_doc_uri(p)
             if not uri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -9107,7 +9209,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/selectionRange":
-            var sp_opt = decode_selection_range_params(msg.doc, msg.params_node)
+            var sp_opt: Optional[Tuple[String, List[LspPosition]]] = None
+            if case .some(p) = msg.params():
+                sp_opt = decode_selection_range_params(p)
             if not sp_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -9161,7 +9265,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/semanticTokens/full":
-            var uri_opt = decode_text_doc_uri(msg.doc, msg.params_node)
+            var uri_opt: Optional[String] = None
+            if case .some(p) = msg.params():
+                uri_opt = decode_text_doc_uri(p)
             if not uri_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
@@ -9182,9 +9288,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/semanticTokens/full/delta":
-            var dp_opt = decode_semantic_tokens_delta_params(
-                msg.doc, msg.params_node
-            )
+            var dp_opt: Optional[SemanticTokensDeltaParams] = None
+            if case .some(p) = msg.params():
+                dp_opt = decode_semantic_tokens_delta_params(p)
             if not dp_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
@@ -9229,9 +9335,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/semanticTokens/range":
-            var rp_opt = decode_semantic_tokens_range_params(
-                msg.doc, msg.params_node
-            )
+            var rp_opt: Optional[SemanticTokensRangeParams] = None
+            if case .some(p) = msg.params():
+                rp_opt = decode_semantic_tokens_range_params(p)
             if not rp_opt:
                 outgoing.append(
                     encode_response_result(msg.id, String('{"data":[]}'))
@@ -9261,9 +9367,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/diagnostic":
-            var dp_opt = decode_document_diagnostic_params(
-                msg.doc, msg.params_node
-            )
+            var dp_opt: Optional[DocumentDiagnosticParams] = None
+            if case .some(p) = msg.params():
+                dp_opt = decode_document_diagnostic_params(p)
             if not dp_opt:
                 outgoing.append(
                     encode_response_error(
@@ -9387,15 +9493,14 @@ struct LspServerV4(Deinitable, not Movable):
                     )
                     return
                 self._drain_async_diag_results()
-            var wp = decode_workspace_diagnostic_params(
-                msg.doc, msg.params_node
-            )
             var prev_map = Dict[String, String]()
-            for i in range(len(wp.previous_result_ids)):
-                var prev_uri = wp.previous_result_ids[i].uri
-                if case .some(ru) = self._resolve_doc_uri(prev_uri):
-                    prev_uri = ru
-                prev_map[prev_uri] = wp.previous_result_ids[i].value
+            if case .some(p) = msg.params():
+                var wp = decode_workspace_diagnostic_params(p)
+                for i in range(len(wp.previous_result_ids)):
+                    var prev_uri = wp.previous_result_ids[i].uri
+                    if case .some(ru) = self._resolve_doc_uri(prev_uri):
+                        prev_uri = ru
+                    prev_map[prev_uri] = wp.previous_result_ids[i].value
             var reports = List[WorkspaceDocumentDiagnosticReport]()
             for i in range(len(self.doc_order)):
                 var u = self.doc_order[i]
@@ -9439,7 +9544,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/completion":
-            var cp_opt = decode_completion_params(msg.doc, msg.params_node)
+            var cp_opt: Optional[CompletionParams] = None
+            if case .some(p) = msg.params():
+                cp_opt = decode_completion_params(p)
             if not cp_opt:
                 outgoing.append(
                     encode_response_error(
@@ -9547,9 +9654,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "completionItem/resolve":
-            var item_opt = decode_completion_item_resolve(
-                msg.doc, msg.params_node
-            )
+            var item_opt: Optional[LspCompletionItem] = None
+            if case .some(p) = msg.params():
+                item_opt = decode_completion_item_resolve(p)
             if not item_opt:
                 outgoing.append(
                     encode_response_error(
@@ -9565,19 +9672,18 @@ struct LspServerV4(Deinitable, not Movable):
             var data_uri = String("")
             var data_ver = Optional[Int64](None)
             if item.data_json.byte_length() > 0:
-                var dparsed = JsonDoc.parse(item.data_json)
-                if dparsed.ok:
-                    data_src = dparsed.doc.obj_get_string(
-                        dparsed.doc.root, "src"
-                    ).or_else(String(""))
-                    if case .some(uri_node) = dparsed.doc.obj_get(
-                        dparsed.doc.root, "uri"
-                    ):
+                var dres = parse_lsp_json_strict(item.data_json)
+                if dres.is_ok():
+                    var ddoc = dres^.unsafe_take_value()
+                    var droot = ddoc.root()
+                    data_src = json_get_str(droot, "src").or_else(String(""))
+                    if case .some(uri_node) = droot.get("uri"):
                         has_data_uri = True
-                        data_uri = dparsed.doc.as_string(uri_node).or_else(
-                            String("")
-                        )
-                    data_ver = dparsed.doc.obj_get_int(dparsed.doc.root, "ver")
+                        data_uri = uri_node.as_string().or_else(String(""))
+                    data_ver = json_get_i64(droot, "ver")
+                else:
+                    var derr = dres^.unsafe_take_error()
+                    _ = String(derr)
             var target_uri = String("")
             if has_data_uri:
                 if data_uri.byte_length() > 0:
@@ -9628,7 +9734,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/signatureHelp":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -9688,7 +9796,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not self.runtime_settings.inlay_hints.enabled:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var ih_opt = decode_inlay_hint_params(msg.doc, msg.params_node)
+            var ih_opt: Optional[Tuple[String, LspRange]] = None
+            if case .some(p) = msg.params():
+                ih_opt = decode_inlay_hint_params(p)
             if not ih_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -9984,7 +10094,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/references":
-            var rp_opt = decode_reference_params(msg.doc, msg.params_node)
+            var rp_opt: Optional[ReferenceParams] = None
+            if case .some(p) = msg.params():
+                rp_opt = decode_reference_params(p)
             if not rp_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10061,7 +10173,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/documentHighlight":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -10109,7 +10223,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/prepareRename":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
@@ -10169,7 +10285,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/rename":
-            var rn_opt = decode_rename_params(msg.doc, msg.params_node)
+            var rn_opt: Optional[RenameParams] = None
+            if case .some(p) = msg.params():
+                rn_opt = decode_rename_params(p)
             if not rn_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10243,7 +10361,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/codeAction":
-            var ca_opt = decode_code_action_params(msg.doc, msg.params_node)
+            var ca_opt: Optional[CodeActionParams] = None
+            if case .some(p) = msg.params():
+                ca_opt = decode_code_action_params(p)
             if not ca_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -10262,9 +10382,11 @@ struct LspServerV4(Deinitable, not Movable):
                 return
             var doc_uri = resolved_opt.value()
             var cell_uri = tr[2]
-            var client_diags = self._decode_client_diagnostics(
-                msg.doc, msg.params_node, self.docs[doc_uri].file_path
-            )
+            var client_diags = List[LspDiagnostic]()
+            if case .some(p) = msg.params():
+                client_diags = self._decode_client_diagnostics(
+                    p, self.docs[doc_uri].file_path
+                )
             if cell_uri.byte_length() > 0:
                 for cdi in range(len(client_diags)):
                     if case .some(vr) = self._translate_req_range(
@@ -10340,7 +10462,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "inlayHint/resolve":
-            var hint_opt = decode_inlay_hint_resolve(msg.doc, msg.params_node)
+            var hint_opt: Optional[LspInlayHint] = None
+            if case .some(p) = msg.params():
+                hint_opt = decode_inlay_hint_resolve(p)
             if not hint_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10355,11 +10479,15 @@ struct LspServerV4(Deinitable, not Movable):
             var orig_data = hint.data_json.copy()
             var data_uri = String("")
             if hint.data_json.byte_length() > 0:
-                var dparsed = JsonDoc.parse(hint.data_json)
-                if dparsed.ok:
-                    data_uri = dparsed.doc.obj_get_string(
-                        dparsed.doc.root, "uri"
-                    ).or_else(String(""))
+                var dres = try_from_json[_InlayHintData](
+                    hint.data_json, limits=LSP_JSON_LIMITS
+                )
+                if dres.is_ok():
+                    var data = dres^.unsafe_take_value()
+                    data_uri = data.uri.copy()
+                else:
+                    var derr = dres^.unsafe_take_error()
+                    _ = String(derr)
             if data_uri.byte_length() == 0:
                 outgoing.append(
                     encode_response_result(msg.id, encode_inlay_hint(hint))
@@ -10417,7 +10545,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/prepareCallHierarchy":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -10482,7 +10612,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "callHierarchy/incomingCalls":
-            var item_opt = decode_call_hierarchy_item(msg.doc, msg.params_node)
+            var item_opt: Optional[LspCallHierarchyItem] = None
+            if case .some(p) = msg.params():
+                item_opt = decode_call_hierarchy_item(p)
             if not item_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10555,7 +10687,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "callHierarchy/outgoingCalls":
-            var item_opt = decode_call_hierarchy_item(msg.doc, msg.params_node)
+            var item_opt: Optional[LspCallHierarchyItem] = None
+            if case .some(p) = msg.params():
+                item_opt = decode_call_hierarchy_item(p)
             if not item_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10624,7 +10758,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/prepareTypeHierarchy":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(
                     encode_response_error(
@@ -10689,7 +10825,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "typeHierarchy/supertypes":
-            var item_opt = decode_type_hierarchy_item(msg.doc, msg.params_node)
+            var item_opt: Optional[LspTypeHierarchyItem] = None
+            if case .some(p) = msg.params():
+                item_opt = decode_type_hierarchy_item(p)
             if not item_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10747,7 +10885,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "typeHierarchy/subtypes":
-            var item_opt = decode_type_hierarchy_item(msg.doc, msg.params_node)
+            var item_opt: Optional[LspTypeHierarchyItem] = None
+            if case .some(p) = msg.params():
+                item_opt = decode_type_hierarchy_item(p)
             if not item_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10816,7 +10956,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not self.runtime_settings.code_lens.enabled:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var uri_opt = decode_text_doc_uri(msg.doc, msg.params_node)
+            var uri_opt: Optional[String] = None
+            if case .some(p) = msg.params():
+                uri_opt = decode_text_doc_uri(p)
             if not uri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -10851,20 +10993,20 @@ struct LspServerV4(Deinitable, not Movable):
                     ):
                         var new_data = String("")
                         if ln.data_json.byte_length() > 0:
-                            var dparsed = JsonDoc.parse(ln.data_json)
-                            if dparsed.ok:
-                                var kind = dparsed.doc.obj_get_string(
-                                    dparsed.doc.root, "kind"
-                                ).or_else(String(""))
-                                var name = dparsed.doc.obj_get_string(
-                                    dparsed.doc.root, "name"
-                                ).or_else(String(""))
-                                var ver = dparsed.doc.obj_get_int(
-                                    dparsed.doc.root, "version"
-                                ).or_else(Int64(0))
+                            var dres = try_from_json[_CodeLensData](
+                                ln.data_json, limits=LSP_JSON_LIMITS
+                            )
+                            if dres.is_ok():
+                                var data = dres^.unsafe_take_value()
+                                var kind = data.kind.copy()
+                                var name = data.name.copy()
+                                var ver = data.version.or_else(Int64(0))
                                 new_data = _rewrite_lens_data(
                                     kind, cell_uri, mr.start, name, ver
                                 )
+                            else:
+                                var derr = dres^.unsafe_take_error()
+                                _ = String(derr)
                         mapped.append(LspCodeLens(mr, ln.command, new_data))
                 outgoing.append(
                     encode_response_result(msg.id, encode_code_lenses(mapped))
@@ -10876,7 +11018,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "codeLens/resolve":
-            var lens_opt = decode_code_lens_resolve(msg.doc, msg.params_node)
+            var lens_opt: Optional[LspCodeLens] = None
+            if case .some(p) = msg.params():
+                lens_opt = decode_code_lens_resolve(p)
             if not lens_opt:
                 outgoing.append(
                     encode_response_error(
@@ -10893,30 +11037,23 @@ struct LspServerV4(Deinitable, not Movable):
                     encode_response_result(msg.id, encode_code_lens(lens))
                 )
                 return
-            var dparsed = JsonDoc.parse(lens.data_json)
-            if not dparsed.ok:
+            var dres = try_from_json[_CodeLensData](
+                lens.data_json, limits=LSP_JSON_LIMITS
+            )
+            if dres.is_err():
+                var derr = dres^.unsafe_take_error()
+                _ = String(derr)
                 outgoing.append(
                     encode_response_result(msg.id, encode_code_lens(lens))
                 )
                 return
-            var kind = dparsed.doc.obj_get_string(
-                dparsed.doc.root, "kind"
-            ).or_else(String(""))
-            var data_uri = dparsed.doc.obj_get_string(
-                dparsed.doc.root, "uri"
-            ).or_else(String(""))
-            var name = dparsed.doc.obj_get_string(
-                dparsed.doc.root, "name"
-            ).or_else(String(""))
-            var line_i64 = dparsed.doc.obj_get_int(
-                dparsed.doc.root, "line"
-            ).or_else(Int64(-1))
-            var char_i64 = dparsed.doc.obj_get_int(
-                dparsed.doc.root, "char"
-            ).or_else(Int64(-1))
-            var data_ver = dparsed.doc.obj_get_int(
-                dparsed.doc.root, "version"
-            ).or_else(Int64(-1))
+            var data = dres^.unsafe_take_value()
+            var kind = data.kind.copy()
+            var data_uri = data.uri.copy()
+            var name = data.name.copy()
+            var line_i64 = data.line
+            var char_i64 = data.char
+            var data_ver = data.version.or_else(Int64(-1))
             if (
                 data_uri.byte_length() == 0
                 or is_mojoc_uri(data_uri)
@@ -11015,7 +11152,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/documentLink":
-            var uri_opt = decode_text_doc_uri(msg.doc, msg.params_node)
+            var uri_opt: Optional[String] = None
+            if case .some(p) = msg.params():
+                uri_opt = decode_text_doc_uri(p)
             if not uri_opt:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
@@ -11077,9 +11216,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not self.runtime_settings.formatting.enabled:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var fp_opt = decode_document_formatting_params(
-                msg.doc, msg.params_node
-            )
+            var fp_opt: Optional[DocumentFormattingParams] = None
+            if case .some(p) = msg.params():
+                fp_opt = decode_document_formatting_params(p)
             if not fp_opt:
                 outgoing.append(
                     encode_response_error(
@@ -11093,9 +11232,8 @@ struct LspServerV4(Deinitable, not Movable):
             if is_mojoc_uri(fp.uri):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            self._apply_formatting_option_defaults(
-                msg.doc, msg.params_node, fp.options
-            )
+            if case .some(p) = msg.params():
+                self._apply_formatting_option_defaults(p, fp.options)
             self._ensure_formatter_discovered()
             var edits = List[LspTextEdit]()
             if case .some(nb_uri) = self.cell_to_notebook.find(fp.uri):
@@ -11139,9 +11277,9 @@ struct LspServerV4(Deinitable, not Movable):
             if not self.runtime_settings.formatting.enabled:
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var rp_opt = decode_document_range_formatting_params(
-                msg.doc, msg.params_node
-            )
+            var rp_opt: Optional[DocumentRangeFormattingParams] = None
+            if case .some(p) = msg.params():
+                rp_opt = decode_document_range_formatting_params(p)
             if not rp_opt:
                 outgoing.append(
                     encode_response_error(
@@ -11155,9 +11293,8 @@ struct LspServerV4(Deinitable, not Movable):
             if is_mojoc_uri(rp.uri):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            self._apply_formatting_option_defaults(
-                msg.doc, msg.params_node, rp.options
-            )
+            if case .some(p) = msg.params():
+                self._apply_formatting_option_defaults(p, rp.options)
             self._ensure_formatter_discovered()
             var edits = List[LspTextEdit]()
             if case .some(nb_uri) = self.cell_to_notebook.find(rp.uri):
@@ -11206,9 +11343,9 @@ struct LspServerV4(Deinitable, not Movable):
             ):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            var op_opt = decode_document_on_type_formatting_params(
-                msg.doc, msg.params_node
-            )
+            var op_opt: Optional[DocumentOnTypeFormattingParams] = None
+            if case .some(p) = msg.params():
+                op_opt = decode_document_on_type_formatting_params(p)
             if not op_opt:
                 outgoing.append(
                     encode_response_error(
@@ -11222,9 +11359,8 @@ struct LspServerV4(Deinitable, not Movable):
             if is_mojoc_uri(op.uri):
                 outgoing.append(encode_response_result(msg.id, String("[]")))
                 return
-            self._apply_formatting_option_defaults(
-                msg.doc, msg.params_node, op.options
-            )
+            if case .some(p) = msg.params():
+                self._apply_formatting_option_defaults(p, op.options)
             var edits = List[LspTextEdit]()
             if case .some(nb_uri) = self.cell_to_notebook.find(op.uri):
                 if case .some(ref nb) = self.notebooks.find(nb_uri):
@@ -11256,7 +11392,9 @@ struct LspServerV4(Deinitable, not Movable):
             return
 
         if msg.method == "textDocument/linkedEditingRange":
-            var td = decode_text_doc_position(msg.doc, msg.params_node)
+            var td: Optional[Tuple[String, LspPosition]] = None
+            if case .some(p) = msg.params():
+                td = decode_text_doc_position(p)
             if not td:
                 outgoing.append(encode_response_result(msg.id, String("null")))
                 return
@@ -11385,7 +11523,10 @@ struct LspServerV4(Deinitable, not Movable):
                 String("prio=", classify_method_priority(msg.method)),
             )
         var uri = String("")
-        if case .some(u) = decode_text_doc_uri(msg.doc, msg.params_node):
+        var uri_opt: Optional[String] = None
+        if case .some(p) = msg.params():
+            uri_opt = decode_text_doc_uri(p)
+        if case .some(u) = uri_opt:
             uri = u
         var reg = self.scheduler.begin_request(id_key, uri, msg.method)
         var tok = reg[0].copy()

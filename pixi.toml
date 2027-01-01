@@ -1,6 +1,6 @@
 [workspace]
 authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
-channels = ['https://prefix.dev/max', 'https://prefix.dev/conda-forge']
+channels = ['https://prefix.dev/max', 'https://prefix.dev/conda-forge', 'https://prefix.dev/mojo-forge']
 channel-priority = "disabled"
 name = "mo-lsp"
 platforms = ['osx-arm64', 'linux-64']
@@ -19,3 +19,5 @@ ci = "PYTHONDONTWRITEBYTECODE=1 python3 tools/v4_ci.py --self-contained"
 
 [dependencies]
 mojo = "==1.3.0"
+mojn = "==1.3.2"
+motoml = "==1.3.3"

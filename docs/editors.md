@@ -8,7 +8,7 @@
 
 You do **not** need manual `-I` flags or `--extended-capabilities` for normal editor usage:
 
-1. **Deferred `std.mojoc` / `.moimg` discovery** (`src/mo_v4/lsp/workspace_config.mojo:1916-1964`, `src/mo_v4/mojoc_base/mpkg.mojo:843-923`):
+1. **Deferred `std.mojoc` / `.moimg` discovery** (`src/mo_v4/lsp/workspace_config.mojo:1783-1831`, `src/mo_v4/mojoc_base/mpkg.mojo:852-910`):
    If a base image was not loaded at process start (for example, a globally installed `mo-lsp` launched from `/` or `$HOME`), `mo-lsp` probes workspace roots during `initialize` / `workspace/didChangeWorkspaceFolders` in this order:
    1. Explicit `stdMojocPath` setting (if set and file exists)
    2. Explicit `mojoPath` setting (`<mojo>/../lib/mojo/std.mojoc`, `<dir>/lib/mojo/std.mojoc`, or `<dir>/bin/mojo`)
@@ -19,7 +19,7 @@ You do **not** need manual `-I` flags or `--extended-capabilities` for normal ed
 
    The precompiled `.moimg` base image is stored at `$XDG_CACHE_HOME/mo-lsp` (or `~/.cache/mo-lsp`, fallback `/tmp/mo-lsp-cache`) and built atomically under `flock(LOCK_EX)` on a cold miss (reporting `window/workDoneProgress` when the client supports it).
 
-2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1712-1782`):
+2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1579-1649`):
    No recursive directory walk runs during `initialize`. For each workspace root, `mo-lsp` inspects only top-level directories and adds (when present and not excluded):
    - `<root>`
    - `<root>/src`
@@ -343,7 +343,7 @@ Verified against `src/mo_v4/lsp/server.mojo` and `src/mo_v4/lsp/workspace_config
 
 ## 4. Project Configuration Files
 
-At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1454-1540`) loads the **first** matching file in this probe order:
+At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1321-1406`) loads the **first** matching file in this probe order:
 
 1. `mo-lsp.json`
 2. `.mo-lsp.json`
@@ -442,11 +442,11 @@ runMain = true
 runTests = true
 ```
 
-*(The `[tool.mo-lsp]` parser accepts booleans, integers, single-line strings, and single- or multi-line string arrays. Multiline triple-quoted strings are not supported for config values.)*
+*(The `[tool.mo-lsp]` parser uses `motoml` with full TOML 1.1 support, including inline tables, multiline triple-quoted strings, and hex/octal/binary integer literals, while rejecting NUL bytes in keys, strings, and array elements and rejecting non-string array elements.)*
 
 ### 4.3 Full Configuration Reference
 
-Verified directly against `src/mo_v4/lsp/workspace_config.mojo:60-63, 103-217, 282-448`:
+Verified directly against `src/mo_v4/lsp/workspace_config.mojo:61-64, 104-217, 283-448`:
 
 | Key (`camelCase` / `snake_case`) | Type | Default | Notes |
 |---|---|---|---|
@@ -483,7 +483,7 @@ Verified directly against `src/mo_v4/lsp/workspace_config.mojo:60-63, 103-217, 2
 
 ### 4.4 Precedence Order
 
-From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:635-649`):
+From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:636-650`):
 
 ```text
 CLI flags

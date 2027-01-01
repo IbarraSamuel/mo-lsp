@@ -19,7 +19,12 @@ from mo_v4.base import (
     StringInterner,
 )
 from mo_v4.lsp.hierarchy import compute_type_subtypes
-from mo_v4.lsp.json import JsonDoc, JsonKind, JsonWriter
+from mo_v4.lsp.json import (
+    LSP_JSON_LIMITS,
+    json_attr,
+    to_json,
+    try_from_json,
+)
 from mo_v4.lsp.protocol import (
     LSP_SYM_INTERFACE,
     LspCodeLens,
@@ -151,6 +156,21 @@ def _cl_is_package_uri(uri: String) -> Bool:
     return base == "__init__.mojo" or base == "__init__.🔥"
 
 
+@fieldwise_init
+struct _CodeLensData(Copyable, Movable):
+    @__annotation(json_attr.default(Int64(-1)))
+    var char: Int64
+    @__annotation(json_attr.default(String("")))
+    var kind: String
+    @__annotation(json_attr.default(Int64(-1)))
+    var line: Int64
+    @__annotation(json_attr.default(String("")))
+    var name: String
+    @__annotation(json_attr.default(String("")))
+    var uri: String
+    var version: Optional[Int64]
+
+
 def _cl_make_lens_data(
     kind: StaticString,
     uri: String,
@@ -158,32 +178,23 @@ def _cl_make_lens_data(
     name: String,
     version: Int64,
 ) -> String:
-    var w = JsonWriter(capacity=128)
-    w.write_raw_lit("{")
-    w.write_key("char", first=True)
-    w.write_int_val(Int(pos.col))
-    w.write_key("kind")
-    w.write_str_lit(kind)
-    w.write_key("line")
-    w.write_int_val(Int(pos.line))
-    w.write_key("name")
-    w.write_str(name)
-    w.write_key("uri")
-    w.write_str(uri)
-    w.write_key("version")
-    w.write_int(version)
-    w.write_raw_lit("}")
-    return w^.take()
+    return to_json(
+        _CodeLensData(
+            Int64(pos.col),
+            String(kind),
+            Int64(pos.line),
+            name.copy(),
+            uri.copy(),
+            Optional(version),
+        )
+    )
 
 
 def _cl_make_run_args(uri: String, fn_name: String) -> String:
-    var w = JsonWriter(capacity=96)
-    w.write_raw_lit("[")
-    w.write_str(uri)
-    w.write_raw_lit(",")
-    w.write_str(fn_name)
-    w.write_raw_lit("]")
-    return w^.take()
+    var args = List[String](capacity=2)
+    args.append(uri.copy())
+    args.append(fn_name.copy())
+    return to_json(args)
 
 
 def _cl_is_dunder(name: String) -> Bool:
@@ -324,24 +335,31 @@ def resolve_code_lens(
     if cancel.is_cancelled() or lens.data_json.byte_length() == 0:
         return lens.copy()
 
-    var parsed = JsonDoc.parse(lens.data_json)
-    if not parsed.ok:
+    var res = try_from_json[_CodeLensData](
+        lens.data_json, limits=LSP_JSON_LIMITS
+    )
+    if res.is_err():
+        var err = res^.unsafe_take_error()
         _log_codelens_warn(
             "resolve",
-            String("invalid codeLens data JSON: ", parsed.error_message),
+            String("invalid codeLens data JSON: ", String(err)),
         )
         return lens.copy()
-    ref doc = parsed.doc
-    if doc.kind_of(doc.root) != JsonKind.object:
-        return lens.copy()
+    var data = res^.unsafe_take_value()
 
-    var kind = doc.obj_get_string(doc.root, "kind").or_else(String(""))
-    var uri = doc.obj_get_string(doc.root, "uri").or_else(String(""))
-    var name = doc.obj_get_string(doc.root, "name").or_else(String(""))
-    var line_i64 = doc.obj_get_int(doc.root, "line").or_else(Int64(-1))
-    var char_i64 = doc.obj_get_int(doc.root, "char").or_else(Int64(-1))
-    var data_ver = doc.obj_get_int(doc.root, "version").or_else(Int64(-1))
-    if uri.byte_length() == 0 or line_i64 < Int64(0) or char_i64 < Int64(0):
+    var kind = data.kind.copy()
+    var uri = data.uri.copy()
+    var name = data.name.copy()
+    var line_i64 = data.line
+    var char_i64 = data.char
+    var data_ver = data.version.or_else(Int64(-1))
+    if (
+        uri.byte_length() == 0
+        or line_i64 < Int64(0)
+        or char_i64 < Int64(0)
+        or line_i64 > Int64(0xFFFFFFFF)
+        or char_i64 > Int64(0xFFFFFFFF)
+    ):
         return lens.copy()
     if (
         current_version >= Int64(0)

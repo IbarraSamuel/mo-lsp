@@ -16,7 +16,24 @@ from mo_v4.base import (
     StringInterner,
 )
 from mo_v4.engine import load_or_build_base_image
-from mo_v4.lsp.json import JsonDoc
+from mo_v4.lsp.json import (
+    JsonDocument,
+    JsonError,
+    Mode,
+    Result,
+    json_get_str,
+    parse_lsp_json_eager,
+)
+
+
+def _unwrap_ok_eager(
+    var res: Result[JsonDocument[Mode.eager, ImmUntrackedOrigin], JsonError],
+    msg: String = "",
+) raises -> JsonDocument[Mode.eager, ImmUntrackedOrigin]:
+    if res.is_ok():
+        return res^.unsafe_take_value()
+    var err = res^.unsafe_take_error()
+    raise Error(String(msg, ": ", String(err)) if msg.byte_length() > 0 else String(err))
 from mo_v4.lsp.protocol import ERR_CONTENT_MODIFIED, ERR_REQUEST_CANCELLED
 from mo_v4.lsp.scheduler import (
     ActiveRequestTable,
@@ -456,9 +473,9 @@ def test_pull_diagnostics_and_server_lifecycle() raises:
     )
     assert_equal(len(pull1), 1)
     assert_true(_contains(pull1[0], String('"kind":"full"')))
-    var pdoc = JsonDoc.parse(pull1[0]).doc.copy()
-    var res_node = pdoc.obj_get(pdoc.root, "result").value()
-    var rid = pdoc.obj_get_string(res_node, "resultId").value()
+    var pdoc = _unwrap_ok_eager(parse_lsp_json_eager(pull1[0]))
+    var res_node = pdoc.root().get("result").value()
+    var rid = json_get_str(res_node, "resultId").value()
     assert_true(rid.byte_length() > 0)
 
     # Second pull with same resultId -> unchanged!

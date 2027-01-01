@@ -56,7 +56,7 @@ Precompiled `.mojoc` packages are decoded via the 9 `.td`-generated files under 
 - `FLAT_SECTION_DESC_SIZE = 32` (`FlatSectionDesc`)
 - `FLAT_MAX_SECTION_COUNT = 64`
 - `BASE_IMAGE_SECTION_COUNT = 31` (`src/mo_v4/mojoc_base/base_image.mojo:125`)
-- `_BASE_IMAGE_SCHEMA_SALT = "mov4-base-v9"` (`src/mo_v4/engine/driver.mojo:92`)
+- `BASE_IMAGE_SCHEMA_SALT = "mov4-base-v10"` (`src/mo_v4/mojoc_base/base_image.mojo:2462`; aliased as `_BASE_IMAGE_SCHEMA_SALT` in `src/mo_v4/engine/driver.mojo:93` and `src/mo_v4/lsp/workspace_config.mojo:68`)
 - `FLAT_CHECKSUM_SEED = 0x4D4F4A4F_00000001` (4-lane stripe checksum covering `[0..32]` + `[40..total_bytes]`)
 - Default cache directory: `$XDG_CACHE_HOME/mo-lsp` or `~/.cache/mo-lsp` (`base_<ver>_<sha>.moimg`; fallback `/tmp/mo-lsp-cache`), overridable via `--cache-dir <dir>`
 

@@ -29,7 +29,27 @@ from mo_v4.lsp.completion import (
     compute_completions_with_ctx,
     resolve_completion_item,
 )
-from mo_v4.lsp.json import JsonDoc
+from mo_v4.lsp.json import (
+    JsonDocument,
+    JsonError,
+    Mode,
+    Result,
+    json_get_array,
+    json_get_str,
+    parse_lsp_json_strict,
+)
+
+
+def _unwrap_ok_strict[
+    origin: ImmOrigin
+](
+    var res: Result[JsonDocument[Mode.strict, origin], JsonError],
+    msg: String = "",
+) raises -> JsonDocument[Mode.strict, origin]:
+    if res.is_ok():
+        return res^.unsafe_take_value()
+    var err = res^.unsafe_take_error()
+    raise Error(String(msg, ": ", String(err)) if msg.byte_length() > 0 else String(err))
 from mo_v4.lsp.protocol import (
     CODE_ACTION_FIX_ALL,
     CODE_ACTION_ORGANIZE_IMPORTS,
@@ -1128,17 +1148,15 @@ def test_sig_help_unicode_offsets_and_duplicate_names() raises:
     assert_equal(sh.active_parameter, 1)
 
     var enc_off = encode_signature_help(sh, label_offset_support=True)
-    var parsed = JsonDoc.parse(enc_off)
-    assert_true(parsed.ok)
-    var doc = parsed.doc.copy()
-    var sigs = doc.obj_get_array(doc.root, "signatures").value()
-    var s0 = doc.arr_get(sigs, 0)
-    var slbl = doc.obj_get_string(s0, "label").value()
-    var params = doc.obj_get_array(s0, "parameters").value()
-    var p1 = doc.arr_get(params, 1)
-    var p1_lbl_node = doc.obj_get_array(p1, "label").value()
-    var u16_s = Int(doc.as_int(doc.arr_get(p1_lbl_node, 0)).value())
-    var u16_e = Int(doc.as_int(doc.arr_get(p1_lbl_node, 1)).value())
+    var doc = _unwrap_ok_strict(parse_lsp_json_strict(enc_off))
+    var sigs = json_get_array(doc.root(), "signatures").value().as_array().value()
+    var s0 = sigs[0]
+    var slbl = json_get_str(s0, "label").value()
+    var params = json_get_array(s0, "parameters").value().as_array().value()
+    var p1 = params[1]
+    var p1_lbl_node = json_get_array(p1, "label").value().as_array().value()
+    var u16_s = Int(p1_lbl_node[0].as_int64().value())
+    var u16_e = Int(p1_lbl_node[1].as_int64().value())
     var sliced = _utf16_slice(slbl, u16_s, u16_e)
     assert_true("target" in sliced and "String" in sliced and "world" in sliced)
     var ch_idx = slbl.find(sliced).value()
@@ -1149,13 +1167,12 @@ def test_sig_help_unicode_offsets_and_duplicate_names() raises:
     assert_equal(_utf16_len(String(slbl[byte=0:ch_idx])), u16_s)
 
     var enc_str = encode_signature_help(sh, label_offset_support=False)
-    var ps = JsonDoc.parse(enc_str)
-    assert_true(ps.ok)
-    var s0s = ps.doc.arr_get(
-        ps.doc.obj_get_array(ps.doc.root, "signatures").value(), 0
+    var pdoc = _unwrap_ok_strict(parse_lsp_json_strict(enc_str))
+    var s0s = (
+        json_get_array(pdoc.root(), "signatures").value().as_array().value()[0]
     )
-    var p1s = ps.doc.arr_get(ps.doc.obj_get_array(s0s, "parameters").value(), 1)
-    assert_true(Bool(ps.doc.obj_get_string(p1s, "label")))
+    var p1s = json_get_array(s0s, "parameters").value().as_array().value()[1]
+    assert_true(Bool(json_get_str(p1s, "label")))
 
     # Duplicate parameter names must encode safely (string fallback, no mis-highlight).
     var dup_src = String(
@@ -1170,16 +1187,13 @@ def test_sig_help_unicode_offsets_and_duplicate_names() raises:
     )
     assert_true(Bool(dsh_opt))
     var denc = encode_signature_help(dsh_opt.value(), label_offset_support=True)
-    var dp = JsonDoc.parse(denc)
-    assert_true(dp.ok)
-    var ds0 = dp.doc.arr_get(
-        dp.doc.obj_get_array(dp.doc.root, "signatures").value(), 0
+    var ddoc = _unwrap_ok_strict(parse_lsp_json_strict(denc))
+    var ds0 = (
+        json_get_array(ddoc.root(), "signatures").value().as_array().value()[0]
     )
-    var dparams = dp.doc.obj_get_array(ds0, "parameters").value()
-    assert_equal(dp.doc.arr_len(dparams), 2)
-    assert_true(
-        Bool(dp.doc.obj_get_string(dp.doc.arr_get(dparams, 0), "label"))
-    )
+    var dparams = json_get_array(ds0, "parameters").value().as_array().value()
+    assert_equal(len(dparams), 2)
+    assert_true(Bool(json_get_str(dparams[0], "label")))
 
 
 def _load_optional_std_image_ws_d() -> Optional[FrozenBaseImage]:

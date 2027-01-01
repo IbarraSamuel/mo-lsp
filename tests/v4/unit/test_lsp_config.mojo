@@ -15,7 +15,27 @@ from std.time import perf_counter_ns
 
 from _harness import TestRunner, assert_equal, assert_false, assert_true
 from mo_v4.base import CancelToken
-from mo_v4.lsp.json import JsonDoc
+from mo_v4.lsp.json import (
+    JsonDocument,
+    JsonError,
+    Mode,
+    Result,
+    json_get_array,
+    json_get_bool,
+    json_get_str,
+    parse_lsp_json_eager,
+    to_json,
+)
+
+
+def _unwrap_ok_eager(
+    var res: Result[JsonDocument[Mode.eager, ImmUntrackedOrigin], JsonError],
+    msg: String = "",
+) raises -> JsonDocument[Mode.eager, ImmUntrackedOrigin]:
+    if res.is_ok():
+        return res^.unsafe_take_value()
+    var err = res^.unsafe_take_error()
+    raise Error(String(msg, ": ", String(err)) if msg.byte_length() > 0 else String(err))
 from mo_v4.lsp.scheduler import (
     ActiveRequestTable,
     CANCEL_REQUESTED,
@@ -28,6 +48,7 @@ from mo_v4.lsp.scheduler import (
 )
 from mo_v4.lsp.workspace_config import (
     LspRuntimeSettings,
+    _DoctorReport,
     _is_excluded_path,
     _safe_normpath,
     atomic_write_file_unique,
@@ -127,10 +148,9 @@ def test_settings_json_parsing_and_wrappers() raises:
         '"codeLens":{"runMain":false,"runTests":true}'
         "}}"
     )
-    var p = JsonDoc.parse(raw)
-    assert_true(p.ok, p.error_message)
+    var pdoc = _unwrap_ok_eager(parse_lsp_json_eager(raw))
     var st = LspRuntimeSettings()
-    st.apply_from_json_node(p.doc, p.doc.root)
+    st.apply_from_json(pdoc.root())
     assert_equal(len(st.include_paths), 2)
     assert_equal(st.include_paths[0], String("src"))
     assert_equal(st.exclude_paths[0], String("build"))
@@ -151,12 +171,11 @@ def test_settings_json_parsing_and_wrappers() raises:
     assert_true(st.code_lens.run_tests)
 
     # Also test `mojo.lsp` wrapper and `moLsp` wrapper.
-    var p2 = JsonDoc.parse(
+    var p2doc = _unwrap_ok_eager(parse_lsp_json_eager(
         String('{"mojo":{"lsp":{"inlayHints":{"chainedTypes":false}}}}')
-    )
-    assert_true(p2.ok)
+    ))
     var st2 = LspRuntimeSettings()
-    st2.apply_from_json_node(p2.doc, p2.doc.root)
+    st2.apply_from_json(p2doc.root())
     assert_false(st2.inlay_hints.chained_types)
     assert_true(st2.mask.has_ih_chained_types)
     assert_false(st2.mask.has_ih_enabled)
@@ -180,10 +199,11 @@ def test_settings_toml_parsing_and_errors() raises:
         'exclude_paths = ["vendor"]\n'
         'mojoPath = "/usr/local/bin/mojo"\n'
         "maxWorkspaceFiles = 1_024\n"
-        "inlayHints.parameterNames = false\n"
+        "code_lens.references = false\n"
         "\n"
         "[tool.mo-lsp.inlayHints]\n"
         "enabled = false\n"
+        "parameterNames = false\n"
         "ownership_hints = false\n"
         "\n"
         "[tool.mo-lsp.completion]\n"
@@ -198,9 +218,6 @@ def test_settings_toml_parsing_and_errors() raises:
         "[tool.mo-lsp.formatting]\n"
         "onType = false\n"
         "tabSize = 2\n"
-        "\n"
-        "[tool.mo-lsp.code_lens]\n"
-        "references = false\n"
         "\n"
         "[dependencies]\n"
         'ignored = "value"\n'
@@ -239,24 +256,32 @@ def test_settings_precedence_merge() raises:
     var dcc = LspRuntimeSettings()
     var cli = LspRuntimeSettings()
 
-    var pc = JsonDoc.parse(
-        String(
-            '{"maxWorkspaceFiles":100,"inlayHints":{"enabled":false},"codeLens":{"runMain":false},"formatting":{"tabSize":2}}'
+    var pcdoc = _unwrap_ok_eager(
+        parse_lsp_json_eager(
+            String(
+                '{"maxWorkspaceFiles":100,"inlayHints":{"enabled":false},"codeLens":{"runMain":false},"formatting":{"tabSize":2}}'
+            )
         )
     )
-    cfg.apply_from_json_node(pc.doc, pc.doc.root)
-    var pi = JsonDoc.parse(
-        String(
-            '{"maxWorkspaceFiles":200,"inlayHints":{"enabled":true},"codeLens":{"runMain":false}}'
+    cfg.apply_from_json(pcdoc.root())
+    var pidoc = _unwrap_ok_eager(
+        parse_lsp_json_eager(
+            String(
+                '{"maxWorkspaceFiles":200,"inlayHints":{"enabled":true},"codeLens":{"runMain":false}}'
+            )
         )
     )
-    init_o.apply_from_json_node(pi.doc, pi.doc.root)
-    var pd = JsonDoc.parse(
-        String('{"maxWorkspaceFiles":300,"codeLens":{"runMain":true}}')
+    init_o.apply_from_json(pidoc.root())
+    var pddoc = _unwrap_ok_eager(
+        parse_lsp_json_eager(
+            String('{"maxWorkspaceFiles":300,"codeLens":{"runMain":true}}')
+        )
     )
-    dcc.apply_from_json_node(pd.doc, pd.doc.root)
-    var pcl = JsonDoc.parse(String('{"maxWorkspaceFiles":400}'))
-    cli.apply_from_json_node(pcl.doc, pcl.doc.root)
+    dcc.apply_from_json(pddoc.root())
+    var pcldoc = _unwrap_ok_eager(
+        parse_lsp_json_eager(String('{"maxWorkspaceFiles":400}'))
+    )
+    cli.apply_from_json(pcldoc.root())
 
     var merged = merge_settings_precedence(auto_d, cfg, init_o, dcc, cli)
     # CLI wins over didChangeConfiguration over initOptions over configFile over auto.
@@ -425,18 +450,16 @@ def test_run_doctor_outputs_and_exit_codes() raises:
         json_output=True,
     )
     assert_equal(bad_res[0], 1)
-    var bad_p = JsonDoc.parse(bad_res[1])
-    assert_true(bad_p.ok, bad_res[1])
-    assert_false(bad_p.doc.obj_get_bool(bad_p.doc.root, "healthy").value())
+    var bad_doc = _unwrap_ok_eager(parse_lsp_json_eager(bad_res[1]), bad_res[1])
+    assert_false(json_get_bool(bad_doc.root(), "healthy").value())
 
     # Current repo root (if std.mojoc available on env/PATH) -> valid JSON & human report.
     var json_res = run_doctor(
         workspace_dir=String("."), json_output=True, compat_upstream=True
     )
-    var jp = JsonDoc.parse(json_res[1])
-    assert_true(jp.ok, json_res[1])
+    var jdoc = _unwrap_ok_eager(parse_lsp_json_eager(json_res[1]), json_res[1])
     assert_equal(
-        jp.doc.obj_get_string(jp.doc.root, "capabilityProfile").value(),
+        json_get_str(jdoc.root(), "capabilityProfile").value(),
         String("compat-upstream"),
     )
     var text_res = run_doctor(workspace_dir=String("."), json_output=False)
@@ -781,7 +804,7 @@ def test_toml_regressions() raises:
     var q2 = String(
         "[tool.'mo-lsp']\n"
         '"mojoPath" = "/quoted"\n'
-        "inlayHints . parameterNames = false\n"
+        "codeLens . references = false\n"
         '[tool.mo-lsp."inlayHints"]\n'
         "enabled = false\n"
     )
@@ -789,8 +812,20 @@ def test_toml_regressions() raises:
     var st_q2 = LspRuntimeSettings()
     assert_false(Bool(st_q2.apply_from_toml(q2)))
     assert_equal(st_q2.mojo_path, String("/quoted"))
-    assert_false(st_q2.inlay_hints.parameter_names)
+    assert_false(st_q2.code_lens.references)
     assert_false(st_q2.inlay_hints.enabled)
+
+    # Reopening a table already defined by a dotted key is invalid per TOML 1.0/1.1.
+    var redef = String(
+        "[tool.'mo-lsp']\n"
+        "inlayHints . parameterNames = false\n"
+        '[tool.mo-lsp."inlayHints"]\n'
+        "enabled = false\n"
+    )
+    var st_redef = LspRuntimeSettings()
+    var err_redef = st_redef.apply_from_toml(redef)
+    assert_true(Bool(err_redef))
+    assert_true("already been defined" in err_redef.value(), err_redef.value())
 
     # Basic string escapes & unknown/bad unicode escape rejection.
     var st_esc = LspRuntimeSettings()
@@ -848,28 +883,36 @@ def test_toml_regressions() raises:
 def test_json_array_settings_wrap_and_exclusions() raises:
     # W3: All-invalid JSON array must NOT wipe lower layer; explicit [] still overrides.
     var base = LspRuntimeSettings()
-    var p_base = JsonDoc.parse(String('{"includePaths":["src","lib"]}'))
-    base.apply_from_json_node(p_base.doc, p_base.doc.root)
+    var p_base_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(String('{"includePaths":["src","lib"]}'))
+    )
+    base.apply_from_json(p_base_doc.root())
     var bad_ov = LspRuntimeSettings()
-    var p_bad = JsonDoc.parse(String('{"includePaths":[123,null,{}]}'))
-    bad_ov.apply_from_json_node(p_bad.doc, p_bad.doc.root)
+    var p_bad_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(String('{"includePaths":[123,null,{}]}'))
+    )
+    bad_ov.apply_from_json(p_bad_doc.root())
     assert_false(bad_ov.mask.has_include_paths)
     base.merge_from(bad_ov)
     assert_equal(len(base.include_paths), 2)
 
     var empty_ov = LspRuntimeSettings()
-    var p_empty = JsonDoc.parse(String('{"includePaths":[]}'))
-    empty_ov.apply_from_json_node(p_empty.doc, p_empty.doc.root)
+    var p_empty_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(String('{"includePaths":[]}'))
+    )
+    empty_ov.apply_from_json(p_empty_doc.root())
     assert_true(empty_ov.mask.has_include_paths)
     base.merge_from(empty_ov)
     assert_equal(len(base.include_paths), 0)
 
     # W5: Unwrap `"settings"` before `"mo-lsp"`.
     var st_wrap = LspRuntimeSettings()
-    var p_wrap = JsonDoc.parse(
-        String('{"settings":{"mo-lsp":{"maxWorkspaceFiles":77}}}')
+    var p_wrap_doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(
+            String('{"settings":{"mo-lsp":{"maxWorkspaceFiles":77}}}')
+        )
     )
-    st_wrap.apply_from_json_node(p_wrap.doc, p_wrap.doc.root)
+    st_wrap.apply_from_json(p_wrap_doc.root())
     assert_equal(st_wrap.max_workspace_files, 77)
     assert_true(st_wrap.mask.has_max_workspace_files)
 
@@ -972,15 +1015,10 @@ def test_json_array_settings_wrap_and_exclusions() raises:
         assert_true(cfg_chk[2].byte_length() > 0)
         var doc_bad = run_doctor(workspace_dir=bad_cfg_ws, json_output=True)
         assert_equal(doc_bad[0], 1)
-        var doc_bp = JsonDoc.parse(doc_bad[1])
-        assert_true(doc_bp.ok, doc_bad[1])
-        assert_false(
-            doc_bp.doc.obj_get_bool(doc_bp.doc.root, "healthy").value()
-        )
+        var doc_bdoc = _unwrap_ok_eager(parse_lsp_json_eager(doc_bad[1]), doc_bad[1])
+        assert_false(json_get_bool(doc_bdoc.root(), "healthy").value())
         assert_true(
-            doc_bp.doc.obj_get_string(doc_bp.doc.root, "configError")
-            .value()
-            .byte_length()
+            json_get_str(doc_bdoc.root(), "configError").value().byte_length()
             > 0
         )
 
@@ -991,12 +1029,9 @@ def test_json_array_settings_wrap_and_exclusions() raises:
         _write_file(join(gar_std, "std.mojoc"), String("not an mpkg"))
         var doc_gar = run_doctor(workspace_dir=gar_ws, json_output=True)
         assert_equal(doc_gar[0], 1)
-        var doc_gp = JsonDoc.parse(doc_gar[1])
-        assert_true(doc_gp.ok, doc_gar[1])
+        var doc_gdoc = _unwrap_ok_eager(parse_lsp_json_eager(doc_gar[1]), doc_gar[1])
         assert_true(
-            doc_gp.doc.obj_get_string(doc_gp.doc.root, "cacheError")
-            .value()
-            .byte_length()
+            json_get_str(doc_gdoc.root(), "cacheError").value().byte_length()
             > 0
         )
     finally:
@@ -1170,15 +1205,10 @@ def test_m1_3_config_and_loader_regressions() raises:
         assert_true(arr_cfg[2].byte_length() > 0)
         var arr_doc = run_doctor(workspace_dir=arr_ws, json_output=True)
         assert_equal(arr_doc[0], 1, arr_doc[1])
-        var arr_parsed = JsonDoc.parse(arr_doc[1])
-        assert_true(arr_parsed.ok, arr_doc[1])
-        assert_false(
-            arr_parsed.doc.obj_get_bool(arr_parsed.doc.root, "healthy").value()
-        )
+        var arr_jdoc = _unwrap_ok_eager(parse_lsp_json_eager(arr_doc[1]), arr_doc[1])
+        assert_false(json_get_bool(arr_jdoc.root(), "healthy").value())
         assert_true(
-            arr_parsed.doc.obj_get_string(arr_parsed.doc.root, "configError")
-            .value()
-            .byte_length()
+            json_get_str(arr_jdoc.root(), "configError").value().byte_length()
             > 0
         )
 
@@ -1367,15 +1397,10 @@ def test_m1_4_config_regressions() raises:
         var jnul_doc = run_doctor(workspace_dir=jnul_ws, json_output=True)
         assert_equal(jnul_doc[0], 1, jnul_doc[1])
         assert_true('"healthy":false' in jnul_doc[1], jnul_doc[1])
-        var jnul_p = JsonDoc.parse(jnul_doc[1])
-        assert_true(jnul_p.ok, jnul_doc[1])
-        assert_false(
-            jnul_p.doc.obj_get_bool(jnul_p.doc.root, "healthy").value()
-        )
+        var jnul_jdoc = _unwrap_ok_eager(parse_lsp_json_eager(jnul_doc[1]), jnul_doc[1])
+        assert_false(json_get_bool(jnul_jdoc.root(), "healthy").value())
         assert_true(
-            jnul_p.doc.obj_get_string(jnul_p.doc.root, "configError")
-            .value()
-            .byte_length()
+            json_get_str(jnul_jdoc.root(), "configError").value().byte_length()
             > 0
         )
 
@@ -1410,29 +1435,26 @@ def test_m1_4_config_regressions() raises:
         assert_false(Bool(raw_res[0]))
         assert_true(raw_res[2].byte_length() > 0)
 
-        var p_nul_str = JsonDoc.parse(
+        var p_nul_str_doc = _unwrap_ok_eager(parse_lsp_json_eager(
             String('{"mojoPath":"a\\u0000b","stdMojocPath":"c\\u0000d"}')
-        )
-        assert_true(p_nul_str.ok)
+        ))
         var st_nul_str = LspRuntimeSettings()
-        st_nul_str.apply_from_json_node(p_nul_str.doc, p_nul_str.doc.root)
+        st_nul_str.apply_from_json(p_nul_str_doc.root())
         assert_false(st_nul_str.mask.has_mojo_path)
         assert_false(st_nul_str.mask.has_std_mojoc_path)
 
         var base_lists = LspRuntimeSettings()
-        var p_base_lists = JsonDoc.parse(
+        var p_base_lists_doc = _unwrap_ok_eager(parse_lsp_json_eager(
             String('{"includePaths":["keep_inc"],"excludePaths":["keep_exc"]}')
-        )
-        assert_true(p_base_lists.ok)
-        base_lists.apply_from_json_node(p_base_lists.doc, p_base_lists.doc.root)
-        var p_nul_lists = JsonDoc.parse(
+        ))
+        base_lists.apply_from_json(p_base_lists_doc.root())
+        var p_nul_lists_doc = _unwrap_ok_eager(parse_lsp_json_eager(
             String(
                 '{"includePaths":["src","a\\u0000b"],"excludePaths":["a\\u0000b"]}'
             )
-        )
-        assert_true(p_nul_lists.ok)
+        ))
         var ov_nul_lists = LspRuntimeSettings()
-        ov_nul_lists.apply_from_json_node(p_nul_lists.doc, p_nul_lists.doc.root)
+        ov_nul_lists.apply_from_json(p_nul_lists_doc.root())
         assert_false(ov_nul_lists.mask.has_include_paths)
         assert_false(ov_nul_lists.mask.has_exclude_paths)
         base_lists.merge_from(ov_nul_lists)
@@ -1735,22 +1757,21 @@ def test_m1_5_utf8_normpath_and_dslash_root() raises:
         assert_false(join(ws_both, "third_party") in inc_both)
 
         var doc_res = run_doctor(workspace_dir=ws_both, json_output=True)
-        var doc_p = JsonDoc.parse(doc_res[1])
-        assert_true(doc_p.ok, doc_res[1])
-        assert_false(
-            Bool(doc_p.doc.obj_get_string(doc_p.doc.root, "configError"))
-        )
+        var doc_jdoc = _unwrap_ok_eager(parse_lsp_json_eager(doc_res[1]), doc_res[1])
+        assert_false(Bool(json_get_str(doc_jdoc.root(), "configError")))
         assert_equal(
-            doc_p.doc.obj_get_string(doc_p.doc.root, "configFile").value(),
+            json_get_str(doc_jdoc.root(), "configFile").value(),
             cfg_path,
         )
-        var inc_arr_id = doc_p.doc.obj_get_array(
-            doc_p.doc.root, "includeRoots"
-        ).value()
+        var inc_arr = (
+            json_get_array(doc_jdoc.root(), "includeRoots")
+            .value()
+            .as_array()
+            .value()
+        )
         var doc_roots = List[String]()
-        for i in range(doc_p.doc.arr_len(inc_arr_id)):
-            var elem_id = doc_p.doc.arr_get(inc_arr_id, i)
-            doc_roots.append(doc_p.doc.as_string(elem_id).value())
+        for elem in inc_arr:
+            doc_roots.append(elem.as_string().value())
         assert_equal(len(doc_roots), 2, doc_res[1])
         assert_true(ws_both in doc_roots, doc_res[1])
         assert_true(join(ws_both, "src") in doc_roots, doc_res[1])
@@ -1820,20 +1841,13 @@ def test_m1_5_utf8_normpath_and_dslash_root() raises:
                 _ = discover_std_mojoc_path(roots_one, String(""), String(""))
 
                 var doc_json = run_doctor(workspace_dir=d, json_output=True)
-                var doc_jp = JsonDoc.parse(doc_json[1])
-                assert_true(doc_jp.ok, doc_json[1])
+                var doc_jjdoc = _unwrap_ok_eager(parse_lsp_json_eager(doc_json[1]), doc_json[1])
                 assert_false(
-                    Bool(
-                        doc_jp.doc.obj_get_string(
-                            doc_jp.doc.root, "configError"
-                        )
-                    ),
+                    Bool(json_get_str(doc_jjdoc.root(), "configError")),
                     doc_json[1],
                 )
                 assert_equal(
-                    doc_jp.doc.obj_get_string(
-                        doc_jp.doc.root, "workspace"
-                    ).value(),
+                    json_get_str(doc_jjdoc.root(), "workspace").value(),
                     d,
                 )
                 var doc_txt = run_doctor(workspace_dir=d, json_output=False)
@@ -1916,6 +1930,403 @@ def test_m1_5_utf8_normpath_and_dslash_root() raises:
         _rm_rf(tmp)
 
 
+def test_toml_1_1_motoml_features() raises:
+    # Inline tables (including TOML 1.1 multiline inline table with trailing comma).
+    var inline_toml = String(
+        "[tool.mo-lsp]\n"
+        "inlayHints = { enabled = false, ownershipHints = false }\n"
+        "completion = {\n"
+        "  snippets = false,\n"
+        "  maxAutoImportItems = 12,\n"
+        "}\n"
+    )
+    assert_true(has_tool_mo_lsp_section(inline_toml))
+    var st_in = LspRuntimeSettings()
+    var err_in = st_in.apply_from_toml(inline_toml)
+    assert_false(Bool(err_in))
+    assert_false(st_in.inlay_hints.enabled)
+    assert_false(st_in.inlay_hints.ownership_hints)
+    assert_true(st_in.inlay_hints.parameter_names)
+    assert_false(st_in.completion.snippets)
+    assert_equal(st_in.completion.max_auto_import_items, 12)
+
+    # Multiline triple-quoted basic and literal strings as config values.
+    var ml_val_toml = String(
+        "[tool.mo-lsp]\n"
+        'mojoPath = """\n'
+        '/opt/mojo"""\n'
+        "stdMojocPath = '''\n"
+        "/opt/std.mojoc'''\n"
+    )
+    var st_ml = LspRuntimeSettings()
+    assert_false(Bool(st_ml.apply_from_toml(ml_val_toml)))
+    assert_equal(st_ml.mojo_path, String("/opt/mojo"))
+    assert_equal(st_ml.std_mojoc_path, String("/opt/std.mojoc"))
+
+    # Hex, octal, and binary integer literals.
+    var radix_toml = String(
+        "[tool.mo-lsp]\n"
+        "maxWorkspaceFiles = 0x10\n"
+        "[tool.mo-lsp.diagnostics]\n"
+        "debounceMs = 0o20\n"
+        "[tool.mo-lsp.formatting]\n"
+        "tabSize = 0b1010\n"
+    )
+    var st_rx = LspRuntimeSettings()
+    assert_false(Bool(st_rx.apply_from_toml(radix_toml)))
+    assert_equal(st_rx.max_workspace_files, 16)
+    assert_equal(st_rx.diagnostics.debounce_ms, 16)
+    assert_equal(st_rx.formatting.tab_size, 10)
+
+    # TOML 1.1 `\x00` and `\u0000` NUL rejection in keys, values, unknown keys, and array elements.
+    var nul_cases = List[String]()
+    nul_cases.append(String('[tool.mo-lsp]\nmojoPath = "\\x00"\n'))
+    nul_cases.append(String('[tool.mo-lsp]\n"bad\\x00key" = 1\n'))
+    nul_cases.append(String('[tool.mo-lsp]\n"bad\\u0000key" = "ok"\n'))
+    nul_cases.append(String('[tool.mo-lsp]\nincludePaths = ["ok", "a\\x00b"]\n'))
+    nul_cases.append(
+        String('[tool.mo-lsp]\nincludePaths = ["ok", "a\\u0000b"]\n')
+    )
+    nul_cases.append(String('[tool.mo-lsp]\nunknownKey = "a\\x00b"\n'))
+    nul_cases.append(String('[tool.mo-lsp."bad\\u0000sec"]\nfoo = 1\n'))
+    for i in range(len(nul_cases)):
+        var st_nul = LspRuntimeSettings()
+        var err_nul = st_nul.apply_from_toml(nul_cases[i])
+        assert_true(
+            Bool(err_nul), String("expected NUL rejection for case ", i)
+        )
+        assert_true("NUL" in err_nul.value(), err_nul.value())
+
+    # Reject non-string elements in string arrays.
+    var bad_elem_cases = List[String]()
+    bad_elem_cases.append(String('[tool.mo-lsp]\nincludePaths = ["src", 123]\n'))
+    bad_elem_cases.append(String("[tool.mo-lsp]\nexcludePaths = [true]\n"))
+    bad_elem_cases.append(
+        String('[tool.mo-lsp]\nincludePaths = [["nested"]]\n')
+    )
+    for i in range(len(bad_elem_cases)):
+        var st_be = LspRuntimeSettings()
+        var err_be = st_be.apply_from_toml(bad_elem_cases[i])
+        assert_true(Bool(err_be), bad_elem_cases[i])
+        assert_true(
+            "expected string element in array" in err_be.value(),
+            err_be.value(),
+        )
+
+    # Reject mismatched TOML 1.1 kinds for known keys and non-table [tool.mo-lsp].
+    var st_flt = LspRuntimeSettings()
+    var err_flt = st_flt.apply_from_toml(
+        String("[tool.mo-lsp]\nmaxWorkspaceFiles = 1.5\n")
+    )
+    assert_true(Bool(err_flt))
+    assert_true(
+        "expected integer" in err_flt.value() and "got float" in err_flt.value(),
+        err_flt.value(),
+    )
+
+    var st_tbl = LspRuntimeSettings()
+    var err_tbl = st_tbl.apply_from_toml(
+        String("[tool.mo-lsp]\nmojoPath = { a = 1 }\n")
+    )
+    assert_true(Bool(err_tbl))
+    assert_true(
+        "expected string" in err_tbl.value() and "got table" in err_tbl.value(),
+        err_tbl.value(),
+    )
+
+    var st_arr = LspRuntimeSettings()
+    var err_arr = st_arr.apply_from_toml(
+        String("[tool.mo-lsp.inlayHints]\nenabled = []\n")
+    )
+    assert_true(Bool(err_arr))
+    assert_true(
+        "expected boolean" in err_arr.value() and "got array" in err_arr.value(),
+        err_arr.value(),
+    )
+
+    var not_tbl_toml = String('[tool]\nmo-lsp = "oops"\n')
+    assert_true(has_tool_mo_lsp_section(not_tbl_toml))
+    var st_nt = LspRuntimeSettings()
+    var err_nt = st_nt.apply_from_toml(not_tbl_toml)
+    assert_true(Bool(err_nt))
+    assert_true("must be a table" in err_nt.value(), err_nt.value())
+
+    # Malformed `[tool.mo-lsp]` files still match has_tool_mo_lsp_section and surface errors.
+    var bad_headers = List[String]()
+    bad_headers.append(String("[tool.mo-lsp]\nincludePaths = [unclosed\n"))
+    bad_headers.append(String("[tool.mo-lsp]\nbad = ==\n"))
+    bad_headers.append(String('[tool."mo-lsp"]\nbad = ==\n'))
+    bad_headers.append(String("[tool.'mo-lsp']\nbad = ==\n"))
+    bad_headers.append(String("[[tool.mo-lsp]]\nbad = ==\n"))
+    bad_headers.append(String("[tool.mo-lsp\n"))
+    for i in range(len(bad_headers)):
+        assert_true(
+            has_tool_mo_lsp_section(bad_headers[i]),
+            String("expected header match for case ", i),
+        )
+        var st_bh = LspRuntimeSettings()
+        assert_true(
+            Bool(st_bh.apply_from_toml(bad_headers[i])),
+            String("expected parse error for case ", i),
+        )
+
+    # Fallback scan must ignore comments, similarly-prefixed names, and triple-quoted strings.
+    var non_matching_bad = List[String]()
+    non_matching_bad.append(String("[tool.mo-lsp-other]\nbad = ==\n"))
+    non_matching_bad.append(String("# [tool.mo-lsp]\nbad = ==\n"))
+    non_matching_bad.append(
+        String(
+            "[project]\n"
+            'description = """\n'
+            "[tool.mo-lsp]\n"
+            '"""\n'
+            "bad = ==\n"
+        )
+    )
+    non_matching_bad.append(
+        String(
+            "[project]\n"
+            "note = '''\n"
+            "[tool.mo-lsp]\n"
+            "\\'''\n"
+            "bad = ==\n"
+        )
+    )
+    for i in range(len(non_matching_bad)):
+        assert_false(
+            has_tool_mo_lsp_section(non_matching_bad[i]),
+            String("expected no header match for case ", i),
+        )
+
+    # Loader surfaces parse error for malformed `[tool.mo-lsp]` instead of skipping.
+    var tmp = _make_temp_dir("toml11_badcfg")
+    try:
+        _write_file(
+            join(tmp, "pixi.toml"),
+            String("[tool.mo-lsp]\nincludePaths = [unclosed\n"),
+        )
+        var loaded = load_workspace_config_file_with_error(tmp)
+        assert_false(Bool(loaded[0]))
+        assert_true(loaded[1].endswith("pixi.toml"), loaded[1])
+        assert_true("invalid TOML" in loaded[2], loaded[2])
+    finally:
+        _rm_rf(tmp)
+
+
+def test_toml_subtable_types_and_fallback_headers() raises:
+    # Known top-level subtable keys must require KindTag.Table (not string/array/bool/int).
+    var subtable_keys = List[String]()
+    subtable_keys.append(String("inlayHints"))
+    subtable_keys.append(String("inlay_hints"))
+    subtable_keys.append(String("completion"))
+    subtable_keys.append(String("diagnostics"))
+    subtable_keys.append(String("formatting"))
+    subtable_keys.append(String("codeLens"))
+    subtable_keys.append(String("code_lens"))
+    var bad_vals = List[String]()
+    bad_vals.append(String('"wrong"'))
+    bad_vals.append(String("[]"))
+    bad_vals.append(String("[1]"))
+    bad_vals.append(String("true"))
+    bad_vals.append(String("123"))
+    for i in range(len(subtable_keys)):
+        for j in range(len(bad_vals)):
+            var doc = String(
+                "[tool.mo-lsp]\n", subtable_keys[i], " = ", bad_vals[j], "\n"
+            )
+            var st = LspRuntimeSettings()
+            var err = st.apply_from_toml(doc)
+            assert_true(
+                Bool(err),
+                String(
+                    "expected error for ",
+                    subtable_keys[i],
+                    " = ",
+                    bad_vals[j],
+                ),
+            )
+            assert_true("expected table" in err.value(), err.value())
+
+    # NUL byte inside a known subtable key assigned a string still reports NUL error.
+    var st_sub_nul = LspRuntimeSettings()
+    var err_sub_nul = st_sub_nul.apply_from_toml(
+        String('[tool.mo-lsp]\ninlayHints = "a\\u0000b"\n')
+    )
+    assert_true(Bool(err_sub_nul))
+    assert_true("NUL" in err_sub_nul.value(), err_sub_nul.value())
+
+    # Valid-named unknown subtable holding a NUL string value is rejected.
+    var st_unk_nul = LspRuntimeSettings()
+    var err_unk_nul = st_unk_nul.apply_from_toml(
+        String('[tool.mo-lsp.unknown]\nx = "a\\u0000b"\n')
+    )
+    assert_true(Bool(err_unk_nul))
+    assert_true("NUL" in err_unk_nul.value(), err_unk_nul.value())
+
+    # UTF-8 BOM + escaped/dotted/unclosed/trailing-garbage malformed headers.
+    var bom_bytes = List[UInt8]()
+    bom_bytes.append(UInt8(0xEF))
+    bom_bytes.append(UInt8(0xBB))
+    bom_bytes.append(UInt8(0xBF))
+    var bom = String(StringSpan(unsafe_from_utf8=bom_bytes))
+
+    var bom_valid = String(bom, "[tool.mo-lsp]\nmaxWorkspaceFiles = 5\n")
+    assert_true(has_tool_mo_lsp_section(bom_valid))
+    var st_bom_v = LspRuntimeSettings()
+    var err_bom_v = st_bom_v.apply_from_toml(bom_valid)
+    assert_true(Bool(err_bom_v))
+    assert_true("line 1:" in err_bom_v.value(), err_bom_v.value())
+
+    var malformed_cases = List[String]()
+    malformed_cases.append(String('["\\u0074ool"."mo-lsp"]\nbad = ==\n'))
+    malformed_cases.append(String('[tool."mo\\u002dlsp"]\nbad = ==\n'))
+    malformed_cases.append(String('[tool."\\x6do-lsp"]\nbad = ==\n'))
+    malformed_cases.append(String('[tool."mo\\U0000002dlsp"]\nbad = ==\n'))
+    malformed_cases.append(String('[[tool."mo\\u002dlsp"]]\nbad = ==\n'))
+    malformed_cases.append(String(bom, "[tool.mo-lsp]\nbad = ==\n"))
+    malformed_cases.append(String("tool.mo-lsp.includePaths = [unclosed\n"))
+    malformed_cases.append(String("tool.mo-lsp.bad = ==\n"))
+    malformed_cases.append(String('["\\u0074ool"]."mo-lsp".x = [\n'))
+    malformed_cases.append(String('"\\u0074ool"."mo-lsp".x = [\n'))
+    malformed_cases.append(String('[tool."mo-lsp]\nbad = ==\n'))
+    malformed_cases.append(String("[tool.mo-lsp garbage\n"))
+    for i in range(len(malformed_cases)):
+        assert_true(
+            has_tool_mo_lsp_section(malformed_cases[i]),
+            String("expected header match for malformed case ", i),
+        )
+        var st_mc = LspRuntimeSettings()
+        assert_true(
+            Bool(st_mc.apply_from_toml(malformed_cases[i])),
+            String("expected parse error for malformed case ", i),
+        )
+
+    # Loader surfaces parse errors for BOM, escaped, dotted, unclosed, and trailing-garbage files.
+    var tmp = _make_temp_dir("toml11_fb_hdr")
+    try:
+        var loader_cases = List[String]()
+        loader_cases.append(bom_valid.copy())
+        loader_cases.append(String('["\\u0074ool"."mo-lsp"]\nbad = ==\n'))
+        loader_cases.append(String("tool.mo-lsp.includePaths = [unclosed\n"))
+        loader_cases.append(String('[tool."mo-lsp]\nbad = ==\n'))
+        loader_cases.append(String("[tool.mo-lsp garbage\n"))
+        for i in range(len(loader_cases)):
+            var ws = join(tmp, String("ws_", i))
+            makedirs(ws, exist_ok=True)
+            _write_file(join(ws, "pixi.toml"), loader_cases[i])
+            var loaded = load_workspace_config_file_with_error(ws)
+            assert_false(Bool(loaded[0]), String("loader case ", i))
+            assert_true(loaded[1].endswith("pixi.toml"), loaded[1])
+            assert_true("invalid TOML" in loaded[2], loaded[2])
+    finally:
+        _rm_rf(tmp)
+
+    # Negative controls must remain False.
+    var neg_cases = List[String]()
+    neg_cases.append(String("[tool.mo-lsp-other]\nbad = ==\n"))
+    neg_cases.append(String("[tool.mo-lsp_extra]\nbad = ==\n"))
+    neg_cases.append(String("[other.tool.mo-lsp]\nbad = ==\n"))
+    neg_cases.append(String("[tool.mo-lsp-v2]\nx = [\n"))
+    neg_cases.append(String("# [tool.mo-lsp]\nbad = ==\n"))
+    neg_cases.append(
+        String(
+            "[project]\n"
+            'description = """\n'
+            "[tool.mo-lsp]\n"
+            '"""\n'
+            "bad = ==\n"
+        )
+    )
+    neg_cases.append(
+        String(
+            "[project]\n"
+            "note = '''\n"
+            "[tool.mo-lsp]\n"
+            "\\'''\n"
+            "bad = ==\n"
+        )
+    )
+    neg_cases.append(
+        String(
+            "[project]\n"
+            "note = '''\n"
+            '[tool."mo\\u002dlsp"]\n'
+            "'''\n"
+            "bad = ==\n"
+        )
+    )
+    neg_cases.append(String("[tool.'mo\\u002dlsp']\nbad = ==\n"))
+    neg_cases.append(String('[tool."mo-lsp other"]\nbad = ==\n'))
+    neg_cases.append(String("other = '[tool.mo-lsp]'\nbad = ==\n"))
+    neg_cases.append(String('[other]\n"tool.mo-lsp.bad" = [\n'))
+    neg_cases.append(String("[other]\ntool.mo-lsp.bad = [\n"))
+    neg_cases.append(String(bom, "# [tool.mo-lsp]\nbad = ==\n"))
+    for i in range(len(neg_cases)):
+        assert_false(
+            has_tool_mo_lsp_section(neg_cases[i]),
+            String("expected False for negative case ", i),
+        )
+
+
+def test_doctor_report_serde_schema() raises:
+    var empty_rep = _DoctorReport(
+        cache_error=String(""),
+        capability_profile=String("auto-modern"),
+        config_error=String(""),
+        config_file=None,
+        healthy=False,
+        include_roots=List[String](),
+        moimg_cache_path=None,
+        moimg_cache_state=String("unavailable"),
+        moimg_mmap_us=UInt64(0),
+        mojo_path=None,
+        std_mojoc=None,
+        version=String("0.4.0"),
+        workspace=String("/ws"),
+    )
+    assert_equal(
+        to_json(empty_rep),
+        String(
+            '{"capabilityProfile":"auto-modern","configFile":null,'
+            '"healthy":false,"includeRoots":[],"moimgCachePath":null,'
+            '"moimgCacheState":"unavailable","moimgMmapUs":0,'
+            '"mojoPath":null,"stdMojoc":null,"version":"0.4.0",'
+            '"workspace":"/ws"}'
+        ),
+    )
+
+    var roots = List[String]()
+    roots.append(String("src"))
+    roots.append(String("lib"))
+    var full_rep = _DoctorReport(
+        cache_error=String("bad cache"),
+        capability_profile=String("extended"),
+        config_error=String("bad cfg"),
+        config_file=Optional(String("/ws/mo-lsp.json")),
+        healthy=True,
+        include_roots=roots^,
+        moimg_cache_path=Optional(String("/cache/base.moimg")),
+        moimg_cache_state=String("hit"),
+        moimg_mmap_us=UInt64(42),
+        mojo_path=Optional(String("/bin/mojo")),
+        std_mojoc=Optional(String("/lib/std.mojoc")),
+        version=String("0.4.0"),
+        workspace=String("/ws"),
+    )
+    assert_equal(
+        to_json(full_rep),
+        String(
+            '{"cacheError":"bad cache","capabilityProfile":"extended",'
+            '"configError":"bad cfg","configFile":"/ws/mo-lsp.json",'
+            '"healthy":true,"includeRoots":["src","lib"],'
+            '"moimgCachePath":"/cache/base.moimg","moimgCacheState":"hit",'
+            '"moimgMmapUs":42,"mojoPath":"/bin/mojo",'
+            '"stdMojoc":"/lib/std.mojoc","version":"0.4.0",'
+            '"workspace":"/ws"}'
+        ),
+    )
+
+
 def main() raises:
     var args = argv()
     var filt = String("")
@@ -1944,6 +2355,10 @@ def main() raises:
         test_run_doctor_outputs_and_exit_codes,
     )
     runner.run(
+        "doctor_report_serde_schema",
+        test_doctor_report_serde_schema,
+    )
+    runner.run(
         "scheduler_priorities_and_cancel_all",
         test_scheduler_priorities_and_cancel_all,
     )
@@ -1956,6 +2371,11 @@ def main() raises:
         test_atomic_write_unique_concurrency,
     )
     runner.run("toml_regressions", test_toml_regressions)
+    runner.run("toml_1_1_motoml_features", test_toml_1_1_motoml_features)
+    runner.run(
+        "toml_subtable_types_and_fallback_headers",
+        test_toml_subtable_types_and_fallback_headers,
+    )
     runner.run(
         "json_array_settings_wrap_and_exclusions",
         test_json_array_settings_wrap_and_exclusions,

@@ -1,9 +1,18 @@
 """MPKG v1/v2 container header parser, MojoVersion ordering, compatibility gate, and zstd FFI."""
 
-from std.collections import ImmSpan, List, Optional, Span
+from std.collections import ImmSpan, List, Optional, Set, Span
 from std.ffi import OwnedDLHandle, c_char, c_size_t, c_uint
 from std.os import getenv, listdir
-from std.os.path import isdir, isfile, join
+from std.os.path import (
+    dirname,
+    exists,
+    is_absolute,
+    isdir,
+    isfile,
+    join,
+    realpath,
+)
+from std.pathlib import cwd as os_cwd
 from std.sys.info import CompilationTarget
 
 from mo_v4.base import (
@@ -901,13 +910,50 @@ def find_std_mojoc_in_roots(roots: List[String]) -> Optional[String]:
     return None
 
 
-def detect_active_std_mojoc_header() -> Optional[MPKGHeader]:
-    """Read MPKG header of active environment std.mojoc without full decompression.
-    """
-    var path_opt = find_default_std_mojoc_path()
-    if not path_opt:
-        return None
-    var path = path_opt.value()
+def _to_lower_ascii_bytes(s: String) -> String:
+    var bs = s.as_bytes()
+    var out = List[UInt8](capacity=len(bs))
+    for i in range(len(bs)):
+        var c = bs[i]
+        if c >= UInt8(ord("A")) and c <= UInt8(ord("Z")):
+            out.append(c + UInt8(32))
+        else:
+            out.append(c)
+    return String(StringSpan(unsafe_from_utf8=ImmSpan(out)))
+
+
+def _mojoc_stem(name: String) -> String:
+    """Extract package stem from a `<stem>.mojoc` filename using byte slicing."""
+    if not name.endswith(".mojoc"):
+        return String("")
+    var bs = name.as_bytes()
+    if len(bs) <= 6:
+        return String("")
+    var out = List[UInt8](capacity=len(bs) - 6)
+    for i in range(len(bs) - 6):
+        out.append(bs[i])
+    return String(StringSpan(unsafe_from_utf8=ImmSpan(out)))
+
+
+def _sort_stem_path_pairs(mut stems: List[String], mut paths: List[String]):
+    """Sort parallel `(stem, path)` lists lexicographically by `(stem, path)`."""
+    var n = len(stems)
+    for i in range(1, n):
+        var key_s = stems[i].copy()
+        var key_p = paths[i].copy()
+        var j = i - 1
+        while j >= 0 and (
+            stems[j] > key_s or (stems[j] == key_s and paths[j] > key_p)
+        ):
+            stems[j + 1] = stems[j].copy()
+            paths[j + 1] = paths[j].copy()
+            j -= 1
+        stems[j + 1] = key_s^
+        paths[j + 1] = key_p^
+
+
+def read_mpkg_header_for_path(path: String) -> Optional[MPKGHeader]:
+    """Read MPKG header using a 4 KB head read (full read only for v1)."""
     try:
         var head_bytes: List[UInt8]
         with open(path, "r") as f:
@@ -921,3 +967,126 @@ def detect_active_std_mojoc_header() -> Optional[MPKGHeader]:
         return hdr^
     except:
         return None
+
+
+def canonicalize_mojoc_path(path: String) -> String:
+    """Normalize a `.mojoc` path to an absolute/canonical path when possible.
+
+    Existing paths resolve via `realpath` (eliminating `./x`, `x`, `<cwd>/x`,
+    and symlinked-prefix duplicate `.moimg` cache entries). Non-existent
+    relative paths are normalized with `safe_normpath` and joined with `cwd`.
+    """
+    if path.byte_length() == 0:
+        return String("")
+    var norm = safe_normpath(path)
+    if exists(norm):
+        try:
+            return safe_normpath(realpath(norm))
+        except:
+            pass
+    if not is_absolute(norm):
+        try:
+            var cwd_s = os_cwd().path
+            if cwd_s.byte_length() > 0:
+                return safe_normpath(join(cwd_s, norm))
+        except:
+            pass
+    return norm^
+
+
+def discover_extra_mojoc_paths(
+    std_mojoc_path: String,
+    include_roots: List[String] = List[String](),
+    expected_mlir_checksum: String = "",
+    ignore_incompatible: Bool = False,
+) -> List[String]:
+    """Discover compatible non-`std` `.mojoc` archives in `include_roots` and `dirname(std_mojoc_path)`.
+
+    Earlier entries in `include_roots` take precedence over later ones and over
+    `dirname(std_mojoc_path)` when deduplicating by package stem. Results are
+    sorted deterministically by `(stem, path)`. Unreadable archives and archives
+    whose MLIR checksum mismatches are skipped (unless `ignore_incompatible=True`).
+    Fails closed (returns empty list) when `ignore_incompatible=False` and no
+    reference MLIR checksum is available.
+    """
+    var scan_dirs = List[String]()
+    var seen_dirs = Set[String]()
+    for i in range(len(include_roots)):
+        var raw = include_roots[i]
+        if raw.byte_length() == 0:
+            continue
+        var norm = safe_normpath(raw)
+        if norm.byte_length() > 0 and norm not in seen_dirs:
+            seen_dirs.add(norm.copy())
+            scan_dirs.append(norm^)
+    var norm_std_path = safe_normpath(std_mojoc_path)
+    var canon_std_path = canonicalize_mojoc_path(std_mojoc_path)
+    var std_dir = dirname(std_mojoc_path)
+    if std_dir.byte_length() == 0:
+        std_dir = String(".")
+    var norm_std_dir = safe_normpath(std_dir)
+    if norm_std_dir.byte_length() > 0 and norm_std_dir not in seen_dirs:
+        seen_dirs.add(norm_std_dir.copy())
+        scan_dirs.append(norm_std_dir^)
+
+    var eff_expected = _to_lower_ascii_bytes(expected_mlir_checksum)
+    if not ignore_incompatible and eff_expected.byte_length() == 0:
+        if case .some(std_hdr) = read_mpkg_header_for_path(std_mojoc_path):
+            eff_expected = _to_lower_ascii_bytes(std_hdr.mlir_checksum)
+        if eff_expected.byte_length() == 0:
+            # Fail closed: cannot verify compatibility without a reference checksum.
+            return List[String]()
+
+    var seen_stems = Set[String]()
+    var out_stems = List[String]()
+    var out_paths = List[String]()
+
+    for di in range(len(scan_dirs)):
+        ref d = scan_dirs[di]
+        if not isdir(d):
+            continue
+        var entries: List[String]
+        try:
+            entries = listdir(d)
+        except:
+            continue
+        sort(entries)
+        for ei in range(len(entries)):
+            var name = entries[ei]
+            if name == "std.mojoc" or not name.endswith(".mojoc"):
+                continue
+            var full_path = safe_normpath(join(d, name))
+            if (
+                full_path == norm_std_path
+                or canonicalize_mojoc_path(full_path) == canon_std_path
+            ):
+                continue
+            var stem = _mojoc_stem(name)
+            if stem.byte_length() == 0 or stem in seen_stems:
+                continue
+            if not isfile(full_path):
+                continue
+            var hdr_opt = read_mpkg_header_for_path(full_path)
+            if not hdr_opt:
+                continue
+            if not ignore_incompatible and eff_expected.byte_length() > 0:
+                var got = _to_lower_ascii_bytes(
+                    hdr_opt.value().mlir_checksum
+                )
+                if got != eff_expected:
+                    continue
+            seen_stems.add(stem.copy())
+            out_stems.append(stem^)
+            out_paths.append(full_path^)
+
+    _sort_stem_path_pairs(out_stems, out_paths)
+    return out_paths^
+
+
+def detect_active_std_mojoc_header() -> Optional[MPKGHeader]:
+    """Read MPKG header of active environment std.mojoc without full decompression.
+    """
+    var path_opt = find_default_std_mojoc_path()
+    if not path_opt:
+        return None
+    return read_mpkg_header_for_path(path_opt.value())
