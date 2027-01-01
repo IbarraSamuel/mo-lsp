@@ -491,11 +491,14 @@ def _build_unified_diff(
     if len(spans) == 0:
         return String("")
 
+    var diff_label = label
+    if diff_label.startswith("/"):
+        diff_label = String(label[byte=1:])
     var out = String("")
     out.write("--- a/")
-    out.write(label)
+    out.write(diff_label)
     out.write("\n+++ b/")
-    out.write(label)
+    out.write(diff_label)
     out.write("\n")
 
     # Group adjacent spans whose context overlaps.

@@ -19,7 +19,7 @@ You do **not** need manual `-I` flags or `--extended-capabilities` for normal ed
 
    The precompiled `.moimg` base image is stored at `$XDG_CACHE_HOME/mo-lsp` (or `~/.cache/mo-lsp`, fallback `/tmp/mo-lsp-cache`) and built atomically under `flock(LOCK_EX)` on a cold miss (reporting `window/workDoneProgress` when the client supports it).
 
-2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1579-1649`):
+2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1718-1788`):
    No recursive directory walk runs during `initialize`. For each workspace root, `mo-lsp` inspects only top-level directories and adds (when present and not excluded):
    - `<root>`
    - `<root>/src`
@@ -343,7 +343,7 @@ Verified against `src/mo_v4/lsp/server.mojo` and `src/mo_v4/lsp/workspace_config
 
 ## 4. Project Configuration Files
 
-At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1321-1406`) loads the **first** matching file in this probe order:
+At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1457-1545`) loads the **first** matching file in this probe order:
 
 1. `mo-lsp.json`
 2. `.mo-lsp.json`
@@ -454,7 +454,7 @@ runTests = true
 
 ### 4.3 Full Configuration Reference
 
-Verified directly against `src/mo_v4/lsp/workspace_config.mojo:61-64, 104-217, 283-448`:
+Verified directly against `src/mo_v4/lsp/workspace_config.mojo:69-73, 126-269, 343-551`:
 
 | Key (`camelCase` / `snake_case`) | Type | Default | Notes |
 |---|---|---|---|
@@ -481,7 +481,7 @@ Verified directly against `src/mo_v4/lsp/workspace_config.mojo:61-64, 104-217, 2
 | `formatting.onType` / `on_type` | `bool` | `true` | In-process auto-indent/dedent on `"\n"` and `":"` |
 | `formatting.tabSize` / `tab_size` | `int` | `4` | Default spaces per indent level when not supplied by request `FormattingOptions` |
 | `formatting.insertSpaces` / `insert_spaces` | `bool` | `true` | Default spaces vs tabs when not supplied by request `FormattingOptions` |
-| `formatting.lineLength` / `line_length` | `int` | `80` | Maximum line width for formatting (`<= 0` clamps to `80`) |
+| `formatting.lineLength` / `line_length` | `int` | `80` | Maximum line width for formatting (config values `<= 0` are ignored with a warning, keeping the prior/default `80`; programmatic `FormatOptions` clamps `<= 0` to `80`) |
 | `formatting.quoteStyle` / `quote_style` | `string` | `"double"` | String quote normalization: `"double"`, `"single"`, or `"preserve"` |
 | `formatting.magicTrailingComma` / `magic_trailing_comma` | `bool` | `true` | Preserve multiline layout when a trailing comma is present |
 | `formatting.backend` | `string` | `"builtin"` | `"builtin"` (in-process `mo_v4.fmt`, no subprocess), `"mblack"` (explicit `mblack`/`mojo format` subprocess escape hatch), or `"auto"` (try `mo_v4.fmt`, fall back to subprocess on non-syntax failure) |
@@ -491,11 +491,11 @@ Verified directly against `src/mo_v4/lsp/workspace_config.mojo:61-64, 104-217, 2
 | `codeLens.runMain` / `run_main` | `bool` | `true` | `Run` lens (`mo-lsp.run`) on top-level `main` |
 | `codeLens.runTests` / `run_tests` | `bool` | `true` | `Run Test` lens (`mo-lsp.test`) on top-level `test_*` functions |
 
-*(When `formatting.backend` is `"builtin"`, `mo-lsp` skips external formatter discovery completely and formats in-process with `mo_v4.fmt` using the document's cached `PARSE_STRUCTURED` CST. When `formatting.backend` is `"mblack"` or `"auto"`, `discover_mojo_formatter` in `src/mo_v4/lsp/formatting.mojo:179-246` checks configured `mojoPath` / sibling `mblack`, discovered workspace `mojo` sibling `mblack`, `mblack` on `PATH`, and configured/discovered `mojo` or `mojo` on `PATH`.)*
+*(When `formatting.backend` is `"builtin"`, `mo-lsp` skips external formatter discovery completely and formats in-process with `mo_v4.fmt` using the document's cached `PARSE_STRUCTURED` CST. When `formatting.backend` is `"mblack"` or `"auto"`, `discover_mojo_formatter` in `src/mo_v4/lsp/formatting.mojo:193-260` checks configured `mojoPath` / sibling `mblack`, discovered workspace `mojo` sibling `mblack`, `mblack` on `PATH`, and configured/discovered `mojo` or `mojo` on `PATH`.)*
 
 ### 4.4 Precedence Order
 
-From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:636-650`):
+From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:763-777`):
 
 ```text
 CLI flags

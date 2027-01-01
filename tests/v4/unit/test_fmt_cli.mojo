@@ -182,6 +182,8 @@ def test_file_dir_inplace_check_diff_and_errors() raises:
         assert_equal(dout.exit_code, 0, dout.stderr_text)
         assert_true("--- a/" in dout.stdout_text)
         assert_true("+++ b/" in dout.stdout_text)
+        assert_false("--- a//" in dout.stdout_text)
+        assert_false("+++ b//" in dout.stdout_text)
         assert_equal(_read_file(f1), src1)
         assert_equal(_read_file(f2), src2)
 
