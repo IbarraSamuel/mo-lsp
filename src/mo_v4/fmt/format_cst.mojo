@@ -28,7 +28,24 @@ from .comments import (
     trivia_group_has_directive,
     trim_comment_text,
 )
-from .doc import DOC_CONCAT, DOC_HARD_LINE, DOC_NONE, DOC_TEXT, DocBuilder
+from .doc import (
+    DOC_BEST_FITTING,
+    DOC_CONCAT,
+    DOC_DEDENT,
+    DOC_EMPTY_LINE,
+    DOC_FILL,
+    DOC_FLAG_SHOULD_BREAK,
+    DOC_GROUP,
+    DOC_HARD_LINE,
+    DOC_IF_BREAK,
+    DOC_INDENT,
+    DOC_NONE,
+    DOC_RAW_VERBATIM,
+    DOC_SOFT_LINE_OR_SPACE,
+    DOC_SPACE,
+    DOC_TEXT,
+    DocBuilder,
+)
 from .options import (
     FMT_ERR_CANCELLED,
     FMT_ERR_SAFETY,
@@ -1407,6 +1424,64 @@ def _assemble_list_from_slots(
     if style != _LIST_TUPLE_BARE:
         inner_parts.append(edge_break)
 
+    # Match `mojo format` (`mblack`): hug multi-entry args/params/conformances/subscripts
+    # onto a single indented line with no trailing comma before falling back to one-per-line.
+    var can_hug = (
+        not force_break
+        and allow_break
+        and not has_non_comma_pair
+        and n_entries >= 2
+        and (
+            not st.trailing_comma_present
+            or (style == _LIST_CONFORMANCE and not opts.magic_trailing_comma)
+        )
+        and (
+            style == _LIST_PARAM
+            or style == _LIST_CONFORMANCE
+            or style == _LIST_SUBSCRIPT
+            or (style == _LIST_CALL_OR_SEQ and st.open_str == "(")
+        )
+    )
+    var hug_gid = doc.alloc_group_id() if can_hug else gid
+    var tc_gid = hug_gid if can_hug else gid
+
+    if can_hug:
+        var hug_parts = List[Int32](capacity=n_entries * 3)
+        for idx in range(n_entries):
+            var ent = st.entries[idx].copy()
+            hug_parts.append(results[slot_base + idx])
+            var is_last = idx + 1 == n_entries
+            if not is_last:
+                hug_parts.append(doc.text(","))
+                hug_parts.append(doc.soft_line_or_space())
+            elif allow_auto_trailing_comma and not _has_syntax_flag_in_node(
+                arena, ent.handle
+            ):
+                if (
+                    style == _LIST_PARAM
+                    and arena.child_kind(ent.handle) == SyntaxKind.PARAM_ITEM
+                ):
+                    hug_parts.append(
+                        doc.if_break(doc.text(","), doc.empty(), tc_gid)
+                    )
+                elif style != _LIST_PARAM:
+                    hug_parts.append(
+                        doc.if_break(doc.text(","), doc.empty(), tc_gid)
+                    )
+        inner_parts.append(
+            doc.group(
+                doc.concat(hug_parts), should_break=False, explicit_id=hug_gid
+            )
+        )
+        var all_parts = List[Int32]()
+        all_parts.append(open_out)
+        all_parts.append(doc.indent(doc.concat(inner_parts)))
+        all_parts.append(edge_break)
+        all_parts.append(close_out)
+        return doc.group(
+            doc.concat(all_parts), should_break=force_break, explicit_id=gid
+        )
+
     for idx in range(n_entries):
         var ent = st.entries[idx].copy()
         for ci in range(len(ent.leading_comments)):
@@ -1485,17 +1560,21 @@ def _assemble_list_from_slots(
                 and opts.magic_trailing_comma
             ):
                 inner_parts.append(doc.text(","))
-            elif allow_auto_trailing_comma and not _has_syntax_flag_in_node(
-                arena, ent.handle
+            elif (
+                allow_auto_trailing_comma
+                and not _has_syntax_flag_in_node(arena, ent.handle)
             ):
                 if (
                     style == _LIST_PARAM
                     and arena.child_kind(ent.handle) == SyntaxKind.PARAM_ITEM
+                    and (n_entries >= 2 or st.open_str == "(")
                 ):
                     inner_parts.append(
                         doc.if_break(doc.text(","), doc.empty(), gid)
                     )
-                elif style != _LIST_PARAM:
+                elif style == _LIST_IMPORT or (
+                    style != _LIST_PARAM and n_entries >= 2
+                ):
                     inner_parts.append(
                         doc.if_break(doc.text(","), doc.empty(), gid)
                     )
@@ -5057,17 +5136,78 @@ def _lower_import_header(
     return doc.concat(parts)
 
 
+def _doc_flat_width(doc: DocBuilder, root: Int32) -> Int:
+    """Compute exact flat display width of `root`, or `-1` if it contains a hard break."""
+    if root == DOC_NONE:
+        return 0
+    var total = 0
+    var stack = List[Int32](capacity=32)
+    stack.append(root)
+    while len(stack) > 0:
+        var id = stack.pop()
+        if id == DOC_NONE:
+            continue
+        var el = doc.elems[Int(id)]
+        var k = el.kind
+        if k == DOC_TEXT or k == DOC_RAW_VERBATIM:
+            if el.width < 0:
+                return -1
+            total += Int(el.width)
+        elif k == DOC_SPACE or k == DOC_SOFT_LINE_OR_SPACE:
+            total += 1
+        elif k == DOC_HARD_LINE or k == DOC_EMPTY_LINE:
+            return -1
+        elif k == DOC_INDENT or k == DOC_DEDENT:
+            stack.append(el.a)
+        elif k == DOC_GROUP:
+            if (el.flags & DOC_FLAG_SHOULD_BREAK) != 0:
+                return -1
+            stack.append(el.a)
+        elif k == DOC_IF_BREAK:
+            stack.append(el.b)
+        elif k == DOC_CONCAT or k == DOC_FILL:
+            var start = Int(el.a)
+            var count = Int(el.b)
+            for i in range(count - 1, -1, -1):
+                stack.append(doc.children[start + i])
+        elif k == DOC_BEST_FITTING:
+            var start = Int(el.a)
+            if el.b > 0:
+                stack.append(doc.children[start])
+    return total
+
+
+def _param_list_has_items(arena: GreenArena, node: GreenHandle) -> Bool:
+    if arena.child_kind(node) != SyntaxKind.PARAM_LIST:
+        return False
+    for i in range(arena.node_child_count(node)):
+        var ck = arena.child_kind(arena.node_child_at(node, i))
+        if (
+            ck != SyntaxKind.L_PAREN
+            and ck != SyntaxKind.R_PAREN
+            and ck != SyntaxKind.L_BRACKET
+            and ck != SyntaxKind.R_BRACKET
+            and not ck.is_trivia()
+            and ck != SyntaxKind.MISSING
+        ):
+            return True
+    return False
+
+
 def _lower_decl_header(
     arena: GreenArena,
     hdr: GreenHandle,
     mut doc: DocBuilder,
     opts: FormatOptions,
     cancel: CancelToken,
+    fmt_indent_cols: Int = 0,
 ) -> Int32:
     """Lower function/struct/trait/enum/union/extension `HEADER` preserving line-order comments."""
     var out_lines = List[Int32]()
     var sig_first = List[Int32]()
+    var sig_first_chs = List[GreenHandle]()
     var sig_cont = List[Int32]()
+    var first_param_doc: Int32 = DOC_NONE
     var n = arena.node_child_count(hdr)
     var seen_sig = False
     var prev_k = SyntaxKind.TOK_EOF
@@ -5116,6 +5256,7 @@ def _lower_decl_header(
                     sig_cont.append(doc.line_suffix(doc.text("  " + ctxt)))
                 else:
                     sig_first.append(doc.line_suffix(doc.text("  " + ctxt)))
+                    sig_first_chs.append(GreenHandle.INVALID)
             else:
                 in_cont = True
                 sig_cont.append(doc.hard_line())
@@ -5149,6 +5290,7 @@ def _lower_decl_header(
                     sig_cont.append(doc.space())
                 else:
                     sig_first.append(doc.space())
+                    sig_first_chs.append(GreenHandle.INVALID)
         var nd = _lower_node(
             arena,
             ch,
@@ -5168,7 +5310,16 @@ def _lower_decl_header(
         if in_cont:
             sig_cont.append(nd)
         else:
+            if (
+                first_param_doc == DOC_NONE
+                and ck == SyntaxKind.PARAM_LIST
+                and _param_list_has_items(arena, ch)
+                and nd != DOC_NONE
+                and doc.elems[Int(nd)].kind == DOC_GROUP
+            ):
+                first_param_doc = nd
             sig_first.append(nd)
+            sig_first_chs.append(ch)
         seen_sig = True
         line_has_sig = True
         prev_k = ck
@@ -5178,6 +5329,33 @@ def _lower_decl_header(
             sig_first.append(doc.indent(doc.concat(sig_cont)))
             out_lines.append(doc.group(doc.concat(sig_first), should_break=True))
         else:
+            # Break the first non-empty `[...]` / `(...)` param list before `-> Ret[...]`
+            # when the full single-line header exceeds `line_length`, matching `mojo format`.
+            if first_param_doc != DOC_NONE:
+                var flat_w = 0
+                var ok_w = True
+                for si in range(len(sig_first)):
+                    var cw = _doc_flat_width(doc, sig_first[si])
+                    if cw < 0:
+                        var sch = sig_first_chs[si]
+                        if (
+                            sch.is_node()
+                            and opts.magic_trailing_comma
+                            and not node_has_interior_comment(arena, sch)
+                        ):
+                            var tmp_doc = DocBuilder()
+                            var opts_nomtc = opts.copy()
+                            opts_nomtc.magic_trailing_comma = False
+                            var tmp_nd = _lower_node(
+                                arena, sch, tmp_doc, opts_nomtc, cancel
+                            )
+                            cw = _doc_flat_width(tmp_doc, tmp_nd)
+                        if cw < 0:
+                            ok_w = False
+                            break
+                    flat_w += cw
+                if ok_w and fmt_indent_cols + flat_w > opts.line_length:
+                    doc.elems[Int(first_param_doc)].flags |= DOC_FLAG_SHOULD_BREAK
             out_lines.append(doc.group(doc.concat(sig_first)))
     return doc.concat(out_lines)
 
@@ -5247,25 +5425,25 @@ def _desired_blank_lines(
         return 0
     if is_module:
         if prev_item_kind == _ITEM_TRIVIA:
-            return 1 if user_blanks >= 1 else 0
+            return 2 if user_blanks >= 2 else (1 if user_blanks >= 1 else 0)
         if (
             cur_item_kind == _ITEM_COMPOUND_DECL
             or prev_item_kind == _ITEM_COMPOUND_DECL
         ):
             return 2
         if prev_item_kind == _ITEM_IMPORT and cur_item_kind == _ITEM_IMPORT:
-            return 1 if user_blanks >= 1 else 0
+            return 2 if user_blanks >= 2 else (1 if user_blanks >= 1 else 0)
         if (
             prev_item_kind == _ITEM_IMPORT
             and cur_item_kind != _ITEM_IMPORT
         ):
-            return 1
+            return 2 if user_blanks >= 2 else 1
         if (
             prev_item_kind == _ITEM_SIMPLE_DECL
             and cur_item_kind == _ITEM_SIMPLE_DECL
         ):
-            return 1 if user_blanks >= 1 else 0
-        return 1 if user_blanks >= 1 else 0
+            return 2 if user_blanks >= 2 else (1 if user_blanks >= 1 else 0)
+        return 2 if user_blanks >= 2 else (1 if user_blanks >= 1 else 0)
     if is_type_body:
         if prev_was_docstring:
             return 1
@@ -5486,6 +5664,8 @@ def _emit_comment_segment(
                     if is_module and next_kind == _ITEM_COMPOUND_DECL and user_b >= 1:
                         want = 2
                     elif is_module and prev_item_kind == _ITEM_COMPOUND_DECL:
+                        want = 2
+                    elif is_module and user_b >= 2:
                         want = 2
                     elif is_type_body and (
                         prev_item_kind == _ITEM_COMPOUND_DECL
@@ -6968,6 +7148,8 @@ def _lower_block_children(
                             want = 2
                         elif is_module and prev_item_kind == _ITEM_COMPOUND_DECL:
                             want = 2
+                        elif is_module and user_b >= 2:
+                            want = 2
                         elif is_type_body and (
                             prev_item_kind == _ITEM_COMPOUND_DECL
                             or prev_was_docstring
@@ -7508,7 +7690,14 @@ def _lower_block_children(
                         )
                     else:
                         item_parts.append(
-                            _lower_decl_header(arena, sub, doc, opts, cancel)
+                            _lower_decl_header(
+                                arena,
+                                sub,
+                                doc,
+                                opts,
+                                cancel,
+                                len(outer_indents) * opts.tab_size,
+                            )
                         )
                     var hdr_post_off = False
                     _update_fmt_off_state_rec(arena, sub, hdr_post_off)
@@ -7698,7 +7887,11 @@ def format_tree(
     ref arena = use_tree.arena[]
     var root = use_tree.root
     var bs = src.as_bytes()
+    var src_len = len(bs)
     var doc = DocBuilder()
+    doc.text_pool.reserve(src_len + 256)
+    doc.elems.reserve(src_len // 3 + 64)
+    doc.children.reserve(src_len // 2 + 64)
     var cancelled = False
     var fmt_off = False
     var fmt_off_start = 0
@@ -8072,6 +8265,10 @@ def format_range(
             range_opts.insert_spaces = True
             range_opts.tab_size = fb_unit
     var doc = DocBuilder()
+    var r_est = range_end - range_start
+    doc.text_pool.reserve(r_est + 128)
+    doc.elems.reserve(r_est // 3 + 64)
+    doc.children.reserve(r_est // 2 + 64)
     var cancelled = False
     var fmt_off = False
     var fmt_off_start = 0

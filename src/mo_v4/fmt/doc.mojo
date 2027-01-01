@@ -348,17 +348,32 @@ struct DocBuilder(Copyable, Movable):
             self._empty_id = self._push(DOC_TEXT, 0, 0, DOC_NONE, 0)
         return self._empty_id
 
-    def text_bytes(mut self, bytes: Span[UInt8, _]) -> Int32:
+    def _append_and_measure(mut self, bytes: Span[UInt8, _]) -> Tuple[Int32, Int32, Int32]:
         var n = len(bytes)
-        if n == 0:
-            return self.empty()
         var off = Int32(len(self.text_pool))
+        var has_nl = False
+        var non_ascii = False
         for i in range(n):
-            self.text_pool.append(bytes[i])
-        var w = Int32(-1) if has_newline_bytes(bytes) else Int32(
-            unicode_display_width(bytes)
-        )
-        return self._push(DOC_TEXT, off, Int32(n), DOC_NONE, w)
+            var b = bytes[i]
+            self.text_pool.append(b)
+            if b == UInt8(ord("\n")) or b == UInt8(ord("\r")):
+                has_nl = True
+            elif b < UInt8(0x20) or b >= UInt8(0x7F):
+                non_ascii = True
+        var w: Int32
+        if has_nl:
+            w = Int32(-1)
+        elif non_ascii:
+            w = Int32(unicode_display_width(bytes))
+        else:
+            w = Int32(n)
+        return (off, Int32(n), w)
+
+    def text_bytes(mut self, bytes: Span[UInt8, _]) -> Int32:
+        if len(bytes) == 0:
+            return self.empty()
+        var m = self._append_and_measure(bytes)
+        return self._push(DOC_TEXT, m[0], m[1], DOC_NONE, m[2])
 
     def text(mut self, s: String) -> Int32:
         return self.text_bytes(s.as_bytes())
@@ -368,16 +383,10 @@ struct DocBuilder(Copyable, Movable):
 
     def raw_verbatim_bytes(mut self, bytes: Span[UInt8, _]) -> Int32:
         """Emit bytes verbatim with zero trimming or indentation rewriting."""
-        var n = len(bytes)
-        if n == 0:
+        if len(bytes) == 0:
             return self.empty()
-        var off = Int32(len(self.text_pool))
-        for i in range(n):
-            self.text_pool.append(bytes[i])
-        var w = Int32(-1) if has_newline_bytes(bytes) else Int32(
-            unicode_display_width(bytes)
-        )
-        return self._push(DOC_RAW_VERBATIM, off, Int32(n), DOC_NONE, w)
+        var m = self._append_and_measure(bytes)
+        return self._push(DOC_RAW_VERBATIM, m[0], m[1], DOC_NONE, m[2])
 
     def raw_verbatim(mut self, s: String) -> Int32:
         return self.raw_verbatim_bytes(s.as_bytes())

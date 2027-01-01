@@ -159,14 +159,11 @@ def test_header_independent_groups_and_conventions() raises:
     )
     var res = format_source(src)
     assert_true(res.ok, res.error)
-    # Independent groups: params [...] fit within 80 cols so they stay flat while (...) wraps
+    # Match `mojo format` (`mblack`): break `[...]` before `(...)` when the full header exceeds 80 cols
+    # and hug entries onto one indented line without a trailing comma.
     assert_true(
-        _find_substr(res.text, "def very_long_function_name[T: Copyable & Movable, U: Copyable & Movable](\n") >= 0,
-        String(t"expected [...] to stay flat while (...) wraps independently, got:\n{res.text}"),
-    )
-    assert_true(
-        _find_substr(res.text, ") raises -> Int where True:\n") >= 0,
-        String(t"expected trailing clauses to stay flat when fitting, got:\n{res.text}"),
+        _find_substr(res.text, "def very_long_function_name[\n    T: Copyable & Movable, U: Copyable & Movable\n](first_arg: T, second_arg: U) raises -> Int where True:\n") >= 0,
+        String(t"expected [...] to break and hug before (...) matching mojo format, got:\n{res.text}"),
     )
     _assert_idempotent_safe(src, FormatOptions(), "header_indep_groups")
 
@@ -1511,13 +1508,14 @@ def test_m2_r5_regressions() raises:
     )
     assert_true(_find_substr(ct_expr_out, "(\n") >= 0)
     assert_true(_find_substr(ct_expr_out, ",\n)") < 0, "bare comptime(expr) must not gain a trailing comma")
-    # Static method `S.comptime(expr)` IS a call and wraps with a trailing comma.
+    # Static method `S.comptime(expr)` IS a call and wraps cleanly without a bogus single-arg trailing comma (`mojo format` parity).
     var s_ct_out = _assert_3pass_safe(
         "var result = S.comptime(some_very_very_very_very_very_very_very_long_argument_expression_name)\n",
         opts,
         "r5_method_comptime",
     )
-    assert_true(_find_substr(s_ct_out, ",\n)") >= 0)
+    assert_true(_find_substr(s_ct_out, "(\n") >= 0)
+    assert_true(_find_substr(s_ct_out, ",\n)") < 0)
 
     # Fix 5: 8-col tab stop + # fmt: skip tab normalization + format_range tab handling
     assert_equal(
@@ -2426,6 +2424,57 @@ def test_m2_r10_regressions() raises:
     assert_true(zz_tabs_r3.ok and not zz_tabs_r3.changed and zz_tabs_r3.text == zz_tabs_r2.text)
 
 
+def test_m3_r2_regressions() raises:
+    # 1. `DocBuilder._append_and_measure` matches `unicode_display_width` on `\t` and ASCII controls
+    var samples = List[String]()
+    samples.append("\t")
+    samples.append("a\tb\tc")
+    samples.append("a\x07b")
+    samples.append("a\x00b")
+    samples.append("a\x7fb")
+    samples.append("\x1b[31mred\x1b[0m")
+    samples.append("a\x0bb\x0cc")
+    for i in range(len(samples)):
+        var s = samples[i]
+        var exp_w = Int32(unicode_display_width(s.as_bytes()))
+        var d = DocBuilder()
+        var tid = d.text_bytes(s.as_bytes())
+        var rid = d.raw_verbatim_bytes(s.as_bytes())
+        assert_equal(d.elems[Int(tid)].width, exp_w, String(t"text_bytes width mismatch sample {i}"))
+        assert_equal(d.elems[Int(rid)].width, exp_w, String(t"raw_verbatim_bytes width mismatch sample {i}"))
+
+    var ascii_tabs = "def f(x: String = \"a\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\") -> Int:\n    return 0\n"
+    var utf8_tabs = "def f(x: String = \"é\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\") -> Int:\n    return 0\n"
+    var ra = _assert_3pass_safe(ascii_tabs, FormatOptions(), "m3_r2_ascii_tabs")
+    var ru = _assert_3pass_safe(utf8_tabs, FormatOptions(), "m3_r2_utf8_tabs")
+    assert_true(_find_substr(ra, "def f(\n") >= 0, String(t"expected ASCII tabs header to wrap, got:\n{ra}"))
+    assert_true(_find_substr(ru, "def f(\n") >= 0, String(t"expected UTF-8 tabs header to wrap, got:\n{ru}"))
+
+    # 2. `_LIST_CONFORMANCE` with `magic_trailing_comma=False` is 3-pass idempotent
+    var conf_nomtc = "struct aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaS(Copyable, Movable,):\n    pass\n"
+    var conf_out = _assert_3pass_safe(
+        conf_nomtc,
+        FormatOptions(magic_trailing_comma=False),
+        "m3_r2_conf_nomtc",
+    )
+    assert_equal(
+        conf_out,
+        "struct aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaS(\n    Copyable, Movable\n):\n    pass\n",
+    )
+
+    # 3. Single-item `_LIST_IMPORT` with `magic_trailing_comma=False` is 3-pass idempotent
+    var imp_nomtc = "from mo_v4.lifetimes.match_space import MatchExhaustivenessResult\n"
+    var imp_out = _assert_3pass_safe(
+        imp_nomtc,
+        FormatOptions(line_length=60, magic_trailing_comma=False),
+        "m3_r2_single_import_nomtc",
+    )
+    assert_equal(
+        imp_out,
+        "from mo_v4.lifetimes.match_space import (\n    MatchExhaustivenessResult,\n)\n",
+    )
+
+
 def main() raises:
     var runner = TestRunner("fmt")
     runner.run("empty_and_whitespace", test_empty_and_whitespace)
@@ -2454,4 +2503,5 @@ def main() raises:
     runner.run("m2_r8_regressions", test_m2_r8_regressions)
     runner.run("m2_r9_regressions", test_m2_r9_regressions)
     runner.run("m2_r10_regressions", test_m2_r10_regressions)
+    runner.run("m3_r2_regressions", test_m3_r2_regressions)
     runner.finish()
