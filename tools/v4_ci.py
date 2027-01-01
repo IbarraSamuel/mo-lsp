@@ -240,7 +240,7 @@ def step_build(release: bool, skip_build: bool, env: dict[str, str]) -> StepResu
     if rc != 0:
         sys.stderr.write((out + "\n" + err)[-2000:])
     opt_label = "-O3" if release else "-O2"
-    summary = f"mo-check + mo-lsp ({opt_label} --Werror)" if rc == 0 else f"build failed (rc={rc})"
+    summary = f"mo-check + mo-lsp + mo-fmt ({opt_label} --Werror)" if rc == 0 else f"build failed (rc={rc})"
     return StepResult("build", "PASS" if rc == 0 else "FAIL", rc, dt, summary, cmd, {"opt": opt_label})
 
 

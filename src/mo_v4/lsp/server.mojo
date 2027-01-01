@@ -323,6 +323,7 @@ from mo_v4.syntax import (
     ItemTree,
     PARSE_FULL,
     PARSE_LAZY_DECL,
+    PARSE_STRUCTURED,
     SyntaxDiagnostic,
     SyntaxKind,
     compute_header_hash,
@@ -5700,6 +5701,7 @@ struct OpenDocV4(Copyable, Movable):
     var cached_extra_locals: List[CompletionLocalBinding]
     var is_notebook_virtual: Bool
     var ml_spans_cache: Optional[FrozenArc[MlSpansIndex]]
+    var structured_tree_cache: Optional[GreenTree]
     var cached_exports_ready: Bool
     var cached_exports: List[AutoImportCandidate]
 
@@ -5763,6 +5765,7 @@ struct OpenDocV4(Copyable, Movable):
         self.cached_extra_locals = List[CompletionLocalBinding]()
         self.is_notebook_virtual = is_notebook_virtual
         self.ml_spans_cache = None
+        self.structured_tree_cache = None
         self.cached_exports_ready = False
         self.cached_exports = List[AutoImportCandidate]()
 
@@ -5788,6 +5791,10 @@ struct OpenDocV4(Copyable, Movable):
         self.cached_extra_locals = copy.cached_extra_locals.copy()
         self.is_notebook_virtual = copy.is_notebook_virtual
         self.ml_spans_cache = copy.ml_spans_cache
+        if case .some(ref st) = copy.structured_tree_cache:
+            self.structured_tree_cache = Optional(st.copy())
+        else:
+            self.structured_tree_cache = None
         self.cached_exports_ready = copy.cached_exports_ready
         self.cached_exports = copy.cached_exports.copy()
 
@@ -5800,9 +5807,17 @@ struct OpenDocV4(Copyable, Movable):
         self.ml_spans_cache = Optional(built)
         return built
 
+    def get_or_build_structured_tree(mut self) -> GreenTree:
+        if case .some(ref cached) = self.structured_tree_cache:
+            return cached.copy()
+        var built = parse_source(self.text_arc.get(), PARSE_STRUCTURED)
+        self.structured_tree_cache = Optional(built.copy())
+        return built^
+
     def refresh_text(mut self, new_text: String, version: Optional[Int64]):
         self.text_arc = FrozenArc[String](new_text.copy())
         self.ml_spans_cache = None
+        self.structured_tree_cache = None
         self.cached_exports_ready = False
         self.cached_exports.clear()
         self.version = version
@@ -5858,6 +5873,7 @@ struct OpenDocV4(Copyable, Movable):
             self.tree_has_full_diags = True
             self.arena_lineage_id += UInt64(1)
         self.text_arc = new_text_arc
+        self.structured_tree_cache = None
         if single_ranged:
             if case .some(cached_ml) = self.ml_spans_cache:
                 self.ml_spans_cache = _try_shift_ml_spans_single_line(
@@ -11096,7 +11112,9 @@ struct LspServerV4(Deinitable, not Movable):
             self._apply_formatting_option_defaults(
                 msg.doc, msg.params_node, fp.options
             )
-            self._ensure_formatter_discovered()
+            var fmt_cfg = self.runtime_settings.formatting.copy()
+            if fmt_cfg.backend != "builtin":
+                self._ensure_formatter_discovered()
             var edits = List[LspTextEdit]()
             if case .some(nb_uri) = self.cell_to_notebook.find(fp.uri):
                 if case .some(ref nb) = self.notebooks.find(nb_uri):
@@ -11109,9 +11127,19 @@ struct LspServerV4(Deinitable, not Movable):
                             fp.options,
                             self._formatter_path,
                             self._formatter_kind,
+                            line_length=fmt_cfg.line_length,
                             cancel=tok,
+                            tree_opt=None,
+                            quote_style=fmt_cfg.quote_style,
+                            magic_trailing_comma=fmt_cfg.magic_trailing_comma,
+                            backend=fmt_cfg.backend,
                         )
             elif case .some(doc_uri) = self._resolve_doc_uri(fp.uri):
+                var struct_tree_opt: Optional[GreenTree] = None
+                if fmt_cfg.backend == "builtin" or fmt_cfg.backend == "auto":
+                    struct_tree_opt = Optional(
+                        self.docs[doc_uri].get_or_build_structured_tree()
+                    )
                 ref doc = self.docs[doc_uri]
                 edits = compute_document_formatting(
                     doc.text_arc.get(),
@@ -11119,7 +11147,12 @@ struct LspServerV4(Deinitable, not Movable):
                     fp.options,
                     self._formatter_path,
                     self._formatter_kind,
+                    line_length=fmt_cfg.line_length,
                     cancel=tok,
+                    tree_opt=struct_tree_opt,
+                    quote_style=fmt_cfg.quote_style,
+                    magic_trailing_comma=fmt_cfg.magic_trailing_comma,
+                    backend=fmt_cfg.backend,
                 )
             if tok.is_cancelled():
                 outgoing.append(
@@ -11158,7 +11191,9 @@ struct LspServerV4(Deinitable, not Movable):
             self._apply_formatting_option_defaults(
                 msg.doc, msg.params_node, rp.options
             )
-            self._ensure_formatter_discovered()
+            var fmt_cfg = self.runtime_settings.formatting.copy()
+            if fmt_cfg.backend != "builtin":
+                self._ensure_formatter_discovered()
             var edits = List[LspTextEdit]()
             if case .some(nb_uri) = self.cell_to_notebook.find(rp.uri):
                 if case .some(ref nb) = self.notebooks.find(nb_uri):
@@ -11172,9 +11207,19 @@ struct LspServerV4(Deinitable, not Movable):
                             rp.options,
                             self._formatter_path,
                             self._formatter_kind,
+                            line_length=fmt_cfg.line_length,
                             cancel=tok,
+                            tree_opt=None,
+                            quote_style=fmt_cfg.quote_style,
+                            magic_trailing_comma=fmt_cfg.magic_trailing_comma,
+                            backend=fmt_cfg.backend,
                         )
             elif case .some(doc_uri) = self._resolve_doc_uri(rp.uri):
+                var struct_tree_opt: Optional[GreenTree] = None
+                if fmt_cfg.backend == "builtin" or fmt_cfg.backend == "auto":
+                    struct_tree_opt = Optional(
+                        self.docs[doc_uri].get_or_build_structured_tree()
+                    )
                 ref doc = self.docs[doc_uri]
                 edits = compute_range_formatting(
                     doc.text_arc.get(),
@@ -11183,7 +11228,12 @@ struct LspServerV4(Deinitable, not Movable):
                     rp.options,
                     self._formatter_path,
                     self._formatter_kind,
+                    line_length=fmt_cfg.line_length,
                     cancel=tok,
+                    tree_opt=struct_tree_opt,
+                    quote_style=fmt_cfg.quote_style,
+                    magic_trailing_comma=fmt_cfg.magic_trailing_comma,
+                    backend=fmt_cfg.backend,
                 )
             if tok.is_cancelled():
                 outgoing.append(

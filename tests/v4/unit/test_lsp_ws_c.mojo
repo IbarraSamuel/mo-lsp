@@ -1214,6 +1214,34 @@ def test_cst_fallback_formatting_and_utf8() raises:
     var u_after = _apply_edits(utf8_src, u_edits)
     assert_equal(u_after, 'def greet() -> String:\n    return "🔥é包Ω"\n')
 
+    # Omitted/false `insertFinalNewline` and `trimFinalNewlines` preserves existing EOF `\n`.
+    var opts_omit = LspFormattingOptions(4, True, False, False, False)
+    var already_eof = String("def greet() -> String:\n    return \"hi\"\n")
+    var eof_noop = compute_document_formatting(
+        already_eof,
+        FileLineIndex(already_eof),
+        opts_omit,
+        String(""),
+        String("none"),
+    )
+    assert_equal(
+        len(eof_noop),
+        0,
+        "formatting must preserve existing EOF newline when insertFinalNewline=False",
+    )
+    var unfmt_eof = String("def greet( )->String:\n  return  \"hi\"\n")
+    var eof_edits = compute_document_formatting(
+        unfmt_eof,
+        FileLineIndex(unfmt_eof),
+        opts_omit,
+        String(""),
+        String("none"),
+    )
+    assert_equal(
+        _apply_edits(unfmt_eof, eof_edits),
+        String("def greet() -> String:\n    return \"hi\"\n"),
+    )
+
 
 # ---------------------------------------------------------------------------
 # 5. On-Type Formatting Tests (`"\n"` and `":"`)

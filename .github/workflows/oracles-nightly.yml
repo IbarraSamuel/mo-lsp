@@ -117,11 +117,15 @@ jobs:
           test -f bin/mo-lsp
           test -s bin/mo-lsp
           test -x bin/mo-lsp
+          test -f bin/mo-fmt
+          test -s bin/mo-fmt
+          test -x bin/mo-fmt
           test -f bin/.mo-check.opt
           test -f bin/.mo-lsp.opt
+          test -f bin/.mo-fmt.opt
           pixi run python3 - <<'PY'
           import pathlib
-          for p in ("bin/.mo-check.opt", "bin/.mo-lsp.opt"):
+          for p in ("bin/.mo-check.opt", "bin/.mo-lsp.opt", "bin/.mo-fmt.opt"):
               raw = pathlib.Path(p).read_bytes()
               assert raw in (b"-O3\n", b"-O3"), f"unexpected {p}: {raw!r}"
               print(f"{p}: {raw!r}")

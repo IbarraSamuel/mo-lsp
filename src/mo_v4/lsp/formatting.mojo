@@ -6,7 +6,7 @@
 - `compute_linked_editing_ranges`: strictly in-process (`< 0.5 ms`), slice-bounded dot-offset scan for locals, params, and `self.<field>` inside enclosing function/struct (excluding nested inner structs).
 """
 
-from std.collections import Array, ImmSpan, List, Optional, Set
+from std.collections import Array, Dict, ImmSpan, List, Optional, Set
 from std.ffi import c_int, c_size_t, c_ssize_t, c_uint, external_call
 from std.memory import (
     ImmOpaquePointer,
@@ -44,9 +44,19 @@ from mo_v4.mojoc_base import (
     posix_getpid,
 )
 from mo_v4.mojoc_base.mpkg import safe_normpath
+from mo_v4.fmt import (
+    FMT_ERR_CANCELLED,
+    FMT_ERR_SYNTAX,
+    FormatOptions,
+    FormatResult,
+    format_range,
+    format_source,
+    format_tree,
+)
 from mo_v4.syntax import (
     GreenTree,
     ItemTree,
+    PARSE_STRUCTURED,
     SyntaxKind,
     lookup_keyword,
     parse_source,
@@ -1308,46 +1318,21 @@ def _fmt_make_hunk_edit(
     return LspTextEdit(rng, new_text^)
 
 
-def _compute_line_hunk_edits(
-    orig: String, orig_li: FileLineIndex, fmt: String
-) -> List[LspTextEdit]:
-    """Build minimal line-aligned `LspTextEdit[]` hunks (`[]` when identical).
-    """
-    var out = List[LspTextEdit]()
-    if orig == fmt:
-        return out^
-
-    var olines = _fmt_split_lines(orig)
-    var flines = _fmt_split_lines(fmt)
-    var on = len(olines)
-    var fn_n = len(flines)
-
-    # Common prefix.
-    var p = 0
-    while (
-        p < on
-        and p < fn_n
-        and _fmt_line_slice(orig, olines, p) == _fmt_line_slice(fmt, flines, p)
-    ):
-        p += 1
-    # Common suffix (non-overlapping with prefix).
-    var s = 0
-    while (
-        p + s < on
-        and p + s < fn_n
-        and _fmt_line_slice(orig, olines, on - 1 - s)
-        == _fmt_line_slice(fmt, flines, fn_n - 1 - s)
-    ):
-        s += 1
-
-    var o_end = on - s
-    var f_end = fn_n - s
-    if p == o_end and p == f_end:
-        return out^
-
-    # Split interior unchanged lines into separate hunks via bounded lookahead.
-    var oi = p
-    var fi = p
+def _fmt_emit_segment_hunks(
+    orig: String,
+    olines: List[_LineSpan],
+    orig_li: FileLineIndex,
+    fmt: String,
+    flines: List[_LineSpan],
+    o_start: Int,
+    o_end: Int,
+    f_start: Int,
+    f_end: Int,
+    mut out: List[LspTextEdit],
+):
+    """Emit minimal hunks for `[o_start, o_end)` vs `[f_start, f_end)` via bounded lookahead."""
+    var oi = o_start
+    var fi = f_start
     var hunk_os = oi
     var hunk_fs = fi
     var in_hunk = False
@@ -1434,6 +1419,149 @@ def _compute_line_hunk_edits(
                 f_end,
             )
         )
+
+
+def _fmt_find_unique_anchors(
+    orig: String,
+    olines: List[_LineSpan],
+    fmt: String,
+    flines: List[_LineSpan],
+    o_start: Int,
+    o_end: Int,
+    f_start: Int,
+    f_end: Int,
+) -> List[Tuple[Int, Int]]:
+    """Compute patience LIS anchors from lines unique to both `[o_start, o_end)` and `[f_start, f_end)`."""
+    var anchors = List[Tuple[Int, Int]]()
+    var o_len = o_end - o_start
+    var f_len = f_end - f_start
+    if o_len <= 0 or f_len <= 0:
+        return anchors^
+
+    var o_map = Dict[String, Int]()
+    for oi in range(o_start, o_end):
+        var key = _fmt_line_slice(orig, olines, oi)
+        if case .some(_) = o_map.find(key):
+            o_map[key] = -1
+        else:
+            o_map[key] = oi
+
+    var f_map = Dict[String, Int]()
+    for fi in range(f_start, f_end):
+        var key = _fmt_line_slice(fmt, flines, fi)
+        if case .some(_) = f_map.find(key):
+            f_map[key] = -1
+        else:
+            f_map[key] = fi
+
+    var pairs = List[Tuple[Int, Int]]()
+    for oi in range(o_start, o_end):
+        var key = _fmt_line_slice(orig, olines, oi)
+        if case .some(o_idx) = o_map.find(key):
+            if o_idx < 0:
+                continue
+            if case .some(f_idx) = f_map.find(key):
+                if f_idx >= 0:
+                    pairs.append((o_idx, f_idx))
+
+    var k = len(pairs)
+    if k == 0:
+        return anchors^
+
+    # Longest strictly increasing subsequence on `pairs[i][1]` (`O(k log k)`).
+    var tails = List[Int](capacity=k)
+    var prev = List[Int](capacity=k)
+    for _ in range(k):
+        prev.append(-1)
+
+    for i in range(k):
+        var fi = pairs[i][1]
+        var lo = 0
+        var hi = len(tails)
+        while lo < hi:
+            var mid = lo + (hi - lo) // 2
+            if pairs[tails[mid]][1] < fi:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo > 0:
+            prev[i] = tails[lo - 1]
+        if lo == len(tails):
+            tails.append(i)
+        else:
+            tails[lo] = i
+
+    var rev = List[Tuple[Int, Int]](capacity=len(tails))
+    var cur = tails[len(tails) - 1]
+    while cur >= 0:
+        rev.append(pairs[cur])
+        cur = prev[cur]
+    for i in range(len(rev) - 1, -1, -1):
+        anchors.append(rev[i])
+    return anchors^
+
+
+def _compute_line_hunk_edits(
+    orig: String, orig_li: FileLineIndex, fmt: String
+) -> List[LspTextEdit]:
+    """Build minimal line-aligned `LspTextEdit[]` hunks (`[]` when identical).
+    """
+    var out = List[LspTextEdit]()
+    if orig == fmt:
+        return out^
+
+    var olines = _fmt_split_lines(orig)
+    var flines = _fmt_split_lines(fmt)
+    var on = len(olines)
+    var fn_n = len(flines)
+
+    # Common prefix.
+    var p = 0
+    while (
+        p < on
+        and p < fn_n
+        and _fmt_line_slice(orig, olines, p) == _fmt_line_slice(fmt, flines, p)
+    ):
+        p += 1
+    # Common suffix (non-overlapping with prefix).
+    var s = 0
+    while (
+        p + s < on
+        and p + s < fn_n
+        and _fmt_line_slice(orig, olines, on - 1 - s)
+        == _fmt_line_slice(fmt, flines, fn_n - 1 - s)
+    ):
+        s += 1
+
+    var o_end = on - s
+    var f_end = fn_n - s
+    if p == o_end and p == f_end:
+        return out^
+
+    var anchors = _fmt_find_unique_anchors(
+        orig, olines, fmt, flines, p, o_end, p, f_end
+    )
+    if len(anchors) == 0:
+        _fmt_emit_segment_hunks(
+            orig, olines, orig_li, fmt, flines, p, o_end, p, f_end, out
+        )
+        return out^
+
+    var cur_o = p
+    var cur_f = p
+    for i in range(len(anchors)):
+        var ao = anchors[i][0]
+        var af = anchors[i][1]
+        if cur_o < ao or cur_f < af:
+            _fmt_emit_segment_hunks(
+                orig, olines, orig_li, fmt, flines, cur_o, ao, cur_f, af, out
+            )
+        cur_o = ao + 1
+        cur_f = af + 1
+    if cur_o < o_end or cur_f < f_end:
+        _fmt_emit_segment_hunks(
+            orig, olines, orig_li, fmt, flines, cur_o, o_end, cur_f, f_end, out
+        )
     return out^
 
 
@@ -1455,7 +1583,64 @@ def _fmt_edit_within_range(edit_rng: LspRange, req_rng: LspRange) -> Bool:
     return False
 
 
-def _compute_formatted_text(
+def _build_fmt_options(
+    opts: LspFormattingOptions,
+    line_length: Int,
+    quote_style: String,
+    magic_trailing_comma: Bool,
+) -> FormatOptions:
+    return FormatOptions(
+        line_length=line_length if line_length > 0 else 80,
+        tab_size=opts.tab_size if opts.tab_size > 0 else 4,
+        insert_spaces=opts.insert_spaces,
+        quote_style=quote_style,
+        magic_trailing_comma=magic_trailing_comma,
+        trim_trailing_whitespace=opts.trim_trailing_whitespace,
+        insert_final_newline=opts.insert_final_newline,
+        trim_final_newlines=opts.trim_final_newlines,
+        safe_verify=True,
+    )
+
+
+def _format_builtin_with_kind(
+    src: String,
+    opts: LspFormattingOptions,
+    line_length: Int,
+    quote_style: String,
+    magic_trailing_comma: Bool,
+    tree_opt: Optional[GreenTree],
+    cancel: CancelToken,
+) -> Tuple[Bool, String, UInt8]:
+    var fopts = _build_fmt_options(
+        opts, line_length, quote_style, magic_trailing_comma
+    )
+    if (
+        not fopts.insert_final_newline
+        and not fopts.trim_final_newlines
+        and src.byte_length() > 0
+    ):
+        var last_b = src.as_bytes()[src.byte_length() - 1]
+        if last_b == UInt8(ord("\n")) or last_b == UInt8(ord("\r")):
+            fopts.insert_final_newline = True
+    var res: FormatResult
+    if case .some(ref t) = tree_opt:
+        if t.mode == PARSE_STRUCTURED:
+            res = format_tree(src, t, fopts, cancel)
+        else:
+            res = format_source(src, fopts, cancel)
+    else:
+        res = format_source(src, fopts, cancel)
+    if not res.ok:
+        if (
+            res.error_kind != FMT_ERR_SYNTAX
+            and res.error_kind != FMT_ERR_CANCELLED
+        ):
+            _log_fmt_warn("builtin", res.error)
+        return (False, String(""), res.error_kind)
+    return (True, res.text.copy(), UInt8(0))
+
+
+def _format_subprocess(
     src: String,
     opts: LspFormattingOptions,
     formatter_path: String,
@@ -1475,7 +1660,89 @@ def _compute_formatted_text(
             return (False, String(""))
         var post = _fmt_apply_formatting_options(res[1], opts, True)
         return (True, post^)
-    return _format_cst_fallback(src, opts, cancel)
+    return (False, String(""))
+
+
+def _compute_formatted_text(
+    src: String,
+    opts: LspFormattingOptions,
+    formatter_path: String,
+    formatter_kind: String,
+    line_length: Int,
+    cancel: CancelToken,
+    tree_opt: Optional[GreenTree] = None,
+    quote_style: String = "double",
+    magic_trailing_comma: Bool = True,
+    backend: String = "",
+) -> Tuple[Bool, String]:
+    if backend == "builtin":
+        var br = _format_builtin_with_kind(
+            src,
+            opts,
+            line_length,
+            quote_style,
+            magic_trailing_comma,
+            tree_opt,
+            cancel,
+        )
+        return (br[0], br[1])
+    if backend == "mblack" or backend == "mojo":
+        return _format_subprocess(
+            src, opts, formatter_path, formatter_kind, line_length, cancel
+        )
+    if backend == "auto":
+        var br = _format_builtin_with_kind(
+            src,
+            opts,
+            line_length,
+            quote_style,
+            magic_trailing_comma,
+            tree_opt,
+            cancel,
+        )
+        if br[0]:
+            return (True, br[1])
+        # Never fall back to subprocess on syntax error or cancellation.
+        if (
+            br[2] == FMT_ERR_SYNTAX
+            or br[2] == FMT_ERR_CANCELLED
+            or cancel.is_cancelled()
+        ):
+            return (False, String(""))
+        return _format_subprocess(
+            src, opts, formatter_path, formatter_kind, line_length, cancel
+        )
+    # Legacy callers (`backend == ""`): explicit `"mblack"` / `"mojo"` uses
+    # subprocess; `"none"`, `"cst"`, etc. use in-process `mo_v4.fmt`.
+    if (
+        formatter_kind == "mblack" or formatter_kind == "mojo"
+    ) and formatter_path.byte_length() > 0:
+        return _format_subprocess(
+            src, opts, formatter_path, formatter_kind, line_length, cancel
+        )
+    var br = _format_builtin_with_kind(
+        src,
+        opts,
+        line_length,
+        quote_style,
+        magic_trailing_comma,
+        tree_opt,
+        cancel,
+    )
+    return (br[0], br[1])
+
+
+def _should_use_builtin_for_range(
+    backend: String, formatter_path: String, formatter_kind: String
+) -> Bool:
+    if backend == "builtin" or backend == "auto":
+        return True
+    if backend == "mblack" or backend == "mojo":
+        return False
+    return not (
+        (formatter_kind == "mblack" or formatter_kind == "mojo")
+        and formatter_path.byte_length() > 0
+    )
 
 
 def compute_document_formatting(
@@ -1486,6 +1753,10 @@ def compute_document_formatting(
     formatter_kind: String,
     line_length: Int = 80,
     cancel: CancelToken = CancelToken.none(),
+    tree_opt: Optional[GreenTree] = None,
+    quote_style: String = "double",
+    magic_trailing_comma: Bool = True,
+    backend: String = "",
 ) -> List[LspTextEdit]:
     """Format full document returning minimal line-diff `LspTextEdit[]` (`[]` on error/cancel/no-op).
     """
@@ -1493,7 +1764,16 @@ def compute_document_formatting(
     if cancel.is_cancelled() or src.byte_length() == 0:
         return empty^
     var res = _compute_formatted_text(
-        src, opts, formatter_path, formatter_kind, line_length, cancel
+        src,
+        opts,
+        formatter_path,
+        formatter_kind,
+        line_length,
+        cancel,
+        tree_opt=tree_opt,
+        quote_style=quote_style,
+        magic_trailing_comma=magic_trailing_comma,
+        backend=backend,
     )
     if not res[0] or cancel.is_cancelled():
         return empty^
@@ -1571,8 +1851,12 @@ def compute_range_formatting(
     formatter_kind: String,
     line_length: Int = 80,
     cancel: CancelToken = CancelToken.none(),
+    tree_opt: Optional[GreenTree] = None,
+    quote_style: String = "double",
+    magic_trailing_comma: Bool = True,
+    backend: String = "",
 ) -> List[LspTextEdit]:
-    """Format lines covered by `rng`, emitting only `LspTextEdit` hunks strictly inside `rng`.
+    """Format lines covered by `rng`, using CST-scoped `mo_v4.fmt.format_range` when builtin or bounded slice edits for subprocess backends.
     """
     var out = List[LspTextEdit]()
     if cancel.is_cancelled() or src.byte_length() == 0:
@@ -1584,14 +1868,55 @@ def compute_range_formatting(
         return out^
     var s_line = Int(rng.start.line)
     var e_line = Int(rng.end.line)
+    var end_col_trimmed = False
     if rng.end.col == UInt32(0) and e_line > s_line:
         e_line -= 1
+        end_col_trimmed = True
     if s_line >= n_lines:
         return out^
     if e_line >= n_lines:
         e_line = n_lines - 1
     if e_line < s_line:
         e_line = s_line
+
+    # True CST-scoped range formatting when routing to in-process `mo_v4.fmt`.
+    if _should_use_builtin_for_range(backend, formatter_path, formatter_kind):
+        var start_b = lines[s_line].start_b
+        if case .some(sb_u32) = line_index.try_byte_offset_from_utf16(
+            src, LspPosition(UInt32(s_line), rng.start.col)
+        ):
+            start_b = Int(sb_u32)
+        var end_b = lines[e_line].full_end_b
+        if not end_col_trimmed and Int(rng.end.line) < n_lines:
+            if case .some(eb_u32) = line_index.try_byte_offset_from_utf16(
+                src, LspPosition(UInt32(e_line), rng.end.col)
+            ):
+                end_b = Int(eb_u32)
+        if end_b <= start_b:
+            return out^
+
+        var fopts = _build_fmt_options(
+            opts, line_length, quote_style, magic_trailing_comma
+        )
+        var use_tree: GreenTree
+        if case .some(ref t) = tree_opt:
+            if t.mode == PARSE_STRUCTURED:
+                use_tree = t.copy()
+            else:
+                use_tree = parse_source(src, PARSE_STRUCTURED)
+        else:
+            use_tree = parse_source(src, PARSE_STRUCTURED)
+        var rres = format_range(src, use_tree, start_b, end_b, fopts, cancel)
+        if cancel.is_cancelled():
+            return out^
+        if rres.ok:
+            return _compute_line_hunk_edits(src, line_index, rres.text)
+        if rres.error_kind == FMT_ERR_SYNTAX or rres.error_kind == FMT_ERR_CANCELLED:
+            return out^
+        _log_fmt_warn("range", rres.error)
+        if backend != "auto":
+            return out^
+        # Non-syntax internal failure in `auto` mode falls through to subprocess if available.
 
     var slice_start_b = lines[s_line].start_b
     var slice_end_b = lines[e_line].full_end_b
@@ -1619,7 +1944,7 @@ def compute_range_formatting(
             opts.trim_final_newlines if is_at_eof else False,
         )
         var stripped = _fmt_strip_base_indent(orig_slice, opts.tab_size)
-        var slice_res = _compute_formatted_text(
+        var slice_res = _format_subprocess(
             stripped[0],
             slice_opts,
             formatter_path,
@@ -1659,7 +1984,7 @@ def compute_range_formatting(
             return out^
 
     # Fallback for valid files where the selected slice is a partial fragment.
-    var res = _compute_formatted_text(
+    var res = _format_subprocess(
         src, opts, formatter_path, formatter_kind, line_length, cancel
     )
     if not res[0] or cancel.is_cancelled():

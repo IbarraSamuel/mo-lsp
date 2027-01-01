@@ -60,6 +60,7 @@ comptime _BASE_IMAGE_SCHEMA_SALT: StaticString = "mov4-base-v9"
 comptime DEFAULT_MAX_WORKSPACE_FILES: Int = 512
 comptime DEFAULT_DEBOUNCE_MS: Int = 75
 comptime DEFAULT_TAB_SIZE: Int = 4
+comptime DEFAULT_LINE_LENGTH: Int = 80
 comptime DEFAULT_MAX_AUTO_IMPORT_ITEMS: Int = 25
 
 
@@ -171,6 +172,14 @@ struct DiagnosticsSettings(Copyable, Equatable, Movable):
         self.debounce_ms = debounce_ms if debounce_ms >= 0 else 0
 
 
+def _is_valid_quote_style(val: String) -> Bool:
+    return val == "double" or val == "single" or val == "preserve"
+
+
+def _is_valid_format_backend(val: String) -> Bool:
+    return val == "builtin" or val == "mblack" or val == "auto"
+
+
 struct FormattingSettings(Copyable, Equatable, Movable):
     """Configurable formatting and on-type formatting toggles."""
 
@@ -178,6 +187,10 @@ struct FormattingSettings(Copyable, Equatable, Movable):
     var on_type: Bool
     var tab_size: Int
     var insert_spaces: Bool
+    var line_length: Int
+    var quote_style: String
+    var magic_trailing_comma: Bool
+    var backend: String
 
     def __init__(
         out self,
@@ -185,11 +198,29 @@ struct FormattingSettings(Copyable, Equatable, Movable):
         on_type: Bool = True,
         tab_size: Int = DEFAULT_TAB_SIZE,
         insert_spaces: Bool = True,
+        line_length: Int = DEFAULT_LINE_LENGTH,
+        quote_style: String = "double",
+        magic_trailing_comma: Bool = True,
+        backend: String = "builtin",
     ):
         self.enabled = enabled
         self.on_type = on_type
         self.tab_size = tab_size if tab_size > 0 else DEFAULT_TAB_SIZE
         self.insert_spaces = insert_spaces
+        self.line_length = (
+            line_length if line_length > 0 else DEFAULT_LINE_LENGTH
+        )
+        self.quote_style = (
+            quote_style.copy()
+            if _is_valid_quote_style(quote_style)
+            else String("double")
+        )
+        self.magic_trailing_comma = magic_trailing_comma
+        self.backend = (
+            backend.copy()
+            if _is_valid_format_backend(backend)
+            else String("builtin")
+        )
 
 
 struct CodeLensSettings(Copyable, Equatable, Movable):
@@ -242,6 +273,10 @@ struct LspSettingsMask(Copyable, Equatable, Movable):
     var has_fmt_on_type: Bool
     var has_fmt_tab_size: Bool
     var has_fmt_insert_spaces: Bool
+    var has_fmt_line_length: Bool
+    var has_fmt_quote_style: Bool
+    var has_fmt_magic_trailing_comma: Bool
+    var has_fmt_backend: Bool
     var has_cl_enabled: Bool
     var has_cl_references: Bool
     var has_cl_implementations: Bool
@@ -272,6 +307,10 @@ struct LspSettingsMask(Copyable, Equatable, Movable):
         self.has_fmt_on_type = False
         self.has_fmt_tab_size = False
         self.has_fmt_insert_spaces = False
+        self.has_fmt_line_length = False
+        self.has_fmt_quote_style = False
+        self.has_fmt_magic_trailing_comma = False
+        self.has_fmt_backend = False
         self.has_cl_enabled = False
         self.has_cl_references = False
         self.has_cl_implementations = False
@@ -372,6 +411,9 @@ struct LspRuntimeSettings(Copyable, Movable):
             elif key == "insertSpaces" or key == "insert_spaces":
                 self.formatting.insert_spaces = val
                 self.mask.has_fmt_insert_spaces = True
+            elif key == "magicTrailingComma" or key == "magic_trailing_comma":
+                self.formatting.magic_trailing_comma = val
+                self.mask.has_fmt_magic_trailing_comma = True
         elif section == "codeLens" or section == "code_lens":
             if key == "enabled":
                 self.code_lens.enabled = val
@@ -406,6 +448,19 @@ struct LspRuntimeSettings(Copyable, Movable):
             if key == "tabSize" or key == "tab_size":
                 self.formatting.tab_size = val if val > 0 else DEFAULT_TAB_SIZE
                 self.mask.has_fmt_tab_size = True
+            elif key == "lineLength" or key == "line_length":
+                if val > 0:
+                    self.formatting.line_length = val
+                    self.mask.has_fmt_line_length = True
+                else:
+                    _log_config_warn(
+                        "_set_int_key",
+                        String(
+                            "ignoring invalid formatting.lineLength ",
+                            val,
+                            " (expected > 0)",
+                        ),
+                    )
 
     def _set_str_key(mut self, section: String, key: String, val: String):
         if _contains_nul_byte(val):
@@ -423,6 +478,33 @@ struct LspRuntimeSettings(Copyable, Movable):
             elif key == "stdMojocPath" or key == "std_mojoc_path":
                 self.std_mojoc_path = val.copy()
                 self.mask.has_std_mojoc_path = True
+        elif section == "formatting":
+            if key == "quoteStyle" or key == "quote_style":
+                if _is_valid_quote_style(val):
+                    self.formatting.quote_style = val.copy()
+                    self.mask.has_fmt_quote_style = True
+                else:
+                    _log_config_warn(
+                        "_set_str_key",
+                        String(
+                            "ignoring invalid formatting.quoteStyle '",
+                            val,
+                            "' (expected double|single|preserve)",
+                        ),
+                    )
+            elif key == "backend":
+                if _is_valid_format_backend(val):
+                    self.formatting.backend = val.copy()
+                    self.mask.has_fmt_backend = True
+                else:
+                    _log_config_warn(
+                        "_set_str_key",
+                        String(
+                            "ignoring invalid formatting.backend '",
+                            val,
+                            "' (expected builtin|mblack|auto)",
+                        ),
+                    )
 
     def _set_str_list_key(
         mut self, section: String, key: String, var vals: List[String]
@@ -476,6 +558,9 @@ struct LspRuntimeSettings(Copyable, Movable):
                     elif svk == JsonKind.integer:
                         if case .some(iv) = doc.as_int(sv):
                             self._set_int_key(key, sk, Int(iv))
+                    elif svk == JsonKind.string:
+                        if case .some(sval) = doc.as_string(sv):
+                            self._set_str_key(key, sk, sval)
                 continue
 
             # Dotted flat keys (`inlayHints.enabled`, `completion.postfix`, ...).
@@ -488,6 +573,9 @@ struct LspRuntimeSettings(Copyable, Movable):
                 elif vk == JsonKind.integer:
                     if case .some(iv) = doc.as_int(val_id):
                         self._set_int_key(sec, subk, Int(iv))
+                elif vk == JsonKind.string:
+                    if case .some(sval) = doc.as_string(val_id):
+                        self._set_str_key(sec, subk, sval)
                 continue
 
             # Top-level scalars and string arrays.
@@ -615,6 +703,20 @@ struct LspRuntimeSettings(Copyable, Movable):
         if other.mask.has_fmt_insert_spaces:
             self.formatting.insert_spaces = other.formatting.insert_spaces
             self.mask.has_fmt_insert_spaces = True
+        if other.mask.has_fmt_line_length:
+            self.formatting.line_length = other.formatting.line_length
+            self.mask.has_fmt_line_length = True
+        if other.mask.has_fmt_quote_style:
+            self.formatting.quote_style = other.formatting.quote_style.copy()
+            self.mask.has_fmt_quote_style = True
+        if other.mask.has_fmt_magic_trailing_comma:
+            self.formatting.magic_trailing_comma = (
+                other.formatting.magic_trailing_comma
+            )
+            self.mask.has_fmt_magic_trailing_comma = True
+        if other.mask.has_fmt_backend:
+            self.formatting.backend = other.formatting.backend.copy()
+            self.mask.has_fmt_backend = True
         if other.mask.has_cl_enabled:
             self.code_lens.enabled = other.code_lens.enabled
             self.mask.has_cl_enabled = True
@@ -1076,10 +1178,19 @@ def _known_key_kind(section: String, key: String) -> Int:
             or key == "on_type"
             or key == "insertSpaces"
             or key == "insert_spaces"
+            or key == "magicTrailingComma"
+            or key == "magic_trailing_comma"
         ):
             return 1
-        if key == "tabSize" or key == "tab_size":
+        if (
+            key == "tabSize"
+            or key == "tab_size"
+            or key == "lineLength"
+            or key == "line_length"
+        ):
             return 2
+        if key == "quoteStyle" or key == "quote_style" or key == "backend":
+            return 3
         return 0
     if section == "codeLens" or section == "code_lens":
         if (
