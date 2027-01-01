@@ -11299,6 +11299,7 @@ struct LspServerV4(Deinitable, not Movable):
                     op.ch,
                     op.options,
                     ml_spans_opt=Optional(ml_spans),
+                    tree_opt=Optional(doc.tree.copy()),
                 )
             outgoing.append(
                 encode_response_result(msg.id, encode_text_edits(edits))

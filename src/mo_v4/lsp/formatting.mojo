@@ -1,9 +1,9 @@
 """LSP 3.17 Formatting, Range Formatting, On-Type Formatting & Linked Editing Ranges.
 
-- `discover_mojo_formatter`: probes configured `mojoPath` / sibling `mblack` -> `mblack` on `PATH` -> `mojo` on `PATH` -> `("", "none")` (CST fallback). Intentionally does NOT probe `/proc/self/exe` sibling `.pixi` directories.
-- `compute_document_formatting` & `compute_range_formatting`: bounded `poll()`-multiplexed non-blocking `posix_spawnp` runner for `mblack -t mojo --quiet -` (or temp-file `mojo format` fallback) with 5,000 ms deadline, `CancelToken` polling, 16 MiB cap, interleaved `POLLOUT`/`POLLIN` (zero >64 KiB pipe deadlock), `SIGKILL` + `waitpid` reap, parse-error safety (`rc=123` -> `[]`), minimal line-diff `TextEdit[]`, and lossless CST fallback.
-- `compute_on_type_formatting`: strictly in-process (`< 0.5 ms`, never spawns subprocess) for triggers `"\n"` and `":"`.
-- `compute_linked_editing_ranges`: strictly in-process (`< 0.5 ms`), slice-bounded dot-offset scan for locals, params, and `self.<field>` inside enclosing function/struct (excluding nested inner structs).
+- `discover_mojo_formatter`: probes configured `mojoPath` / sibling `mblack` -> `mblack` on `PATH` -> `mojo` on `PATH` -> `("", "none")` (in-process `mo_v4.fmt` backend). Intentionally does NOT probe `/proc/self/exe` sibling `.pixi` directories.
+- `compute_document_formatting` & `compute_range_formatting`: native in-process `mo_v4.fmt` backend by default (reusing structured CST when available), plus bounded `poll()`-multiplexed non-blocking `posix_spawnp` runner for explicit `mblack -t mojo --quiet -` (or temp-file `mojo format`) with 5,000 ms deadline, `CancelToken` polling, 16 MiB cap, interleaved `POLLOUT`/`POLLIN` (zero >64 KiB pipe deadlock), `SIGKILL` + `waitpid` reap, parse-error safety (`rc=123` -> `[]`), and minimal line-diff `TextEdit[]`.
+- `compute_on_type_formatting`: strictly in-process (`< 0.5 ms`, never spawns subprocess) for triggers `"\n"` and `":"`, using `GreenTree` token spans when supplied with `MlSpansIndex` / line-scan fallback for incomplete lines and unclosed strings.
+- `compute_linked_editing_ranges`: strictly in-process (`< 0.5 ms`), CST-backed traversal via `token_at_offset` and enclosing `DECL_*` / `HEADER` / `BLOCK` nodes for locals, params, and `self.<field>` (excluding nested inner types and nested functions).
 """
 
 from std.collections import Array, Dict, ImmSpan, List, Optional, Set
@@ -54,12 +54,16 @@ from mo_v4.fmt import (
     format_tree,
 )
 from mo_v4.syntax import (
+    GreenArena,
+    GreenHandle,
     GreenTree,
     ItemTree,
     PARSE_STRUCTURED,
+    RedNode,
     SyntaxKind,
     lookup_keyword,
     parse_source,
+    token_at_offset,
 )
 from perno.sys.posix import CLOCK_MONOTONIC, clock_gettime_nsec_np, errno_val
 from perno.sys.socket import (
@@ -1123,20 +1127,6 @@ def _fmt_is_line_inside_ml_string_closed(
     return False
 
 
-def _fmt_is_pos_in_ml_string(spans: List[Tuple[Int, Int]], pos: Int) -> Bool:
-    var lo = 0
-    var hi = len(spans)
-    while lo < hi:
-        var mid = lo + (hi - lo) // 2
-        var sp = spans[mid]
-        if pos < sp[0]:
-            hi = mid
-        elif pos >= sp[1]:
-            lo = mid + 1
-        else:
-            return True
-    return False
-
 
 def _fmt_apply_formatting_options(
     text: String, opts: LspFormattingOptions, normalize_4sp_indent: Bool
@@ -1214,74 +1204,6 @@ def _fmt_apply_formatting_options(
 
     return out^
 
-
-def _format_cst_fallback(
-    src: String, opts: LspFormattingOptions, cancel: CancelToken
-) -> Tuple[Bool, String]:
-    """Lossless CST-based fallback normalizing indentation, trailing whitespace, and EOF newlines.
-    """
-    if cancel.is_cancelled():
-        return (False, String(""))
-    if src.byte_length() == 0:
-        return (True, String(""))
-    var tree = parse_source(src)
-    if tree.has_errors():
-        _log_fmt_warn(
-            "cst_fallback",
-            String("syntax errors detected; keeping buffer untouched"),
-        )
-        return (False, String(""))
-
-    var bs = src.as_bytes()
-    var n = len(bs)
-    var ml_idx = build_ml_spans_index(bs, n)
-    ref ml_spans = ml_idx.spans
-    var lines = _fmt_split_lines(src)
-    var ts = opts.tab_size if opts.tab_size > 0 else 4
-    var indent_stack = List[Int]()
-    indent_stack.append(0)
-
-    var out = String("")
-    for i in range(len(lines)):
-        if (i & 255) == 0 and cancel.is_cancelled():
-            return (False, String(""))
-        var sp = lines[i]
-        var eol = String(src[byte = sp.content_end_b : sp.full_end_b])
-        if _fmt_is_line_inside_ml_string(ml_spans, sp.start_b):
-            out.write(src[byte = sp.start_b : sp.full_end_b])
-            continue
-        var ws_info = _fmt_visual_indent(bs, sp.start_b, sp.content_end_b, ts)
-        var orig_cols = ws_info[0]
-        var body_s = ws_info[1]
-        var body_e = sp.content_end_b
-        if opts.trim_trailing_whitespace:
-            while body_e > body_s and _fmt_is_hws(bs[body_e - 1]):
-                body_e -= 1
-        if body_s == body_e:
-            if opts.trim_trailing_whitespace:
-                out.write(eol)
-            else:
-                out.write(src[byte = sp.start_b : sp.full_end_b])
-            continue
-        # Map original visual column indent onto structural block level stack.
-        var top_cols = indent_stack[len(indent_stack) - 1]
-        if orig_cols > top_cols:
-            indent_stack.append(orig_cols)
-        elif orig_cols < top_cols:
-            while (
-                len(indent_stack) > 1
-                and indent_stack[len(indent_stack) - 1] > orig_cols
-            ):
-                _ = indent_stack.pop()
-            if orig_cols > indent_stack[len(indent_stack) - 1]:
-                indent_stack.append(orig_cols)
-        var level = len(indent_stack) - 1
-        out.write(_fmt_make_indent(level, opts))
-        out.write(src[byte=body_s:body_e])
-        out.write(eol)
-
-    var final_out = _fmt_apply_formatting_options(out, opts, False)
-    return (True, final_out^)
 
 
 # ---------------------------------------------------------------------------
@@ -2132,6 +2054,201 @@ def _ot_line_bounds_before(
     return (ps, pe)
 
 
+@fieldwise_init
+struct _OtCstFrame(Copyable, Movable, TrivialRegisterPassable):
+    """Ancestor stack frame for backward CST traversal in on-type formatting."""
+
+    var node: GreenHandle
+    var next_idx: Int
+    var next_end: Int
+
+
+struct _OtCstRevCursor(Copyable, Movable):
+    """Single-pass backward CST cursor yielding line token summaries in O(depth + visited)."""
+
+    var frames: List[_OtCstFrame]
+    var cur_tok: GreenHandle
+    var cur_tok_off: Int
+    var cur_tok_end: Int
+    var has_tok: Bool
+
+    def __init__(out self):
+        self.frames = List[_OtCstFrame]()
+        self.cur_tok = GreenHandle.INVALID
+        self.cur_tok_off = 0
+        self.cur_tok_end = 0
+        self.has_tok = False
+
+    def seek_before(
+        mut self, arena: GreenArena, root: GreenHandle, target_byte: Int
+    ):
+        """Position cursor immediately before `target_byte` in a single downward descent."""
+        self.frames.clear()
+        self.has_tok = False
+        self.cur_tok = GreenHandle.INVALID
+        self.cur_tok_off = 0
+        self.cur_tok_end = 0
+        if target_byte <= 0 or not root.is_valid():
+            return
+        var total_len = Int(arena.child_text_len(root))
+        if total_len <= 0:
+            return
+        if not root.is_node():
+            self.cur_tok = root
+            self.cur_tok_off = 0
+            self.cur_tok_end = total_len
+            self.has_tok = True
+            return
+        self.frames.reserve(32)
+        if target_byte >= total_len:
+            self.frames.append(
+                _OtCstFrame(root, arena.node_child_count(root), total_len)
+            )
+            return
+        var pos = target_byte - 1
+        var cur = root
+        var off = 0
+        while cur.is_node():
+            var clen = arena.node_child_count(cur)
+            var descended = False
+            var ch_off = off
+            for i in range(clen):
+                var ch = arena.node_child_at(cur, i)
+                var ch_len = Int(arena.child_text_len(ch))
+                var ch_end = ch_off + ch_len
+                if pos < ch_end:
+                    self.frames.append(_OtCstFrame(cur, i, ch_off))
+                    if ch.is_token():
+                        self.cur_tok = ch
+                        self.cur_tok_off = ch_off
+                        self.cur_tok_end = ch_end
+                        self.has_tok = True
+                        return
+                    cur = ch
+                    off = ch_off
+                    descended = True
+                    break
+                ch_off = ch_end
+            if not descended:
+                return
+
+    def line_info(
+        mut self, arena: GreenArena, ls: Int, le: Int
+    ) -> Tuple[Bool, Int, Int, SyntaxKind, SyntaxKind]:
+        """Return `(ok, code_end, delim_delta, first_kind, last_kind)` for strictly decreasing `[ls, le)`."""
+        if ls >= le:
+            return (True, ls, 0, SyntaxKind.TOK_EOF, SyntaxKind.TOK_EOF)
+        var first_k = SyntaxKind.TOK_EOF
+        var last_k = SyntaxKind.TOK_EOF
+        var last_end = ls
+        var delim_delta = 0
+        var seen_code = False
+
+        while True:
+            if self.has_tok:
+                if self.cur_tok_end <= ls:
+                    break
+                if self.cur_tok_off >= le:
+                    self.has_tok = False
+                else:
+                    var tk = arena.child_kind(self.cur_tok)
+                    if tk == SyntaxKind.TOK_SKIPPED_BODY:
+                        return (
+                            False,
+                            ls,
+                            0,
+                            SyntaxKind.TOK_EOF,
+                            SyntaxKind.TOK_EOF,
+                        )
+                    if not tk.is_trivia():
+                        if tk == SyntaxKind.TOK_TRIPLE_STRING and (
+                            self.cur_tok_off < ls or self.cur_tok_end > le
+                        ):
+                            return (
+                                False,
+                                ls,
+                                0,
+                                SyntaxKind.TOK_EOF,
+                                SyntaxKind.TOK_EOF,
+                            )
+                        if not seen_code:
+                            last_k = tk
+                            last_end = (
+                                self.cur_tok_end
+                                if self.cur_tok_end <= le
+                                else le
+                            )
+                            seen_code = True
+                        first_k = tk
+                        if tk.is_open_delim():
+                            delim_delta += 1
+                        elif tk.is_close_delim():
+                            delim_delta -= 1
+                    if self.cur_tok_off <= ls:
+                        break
+                    self.has_tok = False
+
+            # Pull previous token, skipping subtrees starting at/after `le` in O(1).
+            var found_next = False
+            while len(self.frames) > 0:
+                var top_idx = len(self.frames) - 1
+                var nidx = self.frames[top_idx].next_idx
+                if nidx <= 0:
+                    _ = self.frames.pop()
+                    continue
+                var idx = nidx - 1
+                var ch_end = self.frames[top_idx].next_end
+                if ch_end <= ls:
+                    return (True, last_end, delim_delta, first_k, last_k)
+                var ch = arena.node_child_at(self.frames[top_idx].node, idx)
+                var ch_len = Int(arena.child_text_len(ch))
+                var ch_off = ch_end - ch_len
+                self.frames[top_idx].next_idx = idx
+                self.frames[top_idx].next_end = ch_off
+                if ch_off >= le:
+                    continue
+                if ch.is_token():
+                    self.cur_tok = ch
+                    self.cur_tok_off = ch_off
+                    self.cur_tok_end = ch_end
+                    self.has_tok = True
+                    found_next = True
+                    break
+                var cclen = arena.node_child_count(ch)
+                self.frames.append(_OtCstFrame(ch, cclen, ch_end))
+            if not found_next:
+                break
+
+        return (True, last_end, delim_delta, first_k, last_k)
+
+
+def _ot_line_has_code_info_cursor(
+    bs: ImmSpan[UInt8, _],
+    body_s: Int,
+    body_e: Int,
+    tree_opt: Optional[GreenTree],
+    use_cst: Bool,
+    mut cst_cursor: _OtCstRevCursor,
+) -> Tuple[Bool, Int, Int, SyntaxKind, SyntaxKind]:
+    """Query CST line token summary via backward cursor when valid; fall back to byte scan."""
+    if use_cst:
+        if case .some(ref tr) = tree_opt:
+            var cinfo = cst_cursor.line_info(tr.arena[], body_s, body_e)
+            if cinfo[0]:
+                return cinfo
+    var linfo = _ot_line_code_end_and_delim_delta(bs, body_s, body_e)
+    var code_end = linfo[0]
+    var delta = linfo[1]
+    if code_end <= body_s:
+        return (True, body_s, 0, SyntaxKind.TOK_EOF, SyntaxKind.TOK_EOF)
+    var last_k = (
+        SyntaxKind.COLON
+        if bs[code_end - 1] == UInt8(ord(":"))
+        else SyntaxKind.TOK_IDENT
+    )
+    return (True, code_end, delta, SyntaxKind.TOK_EOF, last_k)
+
+
 def compute_on_type_formatting(
     src: String,
     line_index: FileLineIndex,
@@ -2139,6 +2256,7 @@ def compute_on_type_formatting(
     ch: String,
     opts: LspFormattingOptions,
     ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
+    tree_opt: Optional[GreenTree] = None,
 ) -> List[LspTextEdit]:
     """Fast pure in-process auto-indent/dedent on `"\\n"` and `":"` (`< 0.5 ms`, never spawns subprocess).
     """
@@ -2173,11 +2291,48 @@ def compute_on_type_formatting(
     if _fmt_is_line_inside_ml_string_closed(ml_spans, ml_closed, cur_ls):
         return out^
 
+    var use_cst = False
+    if case .some(ref tr) = tree_opt:
+        if (
+            tr.root.is_valid()
+            and tr.root.is_node()
+            and Int(tr.arena[].child_text_len(tr.root)) == n
+        ):
+            use_cst = True
+            if ch == "\n" and cur_ls < n:
+                var cur_tok = token_at_offset(
+                    tr.arena[], tr.root, UInt32(cur_ls)
+                )
+                if (
+                    cur_tok.is_valid()
+                    and cur_tok.kind(tr.arena[]) == SyntaxKind.TOK_TRIPLE_STRING
+                    and Int(cur_tok.byte_offset) < cur_ls
+                ):
+                    return out^
+            elif ch == ":" and byte_off > 0:
+                var prev_tok = token_at_offset(
+                    tr.arena[], tr.root, UInt32(byte_off - 1)
+                )
+                if prev_tok.is_valid():
+                    var ptk = prev_tok.kind(tr.arena[])
+                    if (
+                        ptk == SyntaxKind.TOK_COMMENT
+                        or ptk.is_string_literal()
+                    ):
+                        return out^
+
     var ts = opts.tab_size if opts.tab_size > 0 else 4
     var cur_ws = _fmt_visual_indent(bs, cur_ls, cur_le, ts)
     var cur_cols = cur_ws[0]
     var cur_ws_end = cur_ws[1]
     var cur_lead = String(src[byte=cur_ls:cur_ws_end])
+
+    var cst_cursor = _OtCstRevCursor()
+    if use_cst:
+        if case .some(ref tr) = tree_opt:
+            cst_cursor.seek_before(
+                tr.arena[], tr.root, cur_ls if ch == "\n" else cur_le
+            )
 
     if ch == "\n":
         var prev_ls = cur_ls
@@ -2196,13 +2351,17 @@ def compute_on_type_formatting(
             ):
                 continue
             var pws = _fmt_visual_indent(bs, prev_ls, prev_le, ts)
-            var pinfo = _ot_line_code_end_and_delim_delta(bs, pws[1], prev_le)
-            if pinfo[0] <= pws[1]:
+            if pws[1] >= prev_le or bs[pws[1]] == UInt8(ord("#")):
+                continue
+            var pinfo = _ot_line_has_code_info_cursor(
+                bs, pws[1], prev_le, tree_opt, use_cst, cst_cursor
+            )
+            if pinfo[1] <= pws[1]:
                 continue
             found_prev = True
             prev_cols = pws[0]
-            prev_open_delta = pinfo[1]
-            prev_ends_colon = bs[pinfo[0] - 1] == UInt8(ord(":"))
+            prev_open_delta = pinfo[2]
+            prev_ends_colon = pinfo[4] == SyntaxKind.COLON
             break
         if not found_prev:
             return out^
@@ -2219,11 +2378,15 @@ def compute_on_type_formatting(
         return out^
 
     # `ch == ":"`: dedent `elif`, `else`, `except`, `finally`, `case` to match enclosing header.
-    var cur_info = _ot_line_code_end_and_delim_delta(bs, cur_ws_end, cur_le)
-    if cur_info[0] <= cur_ws_end or byte_off > cur_info[0]:
+    var cur_info = _ot_line_has_code_info_cursor(
+        bs, cur_ws_end, cur_le, tree_opt, use_cst, cst_cursor
+    )
+    if cur_info[1] <= cur_ws_end or byte_off > cur_info[1]:
         return out^
-    var kw = _ot_leading_keyword(src, bs, cur_ws_end, cur_info[0])
-    var kw_kind = lookup_keyword(kw.as_bytes(), 0, kw.byte_length())
+    var kw_kind = cur_info[3]
+    if kw_kind == SyntaxKind.TOK_EOF:
+        var kw = _ot_leading_keyword(src, bs, cur_ws_end, cur_info[1])
+        kw_kind = lookup_keyword(kw.as_bytes(), 0, kw.byte_length())
     var is_elif_else = (
         kw_kind == SyntaxKind.KW_ELIF or kw_kind == SyntaxKind.KW_ELSE
     )
@@ -2247,14 +2410,20 @@ def compute_on_type_formatting(
         if _fmt_is_line_inside_ml_string_closed(ml_spans, ml_closed, scan_ls):
             continue
         var sws = _fmt_visual_indent(bs, scan_ls, sle, ts)
-        var sinfo = _ot_line_code_end_and_delim_delta(bs, sws[1], sle)
-        if sinfo[0] <= sws[1]:
-            continue
         var scols = sws[0]
         if scols >= cur_cols:
             continue
-        var skw = _ot_leading_keyword(src, bs, sws[1], sinfo[0])
-        var sk = lookup_keyword(skw.as_bytes(), 0, skw.byte_length())
+        if sws[1] >= sle or bs[sws[1]] == UInt8(ord("#")):
+            continue
+        var sinfo = _ot_line_has_code_info_cursor(
+            bs, sws[1], sle, tree_opt, use_cst, cst_cursor
+        )
+        if sinfo[1] <= sws[1]:
+            continue
+        var sk = sinfo[3]
+        if sk == SyntaxKind.TOK_EOF:
+            var skw = _ot_leading_keyword(src, bs, sws[1], sinfo[1])
+            sk = lookup_keyword(skw.as_bytes(), 0, skw.byte_length())
         if is_elif_else:
             if (
                 sk == SyntaxKind.KW_IF
@@ -2292,545 +2461,641 @@ def compute_on_type_formatting(
 
 
 # ---------------------------------------------------------------------------
-# 6. Pure In-Process `linkedEditingRange` (`< 0.5 ms`, Slice-Bounded)
+# 6. Pure In-Process CST-Backed `linkedEditingRange` (`< 0.5 ms`)
 # ---------------------------------------------------------------------------
 
 
-def _le_is_mojo_keyword(name: String) -> Bool:
-    return (
-        lookup_keyword(name.as_bytes(), 0, name.byte_length())
-        != SyntaxKind.TOK_IDENT
-    )
-
-
-def _le_is_fn_header_kw(k: SyntaxKind) -> Bool:
-    return k == SyntaxKind.KW_DEF or k == SyntaxKind.KW_FN
-
-
-def _le_is_type_header_kw(k: SyntaxKind) -> Bool:
-    return (
-        k == SyntaxKind.KW_STRUCT
-        or k == SyntaxKind.KW_ENUM
-        or k == SyntaxKind.KW_UNION
-        or k == SyntaxKind.KW_TRAIT
-    )
-
-
-def _le_is_extension_header(
-    src: String, bs: ImmSpan[UInt8, _], body_s: Int, body_e: Int
+@always_inline
+def _le_span_eq_bytes(
+    lhs: ImmSpan[UInt8, _], rhs: ImmSpan[UInt8, _]
 ) -> Bool:
-    var kw = _ot_leading_keyword(src, bs, body_s, body_e)
-    return kw == "__extension" or kw == "extension"
-
-
-def _le_extract_ident_at_byte(
-    src: String,
-    bs: ImmSpan[UInt8, _],
-    byte_off: Int,
-    ml_spans: List[Tuple[Int, Int]],
-) -> Tuple[String, Int, Int, String]:
-    var n = len(bs)
-    if n == 0 or byte_off < 0 or byte_off > n:
-        return (String(""), 0, 0, String(""))
-    var pos = byte_off
-    if pos == n:
-        if not _fmt_is_ident_char(bs[n - 1]):
-            return (String(""), pos, pos, String(""))
-        pos = n - 1
-    if _fmt_is_pos_in_ml_string(ml_spans, pos):
-        return (String(""), pos, pos, String(""))
-    var ls = pos
-    while ls > 0 and not _fmt_is_eol(bs[ls - 1]):
-        ls -= 1
-    # Check comment / single-line string on cursor line.
-    var i = ls
-    while i <= pos and i < n:
-        if bs[i] == UInt8(ord("#")):
-            return (String(""), pos, pos, String(""))
-        var sp = _ot_match_str_prefix(bs, i, n)
-        if sp[0]:
-            var se = _ot_skip_string(bs, i + sp[1], n, sp[2])
-            if pos >= i and pos < se:
-                return (String(""), pos, pos, String(""))
-            i = se
-            continue
-        i += 1
-    if (
-        not _fmt_is_ident_char(bs[pos])
-        and pos > ls
-        and _fmt_is_ident_char(bs[pos - 1])
-    ):
-        pos -= 1
-    if not _fmt_is_ident_char(bs[pos]):
-        return (String(""), pos, pos, String(""))
-    var lo = pos
-    while lo > 0 and _fmt_is_ident_char(bs[lo - 1]):
-        lo -= 1
-    var hi = pos + 1
-    while hi < n and _fmt_is_ident_char(bs[hi]):
-        hi += 1
-    if not _fmt_is_ident_start(bs[lo]):
-        return (String(""), lo, hi, String(""))
-    var qual = String("")
-    if (
-        lo >= 2
-        and bs[lo - 1] == UInt8(ord("."))
-        and bs[lo - 2] != UInt8(ord("."))
-    ):
-        var qhi = lo - 1
-        var qlo = qhi
-        while qlo > 0 and _fmt_is_ident_char(bs[qlo - 1]):
-            qlo -= 1
-        if qlo < qhi and _fmt_is_ident_start(bs[qlo]):
-            qual = String(src[byte=qlo:qhi])
-    return (String(src[byte=lo:hi]), lo, hi, qual^)
-
-
-def _le_find_enclosing_block(
-    src: String,
-    bs: ImmSpan[UInt8, _],
-    byte_off: Int,
-    ml_spans: List[Tuple[Int, Int]],
-    want_type: Bool,
-) -> Tuple[Int, Int, Int, Int]:
-    """Return `(block_start_byte, block_end_byte, header_indent_cols, header_end_byte)` or `(-1, -1, -1, -1)`.
-    """
-    var n = len(bs)
-    var cur_ls = byte_off
-    while cur_ls > 0 and not _fmt_is_eol(bs[cur_ls - 1]):
-        cur_ls -= 1
-    var cur_le = byte_off
-    while cur_le < n and not _fmt_is_eol(bs[cur_le]):
-        cur_le += 1
-    var cur_ws = _fmt_visual_indent(bs, cur_ls, cur_le, 4)
-    var cur_info = _ot_line_code_end_and_delim_delta(bs, cur_ws[1], cur_le)
-    var cur_is_blank = cur_info[0] <= cur_ws[1]
-    var cur_cols = cur_ws[0]
-
-    var hdr_ls = -1
-    var hdr_cols = -1
-    var hdr_le = -1
-
-    # Check if cursor itself is on a matching header line.
-    if not cur_is_blank:
-        var ckw = _ot_leading_keyword(src, bs, cur_ws[1], cur_info[0])
-        var ck = lookup_keyword(ckw.as_bytes(), 0, ckw.byte_length())
-        if (not want_type and _le_is_fn_header_kw(ck)) or (
-            want_type
-            and (
-                _le_is_type_header_kw(ck)
-                or _le_is_extension_header(src, bs, cur_ws[1], cur_info[0])
-            )
-        ):
-            hdr_ls = cur_ls
-            hdr_cols = cur_cols
-            hdr_le = cur_le
-
-    # Otherwise scan strictly outward toward shallower indent headers.
-    if hdr_ls < 0:
-        var max_cols = cur_cols if not cur_is_blank else 100000
-        var up_close_depth = 0
-        var allow_eq_at_zero = False
-        if not cur_is_blank and cur_info[1] < 0:
-            up_close_depth = -cur_info[1]
-            allow_eq_at_zero = True
-        elif max_cols <= 0:
-            return (-1, -1, -1, -1)
-        var scan_ls = cur_ls
-        while scan_ls > 0:
-            var pb = _ot_line_bounds_before(bs, scan_ls)
-            if pb[0] < 0:
-                break
-            scan_ls = pb[0]
-            var sle = pb[1]
-            if _fmt_is_line_inside_ml_string(ml_spans, scan_ls):
-                continue
-            var sws = _fmt_visual_indent(bs, scan_ls, sle, 4)
-            var sinfo = _ot_line_code_end_and_delim_delta(bs, sws[1], sle)
-            if sinfo[0] <= sws[1]:
-                continue
-            if up_close_depth > 0:
-                up_close_depth = max(0, up_close_depth - sinfo[1])
-                if up_close_depth > 0:
-                    continue
-                if allow_eq_at_zero:
-                    allow_eq_at_zero = False
-                    if sws[0] > max_cols:
-                        continue
-                elif sws[0] >= max_cols:
-                    continue
-            else:
-                if sws[0] > max_cols:
-                    continue
-                if sinfo[1] < 0:
-                    up_close_depth = -sinfo[1]
-                    continue
-                if sws[0] >= max_cols:
-                    continue
-            max_cols = sws[0]
-            var skw = _ot_leading_keyword(src, bs, sws[1], sinfo[0])
-            var sk = lookup_keyword(skw.as_bytes(), 0, skw.byte_length())
-            if not want_type and _le_is_fn_header_kw(sk):
-                hdr_ls = scan_ls
-                hdr_cols = sws[0]
-                hdr_le = sle
-                break
-            if want_type and (
-                _le_is_type_header_kw(sk)
-                or _le_is_extension_header(src, bs, sws[1], sinfo[0])
-            ):
-                hdr_ls = scan_ls
-                hdr_cols = sws[0]
-                hdr_le = sle
-                break
-            if not want_type and (
-                _le_is_type_header_kw(sk)
-                or _le_is_extension_header(src, bs, sws[1], sinfo[0])
-            ):
-                # Do not escape a struct into an outer unrelated function.
-                break
-
-    if hdr_ls < 0:
-        return (-1, -1, -1, -1)
-
-    # Advance past multi-line header signature if parens/brackets open or no `:`.
-    var eff_hdr_end = hdr_le
-    var hpos = hdr_ls
-    var h_open_depth = 0
-    while hpos < n:
-        var hle = hpos
-        while hle < n and not _fmt_is_eol(bs[hle]):
-            hle += 1
-        var hws = _fmt_visual_indent(bs, hpos, hle, 4)
-        var hinfo = _ot_line_code_end_and_delim_delta(bs, hws[1], hle)
-        h_open_depth += hinfo[1]
-        eff_hdr_end = hle
-        if (
-            h_open_depth <= 0
-            and hinfo[0] > hws[1]
-            and bs[hinfo[0] - 1] == UInt8(ord(":"))
-        ):
-            break
-        var nxt = hle
-        if nxt < n and bs[nxt] == UInt8(ord("\r")):
-            nxt += 1
-        if nxt < n and bs[nxt] == UInt8(ord("\n")):
-            nxt += 1
-        hpos = nxt
-        if h_open_depth <= 0:
-            break
-
-    # Scan forward until a non-blank, non-comment line at indent <= hdr_cols.
-    var pos = eff_hdr_end
-    if pos < n and bs[pos] == UInt8(ord("\r")):
-        pos += 1
-    if pos < n and bs[pos] == UInt8(ord("\n")):
-        pos += 1
-    var blk_end = pos
-    while pos < n:
-        var ls = pos
-        var le = pos
-        while le < n and not _fmt_is_eol(bs[le]):
-            le += 1
-        var nxt = le
-        if nxt < n and bs[nxt] == UInt8(ord("\r")):
-            nxt += 1
-        if nxt < n and bs[nxt] == UInt8(ord("\n")):
-            nxt += 1
-        if not _fmt_is_line_inside_ml_string(ml_spans, ls):
-            var ws = _fmt_visual_indent(bs, ls, le, 4)
-            var info = _ot_line_code_end_and_delim_delta(bs, ws[1], le)
-            if info[0] > ws[1]:
-                if ws[0] <= hdr_cols:
-                    break
-                blk_end = nxt
-        pos = nxt
-    if blk_end < eff_hdr_end:
-        blk_end = eff_hdr_end
-    return (hdr_ls, blk_end, hdr_cols, eff_hdr_end)
-
-
-def _le_collect_dot_offsets_in_slice(
-    bs: ImmSpan[UInt8, _], slice_start: Int, slice_end: Int
-) -> Set[Int]:
-    """Slice-bounded scan collecting start offsets of `.`-preceded identifiers (ZERO whole-file scan).
-    """
-    var out = Set[Int]()
-    var n = min(slice_end, len(bs))
-    var i = max(0, slice_start)
-    var saw_member_dot = False
-    while i < n:
-        var b = bs[i]
-        if _fmt_is_hws(b) or _fmt_is_eol(b):
-            i += 1
-            continue
-        if b == UInt8(ord("#")):
-            while i < n and not _fmt_is_eol(bs[i]):
-                i += 1
-            continue
-        var sp = _ot_match_str_prefix(bs, i, n)
-        if sp[0]:
-            i = _ot_skip_string(bs, i + sp[1], n, sp[2])
-            saw_member_dot = False
-            continue
-        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-            i += 1
-            while i < n and (
-                _fmt_is_ident_char(bs[i]) or bs[i] == UInt8(ord("."))
-            ):
-                i += 1
-            saw_member_dot = False
-            continue
-        if _fmt_is_ident_start(b):
-            if saw_member_dot:
-                out.add(i)
-            i += 1
-            while i < n and _fmt_is_ident_char(bs[i]):
-                i += 1
-            saw_member_dot = False
-            continue
-        if b == UInt8(ord(".")):
-            if i + 1 < n and bs[i + 1] == UInt8(ord(".")):
-                while i < n and bs[i] == UInt8(ord(".")):
-                    i += 1
-                saw_member_dot = False
-            else:
-                saw_member_dot = True
-                i += 1
-            continue
-        saw_member_dot = False
-        i += 1
-    return out^
-
-
-def _le_nested_type_skip_ranges(
-    src: String,
-    bs: ImmSpan[UInt8, _],
-    ml_spans: List[Tuple[Int, Int]],
-    body_start: Int,
-    slice_end: Int,
-    outer_cols: Int,
-    skip_nested_fns: Bool = False,
-) -> List[Tuple[Int, Int]]:
-    """Return `[start, end)` byte ranges of nested inner types (and optionally nested `def`/`fn` blocks).
-    """
-    var out = List[Tuple[Int, Int]]()
-    var pos = body_start
-    var skip_cols = -1
-    var skip_start = -1
-    var skip_delim = 0
-    while pos < slice_end:
-        var ls = pos
-        var le = pos
-        while le < slice_end and not _fmt_is_eol(bs[le]):
-            le += 1
-        var nxt = le
-        if nxt < slice_end and bs[nxt] == UInt8(ord("\r")):
-            nxt += 1
-        if nxt < slice_end and bs[nxt] == UInt8(ord("\n")):
-            nxt += 1
-        if not _fmt_is_line_inside_ml_string(ml_spans, ls):
-            var ws = _fmt_visual_indent(bs, ls, le, 4)
-            var info = _ot_line_code_end_and_delim_delta(bs, ws[1], le)
-            if info[0] > ws[1]:
-                if skip_cols >= 0:
-                    if skip_delim <= 0 and ws[0] <= skip_cols:
-                        out.append((skip_start, ls))
-                        skip_cols = -1
-                        skip_start = -1
-                        skip_delim = 0
-                    else:
-                        skip_delim = max(0, skip_delim + info[1])
-                if skip_cols < 0 and ws[0] > outer_cols:
-                    var kw = _ot_leading_keyword(src, bs, ws[1], info[0])
-                    var k = lookup_keyword(kw.as_bytes(), 0, kw.byte_length())
-                    if (
-                        _le_is_type_header_kw(k)
-                        or _le_is_extension_header(src, bs, ws[1], info[0])
-                        or (skip_nested_fns and _le_is_fn_header_kw(k))
-                    ):
-                        skip_cols = ws[0]
-                        skip_start = ls
-                        skip_delim = max(0, info[1])
-        pos = nxt
-    if skip_cols >= 0:
-        out.append((skip_start, slice_end))
-    return out^
-
-
-def _le_in_any_range(pos: Int, ranges: List[Tuple[Int, Int]]) -> Bool:
-    for i in range(len(ranges)):
-        if pos >= ranges[i][0] and pos < ranges[i][1]:
-            return True
-    return False
-
-
-def _le_is_self_field_decl_at(
-    src: String,
-    bs: ImmSpan[UInt8, _],
-    ml_spans: List[Tuple[Int, Int]],
-    byte_off: Int,
-    struct_cols: Int,
-    struct_hdr_end: Int,
-) -> Bool:
-    if byte_off <= struct_hdr_end:
+    var n = len(lhs)
+    if n != len(rhs):
         return False
-    var ls = byte_off
-    while ls > 0 and not _fmt_is_eol(bs[ls - 1]):
-        ls -= 1
-    var le = byte_off
-    while le < len(bs) and not _fmt_is_eol(bs[le]):
-        le += 1
-    if _fmt_is_line_inside_ml_string(ml_spans, ls):
-        return False
-    var ws = _fmt_visual_indent(bs, ls, le, 4)
-    if ws[0] <= struct_cols:
-        return False
-    var info = _ot_line_code_end_and_delim_delta(bs, ws[1], le)
-    var kw = _ot_leading_keyword(src, bs, ws[1], info[0])
-    if kw != "var":
-        return False
-    # Ensure cursor is directly inside struct body (not inside a method's `var`).
-    var enc_fn = _le_find_enclosing_block(src, bs, byte_off, ml_spans, False)
-    if enc_fn[0] >= 0 and enc_fn[2] > struct_cols:
-        return False
+    for i in range(n):
+        if lhs[i] != rhs[i]:
+            return False
     return True
 
 
-def _le_has_local_or_param_binding(
-    src: String,
-    bs: ImmSpan[UInt8, _],
-    ml_spans: List[Tuple[Int, Int]],
-    fn_start: Int,
-    fn_hdr_end: Int,
-    fn_end: Int,
-    fn_cols: Int,
-    name: String,
-    fn_hdr_line_end: Int = -1,
-) -> Bool:
-    var nbs = name.as_bytes()
-    var nlen = len(nbs)
-    if nlen == 0:
-        return False
-
-    # 1. Check parameter list inside `[fn_start, fn_hdr_end]` (at paren depth 1, not type annotations).
-    var p = fn_start
-    var depth = 0
-    var br_depth = 0
-    var after_colon = False
-    while p < min(fn_hdr_end, len(bs)):
-        var b = bs[p]
-        if b == UInt8(ord("#")):
-            while p < fn_hdr_end and not _fmt_is_eol(bs[p]):
-                p += 1
-            continue
-        var sp = _ot_match_str_prefix(bs, p, fn_hdr_end)
-        if sp[0]:
-            p = _ot_skip_string(bs, p + sp[1], fn_hdr_end, sp[2])
-            continue
-        if b == UInt8(ord("[")):
-            br_depth += 1
-            p += 1
-            continue
-        if b == UInt8(ord("]")):
-            if br_depth > 0:
-                br_depth -= 1
-            p += 1
-            continue
-        if b == UInt8(ord("(")):
-            depth += 1
-            after_colon = False
-            p += 1
-            continue
-        if b == UInt8(ord(")")):
-            depth -= 1
-            after_colon = False
-            p += 1
-            continue
-        if depth == 1 and br_depth == 0:
-            if b == UInt8(ord(":")) or b == UInt8(ord("=")):
-                after_colon = True
-                p += 1
-                continue
-            if b == UInt8(ord(",")):
-                after_colon = False
-                p += 1
-                continue
-            if not after_colon and _fmt_is_ident_start(b):
-                var s = p
-                p += 1
-                while p < fn_hdr_end and _fmt_is_ident_char(bs[p]):
-                    p += 1
-                if p - s == nlen:
-                    var eq = True
-                    for j in range(nlen):
-                        if bs[s + j] != nbs[j]:
-                            eq = False
-                            break
-                    if eq:
-                        return True
-                continue
-        p += 1
-
-    # 2. Check body for `var <name>`, `<name> =`, `for <name> in`, `as <name>`.
-    var skip_start = fn_hdr_line_end if fn_hdr_line_end >= 0 else fn_hdr_end
-    var nested_skip = _le_nested_type_skip_ranges(
-        src, bs, ml_spans, skip_start, fn_end, fn_cols, skip_nested_fns=True
+@always_inline
+def _le_span_eq_self(span: ImmSpan[UInt8, _]) -> Bool:
+    return (
+        len(span) == 4
+        and span[0] == UInt8(ord("s"))
+        and span[1] == UInt8(ord("e"))
+        and span[2] == UInt8(ord("l"))
+        and span[3] == UInt8(ord("f"))
     )
-    var i = fn_hdr_end
-    while i < fn_end:
-        if _le_in_any_range(i, nested_skip) or _fmt_is_pos_in_ml_string(
-            ml_spans, i
+
+
+def _le_cst_find_path(
+    arena: GreenArena, root: GreenHandle, target_byte: UInt32
+) -> List[RedNode]:
+    """Descend from `root` to the leaf token covering `target_byte`, recording ancestors."""
+    var path = List[RedNode]()
+    if not root.is_valid():
+        return path^
+    var total_len = arena.child_text_len(root)
+    if total_len == 0 or target_byte >= total_len:
+        return path^
+    var cur = RedNode.root(root)
+    path.append(cur)
+    while cur.is_node():
+        var clen = arena.node_child_count(cur.green)
+        var off = cur.byte_offset
+        var descended = False
+        for i in range(clen):
+            var ch = arena.node_child_at(cur.green, i)
+            var tlen = arena.child_text_len(ch)
+            var ch_end = off + tlen
+            if target_byte < ch_end:
+                cur = RedNode(ch, off, 0, 0, Int32(i))
+                path.append(cur)
+                descended = True
+                break
+            off = ch_end
+        if not descended:
+            return List[RedNode]()
+    return path^
+
+
+def _le_cst_take_prev_non_trivia(
+    arena: GreenArena,
+    node: GreenHandle,
+    mut prev1_k: SyntaxKind,
+    mut prev2_k: SyntaxKind,
+    mut prev2_is_self: Bool,
+    mut prev3_k: SyntaxKind,
+    mut found: Int,
+):
+    """Walk `node` right-to-left collecting up to 3 non-trivia leaf tokens."""
+    if found >= 3:
+        return
+    if node.is_token():
+        var k = arena.child_kind(node)
+        if k.is_trivia():
+            return
+        if found == 0:
+            prev1_k = k
+        elif found == 1:
+            prev2_k = k
+            prev2_is_self = (
+                k == SyntaxKind.TOK_IDENT
+                and _le_span_eq_self(arena.token_bytes_span(node))
+            )
+        elif found == 2:
+            prev3_k = k
+        found += 1
+        return
+    var clen = arena.node_child_count(node)
+    for idx in range(clen):
+        var ch = arena.node_child_at(node, clen - 1 - idx)
+        _le_cst_take_prev_non_trivia(
+            arena, ch, prev1_k, prev2_k, prev2_is_self, prev3_k, found
+        )
+        if found >= 3:
+            return
+
+
+def _le_cst_is_qual_boundary(k: SyntaxKind) -> Bool:
+    return (
+        k == SyntaxKind.MODULE
+        or k == SyntaxKind.BLOCK
+        or k == SyntaxKind.HEADER
+        or k == SyntaxKind.STMT_LINE
+        or k.is_decl_node()
+        or k == SyntaxKind.COMPOUND_STMT
+    )
+
+
+def _le_cst_qualifier_before(
+    arena: GreenArena, path: List[RedNode]
+) -> Tuple[Bool, Bool]:
+    """Return `(is_dot_preceded, is_self_dot_preceded)` for the leaf at `path[-1]`."""
+    var prev1_k = SyntaxKind.TOK_EOF
+    var prev2_k = SyntaxKind.TOK_EOF
+    var prev2_is_self = False
+    var prev3_k = SyntaxKind.TOK_EOF
+    var found = 0
+
+    var idx = len(path) - 1
+    while idx > 0 and found < 3:
+        var child = path[idx]
+        var parent = path[idx - 1]
+        var sib_i = Int(child.child_idx) - 1
+        while sib_i >= 0 and found < 3:
+            var sib = arena.node_child_at(parent.green, sib_i)
+            _le_cst_take_prev_non_trivia(
+                arena, sib, prev1_k, prev2_k, prev2_is_self, prev3_k, found
+            )
+            sib_i -= 1
+        if found >= 3 or _le_cst_is_qual_boundary(parent.kind(arena)):
+            break
+        idx -= 1
+
+    var is_dot = prev1_k == SyntaxKind.DOT and prev2_k != SyntaxKind.DOT
+    var is_self_dot = (
+        prev1_k == SyntaxKind.DOT
+        and prev2_is_self
+        and prev3_k != SyntaxKind.DOT
+    )
+    return (is_dot, is_self_dot)
+
+
+def _le_cst_find_child(
+    arena: GreenArena, parent: GreenHandle, parent_off: Int, target: SyntaxKind
+) -> Tuple[GreenHandle, Int]:
+    var clen = arena.node_child_count(parent)
+    var off = parent_off
+    for i in range(clen):
+        var ch = arena.node_child_at(parent, i)
+        if arena.child_kind(ch) == target:
+            return (ch, off)
+        off += Int(arena.child_text_len(ch))
+    return (GreenHandle.INVALID, -1)
+
+
+def _le_cst_var_decl_name_tok(
+    arena: GreenArena, decl_var: GreenHandle, decl_off: Int
+) -> Tuple[GreenHandle, Int]:
+    """Return `(name_token_handle, abs_byte_offset)` for a `DECL_VAR` node."""
+    var hdr_info = _le_cst_find_child(
+        arena, decl_var, decl_off, SyntaxKind.HEADER
+    )
+    var hdr = hdr_info[0]
+    if not hdr.is_valid():
+        return (GreenHandle.INVALID, -1)
+    var clen = arena.node_child_count(hdr)
+    var off = hdr_info[1]
+    var seen_var_kw = False
+    for i in range(clen):
+        var ch = arena.node_child_at(hdr, i)
+        var tlen = Int(arena.child_text_len(ch))
+        if ch.is_token():
+            var k = arena.child_kind(ch)
+            if not k.is_trivia():
+                if not seen_var_kw:
+                    if k == SyntaxKind.KW_VAR:
+                        seen_var_kw = True
+                else:
+                    if k == SyntaxKind.TOK_IDENT:
+                        return (ch, off)
+                    return (GreenHandle.INVALID, -1)
+        off += tlen
+    return (GreenHandle.INVALID, -1)
+
+
+struct _LeSelfScanState(Copyable, Movable):
+    var prev1_k: SyntaxKind
+    var prev1_is_self: Bool
+    var prev2_k: SyntaxKind
+    var prev2_is_self: Bool
+    var prev3_k: SyntaxKind
+    var aborted: Bool
+
+    def __init__(out self):
+        self.prev1_k = SyntaxKind.TOK_EOF
+        self.prev1_is_self = False
+        self.prev2_k = SyntaxKind.TOK_EOF
+        self.prev2_is_self = False
+        self.prev3_k = SyntaxKind.TOK_EOF
+        self.aborted = False
+
+    def reset_stmt(mut self):
+        self.prev1_k = SyntaxKind.TOK_EOF
+        self.prev1_is_self = False
+        self.prev2_k = SyntaxKind.TOK_EOF
+        self.prev2_is_self = False
+        self.prev3_k = SyntaxKind.TOK_EOF
+
+
+def _le_cst_scan_self_attr(
+    src: String,
+    line_index: FileLineIndex,
+    arena: GreenArena,
+    node: GreenHandle,
+    node_off: Int,
+    target: ImmSpan[UInt8, _],
+    mut st: _LeSelfScanState,
+    mut ranges: List[LspRange],
+):
+    if st.aborted:
+        return
+    if node.is_token():
+        var k = arena.child_kind(node)
+        if k == SyntaxKind.TOK_SKIPPED_BODY:
+            st.aborted = True
+            return
+        if k.is_trivia():
+            return
+        var is_self = False
+        if k == SyntaxKind.TOK_IDENT:
+            var tbs = arena.token_bytes_span(node)
+            if (
+                st.prev1_k == SyntaxKind.DOT
+                and st.prev2_is_self
+                and st.prev3_k != SyntaxKind.DOT
+                and _le_span_eq_bytes(tbs, target)
+            ):
+                var tlen = Int(arena.child_text_len(node))
+                ranges.append(
+                    line_index.utf16_range(
+                        src, UInt32(node_off), UInt32(node_off + tlen)
+                    )
+                )
+            is_self = _le_span_eq_self(tbs)
+        st.prev3_k = st.prev2_k
+        st.prev2_k = st.prev1_k
+        st.prev2_is_self = st.prev1_is_self
+        st.prev1_k = k
+        st.prev1_is_self = is_self
+        return
+
+    var nk = arena.child_kind(node)
+    if nk.is_type_decl_node():
+        return
+    var is_boundary = nk == SyntaxKind.STMT_LINE or nk == SyntaxKind.BLOCK
+    if is_boundary:
+        st.reset_stmt()
+    var clen = arena.node_child_count(node)
+    var off = node_off
+    for i in range(clen):
+        var ch = arena.node_child_at(node, i)
+        _le_cst_scan_self_attr(src, line_index, arena, ch, off, target, st, ranges)
+        if st.aborted:
+            return
+        off += Int(arena.child_text_len(ch))
+    if is_boundary:
+        st.reset_stmt()
+
+
+def _le_cst_scan_fn_header_inline_self(
+    src: String,
+    line_index: FileLineIndex,
+    arena: GreenArena,
+    hdr: GreenHandle,
+    hdr_off: Int,
+    target: ImmSpan[UInt8, _],
+    mut st: _LeSelfScanState,
+    mut ranges: List[LspRange],
+):
+    var clen = arena.node_child_count(hdr)
+    var off = hdr_off
+    var seen_top_colon = False
+    var pd = 0
+    var bd = 0
+    var cd = 0
+    for i in range(clen):
+        var ch = arena.node_child_at(hdr, i)
+        var tlen = Int(arena.child_text_len(ch))
+        if seen_top_colon:
+            _le_cst_scan_self_attr(
+                src, line_index, arena, ch, off, target, st, ranges
+            )
+            if st.aborted:
+                return
+        elif ch.is_token():
+            var tk = arena.child_kind(ch)
+            if tk == SyntaxKind.L_PAREN:
+                pd += 1
+            elif tk == SyntaxKind.R_PAREN and pd > 0:
+                pd -= 1
+            elif tk == SyntaxKind.L_BRACKET:
+                bd += 1
+            elif tk == SyntaxKind.R_BRACKET and bd > 0:
+                bd -= 1
+            elif tk == SyntaxKind.L_BRACE:
+                cd += 1
+            elif tk == SyntaxKind.R_BRACE and cd > 0:
+                cd -= 1
+            elif (
+                tk == SyntaxKind.COLON and pd == 0 and bd == 0 and cd == 0
+            ):
+                seen_top_colon = True
+                st.reset_stmt()
+        off += tlen
+
+
+def _le_cst_collect_field_occurrences(
+    src: String,
+    line_index: FileLineIndex,
+    arena: GreenArena,
+    scope_blk: GreenHandle,
+    blk_off: Int,
+    target: ImmSpan[UInt8, _],
+    mut st: _LeSelfScanState,
+    mut ranges: List[LspRange],
+):
+    if not scope_blk.is_valid() or st.aborted:
+        return
+    var clen = arena.node_child_count(scope_blk)
+    var off = blk_off
+    for i in range(clen):
+        var ch = arena.node_child_at(scope_blk, i)
+        var tlen = Int(arena.child_text_len(ch))
+        if ch.is_node():
+            var ck = arena.child_kind(ch)
+            if ck == SyntaxKind.DECL_VAR:
+                var name_info = _le_cst_var_decl_name_tok(arena, ch, off)
+                if name_info[0].is_valid():
+                    var ntok = name_info[0]
+                    if _le_span_eq_bytes(arena.token_bytes_span(ntok), target):
+                        var ntlen = Int(arena.child_text_len(ntok))
+                        ranges.append(
+                            line_index.utf16_range(
+                                src,
+                                UInt32(name_info[1]),
+                                UInt32(name_info[1] + ntlen),
+                            )
+                        )
+            elif ck == SyntaxKind.DECL_FUNC:
+                var h_info = _le_cst_find_child(
+                    arena, ch, off, SyntaxKind.HEADER
+                )
+                if h_info[0].is_valid():
+                    _le_cst_scan_fn_header_inline_self(
+                        src,
+                        line_index,
+                        arena,
+                        h_info[0],
+                        h_info[1],
+                        target,
+                        st,
+                        ranges,
+                    )
+                var b_info = _le_cst_find_child(
+                    arena, ch, off, SyntaxKind.BLOCK
+                )
+                if b_info[0].is_valid() and not st.aborted:
+                    _le_cst_scan_self_attr(
+                        src,
+                        line_index,
+                        arena,
+                        b_info[0],
+                        b_info[1],
+                        target,
+                        st,
+                        ranges,
+                    )
+            elif ck == SyntaxKind.COMPOUND_STMT:
+                var cb_info = _le_cst_find_child(
+                    arena, ch, off, SyntaxKind.BLOCK
+                )
+                if cb_info[0].is_valid():
+                    _le_cst_collect_field_occurrences(
+                        src,
+                        line_index,
+                        arena,
+                        cb_info[0],
+                        cb_info[1],
+                        target,
+                        st,
+                        ranges,
+                    )
+            if st.aborted:
+                return
+        elif arena.child_kind(ch) == SyntaxKind.TOK_SKIPPED_BODY:
+            st.aborted = True
+            return
+        off += tlen
+
+
+struct _LeFnScanState(Copyable, Movable):
+    var prev1_k: SyntaxKind
+    var prev2_k: SyntaxKind
+    var call_paren_depth: Int
+    var cand_active: Bool
+    var cand_in_call: Bool
+    var cand_is_decl_kw: Bool
+    var cand_range_idx: Int
+    var has_binding: Bool
+    var aborted: Bool
+
+    def __init__(out self):
+        self.prev1_k = SyntaxKind.TOK_EOF
+        self.prev2_k = SyntaxKind.TOK_EOF
+        self.call_paren_depth = 0
+        self.cand_active = False
+        self.cand_in_call = False
+        self.cand_is_decl_kw = False
+        self.cand_range_idx = -1
+        self.has_binding = False
+        self.aborted = False
+
+    def flush_pending(mut self):
+        if self.cand_active:
+            if self.cand_is_decl_kw:
+                self.has_binding = True
+            self.cand_active = False
+            self.cand_range_idx = -1
+
+    def resolve_pending(mut self, next_k: SyntaxKind, mut ranges: List[LspRange]):
+        if not self.cand_active:
+            return
+        if next_k == SyntaxKind.EQUAL:
+            if self.cand_in_call:
+                if (
+                    self.cand_range_idx >= 0
+                    and self.cand_range_idx == len(ranges) - 1
+                ):
+                    _ = ranges.pop()
+            else:
+                self.has_binding = True
+        elif next_k == SyntaxKind.COLON_EQ or self.cand_is_decl_kw:
+            self.has_binding = True
+        self.cand_active = False
+        self.cand_range_idx = -1
+
+    def reset_stmt(mut self):
+        self.flush_pending()
+        self.prev1_k = SyntaxKind.TOK_EOF
+        self.prev2_k = SyntaxKind.TOK_EOF
+
+
+def _le_cst_scan_fn_body(
+    src: String,
+    line_index: FileLineIndex,
+    arena: GreenArena,
+    node: GreenHandle,
+    node_off: Int,
+    target: ImmSpan[UInt8, _],
+    mut st: _LeFnScanState,
+    mut ranges: List[LspRange],
+    in_decorator: Bool = False,
+):
+    if st.aborted:
+        return
+    if node.is_token():
+        var k = arena.child_kind(node)
+        if k == SyntaxKind.TOK_SKIPPED_BODY:
+            st.aborted = True
+            return
+        if k.is_trivia():
+            return
+        st.resolve_pending(k, ranges)
+        if k == SyntaxKind.L_PAREN:
+            st.call_paren_depth += 1
+        elif k == SyntaxKind.R_PAREN and st.call_paren_depth > 0:
+            st.call_paren_depth -= 1
+
+        var dot_preceded = (
+            st.prev1_k == SyntaxKind.DOT and st.prev2_k != SyntaxKind.DOT
+        )
+        var skip_dec_head = in_decorator and st.prev1_k == SyntaxKind.AT
+        if (
+            k == SyntaxKind.TOK_IDENT
+            and not dot_preceded
+            and not skip_dec_head
+            and _le_span_eq_bytes(arena.token_bytes_span(node), target)
         ):
-            i += 1
-            continue
-        var b = bs[i]
-        if b == UInt8(ord("#")):
-            while i < fn_end and not _fmt_is_eol(bs[i]):
-                i += 1
-            continue
-        var sp = _ot_match_str_prefix(bs, i, fn_end)
-        if sp[0]:
-            i = _ot_skip_string(bs, i + sp[1], fn_end, sp[2])
-            continue
-        if _fmt_is_ident_start(b):
-            var s = i
-            i += 1
-            while i < fn_end and _fmt_is_ident_char(bs[i]):
-                i += 1
-            if i - s == nlen:
-                var eq = True
-                for j in range(nlen):
-                    if bs[s + j] != nbs[j]:
-                        eq = False
-                        break
-                if eq:
-                    # Preceded by `var `, `for `, or `as `?
-                    var pr = s
-                    while pr > fn_hdr_end and _fmt_is_hws(bs[pr - 1]):
-                        pr -= 1
-                    if pr > fn_hdr_end and _fmt_is_ident_char(bs[pr - 1]):
-                        var pq = pr
-                        while pq > fn_hdr_end and _fmt_is_ident_char(
-                            bs[pq - 1]
-                        ):
-                            pq -= 1
-                        var prev_w = String(src[byte=pq:pr])
-                        if prev_w == "var" or prev_w == "for" or prev_w == "as":
-                            return True
-                    # Followed by single `=` (not `==`)?
-                    var nx = i
-                    while nx < fn_end and _fmt_is_hws(bs[nx]):
-                        nx += 1
-                    if (
-                        nx < fn_end
-                        and bs[nx] == UInt8(ord("="))
-                        and (nx + 1 >= fn_end or bs[nx + 1] != UInt8(ord("=")))
-                    ):
-                        return True
-            continue
-        i += 1
-    return False
+            var tlen = Int(arena.child_text_len(node))
+            st.cand_active = True
+            st.cand_in_call = st.call_paren_depth > 0
+            st.cand_is_decl_kw = (
+                st.prev1_k == SyntaxKind.KW_VAR
+                or st.prev1_k == SyntaxKind.KW_FOR
+                or st.prev1_k == SyntaxKind.KW_AS
+            )
+            st.cand_range_idx = len(ranges)
+            ranges.append(
+                line_index.utf16_range(
+                    src, UInt32(node_off), UInt32(node_off + tlen)
+                )
+            )
+        st.prev2_k = st.prev1_k
+        st.prev1_k = k
+        return
+
+    var nk = arena.child_kind(node)
+    if nk == SyntaxKind.DECL_FUNC or nk.is_type_decl_node():
+        # Skip nested function/type scopes, visiting only decorators evaluated in outer scope.
+        st.flush_pending()
+        var nh_info = _le_cst_find_child(
+            arena, node, node_off, SyntaxKind.HEADER
+        )
+        if nh_info[0].is_valid():
+            var nh = nh_info[0]
+            var nh_off = nh_info[1]
+            var nh_len = arena.node_child_count(nh)
+            for di in range(nh_len):
+                var dch = arena.node_child_at(nh, di)
+                if arena.child_kind(dch) == SyntaxKind.DECORATOR:
+                    var saved_p1 = st.prev1_k
+                    var saved_p2 = st.prev2_k
+                    var saved_cd = st.call_paren_depth
+                    st.prev1_k = SyntaxKind.TOK_EOF
+                    st.prev2_k = SyntaxKind.TOK_EOF
+                    st.call_paren_depth = 0
+                    _le_cst_scan_fn_body(
+                        src,
+                        line_index,
+                        arena,
+                        dch,
+                        nh_off,
+                        target,
+                        st,
+                        ranges,
+                        in_decorator=True,
+                    )
+                    st.flush_pending()
+                    st.prev1_k = saved_p1
+                    st.prev2_k = saved_p2
+                    st.call_paren_depth = saved_cd
+                    if st.aborted:
+                        return
+                nh_off += Int(arena.child_text_len(dch))
+        st.prev1_k = SyntaxKind.TOK_EOF
+        st.prev2_k = SyntaxKind.TOK_EOF
+        return
+
+    var is_boundary = nk == SyntaxKind.STMT_LINE or nk == SyntaxKind.BLOCK
+    if is_boundary:
+        st.reset_stmt()
+    var clen = arena.node_child_count(node)
+    var off = node_off
+    for i in range(clen):
+        var ch = arena.node_child_at(node, i)
+        _le_cst_scan_fn_body(
+            src, line_index, arena, ch, off, target, st, ranges, in_decorator
+        )
+        if st.aborted:
+            return
+        off += Int(arena.child_text_len(ch))
+    if is_boundary:
+        st.reset_stmt()
+
+
+def _le_cst_scan_param_list(
+    src: String,
+    line_index: FileLineIndex,
+    arena: GreenArena,
+    plist: GreenHandle,
+    plist_off: Int,
+    target: ImmSpan[UInt8, _],
+    mut has_binding: Bool,
+    mut ranges: List[LspRange],
+):
+    """Collect parameter name matches inside a `(...)` `PARAM_LIST` (skipping `[...]` lists)."""
+    var clen = arena.node_child_count(plist)
+    if clen == 0:
+        return
+    if arena.child_kind(arena.node_child_at(plist, 0)) != SyntaxKind.L_PAREN:
+        return
+    var off = plist_off
+    var paren_d = 0
+    var br_d = 0
+    var brace_d = 0
+    var after_colon = False
+    for i in range(clen):
+        var ch = arena.node_child_at(plist, i)
+        var tlen = Int(arena.child_text_len(ch))
+        if ch.is_token():
+            var tk = arena.child_kind(ch)
+            if tk == SyntaxKind.L_PAREN:
+                paren_d += 1
+                if paren_d == 1:
+                    after_colon = False
+            elif tk == SyntaxKind.R_PAREN and paren_d > 0:
+                paren_d -= 1
+            elif tk == SyntaxKind.L_BRACKET:
+                br_d += 1
+            elif tk == SyntaxKind.R_BRACKET and br_d > 0:
+                br_d -= 1
+            elif tk == SyntaxKind.L_BRACE:
+                brace_d += 1
+            elif tk == SyntaxKind.R_BRACE and brace_d > 0:
+                brace_d -= 1
+            elif paren_d == 1 and br_d == 0 and brace_d == 0:
+                if tk == SyntaxKind.COLON or tk == SyntaxKind.EQUAL:
+                    after_colon = True
+                elif tk == SyntaxKind.COMMA:
+                    after_colon = False
+                elif (
+                    tk == SyntaxKind.TOK_IDENT
+                    and not after_colon
+                    and _le_span_eq_bytes(arena.token_bytes_span(ch), target)
+                ):
+                    has_binding = True
+                    ranges.append(
+                        line_index.utf16_range(
+                            src, UInt32(off), UInt32(off + tlen)
+                        )
+                    )
+        off += tlen
+
+
+def _le_finalize_ranges(
+    ranges: List[LspRange], cursor_rng: LspRange
+) -> Optional[LspLinkedEditingRanges]:
+    if len(ranges) == 0:
+        return None
+    for ri in range(len(ranges)):
+        if ranges[ri] == cursor_rng:
+            return Optional(
+                LspLinkedEditingRanges(ranges, String(LINKED_WORD_PATTERN))
+            )
+    return None
 
 
 def compute_linked_editing_ranges(
@@ -2842,368 +3107,247 @@ def compute_linked_editing_ranges(
     interner: StringInterner,
     ml_spans_opt: Optional[FrozenArc[MlSpansIndex]] = None,
 ) -> Optional[LspLinkedEditingRanges]:
-    """Slice-bounded linked editing ranges for locals, params, and `self.<field>` (`< 0.5 ms`).
+    """CST-backed linked editing ranges for locals, params, and `self.<field>` (`< 0.5 ms`).
+
+    Uses `tree` directly (`token_at_offset`, ancestor `DECL_*` / `HEADER` / `BLOCK` /
+    `PARAM_LIST` nodes) because `ItemTree` intentionally skips function bodies and
+    carries no absolute byte spans. `item_tree`, `interner`, and `ml_spans_opt` remain
+    in the signature for caller compatibility.
     """
-    _ = tree
     _ = item_tree
     _ = interner
+    _ = ml_spans_opt
     var bs = src.as_bytes()
     var n = len(bs)
     if n == 0:
         return None
+    if not tree.root.is_valid() or not tree.root.is_node():
+        return None
+    if Int(tree.arena[].child_text_len(tree.root)) != n:
+        return None
+
     var off_opt = line_index.try_byte_offset_from_utf16(src, pos)
     if not off_opt:
         return None
     var byte_off = Int(off_opt.value())
-
-    var ml_local = ml_spans_opt.value() if ml_spans_opt else FrozenArc[
-        MlSpansIndex
-    ](build_ml_spans_index(bs, n))
-    ref ml_spans = ml_local.get().spans
-
-    var ident_info = _le_extract_ident_at_byte(src, bs, byte_off, ml_spans)
-    var name = ident_info[0]
-    var lo = ident_info[1]
-    var qual = ident_info[3]
-    if name.byte_length() == 0 or _le_is_mojo_keyword(name):
-        return None
-    if name == "self":
+    if byte_off < 0 or byte_off > n:
         return None
 
-    var nbs = name.as_bytes()
-    var nlen = len(nbs)
-    var cursor_rng = line_index.utf16_range(
-        src, UInt32(lo), UInt32(ident_info[2])
+    ref arena = tree.arena[]
+    var tok_off = byte_off
+    var tok = token_at_offset(arena, tree.root, UInt32(byte_off)) if byte_off < n else RedNode(
+        GreenHandle.INVALID, 0, 0, 0, -1
     )
-
-    # Case A: `self.<field>` or direct `var <field>` inside enclosing struct/enum/union/extension.
-    # Avoid scanning enclosing struct blocks for locals/params inside methods (`qual != "self"`).
-    var is_self_field = qual == "self"
-    var st_blk = (-1, -1, -1, -1)
-    var fn_blk = (-1, -1, -1, -1)
-    if is_self_field:
-        st_blk = _le_find_enclosing_block(src, bs, byte_off, ml_spans, True)
-    elif qual.byte_length() == 0:
-        fn_blk = _le_find_enclosing_block(src, bs, byte_off, ml_spans, False)
-        if fn_blk[0] < 0:
-            var cur_ls = lo
-            while cur_ls > 0 and not _fmt_is_eol(bs[cur_ls - 1]):
-                cur_ls -= 1
-            var cur_le = lo
-            while cur_le < n and not _fmt_is_eol(bs[cur_le]):
-                cur_le += 1
-            if not _fmt_is_line_inside_ml_string(ml_spans, cur_ls):
-                var cur_ws = _fmt_visual_indent(bs, cur_ls, cur_le, 4)
-                var cur_info = _ot_line_code_end_and_delim_delta(
-                    bs, cur_ws[1], cur_le
-                )
-                if (
-                    _ot_leading_keyword(src, bs, cur_ws[1], cur_info[0])
-                    == "var"
-                ):
-                    st_blk = _le_find_enclosing_block(
-                        src, bs, byte_off, ml_spans, True
-                    )
-                    if (
-                        st_blk[0] >= 0
-                        and lo > st_blk[3]
-                        and cur_ws[0] > st_blk[2]
-                    ):
-                        is_self_field = True
-
-    if is_self_field and st_blk[0] >= 0:
-        var st_start = st_blk[0]
-        var st_end = st_blk[1]
-        var st_cols = st_blk[2]
-        var st_hdr_end = st_blk[3]
-        var nested_skip = _le_nested_type_skip_ranges(
-            src, bs, ml_spans, st_hdr_end, st_end, st_cols
-        )
-        var dot_offs = _le_collect_dot_offsets_in_slice(bs, st_start, st_end)
-        var ranges = List[LspRange]()
-        var pos_i = st_hdr_end
-        var in_method_cols = -1
-        while pos_i < st_end:
-            var ls = pos_i
-            var le = pos_i
-            while le < st_end and not _fmt_is_eol(bs[le]):
-                le += 1
-            var nxt = le
-            if nxt < st_end and bs[nxt] == UInt8(ord("\r")):
-                nxt += 1
-            if nxt < st_end and bs[nxt] == UInt8(ord("\n")):
-                nxt += 1
-            if _le_in_any_range(
-                ls, nested_skip
-            ) or _fmt_is_line_inside_ml_string(ml_spans, ls):
-                pos_i = nxt
-                continue
-            var ws = _fmt_visual_indent(bs, ls, le, 4)
-            var info = _ot_line_code_end_and_delim_delta(bs, ws[1], le)
-            if info[0] <= ws[1]:
-                pos_i = nxt
-                continue
-            if in_method_cols >= 0 and ws[0] <= in_method_cols:
-                in_method_cols = -1
-            var lkw = _ot_leading_keyword(src, bs, ws[1], info[0])
-            var lk = lookup_keyword(lkw.as_bytes(), 0, lkw.byte_length())
-            var scan_start = ws[1]
-            var is_inline_fn = False
-            if in_method_cols < 0 and _le_is_fn_header_kw(lk):
-                var inline_s = _le_find_header_inline_body_start(
-                    bs, ws[1], info[0]
-                )
-                if inline_s < info[0]:
-                    scan_start = inline_s
-                    is_inline_fn = True
-                else:
-                    in_method_cols = ws[0]
-                    pos_i = nxt
-                    continue
-            if not is_inline_fn and in_method_cols < 0 and lkw == "var":
-                # Field declaration `var <name>[:=]`.
-                var p = ws[1] + 3
-                while p < info[0] and _fmt_is_hws(bs[p]):
-                    p += 1
-                var fe = p
-                while fe < info[0] and _fmt_is_ident_char(bs[fe]):
-                    fe += 1
-                if fe - p == nlen:
-                    var eq = True
-                    for j in range(nlen):
-                        if bs[p + j] != nbs[j]:
-                            eq = False
-                            break
-                    if eq:
-                        ranges.append(
-                            line_index.utf16_range(src, UInt32(p), UInt32(fe))
-                        )
-                pos_i = nxt
-                continue
-            # Inside method body (or inline single-line method): match `self.<field>`.
-            var i = scan_start
-            while i < info[0]:
-                var b = bs[i]
-                var sp = _ot_match_str_prefix(bs, i, info[0])
-                if sp[0]:
-                    i = _ot_skip_string(bs, i + sp[1], info[0], sp[2])
-                    continue
-                if _fmt_is_ident_start(b):
-                    var s = i
-                    i += 1
-                    while i < info[0] and _fmt_is_ident_char(bs[i]):
-                        i += 1
-                    if i - s == nlen and s in dot_offs:
-                        var eq = True
-                        for j in range(nlen):
-                            if bs[s + j] != nbs[j]:
-                                eq = False
-                                break
-                        if eq and s >= 5 and bs[s - 1] == UInt8(ord(".")):
-                            var qhi = s - 1
-                            var qlo = qhi
-                            while qlo > ws[1] and _fmt_is_ident_char(
-                                bs[qlo - 1]
-                            ):
-                                qlo -= 1
-                            if (
-                                qhi - qlo == 4
-                                and bs[qlo] == UInt8(ord("s"))
-                                and bs[qlo + 1] == UInt8(ord("e"))
-                                and bs[qlo + 2] == UInt8(ord("l"))
-                                and bs[qlo + 3] == UInt8(ord("f"))
-                            ):
-                                ranges.append(
-                                    line_index.utf16_range(
-                                        src, UInt32(s), UInt32(i)
-                                    )
-                                )
-                    continue
-                i += 1
-            pos_i = nxt
-        if len(ranges) == 0:
+    var use_prev = False
+    if tok.is_valid():
+        var tk = tok.kind(arena)
+        if tk == SyntaxKind.TOK_COMMENT or tk.is_string_literal():
             return None
-        var has_cursor = False
-        for ri in range(len(ranges)):
-            if ranges[ri] == cursor_rng:
-                has_cursor = True
-                break
-        if not has_cursor:
+        if tk == SyntaxKind.TOK_IDENT:
+            pass
+        elif (
+            tk.is_keyword()
+            or tk == SyntaxKind.TOK_BACKTICK
+            or tk.is_literal()
+        ):
             return None
-        return Optional(
-            LspLinkedEditingRanges(ranges, String(LINKED_WORD_PATTERN))
-        )
+        else:
+            use_prev = True
+    else:
+        use_prev = True
 
-    # Case B: Local variable or parameter inside enclosing `def`/`fn`.
-    if qual.byte_length() > 0:
-        return None
-    if fn_blk[0] < 0:
-        return None
-    var fn_start = fn_blk[0]
-    var fn_end = fn_blk[1]
-    var fn_cols = fn_blk[2]
-    var fn_hdr_line_end = fn_blk[3]
-    var fn_hdr_end = fn_hdr_line_end
-    var last_hdr_ls = fn_hdr_line_end
-    while last_hdr_ls > fn_start and not _fmt_is_eol(bs[last_hdr_ls - 1]):
-        last_hdr_ls -= 1
-    var last_hdr_ws = _fmt_visual_indent(bs, last_hdr_ls, fn_hdr_line_end, 4)
-    var last_hdr_info = _ot_line_code_end_and_delim_delta(
-        bs, last_hdr_ws[1], fn_hdr_line_end
-    )
-    var inline_body_s = _le_find_header_inline_body_start(
-        bs, last_hdr_ws[1], last_hdr_info[0]
-    )
-    if inline_body_s < last_hdr_info[0]:
-        fn_hdr_end = inline_body_s
+    if use_prev:
+        if byte_off <= 0 or _fmt_is_eol(bs[byte_off - 1]):
+            return None
+        var prev_tok = token_at_offset(arena, tree.root, UInt32(byte_off - 1))
+        if (
+            not prev_tok.is_valid()
+            or prev_tok.kind(arena) != SyntaxKind.TOK_IDENT
+            or Int(prev_tok.end(arena)) != byte_off
+        ):
+            return None
+        tok = prev_tok
+        tok_off = byte_off - 1
 
-    var dot_offs = _le_collect_dot_offsets_in_slice(bs, fn_start, fn_end)
-    if lo in dot_offs:
+    var name_span = arena.token_bytes_span(tok.green)
+    if len(name_span) == 0 or not _fmt_is_ident_start(name_span[0]):
         return None
-    if not _le_has_local_or_param_binding(
-        src,
-        bs,
-        ml_spans,
-        fn_start,
-        fn_hdr_end,
-        fn_end,
-        fn_cols,
-        name,
-        fn_hdr_line_end,
+    if _le_span_eq_self(name_span):
+        return None
+
+    var tok_lo = tok.byte_offset
+    var tok_hi = tok.end(arena)
+    var cursor_rng = line_index.utf16_range(src, tok_lo, tok_hi)
+
+    var path = _le_cst_find_path(arena, tree.root, UInt32(tok_off))
+    if len(path) < 2:
+        return None
+    var qual = _le_cst_qualifier_before(arena, path)
+    var is_dot_preceded = qual[0]
+    var is_self_dot_preceded = qual[1]
+
+    # Locate innermost enclosing `DECL_FUNC`, `DECL_*` type node, and direct `DECL_VAR`.
+    var enc_fn_node = GreenHandle.INVALID
+    var enc_fn_off = 0
+    var enc_type_node = GreenHandle.INVALID
+    var enc_type_off = 0
+    var direct_var_node = GreenHandle.INVALID
+    var direct_var_off = 0
+    var saw_decorator = False
+    var stopped_fn = False
+    var p_idx = len(path) - 2
+    while p_idx >= 0:
+        var rn = path[p_idx]
+        var rk = rn.kind(arena)
+        if rk == SyntaxKind.DECORATOR:
+            saw_decorator = True
+        elif rk == SyntaxKind.DECL_FUNC:
+            if saw_decorator:
+                saw_decorator = False
+            elif not enc_fn_node.is_valid() and not stopped_fn:
+                enc_fn_node = rn.green
+                enc_fn_off = Int(rn.byte_offset)
+        elif rk.is_type_decl_node():
+            if saw_decorator:
+                saw_decorator = False
+            else:
+                stopped_fn = True
+                if not enc_type_node.is_valid():
+                    enc_type_node = rn.green
+                    enc_type_off = Int(rn.byte_offset)
+        elif rk == SyntaxKind.DECL_VAR:
+            if (
+                not enc_fn_node.is_valid()
+                and not enc_type_node.is_valid()
+                and not direct_var_node.is_valid()
+            ):
+                direct_var_node = rn.green
+                direct_var_off = Int(rn.byte_offset)
+        p_idx -= 1
+
+    # Case A: `self.<field>` or direct `var <field>` inside enclosing type declaration.
+    var is_self_field = False
+    if is_self_dot_preceded and enc_type_node.is_valid():
+        is_self_field = True
+    elif (
+        not is_dot_preceded
+        and not enc_fn_node.is_valid()
+        and enc_type_node.is_valid()
+        and direct_var_node.is_valid()
     ):
-        return None
+        var dvar_name = _le_cst_var_decl_name_tok(
+            arena, direct_var_node, direct_var_off
+        )
+        if dvar_name[0].is_valid() and UInt32(dvar_name[1]) == tok_lo:
+            is_self_field = True
 
-    var nested_skip = _le_nested_type_skip_ranges(
-        src,
-        bs,
-        ml_spans,
-        fn_hdr_line_end,
-        fn_end,
-        fn_cols,
-        skip_nested_fns=True,
+    if is_self_field:
+        var blk_info = _le_cst_find_child(
+            arena, enc_type_node, enc_type_off, SyntaxKind.BLOCK
+        )
+        if not blk_info[0].is_valid():
+            return None
+        var ranges = List[LspRange]()
+        var st = _LeSelfScanState()
+        _le_cst_collect_field_occurrences(
+            src,
+            line_index,
+            arena,
+            blk_info[0],
+            blk_info[1],
+            name_span,
+            st,
+            ranges,
+        )
+        if st.aborted:
+            return None
+        return _le_finalize_ranges(ranges, cursor_rng)
+
+    # Case B: Local variable or parameter inside enclosing `DECL_FUNC`.
+    if is_dot_preceded or not enc_fn_node.is_valid():
+        return None
+    var hdr_info = _le_cst_find_child(
+        arena, enc_fn_node, enc_fn_off, SyntaxKind.HEADER
+    )
+    var blk_info = _le_cst_find_child(
+        arena, enc_fn_node, enc_fn_off, SyntaxKind.BLOCK
     )
     var ranges = List[LspRange]()
-    var i = fn_start
-    var call_paren_depth = 0
-    var hdr_paren_depth = 0
-    var hdr_br_depth = 0
-    var hdr_after_colon = False
-    while i < fn_end:
-        if _le_in_any_range(i, nested_skip) or _fmt_is_pos_in_ml_string(
-            ml_spans, i
-        ):
-            i += 1
-            continue
-        var b = bs[i]
-        if b == UInt8(ord("#")):
-            while i < fn_end and not _fmt_is_eol(bs[i]):
-                i += 1
-            continue
-        var sp = _ot_match_str_prefix(bs, i, fn_end)
-        if sp[0]:
-            i = _ot_skip_string(bs, i + sp[1], fn_end, sp[2])
-            continue
-        if i < fn_hdr_end:
-            if b == UInt8(ord("[")):
-                hdr_br_depth += 1
-            elif b == UInt8(ord("]")) and hdr_br_depth > 0:
-                hdr_br_depth -= 1
-            elif b == UInt8(ord("(")):
-                hdr_paren_depth += 1
-                hdr_after_colon = False
-            elif b == UInt8(ord(")")) and hdr_paren_depth > 0:
-                hdr_paren_depth -= 1
-                hdr_after_colon = False
-            elif hdr_paren_depth == 1 and hdr_br_depth == 0:
-                if b == UInt8(ord(":")) or b == UInt8(ord("=")):
-                    hdr_after_colon = True
-                elif b == UInt8(ord(",")):
-                    hdr_after_colon = False
-        else:
-            if b == UInt8(ord("(")):
-                call_paren_depth += 1
-            elif b == UInt8(ord(")")) and call_paren_depth > 0:
-                call_paren_depth -= 1
-        if _fmt_is_ident_start(b):
-            var s = i
-            i += 1
-            while i < fn_end and _fmt_is_ident_char(bs[i]):
-                i += 1
-            if i < fn_hdr_end:
-                if hdr_paren_depth != 1 or hdr_br_depth != 0 or hdr_after_colon:
-                    continue
-            if i - s == nlen and s not in dot_offs:
-                var eq = True
-                for j in range(nlen):
-                    if bs[s + j] != nbs[j]:
-                        eq = False
-                        break
-                if eq:
-                    # Skip keyword-arg label `name=val` inside calls (not inside `def` header).
-                    var is_kwarg = False
-                    if i >= fn_hdr_end and call_paren_depth > 0:
-                        var nx = i
-                        while nx < fn_end and _fmt_is_hws(bs[nx]):
-                            nx += 1
-                        if (
-                            nx < fn_end
-                            and bs[nx] == UInt8(ord("="))
-                            and (
-                                nx + 1 >= fn_end
-                                or bs[nx + 1] != UInt8(ord("="))
-                            )
-                        ):
-                            is_kwarg = True
-                    if not is_kwarg:
-                        ranges.append(
-                            line_index.utf16_range(src, UInt32(s), UInt32(i))
-                        )
-            continue
-        i += 1
+    var st = _LeFnScanState()
+    if hdr_info[0].is_valid():
+        var hdr = hdr_info[0]
+        var off = hdr_info[1]
+        var clen = arena.node_child_count(hdr)
+        var seen_top_colon = False
+        var pd = 0
+        var bd = 0
+        var cd = 0
+        for i in range(clen):
+            var ch = arena.node_child_at(hdr, i)
+            var tlen = Int(arena.child_text_len(ch))
+            if seen_top_colon:
+                _le_cst_scan_fn_body(
+                    src, line_index, arena, ch, off, name_span, st, ranges
+                )
+                if st.aborted:
+                    return None
+            elif ch.is_node():
+                if (
+                    arena.child_kind(ch) == SyntaxKind.PARAM_LIST
+                    and pd == 0
+                    and bd == 0
+                    and cd == 0
+                ):
+                    _le_cst_scan_param_list(
+                        src,
+                        line_index,
+                        arena,
+                        ch,
+                        off,
+                        name_span,
+                        st.has_binding,
+                        ranges,
+                    )
+            else:
+                var tk = arena.child_kind(ch)
+                if tk == SyntaxKind.L_PAREN:
+                    pd += 1
+                elif tk == SyntaxKind.R_PAREN and pd > 0:
+                    pd -= 1
+                elif tk == SyntaxKind.L_BRACKET:
+                    bd += 1
+                elif tk == SyntaxKind.R_BRACKET and bd > 0:
+                    bd -= 1
+                elif tk == SyntaxKind.L_BRACE:
+                    cd += 1
+                elif tk == SyntaxKind.R_BRACE and cd > 0:
+                    cd -= 1
+                elif (
+                    tk == SyntaxKind.COLON
+                    and pd == 0
+                    and bd == 0
+                    and cd == 0
+                ):
+                    seen_top_colon = True
+                    st.reset_stmt()
+            off += tlen
+        st.flush_pending()
 
-    if len(ranges) == 0:
+    if blk_info[0].is_valid():
+        _le_cst_scan_fn_body(
+            src,
+            line_index,
+            arena,
+            blk_info[0],
+            blk_info[1],
+            name_span,
+            st,
+            ranges,
+        )
+        if st.aborted:
+            return None
+        st.flush_pending()
+
+    if not st.has_binding:
         return None
-    var has_cursor = False
-    for ri in range(len(ranges)):
-        if ranges[ri] == cursor_rng:
-            has_cursor = True
-            break
-    if not has_cursor:
-        return None
-    return Optional(LspLinkedEditingRanges(ranges, String(LINKED_WORD_PATTERN)))
-
-
-def _le_find_header_inline_body_start(
-    bs: ImmSpan[UInt8, _], start_b: Int, end_b: Int
-) -> Int:
-    """Return byte index of the first inline statement token after a header's top-level `:`, or `end_b`.
-    """
-    var pd = 0
-    var bd = 0
-    var cd = 0
-    var i = start_b
-    while i < end_b:
-        var sp = _ot_match_str_prefix(bs, i, end_b)
-        if sp[0]:
-            i = _ot_skip_string(bs, i + sp[1], end_b, sp[2])
-            continue
-        var b = bs[i]
-        if b == UInt8(ord("(")):
-            pd += 1
-        elif b == UInt8(ord(")")) and pd > 0:
-            pd -= 1
-        elif b == UInt8(ord("[")):
-            bd += 1
-        elif b == UInt8(ord("]")) and bd > 0:
-            bd -= 1
-        elif b == UInt8(ord("{")):
-            cd += 1
-        elif b == UInt8(ord("}")) and cd > 0:
-            cd -= 1
-        elif b == UInt8(ord(":")) and pd == 0 and bd == 0 and cd == 0:
-            var j = i + 1
-            while j < end_b and _fmt_is_hws(bs[j]):
-                j += 1
-            return j
-        i += 1
-    return end_b
+    return _le_finalize_ranges(ranges, cursor_rng)
