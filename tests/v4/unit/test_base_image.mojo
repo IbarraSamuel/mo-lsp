@@ -1913,7 +1913,15 @@ def test_external_seed_links_conformances() raises:
     assert_true(Bool(std_opt))
     var std_path = std_opt.value()
     var extras = discover_extra_mojoc_paths(std_path)
-    assert_true(len(extras) >= 2, "expected mojn.mojoc and motoml.mojoc installed")
+    assert_true(
+        len(extras) >= 3,
+        "expected mojn.mojoc, motoml.mojoc, and perno.mojoc installed",
+    )
+    var has_perno = False
+    for ei in range(len(extras)):
+        if extras[ei].endswith("perno.mojoc"):
+            has_perno = True
+    assert_true(has_perno, "expected perno.mojoc in discovered extra archives")
 
     var std_mod = lower_mojoc_to_core_ir(std_path, lower_bodies=True)
     var std_mod_count = len(std_mod.modules)

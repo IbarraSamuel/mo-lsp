@@ -413,8 +413,6 @@ def test_live_burst_latency() -> None:
             str(DEFAULT_V4_BIN),
             "-I",
             str(REPO_ROOT / "src"),
-            "-I",
-            str(REPO_ROOT / "third_party" / "perno"),
         ],
         os.environ.copy(),
         REPO_ROOT,
@@ -4072,7 +4070,7 @@ def test_sota_lifecycle_ws_b() -> None:
     heavy_text = heavy_target.read_text(encoding="utf-8")
     client_x = _SotaLspClient(
         "mo-lsp",
-        [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages", "-I", str(REPO_ROOT / "src"), "-I", str(REPO_ROOT / "third_party" / "perno")],
+        [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages", "-I", str(REPO_ROOT / "src")],
         os.environ.copy(),
         REPO_ROOT,
     )
@@ -5545,7 +5543,7 @@ def test_sota_boundaries_and_notebooks() -> None:
     heavy_txt = heavy_target.read_text(encoding="utf-8")
     client_c = _SotaLspClient(
         "mo-lsp",
-        [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages", "-I", str(REPO_ROOT / "src"), "-I", str(REPO_ROOT / "third_party" / "perno")],
+        [str(DEFAULT_V4_BIN), "--disable-prebuilt-packages", "-I", str(REPO_ROOT / "src")],
         os.environ.copy(),
         REPO_ROOT,
     )

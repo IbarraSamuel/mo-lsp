@@ -1714,6 +1714,60 @@ def test_stdlib_unicode_cpython_no_declid_collision() raises:
     assert_equal(out.exit_code, 0, out.stdout_text)
 
 
+def test_perno_mojoc_enum_and_closure_alias_check() raises:
+    var root = _tmp_root("perno_mojoc_check")
+    _rm_tree_shallow(root)
+    _mkdir_p(root)
+    try:
+        var ok_path = join(root, "ok.mojo")
+        var ok_src = String(
+            "from perno import FiberIo, RuntimeConfig, TaskPriority, run as perno_run\n"
+            "from perno.proactor import DefaultProactor\n\n"
+            "def pick(flag: Bool) -> TaskPriority:\n"
+            "    if flag:\n"
+            "        return TaskPriority.LATENCY\n"
+            "    return TaskPriority.BACKGROUND\n\n"
+            "def launch(cfg: RuntimeConfig) raises -> Int:\n"
+            "    def _entry(mut io: FiberIo[DefaultProactor]) raises -> Int:\n"
+            "        return 0\n"
+            "    return perno_run(_entry, config=cfg)\n"
+        )
+        _write_text(ok_path, ok_src)
+
+        var ok_args = List[String]()
+        ok_args.append(ok_path)
+        var ok_out = run_cli_with_args(ok_args)
+        assert_equal(
+            ok_out.exit_code,
+            0,
+            ok_out.stderr_text + "\n" + ok_out.stdout_text,
+        )
+        assert_true("0 error(s)" in ok_out.stdout_text, ok_out.stdout_text)
+
+        var bad_path = join(root, "bad.mojo")
+        var bad_src = String(
+            "from perno import TaskPriority\n\n"
+            "def bad() -> String:\n"
+            "    return TaskPriority.LATENCY\n"
+        )
+        _write_text(bad_path, bad_src)
+
+        var bad_args = List[String]()
+        bad_args.append(bad_path)
+        var bad_out = run_cli_with_args(bad_args)
+        assert_true(
+            bad_out.exit_code != 0,
+            "expected non-zero exit for returning TaskPriority.LATENCY as String",
+        )
+        var combined = bad_out.stdout_text + "\n" + bad_out.stderr_text
+        assert_true(
+            "cannot implicitly convert 'TaskPriority' value to 'String'" in combined,
+            combined,
+        )
+    finally:
+        _rm_tree_shallow(root)
+
+
 def main() raises:
     var runner = TestRunner("cli_v4")
     runner.run("test_cli_flag_parsing", test_cli_flag_parsing)
@@ -1765,5 +1819,9 @@ def main() raises:
     runner.run(
         "test_stdlib_unicode_cpython_no_declid_collision",
         test_stdlib_unicode_cpython_no_declid_collision,
+    )
+    runner.run(
+        "test_perno_mojoc_enum_and_closure_alias_check",
+        test_perno_mojoc_enum_and_closure_alias_check,
     )
     runner.finish()

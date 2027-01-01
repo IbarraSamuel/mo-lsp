@@ -564,7 +564,7 @@ def bench_2_open_10k(
     pub_counts: list[int] = []
 
     for _ in range(runs):
-        client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
+        client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
         try:
             init_ms.append(client.initialize())
             t0 = client.send_notification(
@@ -706,7 +706,7 @@ def bench_3_body_keystroke(
     line_text = doc.lines[insert_idx]
     indent = line_text[: len(line_text) - len(line_text.lstrip(" "))]
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
     all_ms: list[float] = []
     ws_ms: list[float] = []
     stmt_ms: list[float] = []
@@ -810,7 +810,7 @@ def bench_4_transient_syntax_error(
     line_text = doc.lines[insert_idx]
     indent = line_text[: len(line_text) - len(line_text.lstrip(" "))]
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
     intro_ms: list[float] = []
     fix_ms: list[float] = []
     all_ms: list[float] = []
@@ -917,7 +917,7 @@ def bench_5_interactive_under_load(
     def adj(orig_line: int) -> int:
         return orig_line + (1 if insert_idx <= orig_line else 0)
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
     idle_comp: list[float] = []
     idle_hover: list[float] = []
     idle_sig: list[float] = []
@@ -1080,8 +1080,6 @@ def bench_6_batch_throughput(
                 str(cache_dir),
                 "-I",
                 str(REPO_ROOT / "src"),
-                "-I",
-                str(REPO_ROOT / "third_party/perno"),
                 "--output-format",
                 "json",
                 *jflags,
@@ -1161,7 +1159,7 @@ def bench_7_memory_long_session(
         docs.append(dt)
         insert_positions.append((ins_line, indent))
 
-    client = LspClient(lsp_bin, [REPO_ROOT / "src", REPO_ROOT / "third_party/perno"], cache_dir)
+    client = LspClient(lsp_bin, [REPO_ROOT / "src"], cache_dir)
     samples: list[dict[str, Any]] = []
     try:
         client.initialize()

@@ -73,6 +73,7 @@ environments:
       - conda: https://prefix.dev/max/noarch/mojo-python-1.3.0-libpython_release.conda
       - conda: https://prefix.dev/mojo-forge/linux-64/mojn-1.3.2-hb0f4dca_0.conda
       - conda: https://prefix.dev/mojo-forge/linux-64/motoml-1.3.3-hb0f4dca_0.conda
+      - conda: https://prefix.dev/mojo-forge/linux-64/perno-1.3.3-hb0f4dca_0.conda
       osx-arm64:
       - conda: https://prefix.dev/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://prefix.dev/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
@@ -120,6 +121,7 @@ environments:
       - conda: https://prefix.dev/max/osx-arm64/mojo-compiler-1.3.0-release.conda
       - conda: https://prefix.dev/mojo-forge/osx-arm64/mojn-1.3.2-h60d57d3_0.conda
       - conda: https://prefix.dev/mojo-forge/osx-arm64/motoml-1.3.3-h60d57d3_0.conda
+      - conda: https://prefix.dev/mojo-forge/osx-arm64/perno-1.3.3-h60d57d3_0.conda
 packages:
 - conda: https://prefix.dev/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   build_number: 20
@@ -1088,6 +1090,16 @@ packages:
   run_exports: {}
   size: 813687
   timestamp: 1798737809634
+- conda: https://prefix.dev/mojo-forge/linux-64/perno-1.3.3-hb0f4dca_0.conda
+  sha256: f6dd361bcff147a3cb2a97b65464f6639de3bfcb510b52b63707b8dedcaf91e7
+  md5: e3c5b8a07e7294e3b911a93137ed865a
+  attestations_sha256: ac1298531b2cac2dc9b52c53e8591ad6b330e68204d365ad6dab3bb62fa47e98
+  depends:
+  - mojo-compiler ==1.3.0 release
+  license: Apache-2.0
+  run_exports: {}
+  size: 4863281
+  timestamp: 1798414715830
 - conda: https://prefix.dev/mojo-forge/osx-arm64/mojn-1.3.2-h60d57d3_0.conda
   sha256: fb1e77c05830f36c79cf2c0e9b8fa5dce2ec8b56e374c8e31b28d1fc3e8da51c
   md5: 76508d4f05f872d0cab7ae6e0ff0b46f
@@ -1108,3 +1120,13 @@ packages:
   run_exports: {}
   size: 812996
   timestamp: 1798741130261
+- conda: https://prefix.dev/mojo-forge/osx-arm64/perno-1.3.3-h60d57d3_0.conda
+  sha256: 2181c753be21d50393e264c824c8d33a7af3b7141ec3959515556eb6bd988ed8
+  md5: ee386644360a46f49e6b3c3940190922
+  attestations_sha256: d0dc900bab188544e689c49ab733691c9b04c2f43c99a001d68df095fb6b99d0
+  depends:
+  - mojo-compiler ==1.3.0 release
+  license: Apache-2.0
+  run_exports: {}
+  size: 4862597
+  timestamp: 1798421841524

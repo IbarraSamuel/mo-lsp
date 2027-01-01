@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Content-addressed per-layer `.mojoc` precompilation & staging for `mo_v4` + `perno`."""
+"""Content-addressed per-layer `.mojoc` precompilation & staging for `mo_v4`."""
 
 from __future__ import annotations
 
@@ -48,9 +48,8 @@ PREFERRED_LAYER_ORDER = (
 
 WARNING_RE = re.compile(r"(?im)(?:^|:\d+:\d+:\s*)warning:")
 MO_V4_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+mo_v4\.([A-Za-z0-9_]+)")
-PERNO_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+perno(?:\.|\s|$)")
 LAYER_ENTRY_RE = re.compile(r"^(layer_[A-Za-z0-9_]+-)")
-STATIC_PREFIXES = ("mo-check-", "mo-lsp-", "mo-fmt-", "v4_unit_", "stage-", "perno-")
+STATIC_PREFIXES = ("mo-check-", "mo-lsp-", "mo-fmt-", "v4_unit_", "stage-")
 
 
 def open_compile_lock():
@@ -149,85 +148,6 @@ def _dir_sha256(root_dir: Path) -> str:
     return h.hexdigest()
 
 
-def ensure_perno_mojoc(
-    repo_root: Path,
-    mojo_bin: str,
-    env: dict[str, str],
-    mojo_ver: str,
-    env_dir: str,
-    env_hash: str,
-    *,
-    force: bool = False,
-    verbose: bool = False,
-    cache_dir: Path = CACHE_DIR,
-) -> Path:
-    """Precompile and cache `third_party/perno/perno` as `perno.mojoc`."""
-    perno_dir = repo_root / "third_party" / "perno" / "perno"
-    if not perno_dir.is_dir():
-        raise RuntimeError(f"perno source directory not found: {perno_dir}")
-
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    # Reuse Wave 0 precompiled artifact only if hash matches; otherwise compile content-addressed.
-    src_sha = _dir_sha256(perno_dir)
-    key = hashlib.sha256(
-        f"pkg=perno\nmojo={mojo_ver}\nenv={env_dir}\nsrc={src_sha}\n".encode("utf-8")
-    ).hexdigest()[:20]
-    out_mojoc = cache_dir / f"perno-{key}-{env_hash}.mojoc"
-    if not force and out_mojoc.is_file() and out_mojoc.stat().st_size > 0:
-        return out_mojoc
-
-    with open_compile_lock() as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        if not force and out_mojoc.is_file() and out_mojoc.stat().st_size > 0:
-            return out_mojoc
-
-        fallback = cache_dir / "perno.mojoc"
-        if not force and fallback.is_file() and fallback.stat().st_size > 0:
-            # Promote prebuilt Wave 0 artifact if newer than perno source dir.
-            _link_or_copy(fallback, out_mojoc)
-            return out_mojoc
-
-        pid = os.getpid()
-        tmp_work = cache_dir / f".precompile-perno-{pid}"
-        tmp_out = tmp_work / "perno.mojoc"
-        try:
-            shutil.rmtree(tmp_work, ignore_errors=True)
-            tmp_work.mkdir(parents=True, exist_ok=True)
-            cmd = [
-                mojo_bin,
-                "precompile",
-                "--Werror",
-                str(perno_dir),
-                "-o",
-                str(tmp_out),
-            ]
-            t0 = time.monotonic()
-            proc = subprocess.run(
-                cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=False
-            )
-            dt = time.monotonic() - t0
-            combined = f"{proc.stdout}\n{proc.stderr}"
-            if (
-                proc.returncode != 0
-                or WARNING_RE.search(combined)
-                or not tmp_out.is_file()
-                or tmp_out.stat().st_size == 0
-            ):
-                if proc.stdout:
-                    sys.stdout.write(proc.stdout)
-                if proc.stderr:
-                    sys.stderr.write(proc.stderr)
-                raise RuntimeError("mojo precompile failed for third_party/perno/perno")
-            os.replace(tmp_out, out_mojoc)
-            if verbose:
-                print(
-                    f"  [perno     ] precompiled in {dt:.2f}s ({out_mojoc.stat().st_size:,} bytes)"
-                )
-        finally:
-            shutil.rmtree(tmp_work, ignore_errors=True)
-    return out_mojoc
-
-
 def scan_mo_v4_subpkgs(path: Path) -> set[str]:
     subs: set[str] = set()
     try:
@@ -238,16 +158,6 @@ def scan_mo_v4_subpkgs(path: Path) -> set[str]:
     except OSError:
         pass
     return subs
-
-
-def uses_perno(path: Path) -> bool:
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if PERNO_IMPORT_RE.match(line):
-                return True
-    except OSError:
-        pass
-    return False
 
 
 def discover_layer_dag(src_dir: Path) -> dict[str, list[str]]:
@@ -329,7 +239,6 @@ def compute_layer_keys(
     order: list[str],
     mojo_ver: str,
     env_dir: str,
-    perno_key: str,
 ) -> dict[str, str]:
     extra_mojoc_fp = compute_extra_mojoc_fingerprint(env_dir)
     keys: dict[str, str] = {}
@@ -338,7 +247,7 @@ def compute_layer_keys(
         h = hashlib.sha256()
         h.update(f"ns={NAMESPACE}\nlayer={layer}\n".encode("utf-8"))
         h.update(
-            f"mojo={mojo_ver}\nenv={env_dir}\nextra_mojoc={extra_mojoc_fp}\nperno={perno_key}\n".encode(
+            f"mojo={mojo_ver}\nenv={env_dir}\nextra_mojoc={extra_mojoc_fp}\n".encode(
                 "utf-8"
             )
         )
@@ -355,25 +264,19 @@ def _materialize_stage_dir(
     order: list[str],
     layer_keys: dict[str, str],
     cached_mojocs: dict[str, Path],
-    perno_mojoc: Path,
     env_hash: str,
 ) -> Path:
     h = hashlib.sha256()
-    h.update(f"perno={perno_mojoc.name}\n".encode("utf-8"))
     for layer in order:
         h.update(f"{layer}={layer_keys[layer]}\n".encode("utf-8"))
     stage_key = h.hexdigest()[:20]
     stage_dir = cache_dir / f"stage-{stage_key}-{env_hash}"
     ns_dir = stage_dir / NAMESPACE
 
-    if (
-        (stage_dir / "perno.mojoc").is_file()
-        and ns_dir.is_dir()
-        and all(
-            (ns_dir / f"{layer}.mojoc").is_file()
-            and (ns_dir / f"{layer}.mojoc").stat().st_size > 0
-            for layer in order
-        )
+    if ns_dir.is_dir() and all(
+        (ns_dir / f"{layer}.mojoc").is_file()
+        and (ns_dir / f"{layer}.mojoc").stat().st_size > 0
+        for layer in order
     ):
         return stage_dir
 
@@ -382,13 +285,12 @@ def _materialize_stage_dir(
     try:
         shutil.rmtree(tmp_stage, ignore_errors=True)
         tmp_ns.mkdir(parents=True, exist_ok=True)
-        _link_or_copy(perno_mojoc, tmp_stage / "perno.mojoc")
         for layer in order:
             _link_or_copy(cached_mojocs[layer], tmp_ns / f"{layer}.mojoc")
         try:
             os.rename(tmp_stage, stage_dir)
         except OSError:
-            if not (ns_dir.is_dir() and (stage_dir / "perno.mojoc").is_file()):
+            if not ns_dir.is_dir():
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 os.rename(tmp_stage, stage_dir)
     finally:
@@ -410,18 +312,12 @@ def ensure_staged_layers(
     cache_dir: Path = CACHE_DIR,
 ) -> tuple[Path, dict[str, float]]:
     src_dir = repo_root / "src"
-    perno_mojoc = ensure_perno_mojoc(
-        repo_root, mojo_bin, env, mojo_ver, env_dir, env_hash,
-        force=force, verbose=verbose, cache_dir=cache_dir,
-    )
     dag = discover_layer_dag(src_dir)
     if not dag:
         raise RuntimeError(f"no subpackages found under {src_dir / NAMESPACE}")
 
     order = topo_sort_layers(dag, requested_layers)
-    layer_keys = compute_layer_keys(
-        src_dir, dag, order, mojo_ver, env_dir, perno_mojoc.name
-    )
+    layer_keys = compute_layer_keys(src_dir, dag, order, mojo_ver, env_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     cached_mojocs: dict[str, Path] = {
@@ -434,7 +330,7 @@ def ensure_staged_layers(
         p.is_file() and p.stat().st_size > 0 for p in cached_mojocs.values()
     ):
         stage_dir = _materialize_stage_dir(
-            cache_dir, order, layer_keys, cached_mojocs, perno_mojoc, env_hash
+            cache_dir, order, layer_keys, cached_mojocs, env_hash
         )
         return stage_dir, timings
 
@@ -459,7 +355,6 @@ def ensure_staged_layers(
             try:
                 shutil.rmtree(tmp_work, ignore_errors=True)
                 tmp_stage_ns.mkdir(parents=True, exist_ok=True)
-                _link_or_copy(perno_mojoc, tmp_stage / "perno.mojoc")
                 for dep in dep_order:
                     _link_or_copy(cached_mojocs[dep], tmp_stage_ns / f"{dep}.mojoc")
 
@@ -505,13 +400,13 @@ def ensure_staged_layers(
                 shutil.rmtree(tmp_work, ignore_errors=True)
 
     stage_dir = _materialize_stage_dir(
-        cache_dir, order, layer_keys, cached_mojocs, perno_mojoc, env_hash
+        cache_dir, order, layer_keys, cached_mojocs, env_hash
     )
     return stage_dir, timings
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Precompile mo_v4 layers and perno")
+    parser = argparse.ArgumentParser(description="Precompile mo_v4 layers")
     parser.add_argument("--layers", default="", help="Comma-separated layers to build")
     parser.add_argument("--force", action="store_true", help="Force rebuild")
     parser.add_argument("--print-stage", action="store_true", help="Print staged dir")
@@ -525,13 +420,6 @@ def main() -> int:
     env_hash = compute_env_hash(mojo_ver, env_dir)
 
     req = [x.strip() for x in args.layers.split(",") if x.strip()] or None
-    if not (repo_root / "src" / NAMESPACE).is_dir():
-        ensure_perno_mojoc(
-            repo_root, mojo_bin, env, mojo_ver, env_dir, env_hash,
-            force=args.force, verbose=args.verbose,
-        )
-        return 0
-
     stage_dir, timings = ensure_staged_layers(
         repo_root, mojo_bin, env, mojo_ver, env_dir, env_hash,
         requested_layers=req, force=args.force, verbose=args.verbose,

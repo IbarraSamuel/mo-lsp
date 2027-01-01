@@ -13,7 +13,7 @@ Runs:
      `candidate > 0`, `missing == 0`, `extra == 0`)
   5. `tests/v4/conformance/test_kernels_corpus.py --with-sibling-deps`
      (skipped in `--self-contained` or when `--modular-dir` is absent)
-  6. Self-host `bin/mo-check -I src -I third_party/perno src/mo_v4` (0 errors)
+  6. Self-host `bin/mo-check -I src src/mo_v4` (0 errors)
   7. `tests/v4/conformance/test_lifetimes_suite.py` (0 positive FPs, 0 crashes;
      runs `tier1_f15..tier1_f18` in `--self-contained` mode)
   8. `tools/v4_oracles/run_lit.py -j 4` (skipped in `--self-contained` or when
@@ -1072,7 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
                     step_selfhost(
                         "selfhost_mo_v4",
                         args.bin_check,
-                        ["src", "third_party/perno"],
+                        ["src"],
                         "src/mo_v4",
                         child_env,
                     )
