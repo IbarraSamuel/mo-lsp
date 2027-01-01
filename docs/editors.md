@@ -19,7 +19,7 @@ You do **not** need manual `-I` flags or `--extended-capabilities` for normal ed
 
    The precompiled `.moimg` base image is stored at `$XDG_CACHE_HOME/mo-lsp` (or `~/.cache/mo-lsp`, fallback `/tmp/mo-lsp-cache`) and built atomically under `flock(LOCK_EX)` on a cold miss (reporting `window/workDoneProgress` when the client supports it).
 
-2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1579-1649`):
+2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1718-1788`):
    No recursive directory walk runs during `initialize`. For each workspace root, `mo-lsp` inspects only top-level directories and adds (when present and not excluded):
    - `<root>`
    - `<root>/src`
@@ -343,7 +343,7 @@ Verified against `src/mo_v4/lsp/server.mojo` and `src/mo_v4/lsp/workspace_config
 
 ## 4. Project Configuration Files
 
-At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1321-1406`) loads the **first** matching file in this probe order:
+At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1457-1545`) loads the **first** matching file in this probe order:
 
 1. `mo-lsp.json`
 2. `.mo-lsp.json`
@@ -386,7 +386,11 @@ Both nested objects and dotted flat keys (`"inlayHints.ownershipHints": false`) 
     "enabled": true,
     "onType": true,
     "tabSize": 4,
-    "insertSpaces": true
+    "insertSpaces": true,
+    "lineLength": 80,
+    "quoteStyle": "double",
+    "magicTrailingComma": true,
+    "backend": "builtin"
   },
   "codeLens": {
     "enabled": true,
@@ -433,6 +437,10 @@ enabled = true
 onType = true
 tabSize = 4
 insertSpaces = true
+lineLength = 80
+quoteStyle = "double"
+magicTrailingComma = true
+backend = "builtin"
 
 [tool.mo-lsp.codeLens]
 enabled = true
@@ -446,7 +454,7 @@ runTests = true
 
 ### 4.3 Full Configuration Reference
 
-Verified directly against `src/mo_v4/lsp/workspace_config.mojo:61-64, 104-217, 283-448`:
+Verified directly against `src/mo_v4/lsp/workspace_config.mojo:69-73, 126-269, 343-551`:
 
 | Key (`camelCase` / `snake_case`) | Type | Default | Notes |
 |---|---|---|---|
@@ -469,21 +477,25 @@ Verified directly against `src/mo_v4/lsp/workspace_config.mojo:61-64, 104-217, 2
 | `diagnostics.unusedWarnings` / `unused_warnings` | `bool` | `true` | Unused import/local diagnostics (`tags: [1]`) |
 | `diagnostics.deprecatedWarnings` / `deprecated_warnings` | `bool` | `true` | Deprecation diagnostics (`tags: [2]`) |
 | `diagnostics.debounceMs` / `debounce_ms` | `int` | `75` | Synced to `LspScheduler.debouncer`; async `didChange` diagnostics currently dispatch immediately via `_AsyncDiagWorker` coalescing to preserve `<= 100 ms` `visPub` latency |
-| `formatting.enabled` | `bool` | `true` | Document and range formatting (`mblack` → `mojo format` → CST fallback) |
+| `formatting.enabled` | `bool` | `true` | Document and range formatting (built-in in-process `mo_v4.fmt` by default; `mblack`/`mojo format` opt-in via `formatting.backend`) |
 | `formatting.onType` / `on_type` | `bool` | `true` | In-process auto-indent/dedent on `"\n"` and `":"` |
 | `formatting.tabSize` / `tab_size` | `int` | `4` | Default spaces per indent level when not supplied by request `FormattingOptions` |
 | `formatting.insertSpaces` / `insert_spaces` | `bool` | `true` | Default spaces vs tabs when not supplied by request `FormattingOptions` |
+| `formatting.lineLength` / `line_length` | `int` | `80` | Maximum line width for formatting (config values `<= 0` are ignored with a warning, keeping the prior/default `80`; programmatic `FormatOptions` clamps `<= 0` to `80`) |
+| `formatting.quoteStyle` / `quote_style` | `string` | `"double"` | String quote normalization: `"double"`, `"single"`, or `"preserve"` |
+| `formatting.magicTrailingComma` / `magic_trailing_comma` | `bool` | `true` | Preserve multiline layout when a trailing comma is present |
+| `formatting.backend` | `string` | `"builtin"` | `"builtin"` (in-process `mo_v4.fmt`, no subprocess), `"mblack"` (explicit `mblack`/`mojo format` subprocess escape hatch), or `"auto"` (try `mo_v4.fmt`, fall back to subprocess on non-syntax failure) |
 | `codeLens.enabled` | `bool` | `true` | Master toggle for Code Lens |
 | `codeLens.references` | `bool` | `true` | Reference-count lenses on non-dunder declarations |
 | `codeLens.implementations` | `bool` | `true` | Implementation-count lenses on traits |
 | `codeLens.runMain` / `run_main` | `bool` | `true` | `Run` lens (`mo-lsp.run`) on top-level `main` |
 | `codeLens.runTests` / `run_tests` | `bool` | `true` | `Run Test` lens (`mo-lsp.test`) on top-level `test_*` functions |
 
-*(Formatting binary lookup in `src/mo_v4/lsp/formatting.mojo:179-246` checks configured `mojoPath` / sibling `mblack`, discovered workspace `mojo` sibling `mblack`, `mblack` on `PATH`, configured/discovered `mojo` or `mojo` on `PATH`, and falls back to the built-in lossless CST formatter when none is available.)*
+*(When `formatting.backend` is `"builtin"`, `mo-lsp` skips external formatter discovery completely and formats in-process with `mo_v4.fmt` using the document's cached `PARSE_STRUCTURED` CST. When `formatting.backend` is `"mblack"` or `"auto"`, `discover_mojo_formatter` in `src/mo_v4/lsp/formatting.mojo:193-260` checks configured `mojoPath` / sibling `mblack`, discovered workspace `mojo` sibling `mblack`, `mblack` on `PATH`, and configured/discovered `mojo` or `mojo` on `PATH`.)*
 
 ### 4.4 Precedence Order
 
-From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:636-650`):
+From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:763-777`):
 
 ```text
 CLI flags
@@ -528,4 +540,4 @@ Valid levels: `error`, `warn`, `info`, `debug`.
 - **`std.mojoc` not found**: Confirm a `.pixi/envs/*` or `.magic/envs/*` environment exists under the workspace root, or set `stdMojocPath` / `mojoPath` in `mo-lsp.json`.
 - **Stale or corrupt `.moimg` cache**: Inspect `$XDG_CACHE_HOME/mo-lsp` (or `~/.cache/mo-lsp`, override with `--cache-dir <dir>`). Deleting the `base_*.moimg` file forces a clean atomic rebuild on next startup.
 - **Legacy client / `initialize-params.test` wire format**: Pass `--compat-upstream` to force the 18-key legacy capability object and omit `"code"` in push diagnostics.
-- **Formatting uses CST fallback instead of `mojo format` / `mblack`**: Set `mojoPath` to the directory or executable path of your Mojo toolchain so `mo-lsp` finds `mblack` or `mojo` even when launched with a minimal `PATH`.
+- **Using `mblack` / `mojo format` instead of the built-in formatter**: `mo_v4.fmt` (`formatting.backend = "builtin"`) is the default in-process formatter and requires no external binaries. To opt in to the external `mblack`/`mojo format` escape hatch, set `formatting.backend` to `"mblack"` (or `"auto"`) and optionally set `mojoPath` to your Mojo toolchain directory or executable path.

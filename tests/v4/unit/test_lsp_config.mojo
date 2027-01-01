@@ -144,12 +144,16 @@ def test_settings_json_parsing_and_wrappers() raises:
         '"completion.postfix":false,'
         '"completion.maxAutoImportItems":12,'
         '"diagnostics":{"unusedWarnings":false,"debounceMs":120},'
-        '"formatting":{"tabSize":0,"insertSpaces":false},'
+        '"formatting":{"tabSize":0,"insertSpaces":false,"lineLength":100,"quoteStyle":"single","magicTrailingComma":false,"backend":"auto"},'
         '"codeLens":{"runMain":false,"runTests":true}'
         "}}"
     )
     var pdoc = _unwrap_ok_eager(parse_lsp_json_eager(raw))
     var st = LspRuntimeSettings()
+    assert_equal(st.formatting.line_length, 80)
+    assert_equal(st.formatting.quote_style, String("double"))
+    assert_true(st.formatting.magic_trailing_comma)
+    assert_equal(st.formatting.backend, String("builtin"))
     st.apply_from_json(pdoc.root())
     assert_equal(len(st.include_paths), 2)
     assert_equal(st.include_paths[0], String("src"))
@@ -167,18 +171,53 @@ def test_settings_json_parsing_and_wrappers() raises:
     assert_equal(st.diagnostics.debounce_ms, 120)
     assert_equal(st.formatting.tab_size, 4)
     assert_false(st.formatting.insert_spaces)
+    assert_equal(st.formatting.line_length, 100)
+    assert_equal(st.formatting.quote_style, String("single"))
+    assert_false(st.formatting.magic_trailing_comma)
+    assert_equal(st.formatting.backend, String("auto"))
     assert_false(st.code_lens.run_main)
     assert_true(st.code_lens.run_tests)
 
-    # Also test `mojo.lsp` wrapper and `moLsp` wrapper.
-    var p2doc = _unwrap_ok_eager(parse_lsp_json_eager(
-        String('{"mojo":{"lsp":{"inlayHints":{"chainedTypes":false}}}}')
-    ))
+    # Also test `mojo.lsp` wrapper, `moLsp` wrapper, dotted flat string keys,
+    # ignoring `lineLength <= 0`, and rejecting invalid enum strings.
+    var p2doc = _unwrap_ok_eager(
+        parse_lsp_json_eager(
+            String(
+                '{"mojo":{"lsp":{"inlayHints":{"chainedTypes":false},'
+                '"formatting.lineLength":0,'
+                '"formatting.quoteStyle":"preserve",'
+                '"formatting.backend":"mblack",'
+                '"formatting.magicTrailingComma":false}}}'
+            )
+        )
+    )
     var st2 = LspRuntimeSettings()
     st2.apply_from_json(p2doc.root())
     assert_false(st2.inlay_hints.chained_types)
     assert_true(st2.mask.has_ih_chained_types)
     assert_false(st2.mask.has_ih_enabled)
+    assert_equal(st2.formatting.line_length, 80)
+    assert_equal(st2.formatting.quote_style, String("preserve"))
+    assert_equal(st2.formatting.backend, String("mblack"))
+    assert_false(st2.formatting.magic_trailing_comma)
+    assert_false(st2.mask.has_fmt_line_length)
+    assert_true(st2.mask.has_fmt_quote_style)
+    assert_true(st2.mask.has_fmt_backend)
+    assert_true(st2.mask.has_fmt_magic_trailing_comma)
+
+    var p_bad = _unwrap_ok_eager(
+        parse_lsp_json_eager(
+            String(
+                '{"formatting":{"quoteStyle":"backtick","backend":"unknown"}}'
+            )
+        )
+    )
+    var st_bad = LspRuntimeSettings()
+    st_bad.apply_from_json(p_bad.root())
+    assert_equal(st_bad.formatting.quote_style, String("double"))
+    assert_equal(st_bad.formatting.backend, String("builtin"))
+    assert_false(st_bad.mask.has_fmt_quote_style)
+    assert_false(st_bad.mask.has_fmt_backend)
 
 
 def test_settings_toml_parsing_and_errors() raises:
@@ -218,6 +257,10 @@ def test_settings_toml_parsing_and_errors() raises:
         "[tool.mo-lsp.formatting]\n"
         "onType = false\n"
         "tabSize = 2\n"
+        "lineLength = 88\n"
+        'quoteStyle = "preserve"\n'
+        "magic_trailing_comma = false\n"
+        'backend = "auto"\n'
         "\n"
         "[dependencies]\n"
         'ignored = "value"\n'
@@ -242,11 +285,34 @@ def test_settings_toml_parsing_and_errors() raises:
     assert_equal(st.diagnostics.debounce_ms, 95)
     assert_false(st.formatting.on_type)
     assert_equal(st.formatting.tab_size, 2)
+    assert_equal(st.formatting.line_length, 88)
+    assert_equal(st.formatting.quote_style, String("preserve"))
+    assert_false(st.formatting.magic_trailing_comma)
+    assert_equal(st.formatting.backend, String("auto"))
     assert_false(st.code_lens.references)
 
     var bad = String("[tool.mo-lsp]\nmaxWorkspaceFiles = not_an_int\n")
     var bad_st = LspRuntimeSettings()
     assert_true(Bool(bad_st.apply_from_toml(bad)))
+
+    var bad_fmt_str = String("[tool.mo-lsp.formatting]\nlineLength = \"80\"\n")
+    var bad_fmt_st = LspRuntimeSettings()
+    assert_true(Bool(bad_fmt_st.apply_from_toml(bad_fmt_str)))
+
+    var bad_fmt_int = String("[tool.mo-lsp.formatting]\nbackend = 123\n")
+    var bad_fmt_st2 = LspRuntimeSettings()
+    assert_true(Bool(bad_fmt_st2.apply_from_toml(bad_fmt_int)))
+
+    var bad_fmt_val = String(
+        '[tool.mo-lsp.formatting]\nlineLength = -5\nquoteStyle ='
+        ' "invalid"\nbackend = "nope"\n'
+    )
+    var bad_fmt_st3 = LspRuntimeSettings()
+    assert_false(Bool(bad_fmt_st3.apply_from_toml(bad_fmt_val)))
+    assert_equal(bad_fmt_st3.formatting.line_length, 80)
+    assert_false(bad_fmt_st3.mask.has_fmt_line_length)
+    assert_equal(bad_fmt_st3.formatting.quote_style, String("double"))
+    assert_equal(bad_fmt_st3.formatting.backend, String("builtin"))
 
 
 def test_settings_precedence_merge() raises:
@@ -259,7 +325,9 @@ def test_settings_precedence_merge() raises:
     var pcdoc = _unwrap_ok_eager(
         parse_lsp_json_eager(
             String(
-                '{"maxWorkspaceFiles":100,"inlayHints":{"enabled":false},"codeLens":{"runMain":false},"formatting":{"tabSize":2}}'
+                '{"maxWorkspaceFiles":100,"inlayHints":{"enabled":false},'
+                '"codeLens":{"runMain":false},'
+                '"formatting":{"tabSize":2,"lineLength":96,"quoteStyle":"single","magicTrailingComma":false,"backend":"mblack"}}'
             )
         )
     )
@@ -267,19 +335,25 @@ def test_settings_precedence_merge() raises:
     var pidoc = _unwrap_ok_eager(
         parse_lsp_json_eager(
             String(
-                '{"maxWorkspaceFiles":200,"inlayHints":{"enabled":true},"codeLens":{"runMain":false}}'
+                '{"maxWorkspaceFiles":200,"inlayHints":{"enabled":true},'
+                '"codeLens":{"runMain":false},"formatting":{"lineLength":120,"backend":"auto"}}'
             )
         )
     )
     init_o.apply_from_json(pidoc.root())
     var pddoc = _unwrap_ok_eager(
         parse_lsp_json_eager(
-            String('{"maxWorkspaceFiles":300,"codeLens":{"runMain":true}}')
+            String(
+                '{"maxWorkspaceFiles":300,"codeLens":{"runMain":true},'
+                '"formatting":{"quoteStyle":"preserve"}}'
+            )
         )
     )
     dcc.apply_from_json(pddoc.root())
     var pcldoc = _unwrap_ok_eager(
-        parse_lsp_json_eager(String('{"maxWorkspaceFiles":400}'))
+        parse_lsp_json_eager(
+            String('{"maxWorkspaceFiles":400,"formatting":{"backend":"builtin"}}')
+        )
     )
     cli.apply_from_json(pcldoc.root())
 
@@ -289,6 +363,40 @@ def test_settings_precedence_merge() raises:
     assert_true(merged.code_lens.run_main)
     assert_true(merged.inlay_hints.enabled)
     assert_equal(merged.formatting.tab_size, 2)
+    assert_equal(merged.formatting.line_length, 120)
+    assert_equal(merged.formatting.quote_style, String("preserve"))
+    assert_false(merged.formatting.magic_trailing_comma)
+    assert_equal(merged.formatting.backend, String("builtin"))
+
+    # Invalid non-positive `lineLength` in higher-precedence JSON/TOML/`didChangeConfiguration`
+    # must not clobber lower-precedence `lineLength: 40` (or default `80`).
+    var cfg40 = LspRuntimeSettings()
+    var p40 = _unwrap_ok_eager(
+        parse_lsp_json_eager(String('{"formatting":{"lineLength":40}}'))
+    )
+    cfg40.apply_from_json(p40.root())
+    var dcc_neg = LspRuntimeSettings()
+    var p_neg = _unwrap_ok_eager(
+        parse_lsp_json_eager(String('{"formatting":{"lineLength":-5}}'))
+    )
+    dcc_neg.apply_from_json(p_neg.root())
+    assert_equal(dcc_neg.formatting.line_length, 80)
+    assert_false(dcc_neg.mask.has_fmt_line_length)
+    var merged_keep40 = merge_settings_precedence(
+        auto_d, cfg40, LspRuntimeSettings(), dcc_neg, LspRuntimeSettings()
+    )
+    assert_equal(merged_keep40.formatting.line_length, 40)
+
+    var toml_zero = LspRuntimeSettings()
+    assert_false(
+        Bool(toml_zero.apply_from_toml("[tool.mo-lsp.formatting]\nlineLength = 0\n"))
+    )
+    assert_equal(toml_zero.formatting.line_length, 80)
+    assert_false(toml_zero.mask.has_fmt_line_length)
+    var merged_toml_keep40 = merge_settings_precedence(
+        auto_d, cfg40, LspRuntimeSettings(), toml_zero, LspRuntimeSettings()
+    )
+    assert_equal(merged_toml_keep40.formatting.line_length, 40)
 
 
 def test_workspace_config_file_loader_priority() raises:

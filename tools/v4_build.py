@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build driver for `bin/mo-check` and `bin/mo-lsp`."""
+"""Build driver for `bin/mo-check`, `bin/mo-lsp`, and `bin/mo-fmt`."""
 
 from __future__ import annotations
 
@@ -131,7 +131,12 @@ def build_target(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build mo-lsp v4 binaries")
     parser.add_argument("--lsp", action="store_true", help="Build bin/mo-lsp")
-    parser.add_argument("--all", action="store_true", help="Build both CLI and LSP")
+    parser.add_argument("--fmt", action="store_true", help="Build bin/mo-fmt")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Build mo-check, mo-lsp, and mo-fmt",
+    )
     parser.add_argument("--release", action="store_true", help="Use -O3 instead of -O2")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--force-layers", action="store_true")
@@ -151,9 +156,13 @@ def main() -> int:
         targets = [
             ("mo-check", "cmd/mo_check_cli.mojo"),
             ("mo-lsp", "cmd/mo_lsp_cli.mojo"),
+            ("mo-fmt", "cmd/mo_fmt_cli.mojo"),
         ]
-    elif args.lsp:
-        targets = [("mo-lsp", "cmd/mo_lsp_cli.mojo")]
+    elif args.lsp or args.fmt:
+        if args.lsp:
+            targets.append(("mo-lsp", "cmd/mo_lsp_cli.mojo"))
+        if args.fmt:
+            targets.append(("mo-fmt", "cmd/mo_fmt_cli.mojo"))
     else:
         targets = [("mo-check", "cmd/mo_check_cli.mojo")]
 

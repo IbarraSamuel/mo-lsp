@@ -30,6 +30,12 @@ from .lexer import (
     skip_indented_body,
     tokenize_range,
 )
+from .structured_parser import (
+    build_structured_trailing_trivia,
+    parse_structured_block,
+    parse_structured_block_bounded,
+    parse_structured_into_arena,
+)
 from .syntax_kind import (
     FLAG_COL0_RECOVERY,
     FLAG_EOF_NO_NL,
@@ -60,6 +66,7 @@ from .syntax_kind import (
     LINE_COMMENT,
     PARSE_FULL,
     PARSE_LAZY_DECL,
+    PARSE_STRUCTURED,
     PARSE_TOP_SKIP,
     SyntaxKind,
 )
@@ -2156,6 +2163,13 @@ def parse_into_arena(
     mut diags: List[SyntaxDiagnostic],
     max_expr_nesting_depth: Int = MAX_EXPR_NEST_DEPTH,
 ) -> GreenHandle:
+    if mode == PARSE_STRUCTURED:
+        return parse_structured_into_arena(
+            source,
+            arena,
+            diags,
+            _effective_max_expr_depth(max_expr_nesting_depth),
+        )
     var bs = source.as_bytes()
     return _parse_block_contents(
         arena,
@@ -2262,14 +2276,23 @@ def _build_edited_source(
 ) -> String:
     var old_bs = old_source.as_bytes()
     var rep_bs = replacement.as_bytes()
-    var out = List[UInt8](
-        capacity=len(old_bs) - (edit_end - edit_start) + len(rep_bs)
-    )
-    for i in range(edit_start):
+    var old_len = len(old_bs)
+    var s = edit_start
+    if s < 0:
+        s = 0
+    elif s > old_len:
+        s = old_len
+    var e = edit_end
+    if e < s:
+        e = s
+    elif e > old_len:
+        e = old_len
+    var out = List[UInt8](capacity=old_len - (e - s) + len(rep_bs))
+    for i in range(s):
         out.append(old_bs[i])
     for i in range(len(rep_bs)):
         out.append(rep_bs[i])
-    for i in range(edit_end, len(old_bs)):
+    for i in range(e, old_len):
         out.append(old_bs[i])
     return String(unsafe_from_utf8=out)
 
@@ -3086,6 +3109,23 @@ def _block_is_single_skip(arena: GreenArena, blk: GreenHandle) -> Bool:
     )
 
 
+@always_inline
+def _node_kind_to_hdr_kind(k: SyntaxKind) -> UInt8:
+    if k == SyntaxKind.DECL_FUNC:
+        return HDR_DECL_FUNC
+    if k == SyntaxKind.DECL_STRUCT:
+        return HDR_DECL_STRUCT
+    if k == SyntaxKind.DECL_TRAIT:
+        return HDR_DECL_TRAIT
+    if k == SyntaxKind.DECL_ENUM:
+        return HDR_DECL_ENUM
+    if k == SyntaxKind.DECL_UNION:
+        return HDR_DECL_UNION
+    if k == SyntaxKind.DECL_EXTENSION:
+        return HDR_DECL_EXTENSION
+    return HDR_NONE
+
+
 def _apply_candidate_in_arena(
     mut arena: GreenArena,
     old_source: String,
@@ -3099,7 +3139,9 @@ def _apply_candidate_in_arena(
         path[splice_depth].node, path[splice_depth].child_idx
     )
     var exp_ind = arena.node_indent_cols(cand_node)
-    var is_skip = _block_is_single_skip(arena, cand_node) and mode != PARSE_FULL
+    var is_skip = _block_is_single_skip(arena, cand_node) and (
+        mode == PARSE_LAZY_DECL or mode == PARSE_TOP_SKIP
+    )
 
     if not cand.is_region_splice:
         var new_blk_bs = cand.new_region_src.as_bytes()
@@ -3112,6 +3154,21 @@ def _apply_candidate_in_arena(
                 len(new_blk_bs),
                 exp_ind,
                 cand.validated_flags,
+            )
+        elif mode == PARSE_STRUCTURED:
+            var parent_hdr_kind = _node_kind_to_hdr_kind(
+                arena.child_kind(path[splice_depth].node)
+            )
+            new_blk = parse_structured_block(
+                arena,
+                new_blk_bs,
+                0,
+                len(new_blk_bs),
+                SyntaxKind.BLOCK,
+                exp_ind,
+                blk_diags,
+                MAX_EXPR_NEST_DEPTH,
+                parent_hdr_kind,
             )
         else:
             new_blk = _parse_block_contents(
@@ -3151,6 +3208,28 @@ def _apply_candidate_in_arena(
         new_blk = _build_skipped_block(
             arena, combined, 0, rel_body_end, exp_ind, skip_flags
         )
+    elif mode == PARSE_STRUCTURED:
+        var parent_node = path[splice_depth].node
+        var parent_indent = Int(arena.node_indent_cols(parent_node))
+        var parent_hdr_kind = _node_kind_to_hdr_kind(
+            arena.child_kind(parent_node)
+        )
+        rel_body_end = 0
+        new_blk = parse_structured_block_bounded(
+            arena,
+            combined,
+            0,
+            len(combined),
+            SyntaxKind.BLOCK,
+            exp_ind,
+            blk_diags,
+            MAX_EXPR_NEST_DEPTH,
+            parent_hdr_kind,
+            parent_indent,
+            rel_body_end,
+        )
+        if rel_body_end <= 0 or rel_body_end > reg_len:
+            return (False, GreenHandle.INVALID)
     else:
         var parent_indent = Int(arena.node_indent_cols(path[splice_depth].node))
         rel_body_end = 0
@@ -3173,9 +3252,14 @@ def _apply_candidate_in_arena(
 
     var trailing_trivia: Optional[GreenHandle] = None
     if rel_body_end < reg_len:
-        trailing_trivia = _build_trailing_trivia_node(
-            arena, new_reg_bs, rel_body_end, reg_len, blk_diags
-        )
+        if mode == PARSE_STRUCTURED:
+            trailing_trivia = build_structured_trailing_trivia(
+                arena, new_reg_bs, rel_body_end, reg_len, blk_diags
+            )
+        else:
+            trailing_trivia = _build_trailing_trivia_node(
+                arena, new_reg_bs, rel_body_end, reg_len, blk_diags
+            )
 
     var container_node = path[splice_depth - 1].node
     var new_container = _splice_module_region(

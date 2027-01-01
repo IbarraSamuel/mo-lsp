@@ -1,11 +1,12 @@
-# mo-lsp (`mo-check` & `mo-lsp`)
+# mo-lsp (`mo-check`, `mo-lsp` & `mo-fmt`)
 
-A standalone, compiler-grade semantic checker and concurrent stdio JSON-RPC 2.0 Language Server for Mojo packages and programs, written in **Mojo `1.3.0`** (pinned to **`==1.3.0`** / build `421b1046` via `https://prefix.dev/max` in [`pixi.toml`](pixi.toml) and [`pixi.lock`](pixi.lock)).
+A standalone, compiler-grade semantic checker, native pure-Mojo formatter, and concurrent stdio JSON-RPC 2.0 Language Server for Mojo packages and programs, written in **Mojo `1.3.0`** (pinned to **`==1.3.0`** / build `421b1046` via `https://prefix.dev/max` in [`pixi.toml`](pixi.toml) and [`pixi.lock`](pixi.lock)).
 
-**v4 (`src/mo_v4/`) is the sole `mo-lsp` implementation.** Legacy v3 (`src/mo_check/`, v3 `tests/{unit,integration,differential,invariants,e2e}/`, and v3 `tools/{build.sh,layer_cache.py,run_tests.py}`) has been completely removed; v4 is promoted directly to `bin/mo-check` ([`cmd/mo_check_cli.mojo`](cmd/mo_check_cli.mojo)) and `bin/mo-lsp` ([`cmd/mo_lsp_cli.mojo`](cmd/mo_lsp_cli.mojo)).
+**v4 (`src/mo_v4/`) is the sole `mo-lsp` implementation.** Legacy v3 (`src/mo_check/`, v3 `tests/{unit,integration,differential,invariants,e2e}/`, and v3 `tools/{build.sh,layer_cache.py,run_tests.py}`) has been completely removed; v4 is promoted directly to `bin/mo-check` ([`cmd/mo_check_cli.mojo`](cmd/mo_check_cli.mojo)), `bin/mo-lsp` ([`cmd/mo_lsp_cli.mojo`](cmd/mo_lsp_cli.mojo)), and `bin/mo-fmt` ([`cmd/mo_fmt_cli.mojo`](cmd/mo_fmt_cli.mojo)).
 
-- **Lossless Green/Red CST & Incremental Reparse**: Indentation-aware lexer and lossless CST (`src/mo_v4/syntax/`) with COW delta `GreenArena` incremental edit splicing, method- and col-0 unclosed-delimiter recovery, and `ItemTree` summaries.
-- **CoreIR & Zero-Copy `mmap` Base Image (`.moimg`)**: Decodes precompiled `.mojoc` archives (`MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` bytecode) via `.td`-generated decoders (`tools/gen_mojoc_decoders.py`) into the 31-section `MOV4BASE` v1 flat format (schema salt `mov4-base-v9`, incl. `SEC_DECL_META = 31` for deprecation/`since_version` metadata), mmap'd into `FrozenBaseImage` in microseconds. Zero hardcoded stdlib stub tables.
+- **Lossless Green/Red CST & Incremental Reparse**: Indentation-aware lexer and lossless CST (`src/mo_v4/syntax/`) with COW delta `GreenArena` incremental edit splicing, `PARSE_STRUCTURED` lossless grammar mode for formatting, method- and col-0 unclosed-delimiter recovery, and `ItemTree` summaries.
+- **Native Wadler-Lindig Formatter (`mo_v4.fmt`)**: Pure-Mojo Rank-2 formatter (`src/mo_v4/fmt/`) targeting `mojo format` (`mblack`) parity by default, with Unicode display-width measurement, `# fmt: off/on/skip`, CST-scoped range formatting, token/comment equivalence safety verification, and standalone `bin/mo-fmt` CLI.
+- **CoreIR & Zero-Copy `mmap` Base Image (`.moimg`)**: Decodes precompiled `.mojoc` archives (`MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` bytecode) via `.td`-generated decoders (`tools/gen_mojoc_decoders.py`) into the 31-section `MOV4BASE` v1 flat format (schema salt `mov4-base-v10`, incl. `SEC_DECL_META = 31` for deprecation/`since_version` metadata), mmap'd into `FrozenBaseImage` in microseconds. Zero hardcoded stdlib stub tables.
 - **Single CoreIR Comptime Interpreter & TypedBody Lifetimes**: One CoreIR comptime interpreter (`src/mo_v4/interp/`, fail-closed `ComptimeFFIPolicy.DISABLED_CLI` / `DISABLED_LSP` defaults) and one `TypedBody` lifetime/origin/exclusivity/match-space engine (`src/mo_v4/lifetimes/`).
 - **Concurrent `perno` LSP Runtime**: Built on the [`third_party/perno`](third_party/perno) submodule (`v1.3.2`, commit `be7a4b2d9bcbca756ac83ba7f237149200341c99`) for non-blocking stdio framing, request scheduling, bounded queues, and deterministic simulation testing.
 - **Scope Boundary**: Checking and language-server features stop after semantic checking, origins/exclusivity/lifetimes, and diagnostic/LSP rendering. Codegen / LLVM / GPU lowering is out of scope.
@@ -21,23 +22,27 @@ Requires `pixi` (`0.87.0` verified locally, or `prefix-dev/setup-pixi@v0.8.1` in
 git submodule update --init --recursive
 pixi install
 
-# 2. Build bin/mo-check and bin/mo-lsp (-O2 --Werror default; release = -O3 --Werror)
+# 2. Build bin/mo-check, bin/mo-lsp, and bin/mo-fmt (-O2 --Werror default; release = -O3 --Werror)
 pixi run build          # python3 tools/v4_build.py --all
 pixi run build-release  # python3 tools/v4_build.py --all --release
 pixi run build-check    # python3 tools/v4_build.py
 pixi run build-lsp      # python3 tools/v4_build.py --lsp
+pixi run build-fmt      # python3 tools/v4_build.py --fmt
 
 # 3. Verify architecture invariants, formatting, unit tests, and self-contained CI
 pixi run lint           # python3 tests/v4/invariants/lint_v4.py --strict-warnings
 pixi run format-check   # python3 tests/v4/invariants/lint_v4.py --format-check
 pixi run format         # mojo format src/mo_v4 cmd tests/v4/unit tests/v4/integration
-pixi run test           # python3 tools/v4_test.py (all 39 unit suites, content-addressed cache)
+pixi run test           # python3 tools/v4_test.py (all 45 unit suites, content-addressed cache)
 pixi run ci             # python3 tools/v4_ci.py --self-contained
 
-# 4. Run bin/mo-check (incl. self-hosting) and bin/mo-lsp directly
+# 4. Run bin/mo-check (incl. self-hosting), bin/mo-lsp, and bin/mo-fmt directly
 ./bin/mo-check -I src -I third_party/perno src/mo_v4
 ./bin/mo-check -I src -I third_party/perno --output-format json src/mo_v4
 ./bin/mo-check --diagnostic-format json path/to/file.mojo
+./bin/mo-fmt --help
+./bin/mo-fmt --check src/mo_v4
+./bin/mo-fmt --diff path/to/file.mojo
 ./bin/mo-lsp --version
 ./bin/mo-lsp --help
 ./bin/mo-lsp --extended-capabilities
@@ -46,38 +51,39 @@ pixi run ci             # python3 tools/v4_ci.py --self-contained
 
 ### Key Tooling Commands
 
-- **`tools/v4_build.py`**: `[--lsp] [--all] [--release] [--force] [--force-layers]`. Always compiles with `-O2 --Werror` or `-O3 --Werror` (never `-O0`) and writes `bin/.mo-check.opt` / `bin/.mo-lsp.opt` stamps. Supports `MO_V4_TARGET_CPU` (pinned to **`MO_V4_TARGET_CPU=x86-64-v2`** in `.github/workflows/ci.yml` and `.github/workflows/oracles-nightly.yml` for cross-runner portability).
-- **`tools/v4_layer_cache.py`**: Content-addressed per-layer `.mojoc` precompilation cache across the 17 layers (`MO_V4_CACHE_DIR` env override, default `/tmp/mo_v4_cache`).
+- **`tools/v4_build.py`**: `[--lsp] [--fmt] [--all] [--release] [--force] [--force-layers]`. Always compiles with `-O2 --Werror` or `-O3 --Werror` (never `-O0`) and writes `bin/.mo-check.opt` / `bin/.mo-lsp.opt` / `bin/.mo-fmt.opt` stamps. Supports `MO_V4_TARGET_CPU` (pinned to **`MO_V4_TARGET_CPU=x86-64-v2`** in `.github/workflows/ci.yml` and `.github/workflows/oracles-nightly.yml` for cross-runner portability).
+- **`tools/v4_layer_cache.py`**: Content-addressed per-layer `.mojoc` precompilation cache across the 18 layers (`MO_V4_CACHE_DIR` env override, default `/tmp/mo_v4_cache`).
 - **`tools/v4_test.py`**: `[--layers ...] [--filter SUBSTR] [--release] [--force-layers] [--shard K/N] [-j N] [--build-jobs M]`. Features content-addressed test binary caching under `$MO_V4_CACHE_DIR/tests` (keyed independently of runtime env vars like `MO_V4_DUMP_GOLDEN_OUT`), empirical/dependency-weighted LPT `--shard K/N` balancing, `MO_V4_TARGET_CPU` validation/keying, and coordinated compile locking for `--build-jobs > 1`.
 - **`tools/v4_ci.py`**: `[--self-contained] [--modular-dir DIR] [--skip-build] [--skip-slow] [--skip-unit] [--unit-timeout S] [--unit-shard K/N] [--release] [--bin-check PATH] [--bin-lsp PATH] [--golden PATH] [--golden-candidate PATH] [-j N] [--corpus-jobs N] [--strict-warnings] [--format-check] [--json-out PATH]`. Auto-generates `.cache/std_golden.json` from `mojo doc` if missing in self-contained mode, runs `lint_v4`, `oracles_unit` (`tests/v4/conformance/test_oracles_unit.py`), `unit_tests`, `mojodoc_golden`, `selfhost_mo_v4`, `lifetimes_suite`, `lsp_parity`, `lsp_diff`, `fuzz_inc_batch`, and `fuzz_grammar`, and adds `corpora`, `lit_suite`, `lsp_replayer`, and full `mojo_parser_*` lifetimes when `MO_V4_MODULAR_DIR` is present without `--self-contained`.
 - **`tools/gen_mojoc_decoders.py`**: Generates and drift-checks (`--check`) the 9 dialect/property decoder files under `src/mo_v4/mojoc_base/generated/` from a `modular` checkout containing `Mojo/include/Mojo` and `Mojo/lib`.
 
 ---
 
-## Architecture — 17-Layer `src/mo_v4/` Acyclic DAG
+## Architecture — 18-Layer `src/mo_v4/` Acyclic DAG
 
-Verified via `lint_v4.py --strict-warnings` (`tests/v4/invariants/lint_v4.py`) and `tools/v4_layer_cache.py`: **`17` layers, `118` `.mojo` files, `215,700` LOC (`\n`), `76` cross-layer edges, `0` cycles, `0` order violations**. `cli` has zero dependency on `lsp`, and `interp` has zero dependency on `sema_*`.
+Verified via `lint_v4.py --strict-warnings --skip-codegen` (`tests/v4/invariants/lint_v4.py`) and `tools/v4_layer_cache.py`: **`18` layers, `127` `.mojo` files, `240,940` LOC (`\n`), `79` cross-layer edges, `0` cycles, `0` order violations**. `fmt` depends only on `base` and `syntax`; `cli` has zero dependency on `lsp`; and `interp` has zero dependency on `sema_*`.
 
 | Rank | Layer | `.mojo` Files | LOC | Direct Cross-Layer Deps | Responsibility |
 |---:|---|---:|---:|---|---|
 | 0 | `base` | 10 | 3,287 | — | Typed `UInt32` IDs, arena/interner, `FileLineIndex` (incl. `try_byte_offset_from_utf16`), persistent map, sync primitives (`Ordering.acquire`), human/JSON v1/Modular NDJSON diagnostics |
-| 1 | `syntax` | 8 | 8,652 | `base` | Mojo 1.3.0 lexer, lossless Green/Red CST (COW delta `GreenArena`), incremental reparser, `ItemTree` (`_normalize_header_name`), AST views |
-| 2 | `vfs` | 2 | 1,555 | `base` | `FileSystem` / `OsFileSystem` / `VfsStore` overlays & path-canonicalization caches |
-| 3 | `query_db` | 3 | 2,492 | `base` | Incremental query engine & disk cache |
-| 4 | `core_ir` | 6 | 5,787 | `base` | CoreIR types/ops/origins/`ParamExprId`/`ParamExprNode`/`ParamExprStore`, `MOV4BASE` v1 31-section flat format (incl. `SEC_DECL_META = 31`) |
-| 5 | `mojoc_base` | 16 | 23,923 | `base`, `core_ir` | `MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` reader, 6 `.td`-generated dialect decoders (9 generated files total under `generated/`), CoreIR lowering, POSIX `mmap` `FrozenBaseImage`, golden dumper |
-| 6 | `resolve` | 4 | 5,172 | `base`, `core_ir`, `mojoc_base`, `query_db`, `syntax`, `vfs` | Package precedence, iterative filtered module walker, lexical scopes, import/re-export resolution |
-| 7 | `sig` | 5 | 7,170 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve`, `syntax` | Signature model, builder (incl. `img.decl_meta` (`SEC_DECL_META`) metadata), `where` parsing, signature printer (`MUT_REF`, `CoreTypeKind.REF`) |
-| 8 | `interp` | 9 | 10,052 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve` | Single CoreIR comptime interpreter, symbolic folding, builtins, instantiation, fail-closed `ComptimeFFIPolicy` |
-| 9 | `sema_infer` | 4 | 4,687 | `base`, `core_ir`, `interp` | `InferenceState`, `ParamBinding`, `MetaVar`, `DeferredObligation`, `InferCallResult` |
-| 10 | `sema_traits` | 5 | 9,496 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve`, `sema_infer`, `sig`, `syntax` | Nominal/`&`/`Some[Trait]`/conditional conformances, constraints, deferral |
-| 11 | `sema_overload` | 4 | 4,351 | `base`, `core_ir`, `resolve`, `sema_infer`, `sema_traits`, `sig` | Overload sets, operand matching, 4-tier fitness scoring |
-| 12 | `sema_expr` | 13 | 59,344 | `base`, `core_ir`, `interp`, `resolve`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax` | `check_body` (`37,333` LOC), `TypedBody`, method-level incremental checking, closures, conversions, decorators, docstrings, linear/origin/match/`where` checks, opt-in lints |
-| 13 | `lifetimes` | 10 | 11,930 | `base`, `core_ir`, `sema_expr` | `TypedBody` CFG, `__accesses` contracts, exclusivity, `UInt64` bitset init/deinit, interior origins, match space |
-| 14 | `engine` | 3 | 5,963 | `base`, `core_ir`, `interp`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sig`, `syntax`, `vfs` | `CheckerEngine` (schema salt `mov4-base-v9`), parallel work-stealing driver, workspace indices |
-| 15 | `lsp` | 14 | 50,912 | `base`, `core_ir`, `engine`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax`, `vfs` | Concurrent `perno` LSP server (`0.4.0`), JSON-RPC transport, protocol codec, `_LspDispatchWorker` cancel decoupling, `MlSpansIndex` cache, `notebook.mojo` cell translation, `workspace_config`, `hierarchy`, `code_lens`, `formatting`, completion, syntax & semantic features |
-| 16 | `cli` | 2 | 927 | `engine` | `bin/mo-check` argument parser, path discovery, rendering frontend |
-| **Total** | **17 layers** | **118** | **215,700** | **76 edges** | **`0` cycles, `0` order violations** |
+| 1 | `syntax` | 9 | 17,197 | `base` | Mojo 1.3.0 lexer, lossless Green/Red CST (COW delta `GreenArena`, `PARSE_STRUCTURED` mode), incremental reparser, `ItemTree` (`_normalize_header_name`), AST views |
+| 2 | `fmt` | 8 | 12,278 | `base`, `syntax` | Native Wadler-Lindig Doc IR formatter (`mo_v4.fmt`), Unicode display width, `# fmt: off/on/skip`, CST-scoped range formatting, safety verifier, standalone `bin/mo-fmt` CLI |
+| 3 | `vfs` | 2 | 1,555 | `base` | `FileSystem` / `OsFileSystem` / `VfsStore` overlays & path-canonicalization caches |
+| 4 | `query_db` | 3 | 2,492 | `base` | Incremental query engine & disk cache |
+| 5 | `core_ir` | 6 | 5,787 | `base` | CoreIR types/ops/origins/`ParamExprId`/`ParamExprNode`/`ParamExprStore`, `MOV4BASE` v1 31-section flat format (incl. `SEC_DECL_META = 31`) |
+| 6 | `mojoc_base` | 16 | 25,310 | `base`, `core_ir` | `MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` reader, 6 `.td`-generated dialect decoders (9 generated files total under `generated/`), CoreIR lowering, POSIX `mmap` `FrozenBaseImage`, golden dumper |
+| 7 | `resolve` | 4 | 5,172 | `base`, `core_ir`, `mojoc_base`, `query_db`, `syntax`, `vfs` | Package precedence, iterative filtered module walker, lexical scopes, import/re-export resolution |
+| 8 | `sig` | 5 | 7,170 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve`, `syntax` | Signature model, builder (incl. `img.decl_meta` (`SEC_DECL_META`) metadata), `where` parsing, signature printer (`MUT_REF`, `CoreTypeKind.REF`) |
+| 9 | `interp` | 9 | 10,052 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve` | Single CoreIR comptime interpreter, symbolic folding, builtins, instantiation, fail-closed `ComptimeFFIPolicy` |
+| 10 | `sema_infer` | 4 | 4,687 | `base`, `core_ir`, `interp` | `InferenceState`, `ParamBinding`, `MetaVar`, `DeferredObligation`, `InferCallResult` |
+| 11 | `sema_traits` | 5 | 9,496 | `base`, `core_ir`, `mojoc_base`, `query_db`, `resolve`, `sema_infer`, `sig`, `syntax` | Nominal/`&`/`Some[Trait]`/conditional conformances, constraints, deferral |
+| 12 | `sema_overload` | 4 | 4,351 | `base`, `core_ir`, `resolve`, `sema_infer`, `sema_traits`, `sig` | Overload sets, operand matching, 4-tier fitness scoring |
+| 13 | `sema_expr` | 13 | 59,344 | `base`, `core_ir`, `interp`, `resolve`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax` | `check_body` (`37,333` LOC), `TypedBody`, method-level incremental checking, closures, conversions, decorators, docstrings, linear/origin/match/`where` checks, opt-in lints |
+| 14 | `lifetimes` | 10 | 11,930 | `base`, `core_ir`, `sema_expr` | `TypedBody` CFG, `__accesses` contracts, exclusivity, `UInt64` bitset init/deinit, interior origins, match space |
+| 15 | `engine` | 3 | 5,968 | `base`, `core_ir`, `interp`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sig`, `syntax`, `vfs` | `CheckerEngine` (schema salt `mov4-base-v10`), parallel work-stealing driver, workspace indices |
+| 16 | `lsp` | 14 | 53,937 | `base`, `core_ir`, `engine`, `fmt`, `lifetimes`, `mojoc_base`, `resolve`, `sema_expr`, `sema_infer`, `sema_overload`, `sema_traits`, `sig`, `syntax`, `vfs` | Concurrent `perno` LSP server (`0.4.0`), JSON-RPC transport, protocol codec, `_LspDispatchWorker` cancel decoupling, `MlSpansIndex` & lazy `PARSE_STRUCTURED` caches, `notebook.mojo` cell translation, `workspace_config`, `hierarchy`, `code_lens`, `formatting`, completion, syntax & semantic features |
+| 17 | `cli` | 2 | 927 | `engine` | `bin/mo-check` argument parser, path discovery, rendering frontend |
+| **Total** | **18 layers** | **127** | **240,940** | **79 edges** | **`0` cycles, `0` order violations** |
 
 ---
 
@@ -121,7 +127,7 @@ See **[`docs/editors.md`](docs/editors.md)** for drop-in configurations (**VS Co
 | **Extended Navigation** | `textDocument/typeDefinition`, `workspace/symbol` | Modern / `--extended-capabilities`: `true`; Legacy: omitted | Handlers always enabled; opt-in advertisement preserves `initialize-params.test` |
 | **Call & Type Hierarchy** | `textDocument/{prepareCallHierarchy,prepareTypeHierarchy}`, `callHierarchy/{incomingCalls,outgoingCalls}`, `typeHierarchy/{supertypes,subtypes}` | Modern: `true`; Legacy: omitted | `hierarchy.mojo` with `CancelToken`, `mojoc://`, and cross-cell notebook translation |
 | **Symbols, Links & Lenses** | `textDocument/{documentSymbol,foldingRange,selectionRange,documentLink,codeLens}`, `codeLens/resolve` | `documentSymbol/foldingRange/selectionRange`; modern adds `documentLinkProvider`, `codeLensProvider` (`resolveProvider: true`) | `code_lens.mojo`: sub-ms `ItemTree` lenses (`refs`/`impls`/`main`/`test_*`) + lazy resolve; clickable `file://`, `mojoc://`, `http(s)://` links |
-| **Formatting & Linked Editing** | `textDocument/{formatting,rangeFormatting,onTypeFormatting,linkedEditingRange}` | Modern: `documentFormattingProvider`, `documentRangeFormattingProvider`, `documentOnTypeFormattingProvider` (`"\n"`, `":"`), `linkedEditingRangeProvider`; Legacy: omitted | `formatting.mojo`: bounded `mblack`/`mojo format` with minimal diff & lossless CST fallback; `< 0.5 ms` in-process on-type indent/dedent & linked editing |
+| **Formatting & Linked Editing** | `textDocument/{formatting,rangeFormatting,onTypeFormatting,linkedEditingRange}` | Modern: `documentFormattingProvider`, `documentRangeFormattingProvider`, `documentOnTypeFormattingProvider` (`"\n"`, `":"`), `linkedEditingRangeProvider`; Legacy: omitted | `formatting.mojo`: in-process `mo_v4.fmt` default (with cached `PARSE_STRUCTURED` CST & CST-scoped range formatting), patience-anchor minimal line diff, opt-in `mblack`/`mojo format` escape hatch (`formatting.backend`); `< 0.5 ms` in-process on-type indent/dedent & linked editing |
 | **Semantic Tokens** | `textDocument/semanticTokens/{full,full/delta,range}` | `semanticTokensProvider` (`full.delta: true`, `range: true`) | Incremental delta and viewport range |
 | **Diagnostics** | `textDocument/diagnostic`, `workspace/diagnostic` (plus `publishDiagnostics`) | `diagnosticProvider` (`identifier: "mo-lsp"`, `interFileDependencies: true`, `workspaceDiagnostics: true`) | Pull & push with digest dedup; LSP diagnostic `tags` (`1` Unnecessary, `2` Deprecated) & `"code"` field in modern mode |
 | **Completion & Signature Help** | `textDocument/completion`, `completionItem/resolve`, `textDocument/signatureHelp` | `completionProvider` (`resolveProvider: true`, triggers `[".", "("]`), `signatureHelpProvider` (modern adds `retriggerCharacters: [",", ")"]`) | LSP 3.17 `insertTextFormat`, `labelDetails`, `additionalTextEdits`, `tags:[1]`, `commitCharacters`; callable & keyword snippets, lazy bounded auto-import, postfix (`.var/.print/.return/.not/.if/.len`), fuzzy ranking, `P8` module-member completion; UTF-16 `[start, end]` parameter label offsets |
@@ -178,7 +184,7 @@ Rendered by `render_json_v1` (`src/mo_v4/base/diag.mojo:631-711`). `summary.file
   "schema_version": 1,
   "tool": "mo-check",
   "exit_code": 0,
-  "summary": { "errors": 0, "warnings": 0, "files": 114 },
+  "summary": { "errors": 0, "warnings": 0, "files": 127 },
   "diagnostics": [
     {
       "id": 0,
@@ -207,7 +213,7 @@ Rendered by `render_modular_json` (`src/mo_v4/base/diag.mojo:713-850`), one JSON
 
 - **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** (self-contained PR CI — pins `MO_V4_TARGET_CPU: "x86-64-v2"`, triggers on `pull_request` to `main`, `push` to `main`/`v4`, `workflow_dispatch`; zero external git clones):
   - **`lint`** — verifies `pixi.toml` pins `mojo = "==1.3.0"`, runs `lint_v4.py --strict-warnings --skip-codegen` (`7/7` hard checks) and `test_oracles_unit.py`.
-  - **`build-and-selfhost`** — builds `bin/mo-check` & `bin/mo-lsp` at `-O3 --Werror`, verifies exact `.opt` stamps, self-hosts `bin/mo-check -Werror -I src -I third_party/perno --output-format json src/mo_v4`, uploads `mo-v4-binaries`.
+  - **`build-and-selfhost`** — builds `bin/mo-check`, `bin/mo-lsp` & `bin/mo-fmt` at `-O3 --Werror`, verifies exact `.opt` stamps, self-hosts `bin/mo-check -Werror -I src -I third_party/perno --output-format json src/mo_v4`, uploads `mo-v4-binaries`.
   - **`unit-tests`** — **8-shard** matrix (`shard: [1, 2, 3, 4, 5, 6, 7, 8]`) running `tools/v4_test.py --shard K/8 --build-jobs 2` with `actions/cache@v4` on `MO_V4_CACHE_DIR`.
   - **`lsp-golden-and-fuzz`** (`needs: [build-and-selfhost]`, `fetch-depth: 25`) — runs `test_lsp_parity.py`, `lsp_diff.py`, live `mojodoc_golden.py` (`mojo doc` vs `test_mojoc_lower`, asserting `missing=0, extra=0`), `test_lifetimes_suite.py --suites tier1_f15,tier1_f16,tier1_f17,tier1_f18`, `run_inc_batch_fuzz.py --smoke --skip-unit`, and `run_grammar_fuzz.py --smoke`.
 - **[`.github/workflows/oracles-nightly.yml`](.github/workflows/oracles-nightly.yml)** (external `modular` oracle CI — pins `MO_V4_TARGET_CPU: "x86-64-v2"`, daily `0 6 * * *` UTC + `workflow_dispatch`):

@@ -1214,6 +1214,34 @@ def test_cst_fallback_formatting_and_utf8() raises:
     var u_after = _apply_edits(utf8_src, u_edits)
     assert_equal(u_after, 'def greet() -> String:\n    return "🔥é包Ω"\n')
 
+    # Omitted/false `insertFinalNewline` and `trimFinalNewlines` preserves existing EOF `\n`.
+    var opts_omit = LspFormattingOptions(4, True, False, False, False)
+    var already_eof = String("def greet() -> String:\n    return \"hi\"\n")
+    var eof_noop = compute_document_formatting(
+        already_eof,
+        FileLineIndex(already_eof),
+        opts_omit,
+        String(""),
+        String("none"),
+    )
+    assert_equal(
+        len(eof_noop),
+        0,
+        "formatting must preserve existing EOF newline when insertFinalNewline=False",
+    )
+    var unfmt_eof = String("def greet( )->String:\n  return  \"hi\"\n")
+    var eof_edits = compute_document_formatting(
+        unfmt_eof,
+        FileLineIndex(unfmt_eof),
+        opts_omit,
+        String(""),
+        String("none"),
+    )
+    assert_equal(
+        _apply_edits(unfmt_eof, eof_edits),
+        String("def greet() -> String:\n    return \"hi\"\n"),
+    )
+
 
 # ---------------------------------------------------------------------------
 # 5. On-Type Formatting Tests (`"\n"` and `":"`)
@@ -3554,6 +3582,524 @@ def test_wave6_closure_ws_c() raises:
     )
 
 
+def test_cst_linked_editing_and_on_type_regressions() raises:
+    # 1. Cursor inside comment, single-line string, triple-quoted string, and backtick returns None.
+    var edge_src = (
+        "def f(x: Int) -> Int:\n"
+        "    # x in comment\n"
+        '    var s = "x in string"\n'
+        '    var m = """\n'
+        "    x in ml\n"
+        '    """\n'
+        "    var `in` = 1\n"
+        "    return x\n"
+    )
+    var edge_t = parse_source(edge_src, PARSE_FULL)
+    var edge_i = StringInterner()
+    var edge_it = extract_item_tree_from_tree(FileId(30), edge_t, edge_i)
+    var edge_li = FileLineIndex(edge_src)
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                edge_src,
+                edge_li,
+                _find_pos(edge_src, "x in comment"),
+                edge_t,
+                edge_it,
+                edge_i,
+            )
+        ),
+        "cursor inside comment must return None",
+    )
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                edge_src,
+                edge_li,
+                _find_pos(edge_src, "x in string"),
+                edge_t,
+                edge_it,
+                edge_i,
+            )
+        ),
+        "cursor inside string must return None",
+    )
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                edge_src,
+                edge_li,
+                _find_pos(edge_src, "x in ml"),
+                edge_t,
+                edge_it,
+                edge_i,
+            )
+        ),
+        "cursor inside triple-quoted string must return None",
+    )
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                edge_src,
+                edge_li,
+                _find_pos(edge_src, "`in`"),
+                edge_t,
+                edge_it,
+                edge_i,
+            )
+        ),
+        "cursor on backtick token must return None",
+    )
+    # Normal occurrence still links only param `x` and `return x` (skipping comments/strings).
+    var ret_x_base = _find_pos(edge_src, "return x")
+    var ret_x_pos = LspPosition(ret_x_base.line, ret_x_base.col + UInt32(7))
+    var ret_x_res = compute_linked_editing_ranges(
+        edge_src, edge_li, ret_x_pos, edge_t, edge_it, edge_i
+    )
+    assert_true(Bool(ret_x_res))
+    assert_equal(len(ret_x_res.value().ranges), 2)
+    assert_equal(Int(ret_x_res.value().ranges[0].start.line), 0)
+    assert_equal(Int(ret_x_res.value().ranges[1].start.line), 7)
+
+    # 2. `foo.self.count` must not be treated as `self.count`, and hash-consed RHS `count` in
+    #    `var count: Int = count` must not be treated as the field declaration token.
+    var field_edge_src = (
+        "struct Box:\n"
+        "    var count: Int = count\n"
+        "    def get(self, foo: Box) -> Int:\n"
+        "        _ = foo.self.count\n"
+        "        return self.count\n"
+    )
+    var fe_t = parse_source(field_edge_src, PARSE_FULL)
+    var fe_i = StringInterner()
+    var fe_it = extract_item_tree_from_tree(FileId(31), fe_t, fe_i)
+    var fe_li = FileLineIndex(field_edge_src)
+    var rhs_pos = _find_pos(field_edge_src, "= count")
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                field_edge_src,
+                fe_li,
+                LspPosition(rhs_pos.line, rhs_pos.col + UInt32(2)),
+                fe_t,
+                fe_it,
+                fe_i,
+            )
+        ),
+        "hash-consed RHS token matching field name must not link as field decl",
+    )
+    var fsc_base = _find_pos(field_edge_src, "foo.self.count")
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                field_edge_src,
+                fe_li,
+                LspPosition(fsc_base.line, fsc_base.col + UInt32(9)),
+                fe_t,
+                fe_it,
+                fe_i,
+            )
+        ),
+        "foo.self.count must not link as self.count",
+    )
+    var sc_base = _find_pos(field_edge_src, "return self.count")
+    var sc_res = compute_linked_editing_ranges(
+        field_edge_src,
+        fe_li,
+        LspPosition(sc_base.line, sc_base.col + UInt32(12)),
+        fe_t,
+        fe_it,
+        fe_i,
+    )
+    assert_true(Bool(sc_res))
+    assert_equal(len(sc_res.value().ranges), 2)
+    assert_equal(Int(sc_res.value().ranges[0].start.line), 1)
+    assert_equal(Int(sc_res.value().ranges[1].start.line), 4)
+
+    # 3. Default expression after nested call paren must not be mistaken for a parameter name,
+    #    and outer decorator arg on a nested `def` links in the outer scope.
+    var param_edge_src = (
+        "def outer(a: Int = helper(1) + b, b: Int) -> Int:\n"
+        "    @dec(b)\n"
+        "    def inner(b: Int) -> Int:\n"
+        "        return b\n"
+        "    return b + inner(b)\n"
+    )
+    var pe_t = parse_source(param_edge_src, PARSE_FULL)
+    var pe_i = StringInterner()
+    var pe_it = extract_item_tree_from_tree(FileId(32), pe_t, pe_i)
+    var pe_li = FileLineIndex(param_edge_src)
+    var pe_res = compute_linked_editing_ranges(
+        param_edge_src,
+        pe_li,
+        _find_pos(param_edge_src, "b: Int)"),
+        pe_t,
+        pe_it,
+        pe_i,
+    )
+    assert_true(Bool(pe_res))
+    assert_equal(
+        len(pe_res.value().ranges),
+        4,
+        "expected param b, @dec(b), return b, inner(b) (excluding default & inner scope)",
+    )
+
+    # 4. Walrus binding `y := 1` in body and drifted tree safe bailout.
+    var walrus_src = "def w() -> Int:\n    if (y := 1) > 0:\n        return y\n    return 0\n"
+    var wt = parse_source(walrus_src, PARSE_FULL)
+    var wi = StringInterner()
+    var wit = extract_item_tree_from_tree(FileId(33), wt, wi)
+    var wli = FileLineIndex(walrus_src)
+    var wres = compute_linked_editing_ranges(
+        walrus_src,
+        wli,
+        _find_pos(walrus_src, "y := 1"),
+        wt,
+        wit,
+        wi,
+    )
+    assert_true(Bool(wres))
+    assert_equal(len(wres.value().ranges), 2)
+
+    var drifted_t = parse_source("def short(): pass\n", PARSE_FULL)
+    assert_false(
+        Bool(
+            compute_linked_editing_ranges(
+                walrus_src,
+                wli,
+                _find_pos(walrus_src, "y := 1"),
+                drifted_t,
+                wit,
+                wi,
+            )
+        ),
+        "drifted GreenTree must safely return None",
+    )
+
+    # 5. `compute_on_type_formatting` with `tree_opt` (comments, strings, dedent, unclosed ml, drifted fallback).
+    var sp4 = LspFormattingOptions(4, True)
+    var cmt_nl = String('def f():  # comment with "\n\n')
+    var cmt_eds = compute_on_type_formatting(
+        cmt_nl,
+        FileLineIndex(cmt_nl),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(cmt_nl, PARSE_FULL)),
+    )
+    assert_equal(_split_lines_plain(_apply_edits(cmt_nl, cmt_eds))[1], "    ")
+
+    var str_colon = String('var s = "foo:"\n\n')
+    var sc_eds = compute_on_type_formatting(
+        str_colon,
+        FileLineIndex(str_colon),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(str_colon, PARSE_FULL)),
+    )
+    assert_equal(len(sc_eds), 0, "string ending in ':' must not extra-indent")
+
+    var str_paren = String('var s = "foo("\n\n')
+    var sp_eds = compute_on_type_formatting(
+        str_paren,
+        FileLineIndex(str_paren),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(str_paren, PARSE_FULL)),
+    )
+    assert_equal(len(sp_eds), 0, "string containing '(' must not extra-indent")
+
+    var cmt_elif = String("def g(x: Int):\n    if x:\n        # elif x:\n")
+    var ce_eds = compute_on_type_formatting(
+        cmt_elif,
+        FileLineIndex(cmt_elif),
+        LspPosition(2, 17),
+        String(":"),
+        sp4,
+        tree_opt=Optional(parse_source(cmt_elif, PARSE_FULL)),
+    )
+    assert_equal(len(ce_eds), 0, "':' inside comment must not trigger dedent")
+
+    var ded_src = String(
+        "def g(x: Int):\n    if x > 0:\n        pass\n        elif x == 0:  # note\n"
+    )
+    var ded_eds = compute_on_type_formatting(
+        ded_src,
+        FileLineIndex(ded_src),
+        LspPosition(3, 20),
+        String(":"),
+        sp4,
+        tree_opt=Optional(parse_source(ded_src, PARSE_FULL)),
+    )
+    assert_equal(
+        _split_lines_plain(_apply_edits(ded_src, ded_eds))[3],
+        "    elif x == 0:  # note",
+    )
+
+    var ml_unclosed = String('def f():\n    var s = """if True:\n')
+    var mlu_eds = compute_on_type_formatting(
+        ml_unclosed,
+        FileLineIndex(ml_unclosed),
+        LspPosition(2, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(ml_unclosed, PARSE_FULL)),
+    )
+    assert_equal(len(mlu_eds), 0)
+
+    var drift_nl = String("def f():\n\n")
+    var dr_eds = compute_on_type_formatting(
+        drift_nl,
+        FileLineIndex(drift_nl),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(drifted_t.copy()),
+    )
+    assert_equal(
+        _split_lines_plain(_apply_edits(drift_nl, dr_eds))[1],
+        "    ",
+        "drifted tree_opt must fall back cleanly to line scan",
+    )
+
+    # 6. [B-1] Long-gap / unmatched `elif` / `else:` and comment-gap backward CST cursor.
+    var gap_buf = String("def g(x: Int):\n    if x > 0:\n")
+    for _ in range(520):
+        gap_buf += "        var y = 1\n"
+    gap_buf += "        elif x == 0:\n"
+    var gap_t = parse_source(gap_buf, PARSE_FULL)
+    var gap_eds = compute_on_type_formatting(
+        gap_buf,
+        FileLineIndex(gap_buf),
+        LspPosition(522, 20),
+        String(":"),
+        sp4,
+        tree_opt=Optional(gap_t.copy()),
+    )
+    var gap_no_eds = compute_on_type_formatting(
+        gap_buf,
+        FileLineIndex(gap_buf),
+        LspPosition(522, 20),
+        String(":"),
+        sp4,
+    )
+    assert_equal(len(gap_eds), 0, "unmatched elif past 512-line cap returns []")
+    assert_equal(len(gap_eds), len(gap_no_eds))
+
+    var cmt_gap = String("def g(x: Int):\n    if x > 0:\n")
+    for _ in range(400):
+        cmt_gap += "    # spacer comment\n"
+    cmt_gap += "        elif x == 0:\n"
+    var cmt_gap_t = parse_source(cmt_gap, PARSE_FULL)
+    var cmt_gap_eds = compute_on_type_formatting(
+        cmt_gap,
+        FileLineIndex(cmt_gap),
+        LspPosition(402, 20),
+        String(":"),
+        sp4,
+        tree_opt=Optional(cmt_gap_t.copy()),
+    )
+    assert_equal(len(cmt_gap_eds), 1, "400-comment gap elif must still dedent")
+    assert_equal(
+        _split_lines_plain(_apply_edits(cmt_gap, cmt_gap_eds))[402],
+        "    elif x == 0:",
+    )
+
+    var else_gap = String("def g(x: Int):\n    if x > 0:\n")
+    for _ in range(200):
+        else_gap += "        var z = 1\n"
+    else_gap += "        else:\n"
+    var else_gap_t = parse_source(else_gap, PARSE_FULL)
+    var else_gap_eds = compute_on_type_formatting(
+        else_gap,
+        FileLineIndex(else_gap),
+        LspPosition(202, 13),
+        String(":"),
+        sp4,
+        tree_opt=Optional(else_gap_t.copy()),
+    )
+    assert_equal(len(else_gap_eds), 1, "200-stmt gap else must dedent")
+    assert_equal(
+        _split_lines_plain(_apply_edits(else_gap, else_gap_eds))[202],
+        "    else:",
+    )
+
+    # 7. [B-2] Col-0 triple-quoted docstrings under def/struct/unclosed `(` indent cleanly;
+    #    interior lines still return `[]`.
+    var doc1 = String('def f():\n"""doc"""\n')
+    var doc2 = String("def f():\n'''doc'''\n")
+    var doc3 = String('def f():\n"""doc\nline2"""\n')
+    var doc4 = String('struct S:\n"""doc"""\n')
+    var doc5 = String('def f():\n    foo(\n"""a"""\n')
+    var doc1_eds = compute_on_type_formatting(
+        doc1,
+        FileLineIndex(doc1),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(doc1, PARSE_FULL)),
+    )
+    assert_equal(_split_lines_plain(_apply_edits(doc1, doc1_eds))[1], '    """doc"""')
+    var doc2_eds = compute_on_type_formatting(
+        doc2,
+        FileLineIndex(doc2),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(doc2, PARSE_FULL)),
+    )
+    assert_equal(_split_lines_plain(_apply_edits(doc2, doc2_eds))[1], "    '''doc'''")
+    var doc3_t = parse_source(doc3, PARSE_FULL)
+    var doc3_eds = compute_on_type_formatting(
+        doc3,
+        FileLineIndex(doc3),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(doc3_t.copy()),
+    )
+    assert_equal(_split_lines_plain(_apply_edits(doc3, doc3_eds))[1], '    """doc')
+    var doc3_in_eds = compute_on_type_formatting(
+        doc3,
+        FileLineIndex(doc3),
+        LspPosition(2, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(doc3_t.copy()),
+    )
+    assert_equal(len(doc3_in_eds), 0, "interior of triple docstring must stay []")
+    var doc4_eds = compute_on_type_formatting(
+        doc4,
+        FileLineIndex(doc4),
+        LspPosition(1, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(doc4, PARSE_FULL)),
+    )
+    assert_equal(_split_lines_plain(_apply_edits(doc4, doc4_eds))[1], '    """doc"""')
+    var doc5_eds = compute_on_type_formatting(
+        doc5,
+        FileLineIndex(doc5),
+        LspPosition(2, 0),
+        String("\n"),
+        sp4,
+        tree_opt=Optional(parse_source(doc5, PARSE_FULL)),
+    )
+    assert_equal(
+        _split_lines_plain(_apply_edits(doc5, doc5_eds))[2], '        """a"""'
+    )
+
+    # 8. [B-3] Reverse-cursor symmetry inside `@dec(b)` on nested def (single & stacked),
+    #    nested struct, and method inside nested struct inside outer def.
+    var dec_fn_src = (
+        "def outer(b: Int) -> Int:\n"
+        "    @dec(b)\n"
+        "    @dec2(b)\n"
+        "    def inner(b: Int) -> Int:\n"
+        "        return b\n"
+        "    return inner(b)\n"
+    )
+    var df_t = parse_source(dec_fn_src, PARSE_FULL)
+    var df_i = StringInterner()
+    var df_it = extract_item_tree_from_tree(FileId(34), df_t, df_i)
+    var df_li = FileLineIndex(dec_fn_src)
+    var df_outer_pos = _find_pos(dec_fn_src, "b: Int) -> Int:")
+    var df_d1_base = _find_pos(dec_fn_src, "@dec(b)")
+    var df_d2_base = _find_pos(dec_fn_src, "@dec2(b)")
+    var df_r_outer = compute_linked_editing_ranges(
+        dec_fn_src, df_li, df_outer_pos, df_t, df_it, df_i
+    )
+    var df_r_d1 = compute_linked_editing_ranges(
+        dec_fn_src,
+        df_li,
+        LspPosition(df_d1_base.line, df_d1_base.col + UInt32(5)),
+        df_t,
+        df_it,
+        df_i,
+    )
+    var df_r_d2 = compute_linked_editing_ranges(
+        dec_fn_src,
+        df_li,
+        LspPosition(df_d2_base.line, df_d2_base.col + UInt32(6)),
+        df_t,
+        df_it,
+        df_i,
+    )
+    assert_true(Bool(df_r_outer))
+    assert_true(Bool(df_r_d1), "cursor in @dec(b) must link outer scope")
+    assert_true(Bool(df_r_d2), "cursor in stacked @dec2(b) must link outer scope")
+    assert_equal(len(df_r_outer.value().ranges), 4)
+    assert_equal(len(df_r_d1.value().ranges), len(df_r_outer.value().ranges))
+    assert_equal(len(df_r_d2.value().ranges), len(df_r_outer.value().ranges))
+    for ri in range(4):
+        assert_equal(df_r_d1.value().ranges[ri], df_r_outer.value().ranges[ri])
+        assert_equal(df_r_d2.value().ranges[ri], df_r_outer.value().ranges[ri])
+
+    var dec_st_src = (
+        "def outer(b: Int):\n"
+        "    @dec(b)\n"
+        "    struct Inner:\n"
+        "        var x: Int\n"
+        "    _ = b\n"
+    )
+    var ds_t = parse_source(dec_st_src, PARSE_FULL)
+    var ds_i = StringInterner()
+    var ds_it = extract_item_tree_from_tree(FileId(35), ds_t, ds_i)
+    var ds_li = FileLineIndex(dec_st_src)
+    var ds_d_base = _find_pos(dec_st_src, "@dec(b)")
+    var ds_r_outer = compute_linked_editing_ranges(
+        dec_st_src, ds_li, _find_pos(dec_st_src, "b: Int):"), ds_t, ds_it, ds_i
+    )
+    var ds_r_dec = compute_linked_editing_ranges(
+        dec_st_src,
+        ds_li,
+        LspPosition(ds_d_base.line, ds_d_base.col + UInt32(5)),
+        ds_t,
+        ds_it,
+        ds_i,
+    )
+    assert_true(Bool(ds_r_outer))
+    assert_true(Bool(ds_r_dec), "cursor in @dec(b) on nested struct must link outer b")
+    assert_equal(len(ds_r_outer.value().ranges), 3)
+    assert_equal(len(ds_r_dec.value().ranges), 3)
+    for ri in range(3):
+        assert_equal(ds_r_dec.value().ranges[ri], ds_r_outer.value().ranges[ri])
+
+    # Method decorator inside a nested struct inside a def must NOT leak to outer def.
+    var dec_meth_src = (
+        "def outer(b: Int):\n"
+        "    struct Inner:\n"
+        "        @dec(b)\n"
+        "        def m(self):\n"
+        "            pass\n"
+        "    _ = b\n"
+    )
+    var dm_t = parse_source(dec_meth_src, PARSE_FULL)
+    var dm_i = StringInterner()
+    var dm_it = extract_item_tree_from_tree(FileId(36), dm_t, dm_i)
+    var dm_li = FileLineIndex(dec_meth_src)
+    var dm_d_base = _find_pos(dec_meth_src, "@dec(b)")
+    var dm_r_outer = compute_linked_editing_ranges(
+        dec_meth_src, dm_li, _find_pos(dec_meth_src, "b: Int):"), dm_t, dm_it, dm_i
+    )
+    var dm_r_dec = compute_linked_editing_ranges(
+        dec_meth_src,
+        dm_li,
+        LspPosition(dm_d_base.line, dm_d_base.col + UInt32(5)),
+        dm_t,
+        dm_it,
+        dm_i,
+    )
+    assert_true(Bool(dm_r_outer))
+    assert_equal(len(dm_r_outer.value().ranges), 2)
+    assert_false(
+        Bool(dm_r_dec),
+        "method decorator inside nested struct must stay isolated from outer def",
+    )
+
+
 def main() raises:
     var runner = TestRunner("mo_v4.lsp.ws_c")
     runner.run(
@@ -3590,4 +4136,8 @@ def main() raises:
     runner.run("wave4_ws_c_regressions", test_wave4_ws_c_regressions)
     runner.run("wave4_closure_ws_c", test_wave4_closure_ws_c)
     runner.run("wave6_closure_ws_c", test_wave6_closure_ws_c)
+    runner.run(
+        "cst_linked_editing_and_on_type_regressions",
+        test_cst_linked_editing_and_on_type_regressions,
+    )
     runner.finish()

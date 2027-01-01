@@ -28,6 +28,7 @@ CACHE_KEEP_PER_PREFIX = 6
 PREFERRED_LAYER_ORDER = (
     "base",
     "syntax",
+    "fmt",
     "vfs",
     "query_db",
     "core_ir",
@@ -49,7 +50,7 @@ WARNING_RE = re.compile(r"(?im)(?:^|:\d+:\d+:\s*)warning:")
 MO_V4_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+mo_v4\.([A-Za-z0-9_]+)")
 PERNO_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+perno(?:\.|\s|$)")
 LAYER_ENTRY_RE = re.compile(r"^(layer_[A-Za-z0-9_]+-)")
-STATIC_PREFIXES = ("mo-check-", "mo-lsp-", "v4_unit_", "stage-", "perno-")
+STATIC_PREFIXES = ("mo-check-", "mo-lsp-", "mo-fmt-", "v4_unit_", "stage-", "perno-")
 
 
 def open_compile_lock():
