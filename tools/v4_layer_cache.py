@@ -28,6 +28,7 @@ CACHE_KEEP_PER_PREFIX = 6
 PREFERRED_LAYER_ORDER = (
     "base",
     "syntax",
+    "fmt",
     "vfs",
     "query_db",
     "core_ir",
