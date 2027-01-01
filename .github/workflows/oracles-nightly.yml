@@ -21,27 +21,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout repository with submodules
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Set up pixi
         uses: prefix-dev/setup-pixi@v0.8.1
         with:
           cache: true
-
-      - name: Resolve perno submodule SHA
-        id: perno
-        run: |
-          set -euo pipefail
-          sha="$(git rev-parse HEAD:third_party/perno)"
-          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "error: unexpected perno commit SHA: ${sha}" >&2
-            exit 1
-          fi
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "perno commit: ${sha}"
 
       - name: Configure temp directory environment
         run: |
@@ -55,10 +41,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.MO_V4_CACHE_DIR }}
-          key: mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-${{ hashFiles('src/mo_v4/**', 'cmd/**', 'tools/v4_build.py', 'tools/v4_layer_cache.py') }}
+          key: mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-src-${{ hashFiles('src/mo_v4/**', 'cmd/**', 'tools/v4_build.py', 'tools/v4_layer_cache.py') }}
           restore-keys: |
-            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-src-
-            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-perno-${{ steps.perno.outputs.sha }}-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-nightly-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-src-
+            mo-v4-cpu-${{ env.MO_V4_TARGET_CPU }}-build-${{ runner.os }}-${{ runner.arch }}-pixi-${{ hashFiles('pixi.lock') }}-
 
       - name: Sparse-checkout modular at mojo/v1.3.0
         run: |

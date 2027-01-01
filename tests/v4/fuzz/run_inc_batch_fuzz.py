@@ -641,7 +641,7 @@ def build_sequences(
         "synthetic_sequences": 0,
     }
 
-    mo_v4_roots = [REPO_ROOT / "src", REPO_ROOT / "third_party" / "perno"]
+    mo_v4_roots = [REPO_ROOT / "src"]
     stdlib_roots = [MODULAR_DIR / "Mojo" / "stdlib"]
 
     # 1. Real git commit histories from mo-lsp (src/mo_v4)

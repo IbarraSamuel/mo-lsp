@@ -45,7 +45,6 @@ from v4_layer_cache import (
     compute_env_hash,
     compute_layer_keys,
     discover_layer_dag,
-    ensure_perno_mojoc,
     ensure_staged_layers,
     get_mojo_version,
     open_compile_lock,
@@ -276,7 +275,6 @@ def compute_test_cache_key(
     helpers: list[Path],
     test_layer_order: list[str],
     all_layer_keys: dict[str, str],
-    perno_name: str,
     opt_level: int,
     compiler_flags: tuple[str, ...],
     mojo_ver: str,
@@ -297,7 +295,6 @@ def compute_test_cache_key(
         )
     )
     h.update(f"opt=-O{opt_level}\nflags={','.join(compiler_flags)}\n".encode("utf-8"))
-    h.update(f"perno={perno_name}\n".encode("utf-8"))
     for layer in sorted(test_layer_order):
         h.update(f"layer:{layer}={all_layer_keys[layer]}\n".encode("utf-8"))
 
@@ -770,20 +767,9 @@ def main() -> int:
         cache_dir=cache_dir,
     )
 
-    perno_mojoc = ensure_perno_mojoc(
-        repo_root,
-        mojo_bin,
-        env,
-        mojo_ver,
-        env_dir,
-        env_hash,
-        force=False,
-        verbose=False,
-        cache_dir=cache_dir,
-    )
     all_order = topo_sort_layers(dag, req_list)
     all_layer_keys = compute_layer_keys(
-        src_dir, dag, all_order, mojo_ver, env_dir, perno_mojoc.name
+        src_dir, dag, all_order, mojo_ver, env_dir
     )
 
     opt_level = 3 if args.release else 2
@@ -809,7 +795,6 @@ def main() -> int:
             helpers_map[t],
             t_order,
             all_layer_keys,
-            perno_mojoc.name,
             opt_level,
             compiler_flags,
             mojo_ver,

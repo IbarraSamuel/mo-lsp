@@ -8,18 +8,17 @@ A standalone, compiler-grade semantic checker, native pure-Mojo formatter, and c
 - **Native Wadler-Lindig Formatter (`mo_v4.fmt`)**: Pure-Mojo Rank-2 formatter (`src/mo_v4/fmt/`) targeting `mojo format` (`mblack`) parity by default, with Unicode display-width measurement, `# fmt: off/on/skip`, CST-scoped range formatting, token/comment equivalence safety verification, and standalone `bin/mo-fmt` CLI.
 - **CoreIR & Zero-Copy `mmap` Base Image (`.moimg`)**: Decodes precompiled `.mojoc` archives (`MPKG` v1/v2 + `libzstd` + `MLIR24.0.0git` bytecode) via `.td`-generated decoders (`tools/gen_mojoc_decoders.py`) into the 31-section `MOV4BASE` v1 flat format (schema salt `mov4-base-v10`, incl. `SEC_DECL_META = 31` for deprecation/`since_version` metadata), mmap'd into `FrozenBaseImage` in microseconds. Zero hardcoded stdlib stub tables.
 - **Single CoreIR Comptime Interpreter & TypedBody Lifetimes**: One CoreIR comptime interpreter (`src/mo_v4/interp/`, fail-closed `ComptimeFFIPolicy.DISABLED_CLI` / `DISABLED_LSP` defaults) and one `TypedBody` lifetime/origin/exclusivity/match-space engine (`src/mo_v4/lifetimes/`).
-- **Concurrent `perno` LSP Runtime**: Built on the [`third_party/perno`](third_party/perno) submodule (`v1.3.2`, commit `be7a4b2d9bcbca756ac83ba7f237149200341c99`) for non-blocking stdio framing, request scheduling, bounded queues, and deterministic simulation testing.
+- **Concurrent `perno` LSP Runtime**: Built on `perno` (`==1.3.3` via `https://prefix.dev/mojo-forge` in [`pixi.toml`](pixi.toml)) for non-blocking stdio framing, request scheduling, bounded queues, and deterministic simulation testing.
 - **Scope Boundary**: Checking and language-server features stop after semantic checking, origins/exclusivity/lifetimes, and diagnostic/LSP rendering. Codegen / LLVM / GPU lowering is out of scope.
 
 ---
 
 ## Quickstart
 
-Requires `pixi` (`0.87.0` verified locally, or `prefix-dev/setup-pixi@v0.8.1` in CI) and git submodules initialized.
+Requires `pixi` (`0.87.0` verified locally, or `prefix-dev/setup-pixi@v0.8.1` in CI).
 
 ```bash
-# 1. Initialize the perno submodule and install pinned Mojo 1.3.0 (421b1046)
-git submodule update --init --recursive
+# 1. Install pinned Mojo 1.3.0 (421b1046) and prebuilt dependencies (mojn, motoml, perno)
 pixi install
 
 # 2. Build bin/mo-check, bin/mo-lsp, and bin/mo-fmt (-O2 --Werror default; release = -O3 --Werror)
@@ -37,8 +36,8 @@ pixi run test           # python3 tools/v4_test.py (all 45 unit suites, content-
 pixi run ci             # python3 tools/v4_ci.py --self-contained
 
 # 4. Run bin/mo-check (incl. self-hosting), bin/mo-lsp, and bin/mo-fmt directly
-./bin/mo-check -I src -I third_party/perno src/mo_v4
-./bin/mo-check -I src -I third_party/perno --output-format json src/mo_v4
+./bin/mo-check -I src src/mo_v4
+./bin/mo-check -I src --output-format json src/mo_v4
 ./bin/mo-check --diagnostic-format json path/to/file.mojo
 ./bin/mo-fmt --help
 ./bin/mo-fmt --check src/mo_v4
@@ -213,7 +212,7 @@ Rendered by `render_modular_json` (`src/mo_v4/base/diag.mojo:713-850`), one JSON
 
 - **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** (self-contained PR CI — pins `MO_V4_TARGET_CPU: "x86-64-v2"`, triggers on `pull_request` to `main`, `push` to `main`/`v4`, `workflow_dispatch`; zero external git clones):
   - **`lint`** — verifies `pixi.toml` pins `mojo = "==1.3.0"`, runs `lint_v4.py --strict-warnings --skip-codegen` (`7/7` hard checks) and `test_oracles_unit.py`.
-  - **`build-and-selfhost`** — builds `bin/mo-check`, `bin/mo-lsp` & `bin/mo-fmt` at `-O3 --Werror`, verifies exact `.opt` stamps, self-hosts `bin/mo-check -Werror -I src -I third_party/perno --output-format json src/mo_v4`, uploads `mo-v4-binaries`.
+  - **`build-and-selfhost`** — builds `bin/mo-check`, `bin/mo-lsp` & `bin/mo-fmt` at `-O3 --Werror`, verifies exact `.opt` stamps, self-hosts `bin/mo-check -Werror -I src --output-format json src/mo_v4`, uploads `mo-v4-binaries`.
   - **`unit-tests`** — **8-shard** matrix (`shard: [1, 2, 3, 4, 5, 6, 7, 8]`) running `tools/v4_test.py --shard K/8 --build-jobs 2` with `actions/cache@v4` on `MO_V4_CACHE_DIR`.
   - **`lsp-golden-and-fuzz`** (`needs: [build-and-selfhost]`, `fetch-depth: 25`) — runs `test_lsp_parity.py`, `lsp_diff.py`, live `mojodoc_golden.py` (`mojo doc` vs `test_mojoc_lower`, asserting `missing=0, extra=0`), `test_lifetimes_suite.py --suites tier1_f15,tier1_f16,tier1_f17,tier1_f18`, `run_inc_batch_fuzz.py --smoke --skip-unit`, and `run_grammar_fuzz.py --smoke`.
 - **[`.github/workflows/oracles-nightly.yml`](.github/workflows/oracles-nightly.yml)** (external `modular` oracle CI — pins `MO_V4_TARGET_CPU: "x86-64-v2"`, daily `0 6 * * *` UTC + `workflow_dispatch`):

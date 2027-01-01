@@ -1713,6 +1713,103 @@ def test_third_party_mojn_and_motoml_reexports_resolve() raises:
         )
 
 
+def _assert_base_module_exports(
+    mut ctx: ResolverContext, mod_fq: String, syms: List[String]
+) raises:
+    var sc_res = module_scope(ctx, mod_fq)
+    assert_true(sc_res.is_known(), String(mod_fq, " package scope must be known"))
+    var sc = sc_res.unwrap()
+    for i in range(len(syms)):
+        var nm = syms[i]
+        var r = resolve_path(ctx, sc, nm)
+        assert_true(
+            r.is_known() and len(r.unwrap()) >= 1,
+            String("expected ", mod_fq, ".", nm, " to resolve"),
+        )
+        var er = resolve_export_in_module(ctx, mod_fq, nm)
+        assert_true(
+            er.is_known() and len(er.unwrap()) >= 1,
+            String("expected export ", mod_fq, ".", nm, " to resolve"),
+        )
+
+
+def test_third_party_perno_reexports_and_submodules_resolve() raises:
+    var img = _build_composite_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws_perno")
+    var roots = List[String]()
+    roots.append("/ws_perno")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws_perno",
+    )
+
+    var perno_syms = List[String]()
+    perno_syms.append("FiberIo")
+    perno_syms.append("Runtime")
+    perno_syms.append("RuntimeConfig")
+    perno_syms.append("AsyncPipe")
+    perno_syms.append("BoundedChannel")
+    perno_syms.append("IoError")
+    perno_syms.append("StopToken")
+    perno_syms.append("StopSource")
+    perno_syms.append("Duration")
+    perno_syms.append("TaskPriority")
+    perno_syms.append("run")
+    perno_syms.append("oneshot_channel")
+    _assert_base_module_exports(ctx, "perno", perno_syms)
+
+    var spi_syms = List[String]()
+    spi_syms.append("Send")
+    spi_syms.append("Sync")
+    spi_syms.append("SpinLock")
+    spi_syms.append("Proactor")
+    spi_syms.append("SimProactor")
+    spi_syms.append("NoopProactor")
+    spi_syms.append("TimingWheel")
+    spi_syms.append("ProactorConfig")
+    _assert_base_module_exports(ctx, "perno.spi", spi_syms)
+
+    var bytes_syms = List[String]()
+    bytes_syms.append("find_crlf_crlf")
+    bytes_syms.append("validate_utf8")
+    _assert_base_module_exports(ctx, "perno.bytes", bytes_syms)
+
+    var io_syms = List[String]()
+    io_syms.append("AsyncRead")
+    io_syms.append("AsyncWrite")
+    _assert_base_module_exports(ctx, "perno.io", io_syms)
+
+    var sched_syms = List[String]()
+    sched_syms.append("ComputePool")
+    sched_syms.append("compute_pool_config")
+    _assert_base_module_exports(ctx, "perno.sched", sched_syms)
+
+    var proactor_syms = List[String]()
+    proactor_syms.append("DefaultProactor")
+    _assert_base_module_exports(ctx, "perno.proactor", proactor_syms)
+
+    var stop_syms = List[String]()
+    stop_syms.append("StopToken")
+    _assert_base_module_exports(ctx, "perno.core.stop", stop_syms)
+
+    var posix_syms = List[String]()
+    posix_syms.append("CLOCK_MONOTONIC")
+    posix_syms.append("errno_val")
+    _assert_base_module_exports(ctx, "perno.sys.posix", posix_syms)
+
+    var sock_syms = List[String]()
+    sock_syms.append("POLLIN")
+    sock_syms.append("set_nonblocking")
+    _assert_base_module_exports(ctx, "perno.sys.socket", sock_syms)
+
+    var thread_syms = List[String]()
+    thread_syms.append("Thread")
+    thread_syms.append("pthread_self")
+    _assert_base_module_exports(ctx, "perno.sys.thread", thread_syms)
+
+
 def main() raises:
     var runner = TestRunner("resolve")
     runner.run(
@@ -1742,6 +1839,10 @@ def main() raises:
     runner.run(
         "test_third_party_mojn_and_motoml_reexports_resolve",
         test_third_party_mojn_and_motoml_reexports_resolve,
+    )
+    runner.run(
+        "test_third_party_perno_reexports_and_submodules_resolve",
+        test_third_party_perno_reexports_and_submodules_resolve,
     )
     runner.run(
         "test_import_cycle_detection_and_cancellation",

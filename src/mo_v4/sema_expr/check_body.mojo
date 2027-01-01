@@ -9487,10 +9487,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 var wp2_opt: Optional[Set[String]] = None
                 if len(wild_p2) > 0:
                     wp2_opt = Optional(wild_p2^)
-                var is_cross_file_ws = (
-                    ws.decl_file_path.byte_length() > 0
-                    and ws.decl_file_path != self.file_path
-                )
+                var is_cross_file_ws = ws.decl_file_path != self.file_path
                 var mr = match_fn_type_sigs(
                     act_fn,
                     exp_fn,
@@ -13277,106 +13274,128 @@ struct _BodyChecker(Deinitable, not Movable):
                     var is_m_mut = False
                     var is_m_field = False
                     var is_m_param = False
+                    var is_m_enum_var = False
                     var sig_idx = self._sig_idx(ctx, h0.decl_id)
                     if self.sig_cache_ptr[].sig_entries[sig_idx].is_known():
                         var s_kind = self.sig_cache_ptr[].sig_entries[sig_idx].value.value().kind
                         if s_kind == CoreDeclKind.FIELD or s_kind == CoreDeclKind.GLOBAL:
-                            is_m_field = s_kind == CoreDeclKind.FIELD
-                            # Read only the type string before any nested `_sig_idx` can reallocate `sig_entries`.
-                            ref s_fg = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
-                            m_ty_name = _strip_outer_parens(
-                                s_fg.alias_type if s_fg.alias_type.byte_length() > 0 else s_fg.return_type
-                            )
-                            if s_kind == CoreDeclKind.FIELD and m_ty_name.byte_length() > 0:
-                                var f_raw = m_ty_name
-                                var has_self_pref = (
-                                    f_raw.byte_length() > 5
-                                    and String(f_raw[byte=0:5]) == "Self."
+                            var ow_sig_idx_ev = self._sig_idx(ctx, eff_owner_decl)
+                            var ow_is_enum_or_union = False
+                            var ow_is_enum = False
+                            if self.sig_cache_ptr[].sig_entries[ow_sig_idx_ev].is_known():
+                                var ow_k = self.sig_cache_ptr[].sig_entries[ow_sig_idx_ev].value.value().kind
+                                if ow_k == CoreDeclKind.ENUM or ow_k == CoreDeclKind.UNION:
+                                    ow_is_enum_or_union = True
+                                    ow_is_enum = ow_k == CoreDeclKind.ENUM
+                            if ow_is_enum_or_union:
+                                # Imported `enum` / `union` variant (`lit.enum.case` in `.mojoc` or `ItemKind.VARIANT` in source).
+                                m_ty_name = (
+                                    base.type_name
+                                    if (base.is_type_value and base.type_name.byte_length() > 0)
+                                    else owner_name
                                 )
-                                var f_tail = (
-                                    String(f_raw[byte=5 : f_raw.byte_length()])
-                                    if has_self_pref
-                                    else f_raw
+                                val_decl_id = eff_owner_decl
+                                m_ty = _intern_type_for_name(self.body, m_ty_name, val_decl_id)
+                                is_m_field = False
+                                is_m_mut = False
+                                is_m_enum_var = ow_is_enum
+                            else:
+                                is_m_field = s_kind == CoreDeclKind.FIELD
+                                # Read only the type string before any nested `_sig_idx` can reallocate `sig_entries`.
+                                ref s_fg = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
+                                m_ty_name = _strip_outer_parens(
+                                    s_fg.alias_type if s_fg.alias_type.byte_length() > 0 else s_fg.return_type
                                 )
-                                var f_head = f_tail
-                                var f_rest = String("")
-                                var f_bs = f_tail.as_bytes()
-                                for fi_d in range(len(f_bs)):
-                                    if f_bs[fi_d] == UInt8(ord(".")):
-                                        f_head = String(f_tail[byte=0:fi_d])
-                                        f_rest = String(f_tail[byte = fi_d + 1 : len(f_bs)])
-                                        break
-                                var f_base = _strip_type_params(f_head)
-                                var ow_sig_idx = self._sig_idx(ctx, eff_owner_decl)
-                                if self.sig_cache_ptr[].sig_entries[ow_sig_idx].is_known():
-                                    ref ow_sig = self.sig_cache_ptr[].sig_entries[ow_sig_idx].value.value()
-                                    for pi in range(len(ow_sig.params)):
-                                        if ow_sig.params[pi].name == f_base:
-                                            var sub_resolved = False
-                                            if f_rest.byte_length() > 0 and "[" in base.type_name:
-                                                var targs = _split_type_args_str(base.type_name)
-                                                if pi < len(targs):
-                                                    var targ_base = _strip_type_params(_strip_outer_parens(targs[pi]))
-                                                    var targ_decl = self._resolve_decl_for_alias_step(ctx, targ_base)
-                                                    if targ_decl.is_valid():
-                                                        var amr_idx = self._lookup_member_cached_idx(ctx, targ_decl, _strip_type_params(f_rest))
-                                                        if (
-                                                            self.tables_ptr[].member_entries[amr_idx].is_known()
-                                                            and len(self.tables_ptr[].member_entries[amr_idx].value.value()) > 0
-                                                        ):
-                                                            var amr_did = self.tables_ptr[].member_entries[amr_idx].value.value()[0].decl_id
-                                                            var astep = self._resolve_alias_target_step_decl_cached(ctx, amr_did)
-                                                            if astep[0].byte_length() > 0 and not _is_conditional_alias_expr(astep[0]):
-                                                                m_ty_name = astep[0]
-                                                                val_decl_id = astep[1]
-                                                                sub_resolved = True
-                                            if not sub_resolved:
-                                                return _ExprVal.indet_val(
-                                                    IndeterminateReason.SYMBOLIC_PARAM,
-                                                    base.abs_start,
-                                                    attr_end,
-                                                    m_ty_name,
-                                                )
-                                            break
-                            m_ty_name = _strip_ref_prefix(m_ty_name)
-                            if not val_decl_id.is_valid() and m_ty_name.byte_length() > 0:
-                                var fb_nm = _strip_type_params(m_ty_name)
-                                var ow_mod = String("")
-                                if case .some(ref ow_bind) = ctx.state._decl_bindings.find(eff_owner_decl):
-                                    ow_mod = ow_bind.module_name
-                                if ow_mod.byte_length() > 0:
-                                    self.tables_ptr[].sync_revision(ctx.db.revision.value)
-                                    var can_cache_ow = (
-                                        not ctx.db.debug_reverify
-                                        and len(ctx.db.active_stack) == 0
-                                        and not ctx.db.bypass_memo
+                                if s_kind == CoreDeclKind.FIELD and m_ty_name.byte_length() > 0:
+                                    var f_raw = m_ty_name
+                                    var has_self_pref = (
+                                        f_raw.byte_length() > 5
+                                        and String(f_raw[byte=0:5]) == "Self."
                                     )
-                                    var ow_key = String(ow_mod, "\x1f", fb_nm)
-                                    var ow_hit = False
-                                    if can_cache_ow:
-                                        if case .some(cached_did) = self.tables_ptr[].owner_type_decl_cache.find(ow_key):
-                                            val_decl_id = cached_did
-                                            ow_hit = True
-                                    if not ow_hit:
-                                        var ow_res = lookup_in_module_scope(
-                                            ctx,
-                                            ow_mod,
-                                            fb_nm,
-                                            include_local=False,
-                                            is_wildcard=True,
+                                    var f_tail = (
+                                        String(f_raw[byte=5 : f_raw.byte_length()])
+                                        if has_self_pref
+                                        else f_raw
+                                    )
+                                    var f_head = f_tail
+                                    var f_rest = String("")
+                                    var f_bs = f_tail.as_bytes()
+                                    for fi_d in range(len(f_bs)):
+                                        if f_bs[fi_d] == UInt8(ord(".")):
+                                            f_head = String(f_tail[byte=0:fi_d])
+                                            f_rest = String(f_tail[byte = fi_d + 1 : len(f_bs)])
+                                            break
+                                    var f_base = _strip_type_params(f_head)
+                                    var ow_sig_idx = self._sig_idx(ctx, eff_owner_decl)
+                                    if self.sig_cache_ptr[].sig_entries[ow_sig_idx].is_known():
+                                        ref ow_sig = self.sig_cache_ptr[].sig_entries[ow_sig_idx].value.value()
+                                        for pi in range(len(ow_sig.params)):
+                                            if ow_sig.params[pi].name == f_base:
+                                                var sub_resolved = False
+                                                if f_rest.byte_length() > 0 and "[" in base.type_name:
+                                                    var targs = _split_type_args_str(base.type_name)
+                                                    if pi < len(targs):
+                                                        var targ_base = _strip_type_params(_strip_outer_parens(targs[pi]))
+                                                        var targ_decl = self._resolve_decl_for_alias_step(ctx, targ_base)
+                                                        if targ_decl.is_valid():
+                                                            var amr_idx = self._lookup_member_cached_idx(ctx, targ_decl, _strip_type_params(f_rest))
+                                                            if (
+                                                                self.tables_ptr[].member_entries[amr_idx].is_known()
+                                                                and len(self.tables_ptr[].member_entries[amr_idx].value.value()) > 0
+                                                            ):
+                                                                var amr_did = self.tables_ptr[].member_entries[amr_idx].value.value()[0].decl_id
+                                                                var astep = self._resolve_alias_target_step_decl_cached(ctx, amr_did)
+                                                                if astep[0].byte_length() > 0 and not _is_conditional_alias_expr(astep[0]):
+                                                                    m_ty_name = astep[0]
+                                                                    val_decl_id = astep[1]
+                                                                    sub_resolved = True
+                                                if not sub_resolved:
+                                                    return _ExprVal.indet_val(
+                                                        IndeterminateReason.SYMBOLIC_PARAM,
+                                                        base.abs_start,
+                                                        attr_end,
+                                                        m_ty_name,
+                                                    )
+                                                break
+                                m_ty_name = _strip_ref_prefix(m_ty_name)
+                                if not val_decl_id.is_valid() and m_ty_name.byte_length() > 0:
+                                    var fb_nm = _strip_type_params(m_ty_name)
+                                    var ow_mod = String("")
+                                    if case .some(ref ow_bind) = ctx.state._decl_bindings.find(eff_owner_decl):
+                                        ow_mod = ow_bind.module_name
+                                    if ow_mod.byte_length() > 0:
+                                        self.tables_ptr[].sync_revision(ctx.db.revision.value)
+                                        var can_cache_ow = (
+                                            not ctx.db.debug_reverify
+                                            and len(ctx.db.active_stack) == 0
+                                            and not ctx.db.bypass_memo
                                         )
-                                        var resolved_did = DeclId.INVALID
-                                        if ow_res.is_known() and len(ow_res.value.value()) > 0:
-                                            resolved_did = ow_res.value.value()[0].decl_id
-                                        val_decl_id = resolved_did
-                                        if can_cache_ow and ow_res.is_known():
-                                            if len(self.tables_ptr[].owner_type_decl_cache) > 4096:
-                                                self.tables_ptr[].owner_type_decl_cache.clear()
-                                            self.tables_ptr[].owner_type_decl_cache[ow_key] = resolved_did
-                                if not val_decl_id.is_valid():
-                                    val_decl_id = self._resolve_decl_for_alias_step(ctx, fb_nm)
-                            m_ty = _intern_type_for_name(self.body, m_ty_name, val_decl_id)
-                            is_m_mut = True
+                                        var ow_key = String(ow_mod, "\x1f", fb_nm)
+                                        var ow_hit = False
+                                        if can_cache_ow:
+                                            if case .some(cached_did) = self.tables_ptr[].owner_type_decl_cache.find(ow_key):
+                                                val_decl_id = cached_did
+                                                ow_hit = True
+                                        if not ow_hit:
+                                            var ow_res = lookup_in_module_scope(
+                                                ctx,
+                                                ow_mod,
+                                                fb_nm,
+                                                include_local=False,
+                                                is_wildcard=True,
+                                            )
+                                            var resolved_did = DeclId.INVALID
+                                            if ow_res.is_known() and len(ow_res.value.value()) > 0:
+                                                resolved_did = ow_res.value.value()[0].decl_id
+                                            val_decl_id = resolved_did
+                                            if can_cache_ow and ow_res.is_known():
+                                                if len(self.tables_ptr[].owner_type_decl_cache) > 4096:
+                                                    self.tables_ptr[].owner_type_decl_cache.clear()
+                                                self.tables_ptr[].owner_type_decl_cache[ow_key] = resolved_did
+                                    if not val_decl_id.is_valid():
+                                        val_decl_id = self._resolve_decl_for_alias_step(ctx, fb_nm)
+                                m_ty = _intern_type_for_name(self.body, m_ty_name, val_decl_id)
+                                is_m_mut = True
                         elif s_kind == CoreDeclKind.ALIAS:
                             ref s_al = self.sig_cache_ptr[].sig_entries[sig_idx].value.value()
                             is_m_param = len(s_al.params) > 0
@@ -13648,6 +13667,7 @@ struct _BodyChecker(Deinitable, not Movable):
                         receiver_is_mut=base.is_mut,
                         method_name=attr_name if is_m_fn else String(""),
                         method_owner=_strip_type_params(owner_name) if is_m_fn else String(""),
+                        is_enum_variant_comptime=is_m_enum_var,
                         is_imm_handle_deref=base.is_imm_handle_deref and is_m_field,
                         receiver_ptr_orig_mut_hint=base.ptr_orig_mut_hint,
                         receiver_is_direct_local=is_m_fn and not base.is_type_value and base.is_direct_local,
