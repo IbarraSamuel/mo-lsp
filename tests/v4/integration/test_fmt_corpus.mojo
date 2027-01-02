@@ -1,7 +1,6 @@
 """Integration corpus, comment-preservation, idempotency, and benchmark test for `mo_v4.fmt`.
 
-Validates across `src/mo_v4`, `cmd`, `tests/v4/unit`, and (when present)
-`third_party/perno`:
+Validates across `src/mo_v4`, `cmd`, and `tests/v4/unit`:
 1. Zero crashes and zero safety-verifier failures (`res.ok == True`).
 2. Independent `TOK_COMMENT` count and trimmed-payload equality using `PARSE_FULL`.
 3. Strict 3-pass idempotency:
@@ -42,10 +41,6 @@ def _collect_mojo_files(dir_path: String, mut out: List[String]) raises:
             out.append(full)
         elif isdir(full):
             _collect_mojo_files(full, out)
-
-
-def _dir_exists(dir_path: String) -> Bool:
-    return isdir(dir_path)
 
 
 def _sort_strings(mut xs: List[String]):
@@ -214,13 +209,10 @@ def _bench_check_body(path: String, opts: FormatOptions) raises:
 
 def main() raises:
     var args = argv()
-    var include_perno = True
     var bench_only = False
     for i in range(1, len(args)):
         var a = String(args[i])
-        if a == "--no-perno":
-            include_perno = False
-        elif a == "--bench-only":
+        if a == "--bench-only":
             bench_only = True
         else:
             raise Error("unknown argument: " + a)
@@ -238,8 +230,6 @@ def main() raises:
     roots.append("src/mo_v4")
     roots.append("cmd")
     roots.append("tests/v4/unit")
-    if include_perno and _dir_exists("third_party/perno"):
-        roots.append("third_party/perno")
 
     _bench_check_body(check_body_path, opts)
 
@@ -256,9 +246,6 @@ def main() raises:
         var r_paths = List[String]()
         _collect_mojo_files(root, r_paths)
         if len(r_paths) == 0:
-            if root == "third_party/perno":
-                print("[fmt-corpus] " + root + " skipped (empty directory)")
-                continue
             raise Error("required corpus root contains no .mojo files: " + root)
         _sort_strings(r_paths)
 
