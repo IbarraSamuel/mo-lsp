@@ -1,7 +1,8 @@
 """MPKG v1/v2 container header parser, MojoVersion ordering, compatibility gate, and zstd FFI."""
 
 from std.collections import ImmSpan, List, Optional, Set, Span
-from std.ffi import OwnedDLHandle, c_char, c_size_t, c_uint
+from std.ffi import OwnedDLHandle, c_char, c_int, c_size_t, c_uint, external_call
+from std.memory import ImmOpaquePointer
 from std.os import getenv, listdir
 from std.os.path import (
     dirname,
@@ -13,6 +14,7 @@ from std.os.path import (
     realpath,
 )
 from std.pathlib import cwd as os_cwd
+from std.sys import inlined_assembly
 from std.sys.info import CompilationTarget
 
 from mo_v4.base import (
@@ -849,8 +851,46 @@ def safe_normpath(path: String) -> String:
     return String(StringSpan(unsafe_from_utf8=ImmSpan(out)))
 
 
+@inline(.always)
+def _mpkg_keep_alive_imm(p: ImmOpaquePointer[ImmUnsafeUntrackedOrigin]):
+    inlined_assembly[
+        "", NoneType, constraints="r,~{memory}", has_side_effect=True
+    ](p)
+
+
+def _mpkg_is_executable_file(path: String) -> Bool:
+    if path.byte_length() == 0 or not isfile(path):
+        return False
+    var p = path.copy()
+    var rc = external_call["access", c_int](p.as_c_string_span(), c_int(1))
+    _mpkg_keep_alive_imm(
+        ImmOpaquePointer[ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=Int(p.as_bytes().unsafe_ptr())
+        )
+    )
+    return rc == 0
+
+
+def _mpkg_std_from_mojo_bin(mojo_bin: String) -> Optional[String]:
+    if mojo_bin.byte_length() == 0:
+        return None
+    var real_bin = safe_normpath(mojo_bin)
+    try:
+        real_bin = safe_normpath(realpath(mojo_bin))
+    except err:
+        _ = err
+    var bin_dir = dirname(real_bin)
+    if bin_dir.byte_length() == 0:
+        return None
+    var cand = safe_normpath(join(bin_dir, "..", "lib"))
+    cand = join(cand, "mojo", "std.mojoc")
+    if isfile(cand):
+        return cand^
+    return None
+
+
 def find_default_std_mojoc_path() -> Optional[String]:
-    """Locate active environment std.mojoc via CONDA_PREFIX or local pixi env.
+    """Locate active environment std.mojoc via CONDA_PREFIX, local pixi env, or PATH `mojo`.
     """
     var conda_prefix = getenv("CONDA_PREFIX")
     if conda_prefix.byte_length() > 0:
@@ -860,6 +900,24 @@ def find_default_std_mojoc_path() -> Optional[String]:
     var local_pixi = ".pixi/envs/default/lib/mojo/std.mojoc"
     if isfile(local_pixi):
         return String(local_pixi)
+    var path_env = getenv("PATH")
+    if path_env.byte_length() > 0:
+        var bs = path_env.as_bytes()
+        var n = len(bs)
+        var s = 0
+        while s <= n:
+            var e = s
+            while e < n and bs[e] != UInt8(ord(":")):
+                e += 1
+            if e > s:
+                var dir_str = String(StringSpan(unsafe_from_utf8=bs[s:e]))
+                var mojo_bin = join(dir_str, "mojo")
+                if _mpkg_is_executable_file(mojo_bin):
+                    if case .some(std_path) = _mpkg_std_from_mojo_bin(
+                        mojo_bin
+                    ):
+                        return std_path.copy()
+            s = e + 1
     return None
 
 

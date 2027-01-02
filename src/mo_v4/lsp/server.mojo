@@ -6445,7 +6445,7 @@ struct LspServerV4(Deinitable, not Movable):
                         loaded[0],
                         String("loaded workspace config"),
                     )
-                merged.merge_from(loaded[1])
+                merged.merge_workspace_folder_config(loaded[1], folder)
             elif res[2].byte_length() > 0:
                 self._log("warn", String("config"), res[1], res[2])
         self._config_file_settings = merged^

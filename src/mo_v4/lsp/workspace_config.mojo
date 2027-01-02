@@ -759,6 +759,66 @@ struct LspRuntimeSettings(Copyable, Movable):
             self.code_lens.run_tests = other.code_lens.run_tests
             self.mask.has_cl_run_tests = True
 
+    def merge_workspace_folder_config(
+        mut self, other: Self, folder_root: String
+    ):
+        """Merge a workspace folder's config file, unioning resolved `includePaths` and `excludePaths`."""
+        var prev_has_inc = self.mask.has_include_paths
+        var prev_inc = self.include_paths.copy()
+        var prev_has_exc = self.mask.has_exclude_paths
+        var prev_exc = self.exclude_paths.copy()
+        self.merge_from(other)
+        if prev_has_inc or other.mask.has_include_paths:
+            var combined = List[String]()
+            var seen = Set[String]()
+            for i in range(len(prev_inc)):
+                var p = prev_inc[i]
+                if p.byte_length() == 0:
+                    continue
+                var key = _safe_normpath(_safe_realpath(p))
+                if key not in seen:
+                    seen.add(key^)
+                    combined.append(p.copy())
+            if other.mask.has_include_paths:
+                for i in range(len(other.include_paths)):
+                    var raw_p = other.include_paths[i]
+                    if raw_p.byte_length() == 0:
+                        continue
+                    var resolved = (
+                        _safe_normpath(raw_p)
+                        if (
+                            raw_p.startswith("/")
+                            or folder_root.byte_length() == 0
+                        )
+                        else _safe_normpath(join(folder_root, raw_p))
+                    )
+                    var key = _safe_normpath(_safe_realpath(resolved))
+                    if key not in seen:
+                        seen.add(key^)
+                        combined.append(resolved^)
+            self.include_paths = combined^
+            self.mask.has_include_paths = True
+        if prev_has_exc or other.mask.has_exclude_paths:
+            var combined_exc = List[String]()
+            var seen_exc = Set[String]()
+            for i in range(len(prev_exc)):
+                var ex = prev_exc[i]
+                if ex.byte_length() == 0:
+                    continue
+                if ex not in seen_exc:
+                    seen_exc.add(ex.copy())
+                    combined_exc.append(ex.copy())
+            if other.mask.has_exclude_paths:
+                for i in range(len(other.exclude_paths)):
+                    var ex = other.exclude_paths[i]
+                    if ex.byte_length() == 0:
+                        continue
+                    if ex not in seen_exc:
+                        seen_exc.add(ex.copy())
+                        combined_exc.append(ex.copy())
+            self.exclude_paths = combined_exc^
+            self.mask.has_exclude_paths = True
+
 
 def merge_settings_precedence(
     auto_defaults: LspRuntimeSettings,
@@ -1473,7 +1533,7 @@ def load_workspace_config_file_with_error(
         if not rd[0]:
             var emsg = String("failed to read ", cfg_path, ": ", rd[2])
             _log_config_warn("load_workspace_config_file", emsg)
-            continue
+            return (None, cfg_path^, emsg^)
         var res = parse_lsp_json_strict(rd[1])
         if res.is_err():
             var err = res^.unsafe_take_error()
@@ -1516,7 +1576,7 @@ def load_workspace_config_file_with_error(
         if not rd[0]:
             var emsg = String("failed to read ", cfg_path, ": ", rd[2])
             _log_config_warn("load_workspace_config_file", emsg)
-            continue
+            return (None, cfg_path^, emsg^)
         if not has_tool_mo_lsp_section(rd[1]):
             continue
         var st = LspRuntimeSettings()

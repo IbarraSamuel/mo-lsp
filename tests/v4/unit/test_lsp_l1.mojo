@@ -1678,7 +1678,124 @@ def main() raises:
         shared_bimg,
         test_enum_case_hover_and_local_var_inference,
     )
+    runner.run(
+        "multi_root_did_change_workspace_folders_unions_include_paths",
+        test_multi_root_did_change_workspace_folders_unions_include_paths,
+    )
     runner.finish()
+
+
+def test_multi_root_did_change_workspace_folders_unions_include_paths() raises:
+    var pid = external_call["getpid", c_int]()
+    var base = String("/tmp/mo_lsp_multiroot_", pid)
+    var ws_a = String(base, "/ws_a")
+    var ws_b = String(base, "/ws_b")
+    var vend_a = String(ws_a, "/vendor_a")
+    var vend_b = String(ws_b, "/vendor_b")
+    var cfg_a = String(ws_a, "/mo-lsp.json")
+    var cfg_b = String(ws_b, "/mo-lsp.json")
+    try:
+        try:
+            mkdir(base)
+        except err:
+            _ = err
+        try:
+            mkdir(ws_a)
+        except err:
+            _ = err
+        try:
+            mkdir(ws_b)
+        except err:
+            _ = err
+        try:
+            mkdir(vend_a)
+        except err:
+            _ = err
+        try:
+            mkdir(vend_b)
+        except err:
+            _ = err
+        with open(cfg_a, "w") as fa:
+            fa.write('{"includePaths":["vendor_a"]}')
+        with open(cfg_b, "w") as fb:
+            fb.write('{"includePaths":["vendor_b"]}')
+
+        var cli_cfg = LspV4CliConfig()
+        cli_cfg.disable_prebuilt_packages = True
+        var srv = LspServerV4(cli_cfg^)
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+                '{"capabilities":{},"workspaceFolders":'
+                '[{"uri":"file://',
+                ws_a,
+                '","name":"a"}]}}'
+            )
+        )
+        assert_true(vend_a in srv.include_roots, "expected vendor_a after init")
+
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders",'
+                '"params":{"event":{"added":[{"uri":"file://',
+                ws_b,
+                '","name":"b"}],"removed":[]}}}'
+            )
+        )
+        assert_true(
+            vend_a in srv.include_roots,
+            "adding ws_b must not evict ws_a/vendor_a",
+        )
+        assert_true(
+            vend_b in srv.include_roots,
+            "adding ws_b must include ws_b/vendor_b",
+        )
+
+        _ = srv.handle_message(
+            String(
+                '{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders",'
+                '"params":{"event":{"added":[],"removed":[{"uri":"file://',
+                ws_b,
+                '","name":"b"}]}}}'
+            )
+        )
+        assert_true(
+            vend_a in srv.include_roots,
+            "removing ws_b must keep ws_a/vendor_a",
+        )
+        assert_false(
+            vend_b in srv.include_roots,
+            "removing ws_b must drop ws_b/vendor_b",
+        )
+    finally:
+        try:
+            remove(cfg_a)
+        except err:
+            _ = err
+        try:
+            remove(cfg_b)
+        except err:
+            _ = err
+        try:
+            rmdir(vend_a)
+        except err:
+            _ = err
+        try:
+            rmdir(vend_b)
+        except err:
+            _ = err
+        try:
+            rmdir(ws_a)
+        except err:
+            _ = err
+        try:
+            rmdir(ws_b)
+        except err:
+            _ = err
+        try:
+            rmdir(base)
+        except err:
+            _ = err
 
 
 def test_enum_case_hover_and_local_var_inference(
