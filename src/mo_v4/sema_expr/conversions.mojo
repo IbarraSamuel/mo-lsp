@@ -67,6 +67,7 @@ from mo_v4.sema_overload.fitness import (
     NAME_CONV_VALUE_TO_OPTIONAL,
     NAME_CONV_ZERO_COST_ALIAS,
     classify_builtin_conversion_names,
+    is_bool_type_name,
     is_concrete_dtype_token,
     is_known_builtin_scalar_name,
     is_optional_type_name,
@@ -1670,6 +1671,157 @@ def _has_concrete_type_arg_mismatch(src_name: String, dst_name: String) -> Bool:
     return False
 
 
+def _resolve_simd_decl_for_alias(
+    mut ctx: ResolverContext, scope: ModuleScope
+) -> DeclId:
+    var res = resolve_path(ctx, scope, String("SIMD"))
+    if res.is_known():
+        var syms = res.value.value().copy()
+        for i in range(len(syms)):
+            if (
+                syms[i].decl_kind == CoreDeclKind.STRUCT.code
+                and syms[i].decl_id.is_valid()
+            ):
+                return syms[i].decl_id
+    var res_fq = resolve_path(ctx, scope, String("std.simd.SIMD"))
+    if res_fq.is_known():
+        var syms_fq = res_fq.value.value().copy()
+        for i in range(len(syms_fq)):
+            if (
+                syms_fq[i].decl_kind == CoreDeclKind.STRUCT.code
+                and syms_fq[i].decl_id.is_valid()
+            ):
+                return syms_fq[i].decl_id
+    return DeclId.INVALID
+
+
+def _resolve_alias_dst_for_ctor(
+    mut ctx: ResolverContext,
+    dst_decl: DeclId,
+    dst_name: String,
+    dsig_in: DeclSignature,
+    scope: ModuleScope,
+) -> Tuple[DeclId, String, Bool]:
+    """Resolve non-conditional alias chain to `(nominal_decl, dst_name, is_simd_scalar_alias)`."""
+    var cur_decl = dst_decl
+    var cur_name = dst_name
+    var cur_sig = dsig_in.copy()
+    var visited_decls = List[UInt32]()
+    for _ in range(8):
+        if cur_sig.kind != CoreDeclKind.ALIAS:
+            break
+        if cur_decl.is_valid():
+            var seen = False
+            for vi in range(len(visited_decls)):
+                if visited_decls[vi] == cur_decl.raw:
+                    seen = True
+                    break
+            if seen:
+                return (DeclId.INVALID, String(""), False)
+            visited_decls.append(cur_decl.raw)
+        var cur_base = _strip_params(_trim_ws(cur_name))
+        if " if " in cur_sig.alias_value and " else " in cur_sig.alias_value:
+            return (DeclId.INVALID, String(""), False)
+        var dt = simd_dtype_arg(cur_name)
+        if dt.byte_length() == 0 and cur_sig.alias_value.byte_length() > 0:
+            dt = simd_dtype_arg(cur_sig.alias_value)
+        var av_base = _strip_params(_trim_ws(cur_sig.alias_value))
+        var is_scalar_base = cur_base == "Scalar" or av_base == "Scalar"
+        if (dt.byte_length() > 0 or is_scalar_base) and not is_bool_type_name(
+            cur_base
+        ):
+            var simd_decl = _resolve_simd_decl_for_alias(ctx, scope)
+            if not simd_decl.is_valid():
+                return (DeclId.INVALID, String(""), False)
+            var simd_dst_name: String
+            if dt.byte_length() > 0:
+                simd_dst_name = String("SIMD[DType.", dt, ", 1]")
+            else:
+                var s_args = _split_type_args_conv(cur_name)
+                if len(s_args) == 1:
+                    simd_dst_name = String(
+                        "SIMD[", _trim_ws(s_args[0]), ", 1]"
+                    )
+                else:
+                    simd_dst_name = String("SIMD")
+            return (simd_decl, simd_dst_name^, True)
+        if cur_sig.alias_value.byte_length() == 0:
+            return (DeclId.INVALID, String(""), False)
+        var next_name: String
+        if len(cur_sig.params) > 0:
+            var cur_args = _split_type_args_conv(cur_name)
+            if len(cur_args) == 0:
+                return (DeclId.INVALID, String(""), False)
+            next_name = _substitute_param_bindings_in_type(
+                cur_sig.alias_value, cur_sig.params, cur_args
+            )
+        else:
+            next_name = _trim_ws(cur_sig.alias_value)
+        if " if " in next_name and " else " in next_name:
+            return (DeclId.INVALID, String(""), False)
+        var next_base = _strip_params(next_name)
+        if next_base.byte_length() == 0 or next_base == cur_base:
+            return (DeclId.INVALID, String(""), False)
+        if (
+            simd_dtype_arg(next_name).byte_length() > 0
+            or next_base == "Scalar"
+        ) and not is_bool_type_name(next_base):
+            var simd_decl_n = _resolve_simd_decl_for_alias(ctx, scope)
+            if not simd_decl_n.is_valid():
+                return (DeclId.INVALID, String(""), False)
+            var ndt = simd_dtype_arg(next_name)
+            var simd_dst_n: String
+            if ndt.byte_length() > 0:
+                simd_dst_n = String("SIMD[DType.", ndt, ", 1]")
+            else:
+                var ns_args = _split_type_args_conv(next_name)
+                if len(ns_args) == 1:
+                    simd_dst_n = String(
+                        "SIMD[", _trim_ws(ns_args[0]), ", 1]"
+                    )
+                else:
+                    simd_dst_n = String("SIMD")
+            return (simd_decl_n, simd_dst_n^, True)
+        var nres = resolve_path(ctx, scope, next_base)
+        if not nres.is_known():
+            return (DeclId.INVALID, String(""), False)
+        var nsyms = nres.value.value().copy()
+        var next_decl = DeclId.INVALID
+        for ni in range(len(nsyms)):
+            var dk = nsyms[ni].decl_kind
+            if (
+                dk == CoreDeclKind.TRAIT.code or dk == CoreDeclKind.FN.code
+            ) and nsyms[ni].decl_id.is_valid():
+                return (DeclId.INVALID, String(""), False)
+            if (
+                dk == CoreDeclKind.STRUCT.code
+                or dk == CoreDeclKind.ENUM.code
+                or dk == CoreDeclKind.UNION.code
+                or dk == CoreDeclKind.ALIAS.code
+            ) and nsyms[ni].decl_id.is_valid():
+                next_decl = nsyms[ni].decl_id
+                break
+        if not next_decl.is_valid():
+            return (DeclId.INVALID, String(""), False)
+        var nsig_res = decl_signature(ctx, next_decl)
+        if not nsig_res.is_known():
+            return (DeclId.INVALID, String(""), False)
+        var next_sig = nsig_res.value.value().copy()
+        if (
+            next_sig.kind == CoreDeclKind.STRUCT
+            or next_sig.kind == CoreDeclKind.ENUM
+            or next_sig.kind == CoreDeclKind.UNION
+        ):
+            return (next_decl, next_name^, False)
+        if next_sig.kind == CoreDeclKind.ALIAS:
+            cur_decl = next_decl
+            cur_name = next_name^
+            cur_sig = next_sig^
+            continue
+        return (DeclId.INVALID, String(""), False)
+    return (DeclId.INVALID, String(""), False)
+
+
 # upstream: Mojo/lib/MojoParser/ExprConversions.cpp:2199 (classifyImplicitConversionImpl)
 def can_implicitly_convert(
     mut ctx: ResolverContext,
@@ -1834,8 +1986,8 @@ def can_implicitly_convert(
 
     # Consult destination declaration kind before looking up `@implicit __init__`:
     # traits require conformance checking (indeterminate here), and aliases
-    # (e.g. `c_int = Int32`, `_DumpPath = Variant[...]`) must be checked against
-    # their target expression rather than rejecting for lacking `__init__`.
+    # (e.g. `c_int = Int32`, `Int`, `Scalar[dt]`, `comptime Alias = Target`)
+    # resolve through non-conditional chains to their nominal target.
     if dst_decl.is_valid() and src_name.byte_length() > 0:
         var dsig_res = decl_signature(ctx, dst_decl)
         if dsig_res.is_known():
@@ -1854,6 +2006,41 @@ def can_implicitly_convert(
                     )
                     if not av_res.is_indeterminate():
                         return av_res^
+                var resolved = _resolve_alias_dst_for_ctor(
+                    ctx, dst_decl, dst_name, dsig, scope
+                )
+                if not resolved[0].is_valid():
+                    return ConversionOutcome.indeterminate(
+                        IndeterminateReason.SYMBOLIC_PARAM
+                    )
+                if resolved[2]:
+                    var sb_chk = _strip_params(src_name)
+                    var sdt_chk = simd_dtype_arg(src_name)
+                    var src_is_simd_fam = (
+                        sdt_chk.byte_length() > 0
+                        or sb_chk == "SIMD"
+                        or sb_chk == "Scalar"
+                    )
+                    var dst_dt_sym = simd_dtype_arg(resolved[1]).byte_length() == 0
+                    if src_is_simd_fam and (
+                        sdt_chk.byte_length() == 0 or dst_dt_sym
+                    ):
+                        return ConversionOutcome.indeterminate(
+                            IndeterminateReason.SYMBOLIC_PARAM
+                        )
+                var alias_ctor_res = _check_nominal_implicit_ctor(
+                    ctx,
+                    src_name,
+                    resolved[0],
+                    dst_name=resolved[1],
+                    src_is_mutable=src_is_mutable,
+                    src_mut_known=src_mut_known,
+                    caller_param_bounds=caller_param_bounds,
+                    scope=scope,
+                    assumptions=assumptions,
+                )
+                if not alias_ctor_res.is_indeterminate():
+                    return alias_ctor_res^
                 return ConversionOutcome.indeterminate(
                     IndeterminateReason.SYMBOLIC_PARAM
                 )
