@@ -7678,6 +7678,130 @@ def main() raises:
         "wave5_fix_span5_and_decorated_d4b",
         test_wave5_fix_span5_and_decorated_d4b,
     )
+    runner.run(
+        "scalar_and_struct_alias_implicit_conversions",
+        test_scalar_and_struct_alias_implicit_conversions,
+    )
     var dt_ms = (perf_counter_ns() - t0) // 1_000_000
     print(t"sema_expr suite elapsed_ms={dt_ms}")
     runner.finish()
+
+
+def test_scalar_and_struct_alias_implicit_conversions() raises:
+    var img = _load_std_base_image()
+    var mem = InMemoryFileSystem(working_dir="/ws")
+    var roots = List[String]()
+    roots.append("/ws")
+    var ctx = ResolverContext(
+        VfsStore.in_memory(mem^),
+        base_image=Optional(img),
+        include_roots=roots^,
+        working_dir="/ws",
+    )
+
+    var neg_src = String(
+        "from std.ffi import c_int\n"
+        "enum Color:\n"
+        "    case RED\n"
+        "struct Foo:\n"
+        "    var x: Int\n"
+        "    def __init__(out self, x: Int):\n"
+        "        self.x = x\n"
+        "struct Target:\n"
+        "    var y: Int\n"
+        "    def __init__(out self, y: Int):\n"
+        "        self.y = y\n"
+        "comptime A1 = Target\n"
+        "comptime A2 = A1\n"
+        "def take(x: Int):\n"
+        "    pass\n"
+        "def e_int() -> Int:\n"
+        "    return Color.RED\n"
+        "def e_uint() -> UInt:\n"
+        "    return Color.RED\n"
+        "def e_f64() -> Float64:\n"
+        "    return Color.RED\n"
+        "def e_var():\n"
+        "    var x: Int = Color.RED\n"
+        "    _ = x\n"
+        "def e_call():\n"
+        "    take(Color.RED)\n"
+        "def s_int() -> Int:\n"
+        "    return Foo(1)\n"
+        "def s_f64() -> Float64:\n"
+        "    return Foo(1)\n"
+        "def s_scalar() -> Scalar[DType.float64]:\n"
+        "    return Foo(1)\n"
+        "def s_scalar_sym[dt: DType]() -> Scalar[dt]:\n"
+        "    return Foo(1)\n"
+        "def s_cint() -> c_int:\n"
+        "    return Foo(1)\n"
+        "def s_alias() -> A2:\n"
+        "    return Foo(1)\n"
+        "def s_call():\n"
+        "    take(Foo(1))\n"
+        "def sl_bool(x: SIMDLength) -> Bool:\n"
+        "    return x\n"
+    )
+    var d_neg = _check_depth_snippet(ctx, "/ws/alias_conv_neg.mojo", neg_src)
+    assert_equal(
+        _count_diag_code(d_neg, String("E_IMPLICIT_CONVERT")),
+        11,
+        String(
+            t"expected 11 E_IMPLICIT_CONVERT, got: {_dump_diags(d_neg)}"
+        ),
+    )
+    assert_equal(
+        _count_diag_code(d_neg, String("E_NO_MATCHING_CALL")),
+        2,
+        String(
+            t"expected 2 E_NO_MATCHING_CALL, got: {_dump_diags(d_neg)}"
+        ),
+    )
+    assert_equal(
+        _count_errors(d_neg),
+        13,
+        String(
+            t"expected 13 total errors, got: {_dump_diags(d_neg)}"
+        ),
+    )
+
+    var pos_src = String(
+        "from std.ffi import c_int\n"
+        "comptime MyInt = Int\n"
+        "struct ImplicitTarget:\n"
+        "    var y: Int\n"
+        "    @implicit\n"
+        "    def __init__(out self, y: Int):\n"
+        "        self.y = y\n"
+        "comptime T1 = ImplicitTarget\n"
+        "comptime T2 = T1\n"
+        "def p_myint(x: MyInt) -> Int:\n"
+        "    return x\n"
+        "def p_cint_to_i32(x: c_int) -> Int32:\n"
+        "    return x\n"
+        "def p_i32_to_cint(x: Int32) -> c_int:\n"
+        "    return x\n"
+        "def p_sl_int(x: SIMDLength) -> Int:\n"
+        "    return x\n"
+        "def p_sl_uint(x: SIMDLength) -> UInt:\n"
+        "    return x\n"
+        "def p_sl_f64(x: SIMDLength) -> Float64:\n"
+        "    return x\n"
+        "def p_sl_sbool(x: SIMDLength) -> SIMD[DType.bool, 1]:\n"
+        "    return x\n"
+        "def p_sl_si4(x: SIMDLength) -> SIMD[DType.int, 4]:\n"
+        "    return x\n"
+        "def p_alias_implicit() -> T2:\n"
+        "    return 42\n"
+        "def p_scalar_sym[dt: DType](x: Scalar[dt]) -> Int:\n"
+        "    return x\n"
+    )
+    var d_pos = _check_depth_snippet(ctx, "/ws/alias_conv_pos.mojo", pos_src)
+    assert_equal(
+        _count_errors(d_pos),
+        0,
+        String(
+            t"expected 0 errors on alias_conv_pos, got: {_dump_diags(d_pos)}"
+        ),
+    )

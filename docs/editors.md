@@ -8,18 +8,17 @@
 
 You do **not** need manual `-I` flags or `--extended-capabilities` for normal editor usage:
 
-1. **Deferred `std.mojoc` / `.moimg` discovery** (`src/mo_v4/lsp/workspace_config.mojo:1783-1831`, `src/mo_v4/mojoc_base/mpkg.mojo:852-910`):
+1. **Deferred `std.mojoc` / `.moimg` discovery** (`src/mo_v4/lsp/workspace_config.mojo:1982-2030`, `src/mo_v4/mojoc_base/mpkg.mojo:892-968`):
    If a base image was not loaded at process start (for example, a globally installed `mo-lsp` launched from `/` or `$HOME`), `mo-lsp` probes workspace roots during `initialize` / `workspace/didChangeWorkspaceFolders` in this order:
    1. Explicit `stdMojocPath` setting (if set and file exists)
    2. Explicit `mojoPath` setting (`<mojo>/../lib/mojo/std.mojoc`, `<dir>/lib/mojo/std.mojoc`, or `<dir>/bin/mojo`)
    3. `<root>/.pixi/envs/default/lib/mojo/std.mojoc`, then sorted `<root>/.pixi/envs/*/lib/mojo/std.mojoc`
    4. Sorted `<root>/.magic/envs/*/lib/mojo/std.mojoc`
-   5. Active environment (`CONDA_PREFIX/lib/mojo/std.mojoc` or local `.pixi/envs/default/lib/mojo/std.mojoc`)
-   6. `mojo` found on `PATH` (`<dirname(realpath(mojo))>/../lib/mojo/std.mojoc`)
+   5. Active environment (`CONDA_PREFIX/lib/mojo/std.mojoc`, local `.pixi/envs/default/lib/mojo/std.mojoc`, or `mojo` found on `PATH` via `<dirname(realpath(mojo))>/../lib/mojo/std.mojoc`)
 
    The precompiled `.moimg` base image is stored at `$XDG_CACHE_HOME/mo-lsp` (or `~/.cache/mo-lsp`, fallback `/tmp/mo-lsp-cache`) and built atomically under `flock(LOCK_EX)` on a cold miss (reporting `window/workDoneProgress` when the client supports it).
 
-2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1718-1788`):
+2. **O(1) automatic include roots** (`discover_include_roots_o1`, `src/mo_v4/lsp/workspace_config.mojo:1778-1848`):
    No recursive directory walk runs during `initialize`. For each workspace root, `mo-lsp` inspects only top-level directories and adds (when present and not excluded):
    - `<root>`
    - `<root>/src`
@@ -343,7 +342,7 @@ Verified against `src/mo_v4/lsp/server.mojo` and `src/mo_v4/lsp/workspace_config
 
 ## 4. Project Configuration Files
 
-At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1457-1545`) loads the **first** matching file in this probe order:
+At each workspace root, `load_workspace_config_file` (`src/mo_v4/lsp/workspace_config.mojo:1517-1605`) loads the **first** matching file in this probe order:
 
 1. `mo-lsp.json`
 2. `.mo-lsp.json`
@@ -495,7 +494,7 @@ Verified directly against `src/mo_v4/lsp/workspace_config.mojo:69-73, 126-269, 3
 
 ### 4.4 Precedence Order
 
-From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:763-777`):
+From highest to lowest (`merge_settings_precedence`, `src/mo_v4/lsp/workspace_config.mojo:823-837`):
 
 ```text
 CLI flags
@@ -505,7 +504,7 @@ CLI flags
   > auto-detected defaults
 ```
 
-Only explicitly specified fields override lower layers. Note: `workspace/didChangeConfiguration` overlays partial payloads onto the previous `didChangeConfiguration` layer rather than clearing omitted keys (so omitted keys retain their prior `didChangeConfiguration` override).
+Only explicitly specified fields override lower layers. In multi-root workspaces, per-folder project config `includePaths` (resolved relative to each folder root) and `excludePaths` are unioned across workspace folders rather than overwritten (`merge_workspace_folder_config`, `src/mo_v4/lsp/workspace_config.mojo:762-820`). Note: `workspace/didChangeConfiguration` overlays partial payloads onto the previous `didChangeConfiguration` layer rather than clearing omitted keys (so omitted keys retain their prior `didChangeConfiguration` override).
 
 ---
 

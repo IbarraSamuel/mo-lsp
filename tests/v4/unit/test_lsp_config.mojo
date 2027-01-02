@@ -63,7 +63,11 @@ from mo_v4.lsp.workspace_config import (
     run_doctor,
 )
 from mo_v4.mojoc_base import posix_getenv
-from mo_v4.mojoc_base.mpkg import find_std_mojoc_in_roots, safe_normpath
+from mo_v4.mojoc_base.mpkg import (
+    find_default_std_mojoc_path,
+    find_std_mojoc_in_roots,
+    safe_normpath,
+)
 from mo_v4.resolve import list_module_files_impl
 from mo_v4.vfs import InMemoryFileSystem, OsFileSystem, VfsStore
 from perno import ComputePool
@@ -2501,4 +2505,166 @@ def main() raises:
         "m1_5_utf8_normpath_and_dslash_root",
         test_m1_5_utf8_normpath_and_dslash_root,
     )
+    runner.run(
+        "multi_root_folder_config_and_utf8_and_path_fallback",
+        test_multi_root_folder_config_and_utf8_and_path_fallback,
+    )
     runner.finish()
+
+
+def test_multi_root_folder_config_and_utf8_and_path_fallback() raises:
+    var tmp = _make_temp_dir("post_adopt_cfg")
+    var orig_cwd = String(os_cwd())
+    var orig_path = posix_getenv("PATH")
+    var orig_conda = posix_getenv("CONDA_PREFIX")
+    try:
+        # 1. Multi-root merge_workspace_folder_config unions resolved includePaths/excludePaths
+        #    while preserving merge_settings_precedence override semantics.
+        var ws_a = join(tmp, "ws_a")
+        var ws_b = join(tmp, "ws_b")
+        var vend_a = join(ws_a, "vendor_a")
+        var vend_b = join(ws_b, "vendor_b")
+        makedirs(vend_a, exist_ok=True)
+        makedirs(vend_b, exist_ok=True)
+
+        var st_a = LspRuntimeSettings()
+        var da = _unwrap_ok_eager(
+            parse_lsp_json_eager(
+                String(
+                    '{"includePaths":["vendor_a"],"excludePaths":["gen_a"]}'
+                )
+            )
+        )
+        st_a.apply_from_json(da.root())
+
+        var st_b = LspRuntimeSettings()
+        var db = _unwrap_ok_eager(
+            parse_lsp_json_eager(
+                String(
+                    '{"includePaths":["vendor_b"],"excludePaths":["gen_b"]}'
+                )
+            )
+        )
+        st_b.apply_from_json(db.root())
+
+        var st_empty = LspRuntimeSettings()
+        var de = _unwrap_ok_eager(parse_lsp_json_eager(String('{"includePaths":[]}')))
+        st_empty.apply_from_json(de.root())
+
+        var merged = LspRuntimeSettings()
+        merged.merge_workspace_folder_config(st_a, ws_a)
+        merged.merge_workspace_folder_config(st_b, ws_b)
+        merged.merge_workspace_folder_config(st_empty, ws_b)
+        assert_equal(len(merged.include_paths), 2)
+        assert_true(vend_a in merged.include_paths)
+        assert_true(vend_b in merged.include_paths)
+        assert_equal(len(merged.exclude_paths), 2)
+        assert_true(String("gen_a") in merged.exclude_paths)
+        assert_true(String("gen_b") in merged.exclude_paths)
+
+        # didChangeConfiguration still overrides config_file via merge_settings_precedence.
+        var override_cfg = LspRuntimeSettings()
+        var dov = _unwrap_ok_eager(
+            parse_lsp_json_eager(String('{"includePaths":["/override_only"]}'))
+        )
+        override_cfg.apply_from_json(dov.root())
+        var final_st = merge_settings_precedence(
+            LspRuntimeSettings(),
+            merged,
+            LspRuntimeSettings(),
+            override_cfg,
+            LspRuntimeSettings(),
+        )
+        assert_equal(len(final_st.include_paths), 1)
+        assert_equal(final_st.include_paths[0], String("/override_only"))
+
+        # 2. Invalid UTF-8 bytes in pixi.toml and mo-lsp.json surface in loader & --doctor.
+        var bad_utf8_toml = List[UInt8]()
+        var toml_prefix = String('[tool.mo-lsp]\nincludePaths = ["')
+        var toml_suffix = String('"]\n')
+        for b in toml_prefix.as_bytes():
+            bad_utf8_toml.append(b)
+        bad_utf8_toml.append(UInt8(0xFF))
+        bad_utf8_toml.append(UInt8(0xFE))
+        for b in toml_suffix.as_bytes():
+            bad_utf8_toml.append(b)
+
+        var bad_toml_ws = join(tmp, "bad_utf8_toml_ws")
+        makedirs(bad_toml_ws, exist_ok=True)
+        _write_bytes_file(join(bad_toml_ws, "pixi.toml"), bad_utf8_toml)
+        var t_res = load_workspace_config_file_with_error(bad_toml_ws)
+        assert_false(Bool(t_res[0]))
+        assert_true(t_res[1].endswith("pixi.toml"), t_res[1])
+        assert_true("failed to read" in t_res[2], t_res[2])
+        var t_doc = run_doctor(workspace_dir=bad_toml_ws, json_output=True)
+        assert_equal(t_doc[0], 1, t_doc[1])
+        assert_true('"healthy":false' in t_doc[1], t_doc[1])
+        var t_jdoc = _unwrap_ok_eager(parse_lsp_json_eager(t_doc[1]), t_doc[1])
+        assert_false(json_get_bool(t_jdoc.root(), "healthy").value())
+        assert_true(
+            json_get_str(t_jdoc.root(), "configError").value().byte_length() > 0
+        )
+
+        var bad_utf8_json = List[UInt8]()
+        var json_prefix = String('{"mojoPath":"')
+        var json_suffix = String('"}')
+        for b in json_prefix.as_bytes():
+            bad_utf8_json.append(b)
+        bad_utf8_json.append(UInt8(0xFF))
+        bad_utf8_json.append(UInt8(0xFE))
+        for b in json_suffix.as_bytes():
+            bad_utf8_json.append(b)
+
+        var bad_json_ws = join(tmp, "bad_utf8_json_ws")
+        makedirs(bad_json_ws, exist_ok=True)
+        _write_bytes_file(join(bad_json_ws, "mo-lsp.json"), bad_utf8_json)
+        var j_res = load_workspace_config_file_with_error(bad_json_ws)
+        assert_false(Bool(j_res[0]))
+        assert_true(j_res[1].endswith("mo-lsp.json"), j_res[1])
+        assert_true("failed to read" in j_res[2], j_res[2])
+        var j_doc = run_doctor(workspace_dir=bad_json_ws, json_output=True)
+        assert_equal(j_doc[0], 1, j_doc[1])
+        var j_jdoc = _unwrap_ok_eager(parse_lsp_json_eager(j_doc[1]), j_doc[1])
+        assert_false(json_get_bool(j_jdoc.root(), "healthy").value())
+        assert_true(
+            json_get_str(j_jdoc.root(), "configError").value().byte_length() > 0
+        )
+
+        # 3. find_default_std_mojoc_path() falls back to PATH `mojo` -> ../lib/mojo/std.mojoc,
+        #    skipping shims that lack a sibling std.mojoc.
+        var empty_cwd = join(tmp, "empty_cwd")
+        var shim_dir = join(tmp, "shim_bin")
+        var real_env_bin = join(tmp, "real_env", "bin")
+        var real_env_std_dir = join(tmp, "real_env", "lib", "mojo")
+        var real_env_std = join(real_env_std_dir, "std.mojoc")
+        makedirs(empty_cwd, exist_ok=True)
+        makedirs(shim_dir, exist_ok=True)
+        makedirs(real_env_bin, exist_ok=True)
+        makedirs(real_env_std_dir, exist_ok=True)
+        var shim_mojo = join(shim_dir, "mojo")
+        var real_mojo = join(real_env_bin, "mojo")
+        _write_file(shim_mojo, String("#!/bin/sh\n"))
+        _chmod_exec(shim_mojo)
+        _write_file(real_mojo, String("#!/bin/sh\n"))
+        _chmod_exec(real_mojo)
+        _write_file(real_env_std, String("fake-std"))
+
+        assert_equal(_chdir(empty_cwd), 0)
+        _ = _unsetenv("CONDA_PREFIX")
+        assert_equal(
+            _setenv("PATH", String(shim_dir, ":", real_env_bin)), 0
+        )
+        var found_opt = find_default_std_mojoc_path()
+        assert_true(Bool(found_opt), "expected PATH mojo std.mojoc fallback")
+        assert_equal(
+            _safe_normpath(found_opt.value()),
+            _safe_normpath(real_env_std),
+        )
+    finally:
+        _ = _chdir(orig_cwd)
+        _ = _setenv("PATH", orig_path)
+        if orig_conda.byte_length() > 0:
+            _ = _setenv("CONDA_PREFIX", orig_conda)
+        else:
+            _ = _unsetenv("CONDA_PREFIX")
+        _rm_rf(tmp)

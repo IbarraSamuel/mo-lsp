@@ -584,6 +584,7 @@ struct DeclSignature(Copyable, Movable):
     var has_capturing: Bool
     var has_escaping: Bool
     var capture_list: String
+    var is_enum_case: Bool
 
     def __init__(
         out self,
@@ -639,6 +640,7 @@ struct DeclSignature(Copyable, Movable):
         self.has_capturing = False
         self.has_escaping = False
         self.capture_list = String("")
+        self.is_enum_case = False
 
     def __init__(out self, *, copy: Self):
         self.decl_id = copy.decl_id
@@ -687,6 +689,7 @@ struct DeclSignature(Copyable, Movable):
         self.has_capturing = copy.has_capturing
         self.has_escaping = copy.has_escaping
         self.capture_list = copy.capture_list
+        self.is_enum_case = copy.is_enum_case
 
 
 # upstream: Mojo/lib/MojoParser/ASTPrinter.cpp:printFnGeneratorType

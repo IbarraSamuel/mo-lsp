@@ -1211,6 +1211,15 @@ def classify_builtin_conversion_names(
     if src_base == "Int" and dst_base == "SIMDLength":
         return NAME_CONV_IMPLICIT_CTOR
 
+    # `@implicit def SIMD.__init__(out self, value: SIMDLength, /)`
+    # (`stdlib/std/simd.mojo`). Exclude `Bool`/`i1` (distinct struct, not `SIMD`).
+    if (
+        src_base == "SIMDLength"
+        and dst_is_simd_family
+        and not is_bool_type_name(dst_base)
+    ):
+        return NAME_CONV_IMPLICIT_CTOR
+
     # `OpaquePointer` / `MutOpaquePointer` / `ImmOpaquePointer` <-> `Pointer[NoneType, ...]`.
     var src_is_opaque = (
         src_base == "OpaquePointer"

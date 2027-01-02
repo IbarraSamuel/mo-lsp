@@ -1495,6 +1495,92 @@ def test_fn_type_backtick_colon_and_ref_comment() raises:
     assert_equal(ft_ref_cmt.value().return_type, "ref\n    Int")
 
 
+def test_enum_and_union_case_signatures() raises:
+    # 1. CST enum case renders as `case RED: Color`.
+    var src = String("enum Color:\n    case RED\n    case BLUE\n")
+    var tree = parse_source(src, PARSE_FULL)
+    var interner = StringInterner()
+    var it = extract_item_tree_from_tree(FileId(UInt32(0)), tree, interner)
+    var found_red = False
+    for i in range(len(it.items)):
+        if interner.resolve(it.items[i].name) == "RED":
+            var s = build_decl_signature_from_cst(
+                tree.arena[],
+                it.items[i],
+                interner,
+                DeclId(UInt32(i)),
+                owner_name=String("Color"),
+            ).unwrap()
+            assert_true(s.is_enum_case)
+            assert_equal(s.return_type, "Color")
+            assert_equal(print_decl_signature(s), "case RED: Color")
+            found_red = True
+    assert_true(found_red, "expected CST enum case RED")
+
+    # 2. BaseImage enum/union FIELD child with void_type (`None`) renders as `case <name>: <Owner>`.
+    var m = CoreModule()
+    var s_mod = m.intern_str("sched")
+    var s_enum = m.intern_str("TaskPriority")
+    var s_enum_fq = m.intern_str("sched.TaskPriority")
+    var s_case = m.intern_str("LATENCY")
+    var s_case_fq = m.intern_str("sched.TaskPriority.LATENCY")
+    var s_union = m.intern_str("ResultVal")
+    var s_union_fq = m.intern_str("sched.ResultVal")
+    var s_ucase = m.intern_str("OK")
+    var s_ucase_fq = m.intern_str("sched.ResultVal.OK")
+    var mod_id = m.add_module(s_mod, s_mod)
+    var void_ty = m.types.void_type()
+
+    var ed = CoreDecl()
+    ed.kind = CoreDeclKind.ENUM
+    ed.name = s_enum
+    ed.qualified_name = s_enum_fq
+    ed.module_id = mod_id
+    var eid = m.add_decl(ed)
+
+    var cd = CoreDecl()
+    cd.kind = CoreDeclKind.FIELD
+    cd.name = s_case
+    cd.qualified_name = s_case_fq
+    cd.module_id = mod_id
+    cd.parent_decl = eid
+    cd.type_id = void_ty
+    var cid = m.add_decl(cd)
+
+    var ud = CoreDecl()
+    ud.kind = CoreDeclKind.UNION
+    ud.name = s_union
+    ud.qualified_name = s_union_fq
+    ud.module_id = mod_id
+    var uid = m.add_decl(ud)
+
+    var ucd = CoreDecl()
+    ucd.kind = CoreDeclKind.FIELD
+    ucd.name = s_ucase
+    ucd.qualified_name = s_ucase_fq
+    ucd.module_id = mod_id
+    ucd.parent_decl = uid
+    ucd.type_id = void_ty
+    var ucid = m.add_decl(ucd)
+
+    var img_path = String(
+        "/tmp/mo_v4_test_sig_enum_", posix_getpid(), ".moimg"
+    )
+    _ = BaseImageBuilder.write_atomic(m, img_path)
+    var syn_img = FrozenBaseImage.open(img_path, verify_checksum=False)
+    _ = posix_unlink(img_path)
+
+    var csig = build_decl_signature_from_base_image(syn_img, cid).unwrap()
+    assert_true(csig.is_enum_case)
+    assert_equal(csig.return_type, "TaskPriority")
+    assert_equal(print_decl_signature(csig), "case LATENCY: TaskPriority")
+
+    var usig = build_decl_signature_from_base_image(syn_img, ucid).unwrap()
+    assert_true(usig.is_enum_case)
+    assert_equal(usig.return_type, "ResultVal")
+    assert_equal(print_decl_signature(usig), "case OK: ResultVal")
+
+
 def main() raises:
     test_alias_and_string_literal_preservation()
     test_fn_signature_formatting_rules()
@@ -1514,4 +1600,5 @@ def main() raises:
     test_fn_type_colon_convention_and_mut_ref()
     test_decl_meta_hydration_synthetic_and_std()
     test_fn_type_backtick_colon_and_ref_comment()
-    print("test_sig.mojo: all 18 tests passed")
+    test_enum_and_union_case_signatures()
+    print("test_sig.mojo: all 19 tests passed")

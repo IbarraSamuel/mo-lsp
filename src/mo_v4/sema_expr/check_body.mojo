@@ -98,6 +98,7 @@ from mo_v4.sema_overload import (
     resolve_overload_set,
     resolve_overload_set_with_ctx,
 )
+from mo_v4.sema_overload.fitness import simd_dtype_arg
 from mo_v4.sema_traits import (
     DeinitabilityInfo,
     DeinitabilityKind,
@@ -3790,6 +3791,7 @@ def _extract_header_return_type(
                         rd -= 1
                     elif rd == 0 and (
                         (rk == SyntaxKind.KW_WHERE and not _ret_is_fn)
+                        or (rk == SyntaxKind.KW_RAISES and not _ret_is_fn)
                         or rk == SyntaxKind.COLON
                         or (
                             _is_ident_token_kind(rk)
@@ -11417,6 +11419,8 @@ struct _BodyChecker(Deinitable, not Movable):
                             if not cur_decl.is_valid() and in_foreign_owner:
                                 break
                             continue
+                        if simd_dtype_arg(cur_name).byte_length() > 0:
+                            break
                         is_cond = True
                         break
             break
@@ -11432,6 +11436,60 @@ struct _BodyChecker(Deinitable, not Movable):
             return False
         var un = self._unwrap_alias_chain_ctx(ctx, b, decl_id)
         return un[0] == "SIMD" or un[0] == "Scalar"
+
+    def _first_scalar_alias_before_simd(
+        mut self,
+        mut ctx: ResolverContext,
+        start_name: String,
+        start_decl: DeclId = DeclId.INVALID,
+    ) -> Tuple[String, DeclId]:
+        """Follow alias hops stopping at the first concrete scalar alias (never bare `SIMD`)."""
+        var cur = _strip_type_params(_strip_outer_parens(start_name))
+        var cur_d = start_decl
+        var visited = Set[String]()
+        for _ in range(8):
+            if cur.byte_length() == 0 or cur in visited:
+                break
+            visited.add(cur)
+            if (
+                simd_dtype_arg(cur).byte_length() > 0
+                and cur != "SIMD"
+                and cur != "Scalar"
+            ):
+                if not cur_d.is_valid():
+                    cur_d = self._resolve_decl_for_alias_step(ctx, cur)
+                return (cur, cur_d)
+            var nxt = String("")
+            var nxt_d = DeclId.INVALID
+            if not cur_d.is_valid():
+                if case .some(loc) = self._lookup_local_alias(cur):
+                    if _is_conditional_alias_expr(loc):
+                        break
+                    nxt = _extract_alias_target_head(
+                        _resolve_const_ternary_alias_branch(loc)
+                    )
+            if nxt.byte_length() == 0:
+                if not cur_d.is_valid():
+                    cur_d = self._resolve_decl_for_alias_step(ctx, cur)
+                if cur_d.is_valid():
+                    var step = self._resolve_alias_target_step_decl_cached(
+                        ctx, cur_d
+                    )
+                    if step[0].byte_length() == 0 or _is_conditional_alias_expr(
+                        step[0]
+                    ):
+                        break
+                    nxt = _extract_alias_target_head(
+                        _resolve_const_ternary_alias_branch(step[0])
+                    )
+                    nxt_d = step[1]
+            if nxt.byte_length() == 0 or nxt == cur:
+                break
+            if nxt == "SIMD" or nxt == "Scalar":
+                break
+            cur = nxt
+            cur_d = nxt_d
+        return (String(""), DeclId.INVALID)
 
     def _rewrite_self_members_in_type(
         self, raw_type: String, depth: Int = 0
@@ -16981,14 +17039,81 @@ struct _BodyChecker(Deinitable, not Movable):
                     )
                     return _ExprVal.error_val(err_start, err_end)
 
+        var eff_direct_dst = dst_chk
+        var eff_direct_ty = dst_ty_chk
+        var eff_direct_decl = dest.expected_decl
+        if (
+            not eff_direct_decl.is_valid()
+            and not ("[" in eff_direct_dst)
+            and not (
+                eff_direct_ty.is_valid()
+                and self.body.ir.types.get(eff_direct_ty).kind
+                == CoreTypeKind.TYPE_PARAM
+            )
+        ):
+            var _ld_vis = List[String]()
+            var _ld_cur = _strip_type_params(eff_direct_dst)
+            for _ in range(8):
+                if _ld_cur.byte_length() == 0 or _has_name(_ld_vis, _ld_cur):
+                    break
+                var _ld_lidx = self._lookup_local_idx(_ld_cur)
+                if _ld_lidx >= 0 and (
+                    self.body.bindings[_ld_lidx].is_param
+                    or not self.body.bindings[_ld_lidx].is_comptime
+                ):
+                    break
+                if _ld_cur in caller_bounds:
+                    break
+                _ld_vis.append(_ld_cur)
+                var _ld_nxt = String("")
+                if case .some(ref _ov_t) = self._overlay_alias_targets.find(_ld_cur):
+                    if _ov_t.byte_length() == 0 or _is_conditional_alias_expr(
+                        _ov_t
+                    ):
+                        break
+                    _ld_nxt = _trim(_ov_t)
+                elif case .some(ref _fca) = self.tables_ptr[].file_comptime_aliases.find(_ld_cur):
+                    if _fca.is_parametric or _fca.raw_rhs.byte_length() == 0:
+                        break
+                    if _is_conditional_alias_expr(_fca.raw_rhs):
+                        break
+                    _ld_nxt = _trim(_fca.raw_rhs)
+                elif case .some(_la) = self._lookup_local_alias(_ld_cur):
+                    if _la.byte_length() == 0 or _is_conditional_alias_expr(_la):
+                        break
+                    _ld_nxt = _trim(_la)
+                if _ld_nxt.byte_length() == 0 or _ld_nxt == _ld_cur:
+                    break
+                eff_direct_dst = _ld_nxt
+                var _ld_base = _strip_type_params(_ld_nxt)
+                var _ld_found_decl = DeclId.INVALID
+                if case .some(_lfb) = self._lookup_file_sym(_ld_base):
+                    if _lfb.decl_id.is_valid():
+                        _ld_found_decl = _lfb.decl_id
+                if not _ld_found_decl.is_valid():
+                    _ld_found_decl = self._resolve_decl_for_alias_step(
+                        ctx, _ld_base
+                    )
+                if _ld_found_decl.is_valid():
+                    eff_direct_decl = _ld_found_decl
+                    eff_direct_ty = _intern_type_for_name(
+                        self.body, eff_direct_dst, eff_direct_decl
+                    )
+                    break
+                eff_direct_ty = _intern_type_for_name(
+                    self.body, eff_direct_dst, DeclId.INVALID
+                )
+                if "[" in _ld_nxt:
+                    break
+                _ld_cur = _ld_base
         var direct_conv = can_implicitly_convert(
             ctx,
             self.body.ir.types,
             src_ty_chk,
-            dst_ty_chk,
+            eff_direct_ty,
             src_chk,
-            dst_chk,
-            dest.expected_decl,
+            eff_direct_dst,
+            eff_direct_decl,
             type_strings=Optional(self.body.ir.strings.copy()),
             src_is_mutable=val.is_mut,
             src_mut_known=not val.is_mut_unknown,
@@ -17025,7 +17150,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 src_un_d = self._resolve_decl_for_alias_step(ctx, sb)
             var step = self._resolve_alias_target_step_decl_cached(ctx, src_un_d)
             var nxt = step[0]
-            if nxt.byte_length() == 0:
+            if nxt.byte_length() == 0 or nxt == src_chk:
                 break
             if _is_conditional_alias_expr(nxt):
                 self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
@@ -17049,7 +17174,7 @@ struct _BodyChecker(Deinitable, not Movable):
                 eff_dst_decl = self._resolve_decl_for_alias_step(ctx, db)
             var step = self._resolve_alias_target_step_decl_cached(ctx, eff_dst_decl)
             var nxt = step[0]
-            if nxt.byte_length() == 0:
+            if nxt.byte_length() == 0 or nxt == dst_chk:
                 break
             if _is_conditional_alias_expr(nxt):
                 self.body.mark_indeterminate(IndeterminateReason.SYMBOLIC_PARAM)
@@ -18614,13 +18739,19 @@ struct _BodyChecker(Deinitable, not Movable):
                                 var r_did = self.body.ir.types.records[tidx].decl_id
                                 if r_did != INVALID_RAW_ID:
                                     op_did = DeclId(r_did)
-                            var o_un = self._unwrap_alias_chain_ctx(ctx, onm, op_did)
-                            if o_un[2]:
-                                any_alias_change = True
-                                rop.type_id = TypeId.INVALID
-                            elif o_un[0].byte_length() > 0 and o_un[0] != onm:
-                                any_alias_change = True
-                                rop.type_id = _intern_type_for_name(self.body, o_un[0], o_un[1])
+                            if simd_dtype_arg(onm).byte_length() == 0:
+                                var o_un = self._unwrap_alias_chain_ctx(ctx, onm, op_did)
+                                if o_un[2]:
+                                    any_alias_change = True
+                                    rop.type_id = TypeId.INVALID
+                                elif o_un[0] == "SIMD" and _strip_type_params(onm) != "SIMD" and _strip_type_params(onm) != "Scalar":
+                                    var o_sc = self._first_scalar_alias_before_simd(ctx, onm, op_did)
+                                    if o_sc[0].byte_length() > 0 and o_sc[0] != onm:
+                                        any_alias_change = True
+                                        rop.type_id = _intern_type_for_name(self.body, o_sc[0], o_sc[1])
+                                elif o_un[0].byte_length() > 0 and o_un[0] != onm:
+                                    any_alias_change = True
+                                    rop.type_id = _intern_type_for_name(self.body, o_un[0], o_un[1])
                         retry_ops.append(rop^)
                     for ci in range(len(candidates)):
                         var rc = candidates[ci].copy()
@@ -18700,14 +18831,21 @@ struct _BodyChecker(Deinitable, not Movable):
                                                         rc.signature.args[ai].type_name = op_nm2
                                                         rc.signature.args[ai].type_id = retry_ops[ai].type_id
                                                         continue
-                                var a_un = self._unwrap_alias_chain_ctx(ctx, anm, DeclId.INVALID)
-                                if a_un[2]:
-                                    any_alias_change = True
-                                    rc.signature.args[ai].type_id = TypeId.INVALID
-                                elif a_un[0].byte_length() > 0 and a_un[0] != anm:
-                                    any_alias_change = True
-                                    rc.signature.args[ai].type_name = a_un[0]
-                                    rc.signature.args[ai].type_id = _intern_type_for_name(self.body, a_un[0], a_un[1])
+                                if simd_dtype_arg(anm).byte_length() == 0:
+                                    var a_un = self._unwrap_alias_chain_ctx(ctx, anm, DeclId.INVALID)
+                                    if a_un[2]:
+                                        any_alias_change = True
+                                        rc.signature.args[ai].type_id = TypeId.INVALID
+                                    elif a_un[0] == "SIMD" and _strip_type_params(anm) != "SIMD" and _strip_type_params(anm) != "Scalar":
+                                        var a_sc = self._first_scalar_alias_before_simd(ctx, anm, DeclId.INVALID)
+                                        if a_sc[0].byte_length() > 0 and a_sc[0] != anm:
+                                            any_alias_change = True
+                                            rc.signature.args[ai].type_name = a_sc[0]
+                                            rc.signature.args[ai].type_id = _intern_type_for_name(self.body, a_sc[0], a_sc[1])
+                                    elif a_un[0].byte_length() > 0 and a_un[0] != anm:
+                                        any_alias_change = True
+                                        rc.signature.args[ai].type_name = a_un[0]
+                                        rc.signature.args[ai].type_id = _intern_type_for_name(self.body, a_un[0], a_un[1])
                         retry_cands.append(rc^)
                     if any_alias_change:
                         for oi in range(len(retry_ops)):

@@ -1328,7 +1328,8 @@ def print_decl_signature(
         return out^
 
     if sig.kind == CoreDeclKind.FIELD or sig.kind == CoreDeclKind.GLOBAL:
-        var out = String("var ", sig.name)
+        var prefix = String("case ") if sig.is_enum_case else String("var ")
+        var out = String(prefix, sig.name)
         if sig.return_type.byte_length() > 0:
             out.write(": ", sig.return_type)
         if sig.alias_value.byte_length() > 0:

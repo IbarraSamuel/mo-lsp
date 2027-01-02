@@ -1747,7 +1747,9 @@ def test_perno_mojoc_enum_and_closure_alias_check() raises:
         var bad_path = join(root, "bad.mojo")
         var bad_src = String(
             "from perno import TaskPriority\n\n"
-            "def bad() -> String:\n"
+            "def bad_int() -> Int:\n"
+            "    return TaskPriority.LATENCY\n\n"
+            "def bad_str() -> String:\n"
             "    return TaskPriority.LATENCY\n"
         )
         _write_text(bad_path, bad_src)
@@ -1757,9 +1759,13 @@ def test_perno_mojoc_enum_and_closure_alias_check() raises:
         var bad_out = run_cli_with_args(bad_args)
         assert_true(
             bad_out.exit_code != 0,
-            "expected non-zero exit for returning TaskPriority.LATENCY as String",
+            "expected non-zero exit for returning TaskPriority.LATENCY as Int/String",
         )
         var combined = bad_out.stdout_text + "\n" + bad_out.stderr_text
+        assert_true(
+            "cannot implicitly convert 'TaskPriority' value to 'Int'" in combined,
+            combined,
+        )
         assert_true(
             "cannot implicitly convert 'TaskPriority' value to 'String'" in combined,
             combined,
