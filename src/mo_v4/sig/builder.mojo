@@ -591,8 +591,14 @@ def build_decl_signature_from_base_image(
     var name = String(img.get_str(d.name_sym))
     var fq = _base_decl_fq(img, d)
     var owner = String("")
+    var parent_is_enum_or_union = False
     if d.parent_decl != INVALID_RAW_ID:
         owner = _base_decl_name(img, d.parent_decl)
+        if case .some(prec) = img.decl_record(d.parent_decl):
+            parent_is_enum_or_union = (
+                prec.kind == CoreDeclKind.ENUM.code
+                or prec.kind == CoreDeclKind.UNION.code
+            )
     var kind = CoreDeclKind(d.kind)
     var sig = DeclSignature(name, kind, decl_id, fq, owner)
     sig.is_static = (d.flags & DECL_FLAG_STATIC) != 0
@@ -685,6 +691,13 @@ def build_decl_signature_from_base_image(
     elif kind == CoreDeclKind.FIELD or kind == CoreDeclKind.GLOBAL:
         sig.return_type_id = TypeId(d.type_id)
         sig.return_type = print_type_name(img, d.type_id)
+        if parent_is_enum_or_union:
+            sig.is_enum_case = True
+            if (
+                sig.return_type.byte_length() == 0
+                or sig.return_type == "None"
+            ):
+                sig.return_type = owner.copy()
         if d.value_expr != INVALID_RAW_ID:
             sig.alias_value = img.format_param_expr(
                 d.value_expr, quote_strings=True
@@ -3490,6 +3503,8 @@ def _build_decl_signature_from_cst_named(
                     )
                 )
     elif kind == CoreDeclKind.FIELD or kind == CoreDeclKind.GLOBAL:
+        var trimmed_hdr = _trim(hdr_text)
+        var is_case = _starts_with(trimmed_hdr, "case ")
         var eq_pos = _find_top_level_char(hdr_text, UInt8(ord("=")))
         var lhs = hdr_text
         if eq_pos >= 0:
@@ -3504,6 +3519,13 @@ def _build_decl_signature_from_cst_named(
             sig.return_type = _trim(
                 StringSpan(unsafe_from_utf8=lhs.as_bytes()[cp + 1 :])
             )
+        if is_case:
+            sig.is_enum_case = True
+            if (
+                sig.return_type.byte_length() == 0
+                and owner_name.byte_length() > 0
+            ):
+                sig.return_type = owner_name.copy()
 
     return AnalysisResult[DeclSignature].known(sig^)
 

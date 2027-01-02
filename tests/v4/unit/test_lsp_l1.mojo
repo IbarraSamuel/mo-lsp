@@ -1672,4 +1672,166 @@ def main() raises:
         "ml_spans_cache_parity_and_invalidation",
         test_ml_spans_cache_parity_and_invalidation,
     )
+    _run_bimg_test(
+        runner,
+        "enum_case_hover_and_local_var_inference",
+        shared_bimg,
+        test_enum_case_hover_and_local_var_inference,
+    )
     runner.finish()
+
+
+def test_enum_case_hover_and_local_var_inference(
+    bimg: Optional[FrozenBaseImage],
+) raises:
+    # 1. Local enum case hover and inferred variable type.
+    var loc_src = String(
+        "enum Color:\n"
+        "    case Red\n"
+        "def f():\n"
+        "    var c = Color.Red\n"
+        "    _ = c\n"
+    )
+    var loc_mem = InMemoryFileSystem(working_dir="/ws")
+    loc_mem.write_file("/ws/loc_enum.mojo", loc_src)
+    var roots = List[String]()
+    roots.append(String("/ws"))
+    var rctx_loc = ResolverContext(
+        VfsStore.in_memory(loc_mem^),
+        base_image=bimg,
+        include_roots=roots.copy(),
+        working_dir="/ws",
+    )
+    var loc_tree = parse_source(loc_src, PARSE_FULL)
+    var loc_int = StringInterner()
+    var loc_it = extract_item_tree_from_tree(FileId(UInt32(0)), loc_tree, loc_int)
+    var loc_li = FileLineIndex(loc_src)
+    var red_off = loc_src.find("Color.Red").value() + 6
+    var c_var_off = loc_src.find("var c").value() + 4
+    var h_red = compute_hover_l1(
+        String("file:///ws/loc_enum.mojo"),
+        String("/ws/loc_enum.mojo"),
+        loc_tree,
+        loc_it,
+        loc_int,
+        loc_src,
+        loc_li,
+        loc_li.utf16_pos(loc_src, UInt32(red_off + 1)),
+        bimg,
+        rctx_loc,
+        String("loc_enum"),
+    )
+    assert_true(Bool(h_red), "expected hover for Color.Red")
+    assert_true("case Red: Color" in h_red.value().contents, h_red.value().contents)
+    var h_c = compute_hover_l1(
+        String("file:///ws/loc_enum.mojo"),
+        String("/ws/loc_enum.mojo"),
+        loc_tree,
+        loc_it,
+        loc_int,
+        loc_src,
+        loc_li,
+        loc_li.utf16_pos(loc_src, UInt32(c_var_off)),
+        bimg,
+        rctx_loc,
+        String("loc_enum"),
+    )
+    assert_true(Bool(h_c), "expected hover for local var c")
+    assert_true("(variable) c: Color" in h_c.value().contents, h_c.value().contents)
+
+    # 2. Cross-file enum variant hover and inferred variable type.
+    var types_src = String("enum Shade:\n    case Dark\n")
+    var caller_src = String(
+        "from types_mod import Shade\n"
+        "def pick():\n"
+        "    var s = Shade.Dark\n"
+        "    _ = s\n"
+    )
+    var xmem = InMemoryFileSystem(working_dir="/ws")
+    xmem.write_file("/ws/types_mod.mojo", types_src)
+    xmem.write_file("/ws/caller_mod.mojo", caller_src)
+    var rctx_x = ResolverContext(
+        VfsStore.in_memory(xmem^),
+        base_image=bimg,
+        include_roots=roots.copy(),
+        working_dir="/ws",
+    )
+    var x_tree = parse_source(caller_src, PARSE_FULL)
+    var x_int = StringInterner()
+    var x_it = extract_item_tree_from_tree(FileId(UInt32(1)), x_tree, x_int)
+    var x_li = FileLineIndex(caller_src)
+    var s_var_off = caller_src.find("var s").value() + 4
+    var h_s = compute_hover_l1(
+        String("file:///ws/caller_mod.mojo"),
+        String("/ws/caller_mod.mojo"),
+        x_tree,
+        x_it,
+        x_int,
+        caller_src,
+        x_li,
+        x_li.utf16_pos(caller_src, UInt32(s_var_off)),
+        bimg,
+        rctx_x,
+        String("caller_mod"),
+    )
+    assert_true(Bool(h_s), "expected hover for cross-file var s")
+    assert_true("(variable) s: Shade" in h_s.value().contents, h_s.value().contents)
+
+    # 3. `.mojoc` perno enum variant hover and inferred variable type.
+    if bimg:
+        var p_src = String(
+            "from perno import TaskPriority\n"
+            "def f():\n"
+            "    var p = TaskPriority.LATENCY\n"
+            "    _ = p\n"
+        )
+        var pmem = InMemoryFileSystem(working_dir="/ws")
+        pmem.write_file("/ws/perno_enum.mojo", p_src)
+        var rctx_p = ResolverContext(
+            VfsStore.in_memory(pmem^),
+            base_image=bimg,
+            include_roots=roots.copy(),
+            working_dir="/ws",
+        )
+        var p_tree = parse_source(p_src, PARSE_FULL)
+        var p_int = StringInterner()
+        var p_it = extract_item_tree_from_tree(FileId(UInt32(2)), p_tree, p_int)
+        var p_li = FileLineIndex(p_src)
+        var lat_off = p_src.find("LATENCY").value()
+        var p_var_off = p_src.find("var p").value() + 4
+        var h_lat = compute_hover_l1(
+            String("file:///ws/perno_enum.mojo"),
+            String("/ws/perno_enum.mojo"),
+            p_tree,
+            p_it,
+            p_int,
+            p_src,
+            p_li,
+            p_li.utf16_pos(p_src, UInt32(lat_off + 1)),
+            bimg,
+            rctx_p,
+            String("perno_enum"),
+        )
+        assert_true(Bool(h_lat), "expected hover for TaskPriority.LATENCY")
+        assert_true(
+            "case LATENCY: TaskPriority" in h_lat.value().contents,
+            h_lat.value().contents,
+        )
+        var h_p = compute_hover_l1(
+            String("file:///ws/perno_enum.mojo"),
+            String("/ws/perno_enum.mojo"),
+            p_tree,
+            p_it,
+            p_int,
+            p_src,
+            p_li,
+            p_li.utf16_pos(p_src, UInt32(p_var_off)),
+            bimg,
+            rctx_p,
+            String("perno_enum"),
+        )
+        assert_true(Bool(h_p), "expected hover for var p")
+        assert_true(
+            "(variable) p: TaskPriority" in h_p.value().contents,
+            h_p.value().contents,
+        )

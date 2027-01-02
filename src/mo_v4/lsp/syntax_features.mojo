@@ -111,7 +111,7 @@ from mo_v4.sema_overload import (
     OverloadResolutionKind,
     resolve_overload_set,
 )
-from mo_v4.sig import DeclSignature
+from mo_v4.sig import DeclSignature, decl_signature
 from mo_v4.sig.builder import (
     build_decl_signature_from_base_image,
     build_decl_signature_from_cst,
@@ -3324,6 +3324,36 @@ def _find_enclosing_fn_and_type(
     return (fn_start, fn_end, encl_type^)
 
 
+def _parse_qualified_member_rhs(rhs_raw: String) -> Tuple[String, String]:
+    """Match `Head.Member` or `Head.Member(...)`, returning `(Head, Member)`."""
+    var rhs = _trim_ascii_ws(rhs_raw)
+    var n = rhs.byte_length()
+    if n == 0:
+        return (String(""), String(""))
+    var bs = rhs.as_bytes()
+    var he = 0
+    while he < n and _is_ident_char(bs[he]):
+        he += 1
+    if he == 0 or he >= n or bs[he] != UInt8(ord(".")):
+        return (String(""), String(""))
+    var ms = he + 1
+    var me = ms
+    while me < n and _is_ident_char(bs[me]):
+        me += 1
+    if me == ms:
+        return (String(""), String(""))
+    var after = me
+    while after < n and (
+        bs[after] == UInt8(ord(" ")) or bs[after] == UInt8(ord("\t"))
+    ):
+        after += 1
+    if after == n or bs[after] == UInt8(ord("(")):
+        return (String(rhs[byte=0:he]), String(rhs[byte=ms:me]))
+    if bs[after] == UInt8(ord("#")):
+        return (String(rhs[byte=0:he]), String(rhs[byte=ms:me]))
+    return (String(""), String(""))
+
+
 def _infer_rhs_type_fast(
     rhs_raw: String,
     item_tree: ItemTree,
@@ -3360,6 +3390,26 @@ def _infer_rhs_type_fast(
         bs[after] == UInt8(ord(" ")) or bs[after] == UInt8(ord("\t"))
     ):
         after += 1
+    if after < n and bs[after] == UInt8(ord(".")):
+        var qm = _parse_qualified_member_rhs(rhs)
+        if qm[0].byte_length() > 0 and qm[1].byte_length() > 0:
+            for ii in range(len(item_tree.items)):
+                ref it = item_tree.items[ii]
+                if it.parent_idx >= 0:
+                    continue
+                if interner.resolve(it.name) == qm[0] and (
+                    it.kind == ItemKind.ENUM or it.kind == ItemKind.UNION
+                ):
+                    return qm[0].copy()
+            if sem_snapshot.valid:
+                if case .some(ms) = sem_snapshot.lookup_member(qm[0], qm[1]):
+                    if (
+                        not ms.is_method
+                        and ms.type_name.byte_length() > 0
+                        and ms.type_name != "None"
+                    ):
+                        return ms.type_name.copy()
+        return String("")
     if after < n and (
         bs[after] == UInt8(ord("[")) or bs[after] == UInt8(ord("("))
     ):
@@ -3381,6 +3431,69 @@ def _infer_rhs_type_fast(
         var h0 = head.as_bytes()[0]
         if h0 >= UInt8(ord("A")) and h0 <= UInt8(ord("Z")):
             return head^
+    return String("")
+
+
+def _extract_binding_rhs_on_line(src: String, decl_end_b: Int) -> String:
+    var bs = src.as_bytes()
+    var n = len(bs)
+    if decl_end_b < 0 or decl_end_b >= n:
+        return String("")
+    var le = decl_end_b
+    while le < n and bs[le] != UInt8(ord("\n")):
+        le += 1
+    var rest = _trim_ascii_ws(String(src[byte=decl_end_b:le]))
+    if rest.startswith("=") and not rest.startswith("=="):
+        return _trim_ascii_ws(String(rest[byte=1:]))
+    return String("")
+
+
+def _infer_qualified_rhs_type_via_rctx(
+    rhs: String,
+    mut rctx: ResolverContext,
+    mname: String,
+    base_image: Optional[FrozenBaseImage],
+) -> String:
+    var qm = _parse_qualified_member_rhs(rhs)
+    if qm[0].byte_length() == 0 or qm[1].byte_length() == 0:
+        return String("")
+    var head = qm[0]
+    var mem = qm[1]
+    var rsyms = _resolve_symbol_list_for_cursor(rctx, mname, head, String(""))
+    for si in range(len(rsyms)):
+        ref sym = rsyms[si]
+        if (
+            sym.decl_kind == CoreDeclKind.ENUM.code
+            or sym.decl_kind == CoreDeclKind.UNION.code
+        ):
+            return head.copy()
+        if sym.decl_kind == CoreDeclKind.STRUCT.code and sym.decl_id.is_valid():
+            var mres = lookup_member(rctx, sym.decl_id, mem)
+            if mres.is_known():
+                var mlist = mres.value.value().copy()
+                for mi in range(len(mlist)):
+                    if mlist[mi].decl_id.is_valid():
+                        var sres = decl_signature(rctx, mlist[mi].decl_id)
+                        if sres.is_known():
+                            ref sig = sres.value.value()
+                            if (
+                                (
+                                    sig.kind == CoreDeclKind.FIELD
+                                    or sig.kind == CoreDeclKind.GLOBAL
+                                )
+                                and sig.return_type.byte_length() > 0
+                                and sig.return_type != "None"
+                            ):
+                                return sig.return_type.copy()
+    if case .some(img) = base_image:
+        var matches = img.lookup_decls_by_name_global(head)
+        for mi in range(len(matches)):
+            if case .some(rec) = img.decl_record(matches[mi].raw):
+                if (
+                    rec.kind == CoreDeclKind.ENUM.code
+                    or rec.kind == CoreDeclKind.UNION.code
+                ):
+                    return head.copy()
     return String("")
 
 
@@ -4370,6 +4483,16 @@ def _compute_hover_l1_impl(
         var recv_raw = _find_local_var_type_fast(
             src, byte_off, qualifier, item_tree, interner, sem_snapshot
         )
+        if recv_raw.byte_length() == 0:
+            var qbind = _scan_local_binding_at_cursor(
+                src, byte_off, qualifier, item_tree, interner, sem_snapshot
+            )
+            if qbind[0] and qbind[2].byte_length() == 0:
+                var qrhs = _extract_binding_rhs_on_line(src, Int(qbind[4]))
+                if qrhs.byte_length() > 0:
+                    recv_raw = _infer_qualified_rhs_type_via_rctx(
+                        qrhs, rctx, mname, base_image
+                    )
         var recv_type = _unwrap_snap_alias(recv_raw, sem_snapshot)
         var lookup_owner = (
             recv_type if recv_type.byte_length() > 0 else qualifier
@@ -4552,9 +4675,14 @@ def _compute_hover_l1_impl(
         src, byte_off, name, item_tree, interner, sem_snapshot
     )
     if lbind[0]:
-        var ty_disp = lbind[2] if lbind[2].byte_length() > 0 else String(
-            "unknown"
-        )
+        var lty = lbind[2].copy()
+        if lty.byte_length() == 0:
+            var lrhs = _extract_binding_rhs_on_line(src, Int(lbind[4]))
+            if lrhs.byte_length() > 0:
+                lty = _infer_qualified_rhs_type_via_rctx(
+                    lrhs, rctx, mname, base_image
+                )
+        var ty_disp = lty if lty.byte_length() > 0 else String("unknown")
         var sig_txt = String("(", lbind[1], ") ", name, ": ", ty_disp)
         var md = String("```mojo\n", sig_txt, "\n```")
         return Optional(
@@ -5022,6 +5150,16 @@ def _compute_definition_l1_impl(
         var recv_raw = _find_local_var_type_fast(
             src, byte_off, qualifier, item_tree, interner, sem_snapshot
         )
+        if recv_raw.byte_length() == 0:
+            var qbind = _scan_local_binding_at_cursor(
+                src, byte_off, qualifier, item_tree, interner, sem_snapshot
+            )
+            if qbind[0] and qbind[2].byte_length() == 0:
+                var qrhs = _extract_binding_rhs_on_line(src, Int(qbind[4]))
+                if qrhs.byte_length() > 0:
+                    recv_raw = _infer_qualified_rhs_type_via_rctx(
+                        qrhs, rctx, mname, base_image
+                    )
         var recv_type = _unwrap_snap_alias(recv_raw, sem_snapshot)
         var lookup_owner = (
             recv_type if recv_type.byte_length() > 0 else qualifier
